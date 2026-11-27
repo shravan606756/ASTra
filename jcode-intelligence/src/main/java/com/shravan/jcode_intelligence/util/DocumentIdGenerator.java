@@ -14,11 +14,18 @@ import java.util.UUID;
  */
 public final class DocumentIdGenerator {
 
+    private static final java.util.regex.Pattern TEMP_ROOT_PATTERN = java.util.regex.Pattern.compile(
+            "(?i)^(?:.*?[/\\\\])?(?:appdata[/\\\\]local[/\\\\]temp|tmp|temp|var[/\\\\]folders[/\\\\][^/\\\\]+[/\\\\][^/\\\\]+[/\\\\]t|target[/\\\\]checkout)(?:[/\\\\](?:astra-repo-[^/\\\\]+|junit-?[^/\\\\]+|repo-[^/\\\\]+|[^/\\\\]+))?[/\\\\](.*)$"
+    );
+    private static final java.util.regex.Pattern REPO_TEMP_PREFIX_PATTERN = java.util.regex.Pattern.compile(
+            "(?i)^(?:astra-repo-[^/\\\\]+|junit-?[^/\\\\]+|temp-[^/\\\\]+|repo-[^/\\\\]+)[/\\\\](.*)$"
+    );
+
     private DocumentIdGenerator() {}
 
     /**
      * Normalizes a file path for deterministic seed construction, replacing backslashes with
-     * forward slashes and stripping leading slashes and whitespace.
+     * forward slashes, stripping checkout and temporary root prefixes, and removing leading slashes.
      *
      * @param path file path
      * @return normalized path, or empty string if null/blank
@@ -28,6 +35,20 @@ public final class DocumentIdGenerator {
             return "";
         }
         String normalized = path.replace('\\', '/').trim();
+        if (normalized.length() >= 3 && Character.isLetter(normalized.charAt(0)) && normalized.charAt(1) == ':' && normalized.charAt(2) == '/') {
+            normalized = normalized.substring(3);
+        }
+        while (normalized.startsWith("/")) {
+            normalized = normalized.substring(1);
+        }
+        java.util.regex.Matcher tm = TEMP_ROOT_PATTERN.matcher(normalized);
+        if (tm.matches() && tm.group(1) != null && !tm.group(1).isBlank()) {
+            normalized = tm.group(1);
+        }
+        java.util.regex.Matcher rm = REPO_TEMP_PREFIX_PATTERN.matcher(normalized);
+        if (rm.matches() && rm.group(1) != null && !rm.group(1).isBlank()) {
+            normalized = rm.group(1);
+        }
         while (normalized.startsWith("/")) {
             normalized = normalized.substring(1);
         }

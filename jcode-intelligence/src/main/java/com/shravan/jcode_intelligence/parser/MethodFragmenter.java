@@ -49,7 +49,7 @@ public class MethodFragmenter implements CodeFragmenter {
         String methodName = method.getNameAsString();
 
         return doFragment(method, method.getBody().orElse(null),
-                signature, methodName, cu, parentChunkId);
+                signature, methodName, cu, parentChunkId, ChunkType.METHOD);
     }
 
     @Override
@@ -61,7 +61,7 @@ public class MethodFragmenter implements CodeFragmenter {
         String methodName = constructor.getNameAsString();
 
         return doFragment(constructor, constructor.getBody(),
-                signature, methodName, cu, parentChunkId);
+                signature, methodName, cu, parentChunkId, ChunkType.CONSTRUCTOR);
     }
 
     // ── Core fragmentation logic ──────────────────────────────
@@ -71,14 +71,15 @@ public class MethodFragmenter implements CodeFragmenter {
                                        String signature,
                                        String methodName,
                                        CompilationUnit cu,
-                                       String parentChunkId) {
+                                       String parentChunkId,
+                                       ChunkType callableType) {
 
         List<CodeChunk> fragments = new ArrayList<>();
 
         if (body == null || body.getStatements().isEmpty()) {
             CodeChunk chunk = buildFragmentChunk(
                     declaration, cu, parentChunkId, methodName,
-                    signature, signature + " { }", 0, declaration.toString().length());
+                    signature, signature + " { }", 0, declaration.toString().length(), callableType);
             fragments.add(chunk);
             return fragments;
         }
@@ -105,7 +106,7 @@ public class MethodFragmenter implements CodeFragmenter {
                     String contextPreamble = extractVariableContext(previousFragmentStatements);
                     String fullContent = formatFragmentContent(signature, contextPreamble, currentFragmentText.toString(), fragmentIndex);
 
-                    CodeChunk chunk = buildFragmentChunk(declaration, cu, parentChunkId, methodName, signature, fullContent, fragmentIndex, originalLength);
+                    CodeChunk chunk = buildFragmentChunk(declaration, cu, parentChunkId, methodName, signature, fullContent, fragmentIndex, originalLength, callableType);
                     chunk.setStartLine(fragmentStartLine);
                     chunk.setEndLine(fragmentEndLine);
                     fragments.add(chunk);
@@ -119,7 +120,7 @@ public class MethodFragmenter implements CodeFragmenter {
                 // Apply fallback line-based sub-fragmentation to the giant single statement
                 fragmentIndex = subFragmentSingleStatement(
                         stmt, stmtText, declaration, cu, parentChunkId, methodName, signature,
-                        fragmentIndex, originalLength, previousFragmentStatements, fragments);
+                        fragmentIndex, originalLength, previousFragmentStatements, fragments, callableType);
 
                 if (i + 1 < statements.size()) {
                     fragmentStartLine = extractor.getStartLine(statements.get(i + 1));
@@ -138,7 +139,7 @@ public class MethodFragmenter implements CodeFragmenter {
 
                 CodeChunk chunk = buildFragmentChunk(
                         declaration, cu, parentChunkId, methodName, signature,
-                        fullContent, fragmentIndex, originalLength);
+                        fullContent, fragmentIndex, originalLength, callableType);
                 chunk.setStartLine(fragmentStartLine);
                 chunk.setEndLine(fragmentEndLine);
                 fragments.add(chunk);
@@ -163,7 +164,7 @@ public class MethodFragmenter implements CodeFragmenter {
 
             CodeChunk chunk = buildFragmentChunk(
                     declaration, cu, parentChunkId, methodName, signature,
-                    fullContent, fragmentIndex, originalLength);
+                    fullContent, fragmentIndex, originalLength, callableType);
             chunk.setStartLine(fragmentStartLine);
             chunk.setEndLine(fragmentEndLine);
             fragments.add(chunk);
@@ -186,7 +187,8 @@ public class MethodFragmenter implements CodeFragmenter {
                                            int startFragmentIndex,
                                            int originalLength,
                                            List<Statement> previousFragmentStatements,
-                                           List<CodeChunk> fragments) {
+                                           List<CodeChunk> fragments,
+                                           ChunkType callableType) {
 
         int maxFragmentChars = budgetEstimator.getMaxFragmentBudget();
         String[] lines = stmtText.split("\r?\n");
@@ -202,7 +204,7 @@ public class MethodFragmenter implements CodeFragmenter {
                 String contextPreamble = extractVariableContext(previousFragmentStatements);
                 String fullContent = formatFragmentContent(signature, contextPreamble, currentSubBuffer.toString(), currentFragmentIndex);
 
-                CodeChunk chunk = buildFragmentChunk(declaration, cu, parentChunkId, methodName, signature, fullContent, currentFragmentIndex, originalLength);
+                CodeChunk chunk = buildFragmentChunk(declaration, cu, parentChunkId, methodName, signature, fullContent, currentFragmentIndex, originalLength, callableType);
                 chunk.setStartLine(stmtStartLine);
                 chunk.setEndLine(stmtEndLine);
                 fragments.add(chunk);
@@ -219,7 +221,7 @@ public class MethodFragmenter implements CodeFragmenter {
                 String lineText = currentSubBuffer.substring(0, Math.min(currentSubBuffer.length(), maxFragmentChars));
                 String fullContent = formatFragmentContent(signature, contextPreamble, lineText + "\n// ... [sub-fragment line cut]", currentFragmentIndex);
 
-                CodeChunk chunk = buildFragmentChunk(declaration, cu, parentChunkId, methodName, signature, fullContent, currentFragmentIndex, originalLength);
+                CodeChunk chunk = buildFragmentChunk(declaration, cu, parentChunkId, methodName, signature, fullContent, currentFragmentIndex, originalLength, callableType);
                 chunk.setStartLine(stmtStartLine);
                 chunk.setEndLine(stmtEndLine);
                 fragments.add(chunk);
@@ -233,7 +235,7 @@ public class MethodFragmenter implements CodeFragmenter {
             String contextPreamble = extractVariableContext(previousFragmentStatements);
             String fullContent = formatFragmentContent(signature, contextPreamble, currentSubBuffer.toString(), currentFragmentIndex);
 
-            CodeChunk chunk = buildFragmentChunk(declaration, cu, parentChunkId, methodName, signature, fullContent, currentFragmentIndex, originalLength);
+            CodeChunk chunk = buildFragmentChunk(declaration, cu, parentChunkId, methodName, signature, fullContent, currentFragmentIndex, originalLength, callableType);
             chunk.setStartLine(stmtStartLine);
             chunk.setEndLine(stmtEndLine);
             fragments.add(chunk);
@@ -285,7 +287,8 @@ public class MethodFragmenter implements CodeFragmenter {
                                           String signature,
                                           String content,
                                           int fragmentIndex,
-                                          int originalLength) {
+                                          int originalLength,
+                                          ChunkType callableType) {
 
         CodeChunk chunk = new CodeChunk();
         chunk.setType(ChunkType.METHOD_FRAGMENT.name());
@@ -302,6 +305,15 @@ public class MethodFragmenter implements CodeFragmenter {
         chunk.setElementName(methodName + "#fragment" + fragmentIndex);
 
         String sigOrName = (signature != null && !signature.isBlank()) ? signature : methodName;
+        String callableTypeName = (callableType != null) ? callableType.name() : ChunkType.METHOD.name();
+        String parentCallableId = (parentChunkId != null && !parentChunkId.isBlank())
+                ? parentChunkId + "::" + callableTypeName + "::" + sigOrName
+                : callableTypeName + "::" + sigOrName;
+        String logicalId = parentCallableId + "#fragment" + fragmentIndex;
+
+        chunk.setParentCallableId(parentCallableId);
+        chunk.setLogicalId(logicalId);
+
         String fragmentChunkId = (parentChunkId != null && !parentChunkId.isBlank())
                 ? parentChunkId + "::" + ChunkType.METHOD_FRAGMENT.name() + "::" + sigOrName + "#fragment" + fragmentIndex
                 : ChunkType.METHOD_FRAGMENT.name() + "::" + sigOrName + "#fragment" + fragmentIndex;

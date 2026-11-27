@@ -2,6 +2,7 @@ package com.shravan.jcode_intelligence.sparse.fusion;
 
 import com.shravan.jcode_intelligence.config.RetrievalConfig;
 import com.shravan.jcode_intelligence.model.QueryIntent;
+import com.shravan.jcode_intelligence.service.RetrievalConstants;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.ai.document.Document;
@@ -221,5 +222,40 @@ class ReciprocalRankFusionTest {
 
         List<Document> fused2 = rrf.fuse(Collections.emptyList(), Collections.emptyList(), 10);
         assertTrue(fused2.isEmpty());
+    }
+
+    @Test
+    @DisplayName("Route provenance union and score preservation across dense and sparse candidates")
+    void testRouteProvenanceAndScorePreservation() {
+        RetrievalConfig config = new RetrievalConfig();
+        ReciprocalRankFusion rrf = new ReciprocalRankFusion(config);
+
+        Map<String, Object> denseMeta = new HashMap<>();
+        denseMeta.put("className", "UserService");
+        denseMeta.put(RetrievalConstants.METADATA_DENSE_SCORE, 0.92);
+        Document denseDoc = new Document("doc-1", "content", denseMeta).mutate().score(0.92).build();
+
+        Map<String, Object> sparseMeta = new HashMap<>();
+        sparseMeta.put("className", "UserService");
+        sparseMeta.put("sparse_score", 5.25);
+        Document sparseDoc = new Document("doc-1", "content", sparseMeta).mutate().score(5.25).build();
+
+        List<Document> fused = rrf.fuse(List.of(denseDoc), List.of(sparseDoc), 10);
+
+        assertEquals(1, fused.size());
+        Document resultDoc = fused.get(0);
+
+        // Check scores
+        assertNotNull(resultDoc.getScore(), "Document score should be set to fused RRF score");
+        assertEquals((Double) resultDoc.getMetadata().get("rrf_score"), resultDoc.getScore(), 1e-9);
+        assertEquals(0.92, (Double) resultDoc.getMetadata().get(RetrievalConstants.METADATA_DENSE_SCORE), 1e-6);
+        assertEquals(5.25, (Double) resultDoc.getMetadata().get("sparse_score"), 1e-6);
+
+        // Check route provenance
+        @SuppressWarnings("unchecked")
+        java.util.Set<String> routes = (java.util.Set<String>) resultDoc.getMetadata().get(RetrievalConstants.METADATA_RETRIEVAL_ROUTES);
+        assertNotNull(routes, "retrievalRoutes must be present in fused document");
+        assertTrue(routes.contains(RetrievalConstants.ROUTE_VECTOR), "Routes must contain 'vector'");
+        assertTrue(routes.contains("sparse"), "Routes must contain 'sparse'");
     }
 }

@@ -267,16 +267,121 @@ class RetrievalStrategySelectorTest {
     }
 
     @Test
-    @DisplayName("SQL metadata queries project only content and metadata, omitting id")
-    void testSqlQueriesOmitIdProjection() throws Exception {
+    @DisplayName("SQL metadata queries project id, content, and metadata to preserve stored UUIDs")
+    void testSqlQueriesPreserveStoredIdProjection() throws Exception {
         Method lookupMethod = RetrievalStrategySelector.class.getDeclaredMethod("lookupMethodBySymbol", String.class, String.class);
         lookupMethod.setAccessible(true);
         lookupMethod.invoke(selector, "testMethod", "test-repo");
 
         assertFalse(testJdbcTemplate.executedQueries.isEmpty());
         String sql = testJdbcTemplate.executedQueries.get(0);
-        assertTrue(sql.startsWith("SELECT content, metadata FROM vector_store"));
-        assertFalse(sql.contains("SELECT id, content, metadata"));
+        assertTrue(sql.startsWith("SELECT id, content, metadata FROM vector_store"), "SQL must project id to preserve storage UUID: " + sql);
+    }
+
+    @Test
+    @DisplayName("Deduplication keeps distinct package summaries separate")
+    void testDeduplicateSeparatesDistinctPackageSummaries() throws Exception {
+        Map<String, Object> meta1 = new HashMap<>();
+        meta1.put("type", "PACKAGE");
+        meta1.put("packageName", "com.example.service");
+        meta1.put("elementName", "com.example.service");
+        Document doc1 = new Document("pkg-uuid-1", "package com.example.service", meta1);
+
+        Map<String, Object> meta2 = new HashMap<>();
+        meta2.put("type", "PACKAGE");
+        meta2.put("packageName", "com.example.controller");
+        meta2.put("elementName", "com.example.controller");
+        Document doc2 = new Document("pkg-uuid-2", "package com.example.controller", meta2);
+
+        Method deduplicateMethod = RetrievalStrategySelector.class.getDeclaredMethod("deduplicate", List.class);
+        deduplicateMethod.setAccessible(true);
+
+        @SuppressWarnings("unchecked")
+        List<Document> deduplicated = (List<Document>) deduplicateMethod.invoke(selector, List.of(doc1, doc2));
+
+        assertEquals(2, deduplicated.size(), "Distinct package summaries must not be conflated");
+        assertEquals("pkg-uuid-1", deduplicated.get(0).getId());
+        assertEquals("pkg-uuid-2", deduplicated.get(1).getId());
+    }
+
+    @Test
+    @DisplayName("Deduplication keeps distinct equal-span method fragments separate")
+    void testDeduplicateSeparatesDistinctEqualSpanFragments() throws Exception {
+        Map<String, Object> meta1 = new HashMap<>();
+        meta1.put("type", "METHOD_FRAGMENT");
+        meta1.put("chunkId", "com.example.Service::METHOD_FRAGMENT::process(String)#fragment0");
+        meta1.put("logicalId", "com.example.Service::METHOD::process(String)#fragment0");
+        meta1.put("filePath", "src/main/java/com/example/Service.java");
+        meta1.put("startLine", 50);
+        meta1.put("endLine", 75);
+        meta1.put("fragmentIndex", 0);
+        Document frag1 = new Document("uuid-frag-1", "frag 1", meta1);
+
+        Map<String, Object> meta2 = new HashMap<>();
+        meta2.put("type", "METHOD_FRAGMENT");
+        meta2.put("chunkId", "com.example.Service::METHOD_FRAGMENT::process(int)#fragment0");
+        meta2.put("logicalId", "com.example.Service::METHOD::process(int)#fragment0");
+        meta2.put("filePath", "src/main/java/com/example/Service.java");
+        meta2.put("startLine", 50);
+        meta2.put("endLine", 75);
+        meta2.put("fragmentIndex", 0);
+        Document frag2 = new Document("uuid-frag-2", "frag 2", meta2);
+
+        Method deduplicateMethod = RetrievalStrategySelector.class.getDeclaredMethod("deduplicate", List.class);
+        deduplicateMethod.setAccessible(true);
+
+        @SuppressWarnings("unchecked")
+        List<Document> deduplicated = (List<Document>) deduplicateMethod.invoke(selector, List.of(frag1, frag2));
+
+        assertEquals(2, deduplicated.size(), "Equal-span fragments of distinct overloads must not be collapsed");
+    }
+
+    @Test
+    @DisplayName("Deduplication preserves fused RRF score and unions routes when merging with duplicate")
+    void testDeduplicatePreservesFusedRrfScoreWhenMergingDuplicates() throws Exception {
+        Map<String, Object> fusedMeta = new HashMap<>();
+        fusedMeta.put("type", "METHOD");
+        fusedMeta.put("chunkId", "com.example.Service::METHOD::execute");
+        fusedMeta.put("filePath", "src/main/java/com/example/Service.java");
+        fusedMeta.put("startLine", 10);
+        fusedMeta.put("endLine", 25);
+        fusedMeta.put(RetrievalConstants.METADATA_RRF_SCORE, 0.0325);
+        fusedMeta.put("rrf_score", 0.0325);
+        fusedMeta.put(RetrievalConstants.METADATA_DENSE_SCORE, 0.88);
+        fusedMeta.put("sparse_score", 4.5);
+        fusedMeta.put(RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of("vector", "sparse"));
+        Document fusedDoc = new Document("uuid-123", "fused content", fusedMeta).mutate().score(0.0325).build();
+
+        // Exact SQL lookup candidate for the same method
+        Map<String, Object> sqlMeta = new HashMap<>();
+        sqlMeta.put("type", "METHOD");
+        sqlMeta.put("chunkId", "com.example.Service::METHOD::execute");
+        sqlMeta.put("filePath", "src/main/java/com/example/Service.java");
+        sqlMeta.put("startLine", 10);
+        sqlMeta.put("endLine", 25);
+        sqlMeta.put(RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_METADATA));
+        Document sqlDoc = new Document("uuid-123", "fused content", sqlMeta);
+
+        Method deduplicateMethod = RetrievalStrategySelector.class.getDeclaredMethod("deduplicate", List.class);
+        deduplicateMethod.setAccessible(true);
+
+        @SuppressWarnings("unchecked")
+        List<Document> deduplicated = (List<Document>) deduplicateMethod.invoke(selector, List.of(fusedDoc, sqlDoc));
+
+        assertEquals(1, deduplicated.size());
+        Document survivor = deduplicated.get(0);
+        assertEquals(0.0325, (Double) survivor.getMetadata().get(RetrievalConstants.METADATA_RRF_SCORE), 1e-6,
+                "Fused RRF score must be preserved after merging with SQL candidate");
+        assertEquals(0.0325, survivor.getScore(), 1e-6, "Survivor document score must retain fused RRF score");
+        assertEquals(0.88, (Double) survivor.getMetadata().get(RetrievalConstants.METADATA_DENSE_SCORE), 1e-6);
+        assertEquals(4.5, (Double) survivor.getMetadata().get("sparse_score"), 1e-6);
+
+        @SuppressWarnings("unchecked")
+        Set<String> routes = (Set<String>) survivor.getMetadata().get(RetrievalConstants.METADATA_RETRIEVAL_ROUTES);
+        assertNotNull(routes);
+        assertTrue(routes.contains("vector"));
+        assertTrue(routes.contains("sparse"));
+        assertTrue(routes.contains(RetrievalConstants.ROUTE_METADATA));
     }
 
     @Test

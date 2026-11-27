@@ -96,4 +96,32 @@ public class DocumentConverterNullMetadataTest {
         assertEquals(expectedId, doc.getId(), "Document ID must match deterministic ID formula");
         assertEquals(3, UUID.fromString(doc.getId()).version(), "Document ID must be RFC-4122 v3 UUID");
     }
+
+    @Test
+    public void testFragmentConversionPropagatesLogicalAndParentCallableIds() {
+        DocumentConverter converter = new DocumentConverter();
+
+        CodeChunk fragChunk = new CodeChunk();
+        fragChunk.setType("METHOD_FRAGMENT");
+        fragChunk.setRepositoryId("my-repo");
+        fragChunk.setClassName("Calculator");
+        fragChunk.setMethodName("compute");
+        fragChunk.setParentChunkId("com.example.Calculator::CLASS");
+        fragChunk.setParentCallableId("com.example.Calculator::CLASS::METHOD::compute(int, int)");
+        fragChunk.setLogicalId("com.example.Calculator::CLASS::METHOD::compute(int, int)#fragment0");
+        fragChunk.setId("com.example.Calculator::CLASS::METHOD_FRAGMENT::compute(int, int)#fragment0");
+        fragChunk.setFragmentIndex(0);
+        fragChunk.setContent("return a + b;");
+
+        Document doc = converter.convert(fragChunk);
+
+        assertNotNull(doc);
+        assertEquals("com.example.Calculator::CLASS::METHOD::compute(int, int)", doc.getMetadata().get("parentCallableId"));
+        assertEquals("com.example.Calculator::CLASS::METHOD::compute(int, int)#fragment0", doc.getMetadata().get("logicalId"));
+        assertEquals("com.example.Calculator::CLASS::METHOD_FRAGMENT::compute(int, int)#fragment0", doc.getMetadata().get("chunkId"));
+
+        for (Map.Entry<String, Object> entry : doc.getMetadata().entrySet()) {
+            assertNotNull(entry.getValue(), "Metadata key '" + entry.getKey() + "' must not have a null value");
+        }
+    }
 }

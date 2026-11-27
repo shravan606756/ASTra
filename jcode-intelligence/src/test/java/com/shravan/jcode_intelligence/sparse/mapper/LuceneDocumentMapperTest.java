@@ -59,5 +59,42 @@ class LuceneDocumentMapperTest {
         // Verify nested collections preserved without loss
         assertNotNull(roundtrip.getMetadata().get("modifiers"));
         assertNotNull(roundtrip.getMetadata().get("relationships"));
+
+        // Verify numeric types preserved without converting integers to Double
+        assertInstanceOf(Integer.class, roundtrip.getMetadata().get("startLine"),
+                "startLine must be deserialized as Integer, not Double");
+        assertEquals(42, roundtrip.getMetadata().get("startLine"));
+        assertInstanceOf(Integer.class, roundtrip.getMetadata().get("endLine"),
+                "endLine must be deserialized as Integer, not Double");
+        assertEquals(55, roundtrip.getMetadata().get("endLine"));
+    }
+
+    @Test
+    @DisplayName("Numeric metadata preserves integer types without converting to Double")
+    void testNumericMetadataTypePreservation() {
+        LuceneDocumentMapper mapper = new LuceneDocumentMapper();
+
+        Map<String, Object> meta = new HashMap<>();
+        meta.put("startLine", 42);
+        meta.put("endLine", 100);
+        meta.put("nestingDepth", 2);
+        meta.put("contentLength", 1500);
+
+        org.springframework.ai.document.Document original =
+                new org.springframework.ai.document.Document("doc-1", "content", meta);
+
+        Document luceneDoc = mapper.toLuceneDocument(original);
+        org.springframework.ai.document.Document roundtrip = mapper.toSpringAiDocument(luceneDoc, 1.0f);
+
+        Object startLine = roundtrip.getMetadata().get("startLine");
+        Object endLine = roundtrip.getMetadata().get("endLine");
+        Object depth = roundtrip.getMetadata().get("nestingDepth");
+
+        assertInstanceOf(Integer.class, startLine, "startLine must be deserialized as Integer, not Double");
+        assertEquals(42, startLine);
+        assertInstanceOf(Integer.class, endLine, "endLine must be deserialized as Integer, not Double");
+        assertEquals(100, endLine);
+        assertInstanceOf(Integer.class, depth, "nestingDepth must be deserialized as Integer");
+        assertEquals(2, depth);
     }
 }

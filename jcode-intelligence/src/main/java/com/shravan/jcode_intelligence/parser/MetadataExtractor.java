@@ -39,7 +39,7 @@ public class MetadataExtractor {
 
     public String getFilePath(CompilationUnit cu) {
         return cu.getStorage()
-                .map(storage -> storage.getPath().toString())
+                .map(storage -> com.shravan.jcode_intelligence.util.DocumentIdGenerator.normalizeFilePath(storage.getPath().toString()))
                 .orElse("");
     }
 

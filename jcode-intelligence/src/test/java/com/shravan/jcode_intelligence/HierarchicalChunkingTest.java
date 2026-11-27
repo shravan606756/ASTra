@@ -369,6 +369,115 @@ public class HierarchicalChunkingTest {
         }
     }
 
+    @Test
+    void testUnfragmentedOverloadedMethodsAndConstructorsProduceDistinctChunkIds() {
+        String code = """
+                package com.example.math;
+
+                public class Calculator {
+                    public Calculator(String mode) {}
+                    public Calculator(String mode, int precision) {}
+
+                    public int calculate(int a, int b) {
+                        return a + b;
+                    }
+
+                    public double calculate(double a, double b) {
+                        return a + b;
+                    }
+                }
+                """;
+
+        List<CodeChunk> chunks = parseAndChunk(code);
+
+        List<CodeChunk> methods = chunks.stream().filter(c -> "METHOD".equals(c.getType())).toList();
+        assertEquals(2, methods.size(), "Should have 2 methods");
+
+        CodeChunk intCalc = methods.stream().filter(m -> m.getSignature().contains("int a")).findFirst().orElseThrow();
+        CodeChunk doubleCalc = methods.stream().filter(m -> m.getSignature().contains("double a")).findFirst().orElseThrow();
+
+        assertNotEquals(intCalc.getId(), doubleCalc.getId(), "Overloaded methods must have distinct chunk IDs");
+        assertTrue(intCalc.getId().contains("calculate"), "Chunk ID must contain method name");
+        assertTrue(intCalc.getId().contains("int a") || intCalc.getId().contains("int"), "Chunk ID must contain overload signature");
+        assertTrue(doubleCalc.getId().contains("double a") || doubleCalc.getId().contains("double"), "Chunk ID must contain overload signature");
+
+        List<CodeChunk> constructors = chunks.stream().filter(c -> "CONSTRUCTOR".equals(c.getType())).toList();
+        assertEquals(2, constructors.size(), "Should have 2 constructors");
+
+        CodeChunk ctor1 = constructors.stream().filter(c -> !c.getSignature().contains("precision")).findFirst().orElseThrow();
+        CodeChunk ctor2 = constructors.stream().filter(c -> c.getSignature().contains("precision")).findFirst().orElseThrow();
+
+        assertNotEquals(ctor1.getId(), ctor2.getId(), "Overloaded constructors must have distinct chunk IDs");
+        assertTrue(ctor1.getId().contains("String mode"));
+        assertTrue(ctor2.getId().contains("precision"));
+    }
+
+    @Test
+    void testDeeplyNestedClassesProduceFullAncestorOwnerChainInChunkId() {
+        String code = """
+                package com.example;
+
+                public class Level1 {
+                    public static class Level2 {
+                        public static class Level3 {
+                            public static class Level4 {
+                                public void doWork() {}
+                            }
+                        }
+                    }
+                }
+                """;
+
+        List<CodeChunk> chunks = parseAndChunk(code);
+
+        CodeChunk level4 = chunks.stream()
+                .filter(c -> "CLASS".equals(c.getType()) && "Level4".equals(c.getElementName()))
+                .findFirst().orElseThrow();
+
+        assertEquals("com.example.Level1.Level2.Level3.Level4::CLASS", level4.getId(),
+                "Deeply nested class chunk ID must include full ancestor owner chain");
+    }
+
+    @Test
+    void testMethodFragmentsAssignParentCallableIdAndLogicalId() {
+        ChunkingConfig tinyConfig = createConfig(50, 25);
+        ChunkBudgetEstimator tinyEstimator = new CharBasedBudgetEstimator(tinyConfig);
+        MetadataExtractor extractor = new MetadataExtractor();
+        ClassSummaryBuilder summaryBuilder = new ClassSummaryBuilder();
+        MethodFragmenter fragmenter = new MethodFragmenter(extractor, tinyEstimator);
+        ChunkGenerator gen = new ChunkGenerator(extractor, summaryBuilder, fragmenter, tinyEstimator);
+        AstVisitor visitor = new AstVisitor(gen);
+
+        String code = """
+                package com.example.service;
+
+                public class WorkerService {
+                    public void work(String task) {
+                        String a = "step1";
+                        String b = "step2";
+                        String c = "step3";
+                        System.out.println(a + b + c + task);
+                    }
+                }
+                """;
+
+        List<CodeChunk> chunks = parseFromVisitor(code, visitor);
+        List<CodeChunk> fragments = chunks.stream()
+                .filter(c -> "METHOD_FRAGMENT".equals(c.getType()))
+                .toList();
+
+        assertFalse(fragments.isEmpty(), "Should produce fragments");
+
+        for (CodeChunk frag : fragments) {
+            assertNotNull(frag.getParentCallableId(), "Fragment must have non-null parentCallableId");
+            assertNotNull(frag.getLogicalId(), "Fragment must have non-null logicalId");
+            assertTrue(frag.getParentCallableId().contains("::METHOD::"), "parentCallableId must reference parent METHOD");
+            assertTrue(frag.getParentCallableId().contains("work"), "parentCallableId must contain method identity");
+            assertTrue(frag.getLogicalId().endsWith("#fragment" + frag.getFragmentIndex()),
+                    "logicalId must end with fragment index");
+        }
+    }
+
     // ═══════════════════════════════════════════════════════════
     // Test 4: Package Summary Generation
     // ═══════════════════════════════════════════════════════════

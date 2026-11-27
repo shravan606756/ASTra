@@ -239,4 +239,70 @@ class DocumentIdGeneratorTest {
         String unsigned2 = DocumentIdGenerator.generateDeterministicId(repo, filePath, null, null, 30, 45, null, "content");
         assertNotEquals(unsigned1, unsigned2, "Unsigned chunks without chunkId must include line range in seed");
     }
+
+    @Test
+    @DisplayName("Temporary checkout root invariance: different checkout directories yield identical deterministic UUIDs")
+    void testTemporaryCheckoutRootInvariance() {
+        String repo = "test-repo";
+        String chunkId = "com.example.Service::METHOD::execute";
+        String signature = "public void execute()";
+
+        String id1 = DocumentIdGenerator.generateDeterministicId(
+                repo, "/tmp/astra-repo-12345/src/main/java/com/example/Service.java", chunkId, signature, 10, 20, null, "content"
+        );
+        String id2 = DocumentIdGenerator.generateDeterministicId(
+                repo, "C:\\Users\\runner\\AppData\\Local\\Temp\\astra-repo-67890\\src\\main\\java\\com\\example\\Service.java", chunkId, signature, 10, 20, null, "content"
+        );
+        String id3 = DocumentIdGenerator.generateDeterministicId(
+                repo, "src/main/java/com/example/Service.java", chunkId, signature, 10, 20, null, "content"
+        );
+
+        assertEquals(id1, id2, "Temporary checkout root prefixes must not change deterministic UUIDs");
+        assertEquals(id1, id3, "Normalized relative path and temp-prefixed paths must produce identical UUIDs");
+    }
+
+    @Test
+    @DisplayName("Submodule paths across temporary checkout roots preserve module while yielding identical UUIDs")
+    void testSubmodulePathCheckoutInvariance() {
+        String repo = "test-repo";
+        String chunkId = "com.example.Service::METHOD::execute";
+        String signature = "public void execute()";
+
+        String id1 = DocumentIdGenerator.generateDeterministicId(
+                repo, "/tmp/checkout-1/jcode-intelligence/src/main/java/com/example/Service.java", chunkId, signature, 10, 20, null, "content"
+        );
+        String id2 = DocumentIdGenerator.generateDeterministicId(
+                repo, "AppData/Local/Temp/junit-123/jcode-intelligence/src/main/java/com/example/Service.java", chunkId, signature, 10, 20, null, "content"
+        );
+        String id3 = DocumentIdGenerator.generateDeterministicId(
+                repo, "jcode-intelligence/src/main/java/com/example/Service.java", chunkId, signature, 10, 20, null, "content"
+        );
+
+        assertEquals(id1, id2, "Submodule paths across different temp checkouts must yield identical UUIDs");
+        assertEquals(id1, id3, "Submodule path without temp prefix must match temp-prefixed path");
+    }
+
+    @Test
+    @DisplayName("Module and source set distinctions produce different deterministic UUIDs")
+    void testModuleAndSourceSetDistinctions() {
+        String repo = "test-repo";
+        String chunkId = "com.example.Service::METHOD::execute";
+        String signature = "public void execute()";
+
+        String idMain = DocumentIdGenerator.generateDeterministicId(
+                repo, "src/main/java/com/example/Service.java", chunkId, signature, 10, 20, null, "content"
+        );
+        String idTest = DocumentIdGenerator.generateDeterministicId(
+                repo, "src/test/java/com/example/Service.java", chunkId, signature, 10, 20, null, "content"
+        );
+        String idModA = DocumentIdGenerator.generateDeterministicId(
+                repo, "module-a/src/main/java/com/example/Service.java", chunkId, signature, 10, 20, null, "content"
+        );
+        String idModB = DocumentIdGenerator.generateDeterministicId(
+                repo, "module-b/src/main/java/com/example/Service.java", chunkId, signature, 10, 20, null, "content"
+        );
+
+        assertNotEquals(idMain, idTest, "main and test source sets must produce distinct UUIDs");
+        assertNotEquals(idModA, idModB, "Different modules must produce distinct UUIDs");
+    }
 }

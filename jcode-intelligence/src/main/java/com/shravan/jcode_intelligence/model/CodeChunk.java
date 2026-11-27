@@ -85,6 +85,18 @@ public class CodeChunk {
      */
     private String methodName;
 
+    /**
+     * Identity of the enclosing callable (method or constructor) when this chunk
+     * is a METHOD_FRAGMENT. Null for non-fragment chunks.
+     */
+    private String parentCallableId;
+
+    /**
+     * Stable logical identifier for this chunk (e.g. callable identity + fragment index).
+     * If not explicitly set, defaults to {@link #getId()}.
+     */
+    private String logicalId;
+
     // ── Diagnostics & Sizing ──────────────────────────────────
 
     private int contentLength;
@@ -292,6 +304,22 @@ public class CodeChunk {
 
     public void setMethodName(String methodName) {
         this.methodName = methodName;
+    }
+
+    public String getParentCallableId() {
+        return parentCallableId;
+    }
+
+    public void setParentCallableId(String parentCallableId) {
+        this.parentCallableId = parentCallableId;
+    }
+
+    public String getLogicalId() {
+        return logicalId != null ? logicalId : id;
+    }
+
+    public void setLogicalId(String logicalId) {
+        this.logicalId = logicalId;
     }
 
     public int getContentLength() {

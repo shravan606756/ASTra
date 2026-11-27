@@ -712,13 +712,13 @@ public class RetrievalStrategySelector {
             Object[] params;
 
             if (repositoryId != null && !repositoryId.isBlank()) {
-                sql = "SELECT content, metadata FROM vector_store " +
+                sql = "SELECT id, content, metadata FROM vector_store " +
                       "WHERE metadata->>'type' IN ('CLASS', 'INTERFACE', 'RECORD', 'ENUM') " +
                       "AND (metadata->>'className' = ? OR metadata->>'elementName' = ?) " +
                       "AND metadata->>'repositoryId' = ?";
                 params = new Object[]{className, className, repositoryId};
             } else {
-                sql = "SELECT content, metadata FROM vector_store " +
+                sql = "SELECT id, content, metadata FROM vector_store " +
                       "WHERE metadata->>'type' IN ('CLASS', 'INTERFACE', 'RECORD', 'ENUM') " +
                       "AND (metadata->>'className' = ? OR metadata->>'elementName' = ?)";
                 params = new Object[]{className, className};
@@ -744,13 +744,13 @@ public class RetrievalStrategySelector {
             Object[] params;
 
             if (repositoryId != null && !repositoryId.isBlank()) {
-                sql = "SELECT content, metadata FROM vector_store " +
+                sql = "SELECT id, content, metadata FROM vector_store " +
                       "WHERE ((metadata->>'className' = ? AND metadata->>'type' IN ('CLASS', 'INTERFACE', 'RECORD', 'ENUM')) " +
                       "OR metadata->>'elementName' = ? OR metadata->>'methodName' = ? OR metadata->>'elementName' LIKE ?) " +
                       "AND metadata->>'repositoryId' = ?";
                 params = new Object[]{symbol, symbol, symbol, symbol + "#%", repositoryId};
             } else {
-                sql = "SELECT content, metadata FROM vector_store " +
+                sql = "SELECT id, content, metadata FROM vector_store " +
                       "WHERE (metadata->>'className' = ? AND metadata->>'type' IN ('CLASS', 'INTERFACE', 'RECORD', 'ENUM')) " +
                       "OR metadata->>'elementName' = ? OR metadata->>'methodName' = ? OR metadata->>'elementName' LIKE ?";
                 params = new Object[]{symbol, symbol, symbol, symbol + "#%"};
@@ -776,12 +776,12 @@ public class RetrievalStrategySelector {
             Object[] params;
 
             if (repositoryId != null && !repositoryId.isBlank()) {
-                sql = "SELECT content, metadata FROM vector_store " +
+                sql = "SELECT id, content, metadata FROM vector_store " +
                       "WHERE (metadata->>'elementName' = ? OR metadata->>'methodName' = ? OR metadata->>'elementName' LIKE ?) " +
                       "AND metadata->>'repositoryId' = ?";
                 params = new Object[]{methodName, methodName, methodName + "#%", repositoryId};
             } else {
-                sql = "SELECT content, metadata FROM vector_store " +
+                sql = "SELECT id, content, metadata FROM vector_store " +
                       "WHERE metadata->>'elementName' = ? OR metadata->>'methodName' = ? OR metadata->>'elementName' LIKE ?";
                 params = new Object[]{methodName, methodName, methodName + "#%"};
             }
@@ -807,12 +807,12 @@ public class RetrievalStrategySelector {
             Object[] params;
 
             if (repositoryId != null && !repositoryId.isBlank()) {
-                sql = "SELECT content, metadata FROM vector_store " +
+                sql = "SELECT id, content, metadata FROM vector_store " +
                       "WHERE metadata->>'className' = ? AND metadata->>'type' IN ('METHOD', 'CONSTRUCTOR') " +
                       "AND metadata->>'repositoryId' = ? LIMIT 20";
                 params = new Object[]{className, repositoryId};
             } else {
-                sql = "SELECT content, metadata FROM vector_store " +
+                sql = "SELECT id, content, metadata FROM vector_store " +
                       "WHERE metadata->>'className' = ? AND metadata->>'type' IN ('METHOD', 'CONSTRUCTOR') LIMIT 20";
                 params = new Object[]{className};
             }
@@ -837,11 +837,11 @@ public class RetrievalStrategySelector {
             Object[] params;
 
             if (repositoryId != null && !repositoryId.isBlank()) {
-                sql = "SELECT content, metadata FROM vector_store " +
+                sql = "SELECT id, content, metadata FROM vector_store " +
                       "WHERE metadata->>'type' = ? AND metadata->>'repositoryId' = ?";
                 params = new Object[]{type, repositoryId};
             } else {
-                sql = "SELECT content, metadata FROM vector_store WHERE metadata->>'type' = ?";
+                sql = "SELECT id, content, metadata FROM vector_store WHERE metadata->>'type' = ?";
                 params = new Object[]{type};
             }
 
@@ -864,12 +864,12 @@ public class RetrievalStrategySelector {
             Object[] params;
 
             if (repositoryId != null && !repositoryId.isBlank()) {
-                sql = "SELECT content, metadata FROM vector_store " +
+                sql = "SELECT id, content, metadata FROM vector_store " +
                       "WHERE metadata->>'type' = 'CLASS' AND (metadata->>'nestingDepth' = '0' OR metadata->>'nestingDepth' IS NULL) " +
                       "AND metadata->>'repositoryId' = ?";
                 params = new Object[]{repositoryId};
             } else {
-                sql = "SELECT content, metadata FROM vector_store " +
+                sql = "SELECT id, content, metadata FROM vector_store " +
                       "WHERE metadata->>'type' = 'CLASS' AND (metadata->>'nestingDepth' = '0' OR metadata->>'nestingDepth' IS NULL)";
                 params = new Object[]{};
             }
@@ -894,11 +894,11 @@ public class RetrievalStrategySelector {
             Object[] params;
 
             if (repositoryId != null && !repositoryId.isBlank()) {
-                sql = "SELECT content, metadata FROM vector_store " +
+                sql = "SELECT id, content, metadata FROM vector_store " +
                       "WHERE metadata->>'type' = 'PACKAGE' AND metadata->>'packageName' = ? AND metadata->>'repositoryId' = ?";
                 params = new Object[]{packageName, repositoryId};
             } else {
-                sql = "SELECT content, metadata FROM vector_store " +
+                sql = "SELECT id, content, metadata FROM vector_store " +
                       "WHERE metadata->>'type' = 'PACKAGE' AND metadata->>'packageName' = ?";
                 params = new Object[]{packageName};
             }
@@ -923,11 +923,11 @@ public class RetrievalStrategySelector {
             Object[] params;
 
             if (repositoryId != null && !repositoryId.isBlank()) {
-                sql = "SELECT content, metadata FROM vector_store " +
+                sql = "SELECT id, content, metadata FROM vector_store " +
                       "WHERE metadata->>'signature' ILIKE ? AND metadata->>'repositoryId' = ?";
                 params = new Object[]{"%" + symbol + "%", repositoryId};
             } else {
-                sql = "SELECT content, metadata FROM vector_store " +
+                sql = "SELECT id, content, metadata FROM vector_store " +
                       "WHERE metadata->>'signature' ILIKE ?";
                 params = new Object[]{"%" + symbol + "%"};
             }
@@ -958,10 +958,10 @@ public class RetrievalStrategySelector {
             String[] idArray = chunkIds.toArray(new String[0]);
 
             if (repositoryId != null && !repositoryId.isBlank()) {
-                sql = "SELECT content, metadata FROM vector_store WHERE metadata->>'chunkId' = ANY (?) AND metadata->>'repositoryId' = ?";
+                sql = "SELECT id, content, metadata FROM vector_store WHERE metadata->>'chunkId' = ANY (?) AND metadata->>'repositoryId' = ?";
                 params = new Object[]{idArray, repositoryId};
             } else {
-                sql = "SELECT content, metadata FROM vector_store WHERE metadata->>'chunkId' = ANY (?)";
+                sql = "SELECT id, content, metadata FROM vector_store WHERE metadata->>'chunkId' = ANY (?)";
                 params = new Object[]{idArray};
             }
 
@@ -1010,6 +1010,7 @@ public class RetrievalStrategySelector {
     @SuppressWarnings("unchecked")
     private List<Document> executeQuery(String sql, Object[] params, String route) {
         return jdbcTemplate.query(sql, params, (rs, rowNum) -> {
+            String id = rs.getString("id");
             String content = rs.getString("content");
             String metadataJson = rs.getString("metadata");
             Map<String, Object> metadata = parseMetadataJson(metadataJson);
@@ -1018,7 +1019,9 @@ public class RetrievalStrategySelector {
                 routes.add(route);
                 metadata.put(RetrievalConstants.METADATA_RETRIEVAL_ROUTES, routes);
             }
-            return new Document(content, metadata);
+            return (id != null && !id.isBlank())
+                    ? new Document(id, content, metadata)
+                    : new Document(content, metadata);
         });
     }
 
@@ -1194,13 +1197,30 @@ public class RetrievalStrategySelector {
         if (denseScore != null) {
             safeMeta.put(RetrievalConstants.METADATA_DENSE_SCORE, denseScore);
         }
+        Double sparseScore = extractSparseScore(doc);
+        if (sparseScore != null) {
+            safeMeta.put("sparse_score", sparseScore);
+        }
+        Double fusedScore = extractFusedScore(doc);
+        if (fusedScore != null) {
+            safeMeta.put(RetrievalConstants.METADATA_RRF_SCORE, fusedScore);
+            safeMeta.put("rrf_score", fusedScore);
+        }
 
         Set<String> routes = extractRoutes(safeMeta);
         safeMeta.put(RetrievalConstants.METADATA_RETRIEVAL_ROUTES, routes);
 
+        Double effectiveScore = (fusedScore != null) ? fusedScore :
+                ((denseScore != null) ? denseScore :
+                ((sparseScore != null) ? sparseScore : doc.getScore()));
+
+        if (effectiveScore != null) {
+            safeMeta.put("score", effectiveScore);
+        }
+
         return doc.mutate()
                 .metadata(safeMeta)
-                .score(denseScore != null ? denseScore : doc.getScore())
+                .score(effectiveScore)
                 .build();
     }
 
@@ -1258,7 +1278,6 @@ public class RetrievalStrategySelector {
 
         Double survivorDense = extractDenseScore(survivor);
         Double duplicateDense = extractDenseScore(duplicate);
-
         Double maxDense = null;
         if (survivorDense != null && duplicateDense != null) {
             maxDense = Math.max(survivorDense, duplicateDense);
@@ -1266,6 +1285,28 @@ public class RetrievalStrategySelector {
             maxDense = survivorDense;
         } else if (duplicateDense != null) {
             maxDense = duplicateDense;
+        }
+
+        Double survivorSparse = extractSparseScore(survivor);
+        Double duplicateSparse = extractSparseScore(duplicate);
+        Double maxSparse = null;
+        if (survivorSparse != null && duplicateSparse != null) {
+            maxSparse = Math.max(survivorSparse, duplicateSparse);
+        } else if (survivorSparse != null) {
+            maxSparse = survivorSparse;
+        } else if (duplicateSparse != null) {
+            maxSparse = duplicateSparse;
+        }
+
+        Double survivorFused = extractFusedScore(survivor);
+        Double duplicateFused = extractFusedScore(duplicate);
+        Double maxFused = null;
+        if (survivorFused != null && duplicateFused != null) {
+            maxFused = Math.max(survivorFused, duplicateFused);
+        } else if (survivorFused != null) {
+            maxFused = survivorFused;
+        } else if (duplicateFused != null) {
+            maxFused = duplicateFused;
         }
 
         Set<String> survivorRoutes = extractRoutes(survivor.getMetadata());
@@ -1280,16 +1321,32 @@ public class RetrievalStrategySelector {
         if (maxDense != null) {
             mergedMeta.put(RetrievalConstants.METADATA_DENSE_SCORE, maxDense);
         }
+        if (maxSparse != null) {
+            mergedMeta.put("sparse_score", maxSparse);
+        }
+        if (maxFused != null) {
+            mergedMeta.put(RetrievalConstants.METADATA_RRF_SCORE, maxFused);
+            mergedMeta.put("rrf_score", maxFused);
+        }
         mergedMeta.put(RetrievalConstants.METADATA_RETRIEVAL_ROUTES, unionRoutes);
+
+        Double effectiveScore = (maxFused != null) ? maxFused :
+                ((maxDense != null) ? maxDense :
+                ((maxSparse != null) ? maxSparse : base.getScore()));
+
+        if (effectiveScore != null) {
+            mergedMeta.put("score", effectiveScore);
+        }
 
         return base.mutate()
                 .metadata(mergedMeta)
-                .score(maxDense != null ? maxDense : base.getScore())
+                .score(effectiveScore)
                 .build();
     }
 
     /**
      * Extracts dense score from a document's metadata or score property.
+     * Prevents treating RRF fused scores or sparse-only BM25 scores as dense scores.
      */
     private Double extractDenseScore(Document doc) {
         if (doc == null) return null;
@@ -1299,6 +1356,14 @@ public class RetrievalStrategySelector {
             if (ds instanceof Number num) {
                 return num.doubleValue();
             }
+        }
+        // If document is fused with RRF, doc.getScore() and score are RRF scores, not dense scores
+        if (meta != null && (meta.containsKey(RetrievalConstants.METADATA_RRF_SCORE) || meta.containsKey("rrf_score"))) {
+            return null;
+        }
+        // If document only came from sparse route with sparse_score and not vector route, not dense
+        if (meta != null && meta.containsKey("sparse_score") && !extractRoutes(meta).contains(RetrievalConstants.ROUTE_VECTOR)) {
+            return null;
         }
         if (doc.getScore() != null) {
             return doc.getScore();
@@ -1312,6 +1377,28 @@ public class RetrievalStrategySelector {
             if (dist instanceof Number num) {
                 return 1.0 - num.doubleValue();
             }
+        }
+        return null;
+    }
+
+    private Double extractFusedScore(Document doc) {
+        if (doc == null) return null;
+        Map<String, Object> meta = doc.getMetadata();
+        if (meta != null) {
+            Object rrf = meta.get(RetrievalConstants.METADATA_RRF_SCORE);
+            if (rrf instanceof Number num) return num.doubleValue();
+            Object rrf2 = meta.get("rrf_score");
+            if (rrf2 instanceof Number num) return num.doubleValue();
+        }
+        return null;
+    }
+
+    private Double extractSparseScore(Document doc) {
+        if (doc == null) return null;
+        Map<String, Object> meta = doc.getMetadata();
+        if (meta != null) {
+            Object ss = meta.get("sparse_score");
+            if (ss instanceof Number num) return num.doubleValue();
         }
         return null;
     }
@@ -1341,10 +1428,11 @@ public class RetrievalStrategySelector {
 
     /**
      * Computes a deterministic deduplication key for a document based on repository ID,
-     * file path, line boundaries, and chunk type. Safely handles null metadata maps.
+     * file path, line boundaries, chunk type, and signature/identity. Safely handles null metadata maps.
+     * Keeps distinct package summaries and distinct equal-span fragments separate.
      *
      * @param doc document to generate key for
-     * @return deduplication key formatted as {@code repo:path:startLine:endLine:type}
+     * @return deduplication key formatted safely per type
      */
     private String getDeduplicationKey(Document doc) {
         if (doc == null) {
@@ -1355,12 +1443,41 @@ public class RetrievalStrategySelector {
             return doc.getId() != null ? doc.getId() : String.valueOf(doc.hashCode());
         }
         String repoId = String.valueOf(meta.getOrDefault("repositoryId", "default"));
-        String filePath = String.valueOf(meta.getOrDefault("filePath", ""));
-        String canonicalPath = extractCanonicalPath(filePath);
-        String startLine = String.valueOf(meta.getOrDefault("startLine", "0"));
-        String endLine = String.valueOf(meta.getOrDefault("endLine", "0"));
         String type = String.valueOf(meta.getOrDefault("type", ""));
 
-        return String.format("%s:%s:%s:%s:%s", repoId, canonicalPath, startLine, endLine, type);
+        // Package summaries have no filePath/line range, key by package identity
+        if ("PACKAGE".equalsIgnoreCase(type)) {
+            String pkg = meta.containsKey("packageName") && meta.get("packageName") != null
+                    ? String.valueOf(meta.get("packageName"))
+                    : String.valueOf(meta.getOrDefault("elementName", ""));
+            return repoId + ":PACKAGE:" + pkg;
+        }
+
+        String filePath = String.valueOf(meta.getOrDefault("filePath", ""));
+        String canonicalPath = extractCanonicalPath(filePath);
+
+        // Method fragments: key by chunkId / logicalId or fragment coordinates to keep equal-span fragments distinct
+        if ("METHOD_FRAGMENT".equalsIgnoreCase(type)) {
+            Object chunkId = meta.get("chunkId");
+            if (chunkId != null && !String.valueOf(chunkId).isBlank()) {
+                return repoId + ":" + canonicalPath + ":METHOD_FRAGMENT:" + String.valueOf(chunkId).trim();
+            }
+            Object logicalId = meta.get("logicalId");
+            if (logicalId != null && !String.valueOf(logicalId).isBlank()) {
+                return repoId + ":" + canonicalPath + ":METHOD_FRAGMENT:" + String.valueOf(logicalId).trim();
+            }
+            String fragIdx = String.valueOf(meta.getOrDefault("fragmentIndex", "0"));
+            String elem = String.valueOf(meta.getOrDefault("elementName", ""));
+            return repoId + ":" + canonicalPath + ":METHOD_FRAGMENT:" + elem + "#frag" + fragIdx;
+        }
+
+        // Methods, constructors, and fields: include signature or element name to keep overloads distinct
+        String startLine = String.valueOf(meta.getOrDefault("startLine", "0"));
+        String endLine = String.valueOf(meta.getOrDefault("endLine", "0"));
+        String sig = String.valueOf(meta.getOrDefault("signature", ""));
+        String elem = String.valueOf(meta.getOrDefault("elementName", ""));
+        String memberKey = !sig.isBlank() ? sig : elem;
+
+        return String.format("%s:%s:%s:%s:%s:%s", repoId, canonicalPath, startLine, endLine, type, memberKey);
     }
 }

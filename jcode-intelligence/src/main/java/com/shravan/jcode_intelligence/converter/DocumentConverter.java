@@ -72,6 +72,8 @@ public class DocumentConverter {
         // ── Fragment metadata ─────────────────────────────────
         putIfNotNull(metadata, "fragmentIndex", chunk.getFragmentIndex());
         putIfNotNull(metadata, "methodName", chunk.getMethodName());
+        putIfNotNull(metadata, "parentCallableId", chunk.getParentCallableId());
+        putIfNotNull(metadata, "logicalId", chunk.getLogicalId());
 
         // ── Chunk ID for parent-child lookups ─────────────────
         putIfNotNull(metadata, "chunkId", chunk.getId());

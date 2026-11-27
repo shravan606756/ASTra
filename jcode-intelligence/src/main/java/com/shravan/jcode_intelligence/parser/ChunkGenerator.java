@@ -1,6 +1,7 @@
 package com.shravan.jcode_intelligence.parser;
 
 import com.github.javaparser.ast.CompilationUnit;
+import com.github.javaparser.ast.Node;
 import com.github.javaparser.ast.body.*;
 import com.shravan.jcode_intelligence.model.ChunkType;
 import com.shravan.jcode_intelligence.model.CodeChunk;
@@ -187,7 +188,9 @@ public class ChunkGenerator {
                 chunk.setType(ChunkType.CONSTRUCTOR.name());
                 extractor.populateCommonMetadata(chunk, constructor, cu);
 
-                chunk.setId(buildMemberChunkId(parentChunkId, ChunkType.CONSTRUCTOR, constructor.getNameAsString()));
+                String sig = extractor.getConstructorSignature(constructor);
+                String memberKey = (sig != null && !sig.isBlank()) ? sig : constructor.getNameAsString();
+                chunk.setId(buildMemberChunkId(parentChunkId, ChunkType.CONSTRUCTOR, memberKey));
                 chunk.setParentChunkId(parentChunkId);
                 chunk.setContent(bodyText);
                 chunk.setOriginalElementLength(origLength);
@@ -216,7 +219,9 @@ public class ChunkGenerator {
                 chunk.setType(ChunkType.METHOD.name());
                 extractor.populateCommonMetadata(chunk, method, cu);
 
-                chunk.setId(buildMemberChunkId(parentChunkId, ChunkType.METHOD, method.getNameAsString()));
+                String sig = extractor.getMethodSignature(method);
+                String memberKey = (sig != null && !sig.isBlank()) ? sig : method.getNameAsString();
+                chunk.setId(buildMemberChunkId(parentChunkId, ChunkType.METHOD, memberKey));
                 chunk.setParentChunkId(parentChunkId);
                 chunk.setContent(bodyText);
                 chunk.setOriginalElementLength(origLength);
@@ -303,16 +308,24 @@ public class ChunkGenerator {
         String packageName = extractor.getPackageName(cu);
         String className = declaration.getNameAsString();
 
-        String outerName = declaration.findAncestor(TypeDeclaration.class)
-                .filter(t -> t != declaration)
-                .map(TypeDeclaration::getNameAsString)
-                .orElse(null);
+        List<String> enclosingTypeNames = new ArrayList<>();
+        Node current = declaration.getParentNode().orElse(null);
+        while (current != null) {
+            if (current instanceof TypeDeclaration<?> parentType) {
+                enclosingTypeNames.add(0, parentType.getNameAsString());
+            }
+            current = current.getParentNode().orElse(null);
+        }
 
-        String qualifiedName = outerName != null
-                ? packageName + "." + outerName + "." + className
-                : packageName + "." + className;
+        String fullOwner;
+        if (!enclosingTypeNames.isEmpty()) {
+            String outerChain = String.join(".", enclosingTypeNames);
+            fullOwner = packageName.isBlank() ? outerChain + "." + className : packageName + "." + outerChain + "." + className;
+        } else {
+            fullOwner = packageName.isBlank() ? className : packageName + "." + className;
+        }
 
-        return qualifiedName + "::" + chunkType.name();
+        return fullOwner + "::" + chunkType.name();
     }
 
     private String buildMemberChunkId(String parentChunkId, ChunkType chunkType, String elementName) {

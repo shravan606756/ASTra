@@ -59,4 +59,38 @@ class JavaSourceAnalyzerTest {
         assertEquals(1, repoTokens.size());
         assertEquals("MyRepo-v1", repoTokens.get(0));
     }
+
+    @Test
+    @DisplayName("Baseline analyzer retains Java keywords that collide with English stopwords")
+    void testStopwordsRetainedInBaselineForJavaKeywords() {
+        Analyzer analyzer = JavaSourceAnalyzer.createIndexAnalyzer();
+        List<String> tokens = JavaSourceAnalyzer.extractTokens(analyzer, "content", "default class this new for while return");
+
+        assertTrue(tokens.contains("default"), "Java keyword 'default' must be preserved");
+        assertTrue(tokens.contains("class"), "Java keyword 'class' must be preserved");
+        assertTrue(tokens.contains("this"), "Java keyword 'this' must be preserved");
+        assertTrue(tokens.contains("new"), "Java keyword 'new' must be preserved");
+        assertTrue(tokens.contains("for"), "Java keyword 'for' must be preserved");
+        assertTrue(tokens.contains("while"), "Java keyword 'while' must be preserved");
+        assertTrue(tokens.contains("return"), "Java keyword 'return' must be preserved");
+    }
+
+    @Test
+    @DisplayName("Controlled stopword ablation filters targeted stopwords when explicitly configured")
+    void testStopwordAblationComparison() {
+        org.apache.lucene.analysis.CharArraySet stopWords = new org.apache.lucene.analysis.CharArraySet(
+                List.of("the", "a", "an", "is", "in"), true
+        );
+        Analyzer ablatedIndex = JavaSourceAnalyzer.createIndexAnalyzerWithStopwords(stopWords);
+        List<String> tokens = JavaSourceAnalyzer.extractTokens(ablatedIndex, "content", "the UserService in a package is active");
+
+        assertFalse(tokens.contains("the"), "'the' should be stripped by stopword filter");
+        assertFalse(tokens.contains("a"), "'a' should be stripped");
+        assertFalse(tokens.contains("in"), "'in' should be stripped");
+        assertFalse(tokens.contains("is"), "'is' should be stripped");
+
+        assertTrue(tokens.contains("userservice"), "Substantive term 'userservice' must remain");
+        assertTrue(tokens.contains("package"), "'package' must remain");
+        assertTrue(tokens.contains("active"), "'active' must remain");
+    }
 }

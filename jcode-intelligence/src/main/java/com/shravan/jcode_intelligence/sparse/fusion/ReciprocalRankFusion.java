@@ -169,7 +169,11 @@ public class ReciprocalRankFusion {
             return a.id.compareTo(b.id);
         });
 
-        int max = (limit > 0) ? Math.min(sorted.size(), limit) : sorted.size();
+        int maxAllowed = (config != null && config.getMaxCandidateDepth() > 0)
+                ? config.getMaxCandidateDepth()
+                : Integer.MAX_VALUE;
+        int targetLimit = (limit > 0) ? Math.min(limit, maxAllowed) : Math.min(sorted.size(), maxAllowed);
+        int max = Math.min(sorted.size(), targetLimit);
         List<Document> result = new ArrayList<>(max);
 
         for (int i = 0; i < max; i++) {
@@ -181,12 +185,28 @@ public class ReciprocalRankFusion {
             metadata.put(RetrievalConstants.METADATA_RRF_SCORE, cand.score);
             metadata.put("rrf_score", cand.score);
             metadata.put("score", cand.score);
+            metadata.put(RetrievalConstants.METADATA_RRF_RANK, i + 1);
+            metadata.put("rrf_rank", i + 1);
+
             if (cand.denseRank > 0) {
+                metadata.put(RetrievalConstants.METADATA_DENSE_RANK, cand.denseRank);
                 metadata.put("dense_rank", cand.denseRank);
             }
             if (cand.sparseRank > 0) {
+                metadata.put(RetrievalConstants.METADATA_SPARSE_RANK, cand.sparseRank);
                 metadata.put("sparse_rank", cand.sparseRank);
             }
+
+            String provenance;
+            if (cand.denseRank > 0 && cand.sparseRank > 0) {
+                provenance = RetrievalConstants.PROVENANCE_DENSE_AND_SPARSE;
+            } else if (cand.denseRank > 0) {
+                provenance = RetrievalConstants.PROVENANCE_DENSE_ONLY;
+            } else {
+                provenance = RetrievalConstants.PROVENANCE_SPARSE_ONLY;
+            }
+            metadata.put(RetrievalConstants.METADATA_FUSION_PROVENANCE, provenance);
+            metadata.put("fusion_provenance", provenance);
 
             if (cand.denseDocument != null) {
                 Double ds = extractCandidateDenseScore(cand.denseDocument);
@@ -197,6 +217,7 @@ public class ReciprocalRankFusion {
             if (cand.sparseDocument != null) {
                 Double ss = extractCandidateSparseScore(cand.sparseDocument);
                 if (ss != null) {
+                    metadata.put(RetrievalConstants.METADATA_SPARSE_SCORE, ss);
                     metadata.put("sparse_score", ss);
                 }
             }
@@ -214,7 +235,7 @@ public class ReciprocalRankFusion {
                 routes.add(RetrievalConstants.ROUTE_VECTOR);
             }
             if (cand.sparseRank > 0) {
-                routes.add("sparse");
+                routes.add(RetrievalConstants.ROUTE_SPARSE);
             }
             metadata.put(RetrievalConstants.METADATA_RETRIEVAL_ROUTES, routes);
 

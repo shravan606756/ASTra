@@ -306,4 +306,103 @@ class StreamingIndexingParityTest {
         assertEquals(calcStats.getPackages(), accStats.getPackages());
         assertEquals(calcStats.getTotalChunks(), accStats.getTotalChunks());
     }
+
+    @Test
+    @DisplayName("Revision parity across unchanged, edited, deleted and renamed files between batch and streaming accumulation")
+    void testReindexRevisionParityAcrossUnchangedEditedDeletedRenamedFiles() throws Exception {
+        // Revision 1 files
+        Path unchangedFile = tempDir.resolve("Unchanged.java");
+        Files.writeString(unchangedFile, """
+                package com.example.revision;
+                public class Unchanged {
+                    public void keepMe() {}
+                }
+                """);
+
+        Path editedFile = tempDir.resolve("Edited.java");
+        Files.writeString(editedFile, """
+                package com.example.revision;
+                public class Edited {
+                    public void versionOne() {}
+                }
+                """);
+
+        Path deletedFile = tempDir.resolve("Deleted.java");
+        Files.writeString(deletedFile, """
+                package com.example.revision;
+                public class Deleted {
+                    public void removeMe() {}
+                }
+                """);
+
+        Path oldNamedFile = tempDir.resolve("OldNamed.java");
+        Files.writeString(oldNamedFile, """
+                package com.example.revision;
+                public class OldNamed {
+                    public void renameMe() {}
+                }
+                """);
+
+        // Parse Rev 1 in whole-repo mode (each file produces 1 class chunk + 1 method chunk = 8 total)
+        List<CodeChunk> rev1Chunks = parser.parse(List.of(unchangedFile, editedFile, deletedFile, oldNamedFile));
+        assertEquals(8, rev1Chunks.size());
+
+        // Now transition to Revision 2:
+        // 1. Unchanged remains as-is
+        // 2. Edited is updated
+        Files.writeString(editedFile, """
+                package com.example.revision;
+                public class Edited {
+                    public void versionTwoUpdated() {}
+                }
+                """);
+        // 3. Deleted file is removed
+        Files.delete(deletedFile);
+        // 4. OldNamed is renamed to NewNamed
+        Files.delete(oldNamedFile);
+        Path newNamedFile = tempDir.resolve("NewNamed.java");
+        Files.writeString(newNamedFile, """
+                package com.example.revision;
+                public class NewNamed {
+                    public void renameMe() {}
+                }
+                """);
+
+        List<Path> rev2Files = List.of(unchangedFile, editedFile, newNamedFile);
+
+        // Whole-repository path for Rev 2
+        List<CodeChunk> wholeRepoRev2Chunks = parser.parse(rev2Files);
+        List<CodeChunk> wholeRepoRev2Summaries = summaryGenerator.generatePackageSummaries(wholeRepoRev2Chunks);
+        IndexingStatistics wholeRepoStats = statsCalculator.calculate(wholeRepoRev2Chunks, 100);
+
+        // Streaming path for Rev 2
+        PackageSummaryGenerator.Accumulator streamAccumulator = summaryGenerator.createAccumulator();
+        IndexingStatisticsAccumulator streamStatsAccumulator = new IndexingStatisticsAccumulator();
+        List<CodeChunk> streamedRev2Chunks = new ArrayList<>();
+
+        for (Path f : rev2Files) {
+            List<CodeChunk> fileChunks = parser.parse(List.of(f));
+            streamAccumulator.accumulate(fileChunks);
+            streamStatsAccumulator.accumulate(fileChunks);
+            streamedRev2Chunks.addAll(fileChunks);
+        }
+        List<CodeChunk> streamRev2Summaries = streamAccumulator.generateSummaries();
+        IndexingStatistics streamStats = streamStatsAccumulator.build(100);
+
+        // Parity assertions
+        assertEquals(wholeRepoRev2Chunks.size(), streamedRev2Chunks.size());
+        assertEquals(wholeRepoRev2Summaries.size(), streamRev2Summaries.size());
+        assertEquals(wholeRepoRev2Summaries.get(0).getContent(), streamRev2Summaries.get(0).getContent());
+
+        for (int i = 0; i < wholeRepoRev2Chunks.size(); i++) {
+            CodeChunk exp = wholeRepoRev2Chunks.get(i);
+            CodeChunk act = streamedRev2Chunks.get(i);
+            assertEquals(exp.getClassName(), act.getClassName());
+            assertEquals(exp.getElementName(), act.getElementName());
+            assertEquals(exp.getContent(), act.getContent());
+        }
+
+        assertEquals(wholeRepoStats.getClasses(), streamStats.getClasses());
+        assertEquals(wholeRepoStats.getTotalChunks(), streamStats.getTotalChunks());
+    }
 }

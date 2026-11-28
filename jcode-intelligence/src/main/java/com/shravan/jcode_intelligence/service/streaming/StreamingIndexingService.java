@@ -13,6 +13,7 @@ import com.shravan.jcode_intelligence.parser.PackageSummaryGenerator;
 import com.shravan.jcode_intelligence.service.BatchEmbeddingHelper;
 import com.shravan.jcode_intelligence.service.EmbeddingQueue;
 import com.shravan.jcode_intelligence.service.RepositoryManagementService;
+import com.shravan.jcode_intelligence.service.RetrievalConstants;
 import com.shravan.jcode_intelligence.sparse.store.LuceneGenerationStore;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -28,6 +29,9 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
@@ -191,6 +195,19 @@ public class StreamingIndexingService {
      * @throws IOException if source parsing or streaming fails
      */
     public int index(String safeRepoId, List<Path> eligibleFiles) throws IOException {
+        return index(safeRepoId, eligibleFiles, null);
+    }
+
+    /**
+     * Indexes a large repository by streaming AST parsing across eligible files with revision tracking.
+     *
+     * @param safeRepoId    repository identifier
+     * @param eligibleFiles ordered list of eligible Java source files
+     * @param revision      source repository revision or commit hash (optional, nullable)
+     * @return total count of submitted documents
+     * @throws IOException if source parsing or streaming fails
+     */
+    public int index(String safeRepoId, List<Path> eligibleFiles, String revision) throws IOException {
         long startTime = System.currentTimeMillis();
         String repoId = (safeRepoId != null && !safeRepoId.isBlank()) ? safeRepoId : "default";
 
@@ -215,7 +232,9 @@ public class StreamingIndexingService {
         LuceneGenerationStore.StagingSession sparseSession = null;
         if (luceneGenerationStore != null) {
             try {
-                sparseSession = luceneGenerationStore.stageGeneration(repoId);
+                sparseSession = (revision != null)
+                        ? luceneGenerationStore.stageGeneration(repoId, revision)
+                        : luceneGenerationStore.stageGeneration(repoId);
                 log.info("[LARGE REPO - STREAMING] Initiated sparse index staging session '{}' for repository '{}'",
                         sparseSession.getGenerationName(), repoId);
             } catch (Exception e) {
@@ -570,11 +589,28 @@ public class StreamingIndexingService {
 
             CompletableFuture<Void> taskFuture = new CompletableFuture<>();
             inFlightFutures.add(taskFuture);
+            String genId = (sparseSession != null) ? sparseSession.getGenerationName() : null;
+            String rev = (sparseSession != null) ? sparseSession.getRevision() : null;
+            List<Document> stagedBatch = copiedSubBatch;
+            if (genId != null || rev != null) {
+                stagedBatch = new ArrayList<>(copiedSubBatch.size());
+                for (Document d : copiedSubBatch) {
+                    Map<String, Object> meta = new LinkedHashMap<>(d.getMetadata() != null ? d.getMetadata() : Map.of());
+                    if (genId != null && !genId.isBlank()) {
+                        meta.put(RetrievalConstants.METADATA_GENERATION_ID, genId);
+                    }
+                    if (rev != null && !rev.isBlank()) {
+                        meta.put(RetrievalConstants.METADATA_REVISION, rev);
+                    }
+                    stagedBatch.add(d.mutate().metadata(meta).build());
+                }
+            }
+            final List<Document> finalStagedBatch = stagedBatch;
             try {
                 CompletableFuture.runAsync(() -> {
                     try {
-                        helper.embedAndStage(repoId, jobId, copiedSubBatch);
-                        totalSubmittedDocs.addAndGet(copiedSubBatch.size());
+                        helper.embedAndStage(repoId, jobId, finalStagedBatch);
+                        totalSubmittedDocs.addAndGet(finalStagedBatch.size());
                         totalBatchesDispatched.incrementAndGet();
                         taskFuture.complete(null);
                     } catch (Throwable t) {

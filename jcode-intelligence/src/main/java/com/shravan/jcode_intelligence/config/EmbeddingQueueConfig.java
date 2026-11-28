@@ -157,6 +157,28 @@ public class EmbeddingQueueConfig {
     }
 
     /**
+     * Parameterized constructor for programmatic testing with custom schema and table configuration.
+     *
+     * @param capacity        queue capacity
+     * @param batchSize       persistence batch size
+     * @param minBatchSize    minimum size of each partition when splitting a failed batch
+     * @param flushIntervalMs maximum wait for an initial queue entry, in milliseconds
+     * @param writerCount     writer concurrency
+     * @param maxRetries      maximum retry attempts
+     * @param retryBackoffMs  retry backoff milliseconds
+     * @param schemaName      PostgreSQL target schema name
+     * @param tableName       PostgreSQL target table name
+     */
+    public EmbeddingQueueConfig(int capacity, int batchSize, int minBatchSize,
+                                long flushIntervalMs, int writerCount,
+                                int maxRetries, long retryBackoffMs,
+                                String schemaName, String tableName) {
+        this(capacity, batchSize, minBatchSize, flushIntervalMs, writerCount, maxRetries, retryBackoffMs);
+        this.schemaName = schemaName;
+        this.tableName = tableName;
+    }
+
+    /**
      * Parameterized constructor for programmatic testing with custom dynamic batching parameters.
      *
      * @param capacity               queue capacity
@@ -346,6 +368,19 @@ public class EmbeddingQueueConfig {
      */
     public void setSchemaName(String schemaName) {
         this.schemaName = schemaName;
+    }
+
+    /**
+     * Returns the validated, fully qualified PGVector table identifier in {@code schema.table} format.
+     * Validates that schema and table names match standard SQL identifiers, falling back safely
+     * to {@code public.vector_store} if invalid or null.
+     *
+     * @return fully qualified table name
+     */
+    public String getQualifiedTableName() {
+        String s = (schemaName != null && schemaName.matches("^[a-zA-Z_][a-zA-Z0-9_]*$")) ? schemaName : "public";
+        String t = (tableName != null && tableName.matches("^[a-zA-Z_][a-zA-Z0-9_]*$")) ? tableName : "vector_store";
+        return s + "." + t;
     }
 
     /**

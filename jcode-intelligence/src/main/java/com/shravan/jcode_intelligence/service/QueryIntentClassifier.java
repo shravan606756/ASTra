@@ -51,12 +51,13 @@ public class QueryIntentClassifier {
     };
 
     private static final String[] WORKFLOW_SIGNALS = {
-            "workflow", "how does java", "how does symbol", "step by step", "step-by-step",
+            "workflow", "how does symbol", "step by step", "step-by-step",
             "end to end", "end-to-end", "data flow", "execution flow", "traversal flow",
             "what happens when", "process of", "pipeline", "start to finish",
             "batch-parse", "trace the", "trace ", "initialization with", "ordering and",
             "import ordering", "collected during", "handling and", "syntax errors",
-            "how are comments", "how does source root"
+            "how are comments", "how does source root", "from start to finish",
+            "lifecycle", "how does java handle", "how does javaparser handle"
     };
 
     private static final String[] PACKAGE_SIGNALS = {
@@ -132,31 +133,34 @@ public class QueryIntentClassifier {
             return QueryIntent.RELATIONSHIP;
         }
 
-        // Priority 2: Explicit method call syntax — "explain findAll()"
-        if (METHOD_PARENS_PATTERN.matcher(query).find()) {
-            log.info("Intent classified as METHOD (method-call syntax detected) for query: '{}'", query);
-            return QueryIntent.METHOD;
-        }
-
-        // Priority 3: Workflow multi-step signals
-        if (matchesAny(lower, WORKFLOW_SIGNALS)) {
-            log.info("Intent classified as WORKFLOW for query: '{}'", query);
-            return QueryIntent.WORKFLOW;
-        }
-
+        // Priority 2: Broad architectural overview signals (take precedence over bare method parens and workflows)
         if (matchesAny(lower, ARCHITECTURE_SIGNALS)) {
             log.info("Intent classified as ARCHITECTURE for query: '{}'", query);
             return QueryIntent.ARCHITECTURE;
         }
 
+        // Priority 3: Workflow multi-step signals (take precedence over bare method parens to prevent false positive single-method hijacking)
+        if (matchesAny(lower, WORKFLOW_SIGNALS)) {
+            log.info("Intent classified as WORKFLOW for query: '{}'", query);
+            return QueryIntent.WORKFLOW;
+        }
+
+        // Priority 4: Package structure signals
         if (matchesAny(lower, PACKAGE_SIGNALS)) {
             log.info("Intent classified as PACKAGE for query: '{}'", query);
             return QueryIntent.PACKAGE;
         }
 
+        // Priority 5: Design pattern signals
         if (matchesAny(lower, DESIGN_SIGNALS)) {
             log.info("Intent classified as DESIGN for query: '{}'", query);
             return QueryIntent.DESIGN;
+        }
+
+        // Priority 6: Explicit method call syntax — "explain findAll()"
+        if (METHOD_PARENS_PATTERN.matcher(query).find()) {
+            log.info("Intent classified as METHOD (method-call syntax detected) for query: '{}'", query);
+            return QueryIntent.METHOD;
         }
 
         // Priority 4: Search/locate patterns — resolve to CLASS or METHOD if code identifier present

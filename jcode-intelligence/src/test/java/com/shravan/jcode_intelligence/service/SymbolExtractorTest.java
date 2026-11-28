@@ -6,6 +6,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
+import java.util.List;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -107,5 +108,55 @@ class SymbolExtractorTest {
         assertTrue(extractor.extract("Where can we find it?").isEmpty());
         assertTrue(extractor.extract("").isEmpty());
         assertTrue(extractor.extract(null).isEmpty());
+    }
+
+    @Test
+    @DisplayName("extractAll extracts multiple distinct symbols preserving order")
+    void testExtractAllMultipleSymbols() {
+        var symbols = extractor.extractAll("How does ApiClient call execute() in Command?");
+        assertNotNull(symbols);
+        assertTrue(symbols.contains("execute"), "Should contain method symbol 'execute'");
+        assertTrue(symbols.contains("ApiClient"), "Should contain class symbol 'ApiClient'");
+        assertTrue(symbols.contains("Command"), "Should contain class symbol 'Command'");
+        assertEquals(3, symbols.size());
+    }
+
+    @Test
+    @DisplayName("extractDetailed partitions symbols into methods, classes, and primary")
+    void testExtractDetailedRoles() {
+        SymbolExtractor.ExtractedSymbols detailed =
+                extractor.extractDetailed("How does JavaParser.parse() create a CompilationUnit?");
+
+        assertTrue(detailed.hasMultiple());
+        assertTrue(detailed.primarySymbol().isPresent());
+        assertEquals("parse", detailed.primarySymbol().get());
+
+        assertTrue(detailed.methodSymbols().contains("parse"));
+        assertTrue(detailed.classSymbols().contains("JavaParser"));
+        assertTrue(detailed.classSymbols().contains("CompilationUnit"));
+    }
+
+    @Test
+    @DisplayName("extractDetailed handles multi-symbol workflow queries without parens")
+    void testExtractDetailedWorkflowWithoutParens() {
+        SymbolExtractor.ExtractedSymbols detailed =
+                extractor.extractDetailed("Trace data flow from ChunkGenerator to MethodFragmenter");
+
+        assertTrue(detailed.hasMultiple());
+        assertEquals(Optional.of("ChunkGenerator"), detailed.primarySymbol());
+        assertEquals(List.of("ChunkGenerator", "MethodFragmenter"), detailed.classSymbols());
+        assertTrue(detailed.methodSymbols().isEmpty());
+    }
+
+    @Test
+    @DisplayName("extractDetailed handles standalone camelCase method and container class")
+    void testExtractDetailedCamelCaseAndClass() {
+        SymbolExtractor.ExtractedSymbols detailed =
+                extractor.extractDetailed("How does doFragment work in MethodFragmenter?");
+
+        assertTrue(detailed.hasMultiple());
+        assertEquals(Optional.of("MethodFragmenter"), detailed.primarySymbol());
+        assertTrue(detailed.classSymbols().contains("MethodFragmenter"));
+        assertTrue(detailed.methodSymbols().contains("doFragment"));
     }
 }

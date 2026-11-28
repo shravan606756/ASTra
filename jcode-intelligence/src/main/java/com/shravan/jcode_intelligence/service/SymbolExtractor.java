@@ -4,19 +4,26 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
-import java.util.Optional;
+import java.util.*;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
  * Extracts Java symbol names (class names, method names) from user queries.
  * Used by the retrieval layer to perform deterministic metadata lookups
- * when the query references an explicit Java identifier.
+ * when the query references explicit Java identifiers.
+ *
+ * <p>Supports single primary symbol extraction as well as multi-symbol extraction
+ * categorized by semantic roles (method calls, class names, standalone camelCase methods).
  */
 @Component
 public class SymbolExtractor {
 
     private static final Logger log = LoggerFactory.getLogger(SymbolExtractor.class);
+
+    // Matches qualified calls: JavaParser.parse(), Node.remove, ClassName.methodName
+    private static final Pattern QUALIFIED_SYMBOL_PATTERN =
+            Pattern.compile("\\b([A-Z][a-zA-Z0-9]+)\\.([a-zA-Z0-9]+)(?:\\(\\))?\\b");
 
     // Matches PascalCase identifiers: PromptRouter, ChatServiceImpl, CodeChunk, MethodFragmenter, etc.
     private static final Pattern CLASS_NAME_PATTERN =
@@ -29,6 +36,24 @@ public class SymbolExtractor {
     // Matches standalone camelCase method identifiers: doFragment, indexProject, buildSummary
     private static final Pattern CAMEL_CASE_METHOD_PATTERN =
             Pattern.compile("\\b([a-z]+[A-Z][a-zA-Z0-9]*)\\b");
+
+    /**
+     * Structured record capturing all extracted symbols partitioned by semantic role.
+     */
+    public record ExtractedSymbols(
+            Optional<String> primarySymbol,
+            List<String> allSymbols,
+            List<String> methodSymbols,
+            List<String> classSymbols
+    ) {
+        public boolean hasMultiple() {
+            return allSymbols.size() > 1;
+        }
+
+        public boolean isEmpty() {
+            return allSymbols.isEmpty();
+        }
+    }
 
     /**
      * Extracts the most prominent Java symbol from a user query.
@@ -76,6 +101,99 @@ public class SymbolExtractor {
         }
 
         return Optional.empty();
+    }
+
+    /**
+     * Extracts all distinct Java symbols from a user query in order of significance.
+     *
+     * @param query the user's natural-language query
+     * @return list of extracted symbol names
+     */
+    public List<String> extractAll(String query) {
+        return extractDetailed(query).allSymbols();
+    }
+
+    /**
+     * Performs comprehensive symbol extraction, separating method callables from class/interface types.
+     * Handles qualified invocations (e.g., {@code JavaParser.parse()}), multiple referenced components,
+     * and filters common English natural-language words.
+     *
+     * @param query user query
+     * @return structured {@link ExtractedSymbols} record
+     */
+    public ExtractedSymbols extractDetailed(String query) {
+        if (query == null || query.isBlank()) {
+            return new ExtractedSymbols(Optional.empty(), List.of(), List.of(), List.of());
+        }
+
+        Set<String> seen = new LinkedHashSet<>();
+        List<String> methodSymbols = new ArrayList<>();
+        List<String> classSymbols = new ArrayList<>();
+        Optional<String> primaryMethodWithParens = Optional.empty();
+
+        // 1. Qualified calls: JavaParser.parse() or Node.remove
+        Matcher qualMatcher = QUALIFIED_SYMBOL_PATTERN.matcher(query);
+        while (qualMatcher.find()) {
+            String className = qualMatcher.group(1);
+            String methodName = qualMatcher.group(2);
+            if (!isCommonWord(className) && seen.add(className)) {
+                classSymbols.add(className);
+            }
+            if (!isCommonWord(methodName) && seen.add(methodName)) {
+                methodSymbols.add(methodName);
+                if (primaryMethodWithParens.isEmpty()) {
+                    primaryMethodWithParens = Optional.of(methodName);
+                }
+            }
+        }
+
+        // 2. Methods with parentheses: parse(), execute(), getChildNodes()
+        Matcher parensMatcher = METHOD_WITH_PARENS_PATTERN.matcher(query);
+        while (parensMatcher.find()) {
+            String method = parensMatcher.group(1);
+            if (!isCommonWord(method)) {
+                if (seen.add(method)) {
+                    methodSymbols.add(method);
+                }
+                if (primaryMethodWithParens.isEmpty()) {
+                    primaryMethodWithParens = Optional.of(method);
+                }
+            }
+        }
+
+        // 3. PascalCase class / interface names
+        Matcher classMatcher = CLASS_NAME_PATTERN.matcher(query);
+        while (classMatcher.find()) {
+            String candidate = classMatcher.group(1);
+            if (!isCommonWord(candidate) && seen.add(candidate)) {
+                classSymbols.add(candidate);
+            }
+        }
+
+        // 4. Standalone camelCase method identifiers
+        Matcher camelMatcher = CAMEL_CASE_METHOD_PATTERN.matcher(query);
+        while (camelMatcher.find()) {
+            String method = camelMatcher.group(1);
+            if (!isCommonWord(method) && seen.add(method)) {
+                methodSymbols.add(method);
+            }
+        }
+
+        // Determine primary symbol in priority order:
+        // method with parens > first class name > first camelCase method
+        Optional<String> primarySymbol;
+        if (primaryMethodWithParens.isPresent()) {
+            primarySymbol = primaryMethodWithParens;
+        } else if (!classSymbols.isEmpty()) {
+            primarySymbol = Optional.of(classSymbols.get(0));
+        } else if (!methodSymbols.isEmpty()) {
+            primarySymbol = Optional.of(methodSymbols.get(0));
+        } else {
+            primarySymbol = Optional.empty();
+        }
+
+        List<String> allSymbols = new ArrayList<>(seen);
+        return new ExtractedSymbols(primarySymbol, allSymbols, methodSymbols, classSymbols);
     }
 
     /**

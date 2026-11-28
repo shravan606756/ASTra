@@ -1,8 +1,10 @@
 package com.shravan.jcode_intelligence.service;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.shravan.jcode_intelligence.config.EmbeddingQueueConfig;
 import com.shravan.jcode_intelligence.config.IntentRetrievalConfig;
 import com.shravan.jcode_intelligence.config.RetrievalConfig;
+import com.shravan.jcode_intelligence.config.VectorStoreConfig;
 import com.shravan.jcode_intelligence.model.QueryIntent;
 import com.shravan.jcode_intelligence.model.RetrievalStrategy;
 import com.shravan.jcode_intelligence.sparse.fusion.ReciprocalRankFusion;
@@ -28,8 +30,14 @@ import java.util.*;
 import java.util.concurrent.ThreadPoolExecutor;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 class RetrievalStrategySelectorTest {
+
+    @TempDir
+    Path tempDir;
 
     private TestJdbcTemplate testJdbcTemplate;
     private TestVectorStore testVectorStore;
@@ -275,7 +283,116 @@ class RetrievalStrategySelectorTest {
 
         assertFalse(testJdbcTemplate.executedQueries.isEmpty());
         String sql = testJdbcTemplate.executedQueries.get(0);
-        assertTrue(sql.startsWith("SELECT id, content, metadata FROM vector_store"), "SQL must project id to preserve storage UUID: " + sql);
+        assertTrue(sql.startsWith("SELECT id, content, metadata FROM " + selector.getTargetTableName()), "SQL must project id to preserve storage UUID: " + sql);
+    }
+
+    @Test
+    @DisplayName("SQL metadata queries honor configured non-default schema and table name")
+    void testSqlQueriesHonorConfiguredSchemaAndTableName() throws Exception {
+        VectorStoreConfig customConfig = new VectorStoreConfig("custom_schema", "custom_vectors");
+        RetrievalStrategySelector customSelector = new RetrievalStrategySelector(
+                testVectorStore, testJdbcTemplate, symbolExtractor, config, archBuilder,
+                new ObjectMapper(), null, null, null, null, customConfig, null);
+
+        assertEquals("custom_schema.custom_vectors", customSelector.getTargetTableName());
+
+        Method lookupMethod = RetrievalStrategySelector.class.getDeclaredMethod("lookupClassBySymbol", String.class, String.class);
+        lookupMethod.setAccessible(true);
+        lookupMethod.invoke(customSelector, "MyClass", "custom-repo");
+
+        assertFalse(testJdbcTemplate.executedQueries.isEmpty());
+        String sql = testJdbcTemplate.executedQueries.get(testJdbcTemplate.executedQueries.size() - 1);
+        assertTrue(sql.startsWith("SELECT id, content, metadata FROM custom_schema.custom_vectors"),
+                "SQL must use custom schema and table: " + sql);
+    }
+
+    @Test
+    @DisplayName("Degraded retrieval is reported when sparse index generation is unavailable")
+    void testDegradedRetrievalSparseUnavailable() {
+        // testVectorStore returns a dense candidate, but sparse store has no index for unindexed-repo
+        testVectorStore.defaultSearchResults = List.of(new Document("doc-dense-1", "void doWork() {}", Map.of("repositoryId", "unindexed-repo")));
+
+        RetrievalConfig retConfig = new RetrievalConfig();
+        retConfig.setSparseEnabled(true);
+        retConfig.setIndexDir(tempDir.resolve("sparse-store").toString());
+        LuceneGenerationStore realLucene = new LuceneGenerationStore(retConfig, new LuceneDocumentMapper(), new LuceneQueryBuilder(retConfig));
+
+        RetrievalStrategySelector degradedSelector = new RetrievalStrategySelector(
+                testVectorStore, testJdbcTemplate, symbolExtractor, config, archBuilder,
+                new ObjectMapper(), null, realLucene, null, retConfig, null, null);
+
+        List<Document> results = degradedSelector.retrieve("doWork", QueryIntent.METHOD, "unindexed-repo", RetrievalStrategy.HYBRID);
+
+        assertFalse(results.isEmpty());
+        Document returned = results.get(0);
+        assertEquals(RetrievalConstants.STATUS_DEGRADED_SPARSE_UNAVAILABLE,
+                returned.getMetadata().get(RetrievalConstants.METADATA_RETRIEVAL_STATUS));
+        assertNotNull(returned.getMetadata().get(RetrievalConstants.METADATA_DEGRADED_REASON));
+
+        realLucene.close();
+    }
+
+    @Test
+    @DisplayName("Degraded retrieval is reported when dense branch fails")
+    void testDegradedRetrievalDenseFailed() throws Exception {
+        RetrievalConfig retConfig = new RetrievalConfig();
+        retConfig.setSparseEnabled(true);
+        retConfig.setIndexDir(tempDir.resolve("sparse-store-dense-fail").toString());
+        LuceneGenerationStore realLucene = new LuceneGenerationStore(retConfig, new LuceneDocumentMapper(), new LuceneQueryBuilder(retConfig));
+
+        String repoId = "sparse-only-repo";
+        var session = realLucene.stageGeneration(repoId);
+        session.writeDocuments(List.of(new Document("sparse-doc-1", "void doWork() {}", Map.of("repositoryId", repoId, "elementName", "doWork"))));
+        realLucene.publishGeneration(session);
+
+        VectorStore failingVectorStore = mock(VectorStore.class);
+        when(failingVectorStore.similaritySearch(any(SearchRequest.class))).thenThrow(new RuntimeException("PGVector database connection timeout"));
+
+        RetrievalStrategySelector degradedSelector = new RetrievalStrategySelector(
+                failingVectorStore, testJdbcTemplate, symbolExtractor, config, archBuilder,
+                new ObjectMapper(), null, realLucene, null, retConfig, null, null);
+
+        List<Document> results = degradedSelector.retrieve("doWork", QueryIntent.METHOD, repoId, RetrievalStrategy.HYBRID);
+
+        assertFalse(results.isEmpty());
+        Document returned = results.get(0);
+        assertEquals(RetrievalConstants.STATUS_DEGRADED_DENSE_FAILED,
+                returned.getMetadata().get(RetrievalConstants.METADATA_RETRIEVAL_STATUS));
+        assertNotNull(returned.getMetadata().get(RetrievalConstants.METADATA_DEGRADED_REASON));
+
+        realLucene.close();
+    }
+
+    @Test
+    @DisplayName("Stale revision candidates from previous generations are filtered out during retrieval")
+    void testStaleRevisionFiltering() throws Exception {
+        RetrievalConfig retConfig = new RetrievalConfig();
+        retConfig.setSparseEnabled(true);
+        retConfig.setIndexDir(tempDir.resolve("sparse-store-stale").toString());
+        LuceneGenerationStore realLucene = new LuceneGenerationStore(retConfig, new LuceneDocumentMapper(), new LuceneQueryBuilder(retConfig));
+
+        String repoId = "stale-filter-repo";
+        var session = realLucene.stageGeneration(repoId);
+        String activeGenId = session.getGenerationName();
+        session.writeDocuments(List.of(new Document("doc-fresh", "void fresh() {}", Map.of("repositoryId", repoId, "generationId", activeGenId))));
+        realLucene.publishGeneration(session);
+
+        // Vector store returns one fresh document and one stale document from an older generation
+        testVectorStore.defaultSearchResults = List.of(
+                new Document("doc-fresh", "void fresh() {}", Map.of("repositoryId", repoId, "generationId", activeGenId)),
+                new Document("doc-stale", "void old() {}", Map.of("repositoryId", repoId, "generationId", "gen_old_12345"))
+        );
+
+        RetrievalStrategySelector filteringSelector = new RetrievalStrategySelector(
+                testVectorStore, testJdbcTemplate, symbolExtractor, config, archBuilder,
+                new ObjectMapper(), null, realLucene, null, retConfig, null, null);
+
+        List<Document> candidates = filteringSelector.fetchCandidates("fresh", 10, repoId, RetrievalStrategy.DENSE, QueryIntent.METHOD);
+
+        assertEquals(1, candidates.size());
+        assertEquals("doc-fresh", candidates.get(0).getId());
+
+        realLucene.close();
     }
 
     @Test
@@ -801,6 +918,393 @@ class RetrievalStrategySelectorTest {
         assertTrue(routes.contains(RetrievalConstants.ROUTE_VECTOR));
     }
 
+    @Test
+    @DisplayName("Expose and document effective depths, thresholds, RRF and architecture cap for each intent")
+    void testIntentProfilesAndArchitectureCandidateCap() {
+        IntentRetrievalConfig realConfig = new IntentRetrievalConfig();
+        RetrievalStrategySelector testSelector = new RetrievalStrategySelector(
+                testVectorStore, testJdbcTemplate, symbolExtractor, realConfig, archBuilder, new ObjectMapper()
+        );
+
+        // Verify baseline threshold and architecture candidate cap defaults
+        assertEquals(0.50, testSelector.getEffectiveSimilarityThreshold(), 0.001);
+        assertEquals(5, realConfig.getArchitectureCandidateCap());
+
+        // Verify profile for all intents
+        for (QueryIntent intent : QueryIntent.values()) {
+            IntentRetrievalConfig.IntentRetrievalProfile profile = testSelector.getIntentProfile(intent);
+            assertNotNull(profile);
+            assertEquals(intent, profile.intent());
+            assertEquals(0.50, profile.similarityThreshold(), 0.001);
+            assertEquals(5, profile.architectureCandidateCap());
+            assertEquals(realConfig.getFinalTopK(intent), profile.finalTopK());
+            assertEquals(realConfig.getRawTopK(intent), profile.rawTopK());
+
+            if (intent == QueryIntent.ARCHITECTURE) {
+                // Raw top-K is 40, but candidate search depth is capped at 5!
+                assertEquals(40, profile.rawTopK());
+                assertEquals(5, profile.effectiveCandidateDepth(),
+                        "Architecture candidate search must be capped at 5 by default");
+            } else {
+                assertEquals(profile.rawTopK(), profile.effectiveCandidateDepth());
+            }
+        }
+
+        // Verify widening the architecture candidate cap widens effective candidate depth
+        realConfig.setArchitectureCandidateCap(15);
+        assertEquals(15, testSelector.getEffectiveCandidateDepth(QueryIntent.ARCHITECTURE, 40));
+        assertEquals(15, testSelector.getIntentProfile(QueryIntent.ARCHITECTURE).effectiveCandidateDepth());
+    }
+
+    @Test
+    @DisplayName("BranchCandidateMetrics isolates dense, sparse, RRF, SQL, and parent context counts and latencies")
+    void testIsolatedBranchCandidateMetrics() {
+        RetrievalConfig retConfig = new RetrievalConfig();
+        TestLuceneStore testLucene = new TestLuceneStore(retConfig);
+        ReciprocalRankFusion rrf = new ReciprocalRankFusion(retConfig);
+        IntentRetrievalConfig intentConfig = new IntentRetrievalConfig();
+
+        RetrievalStrategySelector branchSelector = new RetrievalStrategySelector(
+                testVectorStore, testJdbcTemplate, symbolExtractor, intentConfig, archBuilder,
+                new ObjectMapper(), null, testLucene, rrf, retConfig, null, null
+        );
+
+        // Populate dense candidates
+        Map<String, Object> d1Meta = new HashMap<>();
+        d1Meta.put("chunkId", "M1");
+        d1Meta.put("parentChunkId", "P1");
+        d1Meta.put("repositoryId", "repo-1");
+        d1Meta.put("type", "METHOD");
+        d1Meta.put("elementName", "execute");
+        d1Meta.put("filePath", "src/Service.java");
+        d1Meta.put("startLine", 10);
+        d1Meta.put("endLine", 20);
+        Document denseDoc1 = new Document("M1", "public void execute()", d1Meta).mutate().score(0.85).build();
+
+        Map<String, Object> d2Meta = new HashMap<>();
+        d2Meta.put("chunkId", "M2");
+        d2Meta.put("repositoryId", "repo-1");
+        d2Meta.put("type", "METHOD");
+        d2Meta.put("elementName", "validate");
+        d2Meta.put("filePath", "src/Service.java");
+        d2Meta.put("startLine", 30);
+        d2Meta.put("endLine", 40);
+        Document denseDoc2 = new Document("M2", "public void validate()", d2Meta).mutate().score(0.70).build();
+
+        testVectorStore.defaultSearchResults = List.of(denseDoc1, denseDoc2);
+
+        // Populate sparse candidates (M1 intersects with dense, M3 is sparse-only)
+        Map<String, Object> s1Meta = new HashMap<>();
+        s1Meta.put("chunkId", "M1");
+        s1Meta.put("parentChunkId", "P1");
+        s1Meta.put("repositoryId", "repo-1");
+        s1Meta.put("type", "METHOD");
+        s1Meta.put("elementName", "execute");
+        s1Meta.put("filePath", "src/Service.java");
+        s1Meta.put("startLine", 10);
+        s1Meta.put("endLine", 20);
+        Document sparseDoc1 = new Document("M1", "public void execute()", s1Meta).mutate().score(3.2).build();
+
+        Map<String, Object> s3Meta = new HashMap<>();
+        s3Meta.put("chunkId", "M3");
+        s3Meta.put("repositoryId", "repo-1");
+        s3Meta.put("type", "METHOD");
+        s3Meta.put("elementName", "calculate");
+        s3Meta.put("filePath", "src/Service.java");
+        s3Meta.put("startLine", 50);
+        s3Meta.put("endLine", 60);
+        Document sparseDoc3 = new Document("M3", "public void calculate()", s3Meta).mutate().score(2.1).build();
+
+        testLucene.defaultSearchResults = List.of(sparseDoc1, sparseDoc3);
+
+        // Populate SQL metadata candidate for symbol 'execute'
+        Map<String, Object> sqlMeta = new HashMap<>();
+        sqlMeta.put("chunkId", "SQL-1");
+        sqlMeta.put("repositoryId", "repo-1");
+        sqlMeta.put("type", "METHOD");
+        sqlMeta.put("elementName", "executeSql");
+        sqlMeta.put("filePath", "src/OtherService.java");
+        sqlMeta.put("startLine", 10);
+        sqlMeta.put("endLine", 25);
+        testJdbcTemplate.defaultMethodResponse = List.of(new Document("SQL-1", "void executeSql()", sqlMeta));
+
+        // Populate parent response for P1
+        Map<String, Object> p1Meta = new HashMap<>();
+        p1Meta.put("chunkId", "P1");
+        p1Meta.put("type", "CLASS");
+        p1Meta.put("elementName", "Service");
+        p1Meta.put("filePath", "src/Service.java");
+        p1Meta.put("startLine", 1);
+        p1Meta.put("endLine", 100);
+        testJdbcTemplate.parentResponses.put("P1", new Document("class Service", p1Meta));
+
+        RetrievalStrategySelector.BranchCandidateMetrics metrics =
+                branchSelector.retrieveWithBranchMetrics("execute()", QueryIntent.METHOD, "repo-1", RetrievalStrategy.HYBRID);
+
+        assertNotNull(metrics);
+        assertEquals(QueryIntent.METHOD, metrics.intent());
+        assertEquals(RetrievalStrategy.HYBRID, metrics.strategy());
+
+        // Isolated counts
+        assertEquals(2, metrics.denseCandidateCount(), "Dense branch must yield 2 candidates");
+        assertEquals(2, metrics.sparseCandidateCount(), "Sparse branch must yield 2 candidates");
+        assertEquals(3, metrics.rrfFusedCount(), "RRF fusion must combine candidates into 3 unique items");
+        assertEquals(1, metrics.intersectionCount(), "Exactly 1 candidate (M1) is in both dense and sparse");
+        assertEquals(1, metrics.denseOnlyCount(), "Exactly 1 candidate (M2) is dense-only");
+        assertEquals(1, metrics.sparseOnlyCount(), "Exactly 1 candidate (M3) is sparse-only");
+        assertEquals(1, metrics.sqlCandidateCount(), "SQL metadata lookup must yield 1 candidate");
+        assertEquals(1, metrics.parentEnrichmentCount(), "Parent enrichment must yield 1 parent document (P1)");
+
+        // Verify latencies are tracked and non-negative
+        assertTrue(metrics.denseLatencyMs() >= 0);
+        assertTrue(metrics.sparseLatencyMs() >= 0);
+        assertTrue(metrics.rrfLatencyMs() >= 0);
+        assertTrue(metrics.totalLatencyMs() >= 0);
+    }
+
+    @Test
+    @DisplayName("Controlled sweep of 0.50 cutoff down to 0.45, 0.40, and unthresholded control verifies lost dense votes and recovery")
+    void testControlledThresholdSweepAndLostDenseVotesRecovery() {
+        RetrievalConfig retConfig = new RetrievalConfig();
+        TestLuceneStore testLucene = new TestLuceneStore(retConfig);
+        ReciprocalRankFusion rrf = new ReciprocalRankFusion(retConfig);
+        IntentRetrievalConfig intentConfig = new IntentRetrievalConfig();
+
+        RetrievalStrategySelector sweepSelector = new RetrievalStrategySelector(
+                testVectorStore, testJdbcTemplate, symbolExtractor, intentConfig, archBuilder,
+                new ObjectMapper(), null, testLucene, rrf, retConfig, null, null
+        );
+
+        testVectorStore.filterByThreshold = true;
+
+        // Set up candidates across similarity score bands:
+        // doc-high: 0.85 (band >= 0.80)
+        // doc-border: 0.52 (band 0.50 - 0.60)
+        // doc-subthreshold: 0.49 (band 0.45 - 0.50; audited critical cutoff!)
+        // doc-low: 0.38 (band < 0.40)
+        Document docHigh = new Document("doc-high", "High confidence match", Map.of("chunkId", "doc-high"))
+                .mutate().score(0.85).build();
+        Document docBorder = new Document("doc-border", "Borderline match", Map.of("chunkId", "doc-border"))
+                .mutate().score(0.52).build();
+        Document docSub = new Document("doc-sub", "Sub-threshold match", Map.of("chunkId", "doc-sub"))
+                .mutate().score(0.49).build();
+        Document docLow = new Document("doc-low", "Low confidence match", Map.of("chunkId", "doc-low"))
+                .mutate().score(0.38).build();
+
+        testVectorStore.defaultSearchResults = List.of(docHigh, docBorder, docSub, docLow);
+
+        // Sparse branch matches doc-high (score 5.0) and doc-sub (score 3.0)
+        Document sparseHigh = new Document("doc-high", "High confidence sparse", Map.of("chunkId", "doc-high"))
+                .mutate().score(5.0).build();
+        Document sparseSub = new Document("doc-sub", "Sub-threshold sparse", Map.of("chunkId", "doc-sub"))
+                .mutate().score(3.0).build();
+
+        testLucene.defaultSearchResults = List.of(sparseHigh, sparseSub);
+
+        // ── Sweep 1: Threshold = 0.50 (Audited Baseline) ─────────────────────────
+        RetrievalStrategySelector.BranchCandidateMetrics m50 =
+                sweepSelector.retrieveWithBranchMetrics("query", QueryIntent.UNKNOWN, "repo-1", RetrievalStrategy.HYBRID, 0.50, 10);
+
+        assertEquals(2, m50.denseCandidateCount(), "At 0.50 threshold, doc-sub (0.49) and doc-low (0.38) are filtered out");
+        assertTrue(m50.denseCandidates().stream().noneMatch(d -> d.getId().equals("doc-sub")),
+                "doc-sub (0.49) LOST its dense vote at 0.50 cutoff!");
+
+        // BUT doc-sub is RECOVERED via the sparse branch!
+        Document recoveredIn50 = m50.rrfCandidates().stream()
+                .filter(d -> d.getId().equals("doc-sub"))
+                .findFirst()
+                .orElse(null);
+        assertNotNull(recoveredIn50, "doc-sub (0.49) must be recovered through sparse BM25 branch");
+        assertEquals(RetrievalConstants.PROVENANCE_SPARSE_ONLY,
+                recoveredIn50.getMetadata().get(RetrievalConstants.METADATA_FUSION_PROVENANCE),
+                "At 0.50, doc-sub has SPARSE_ONLY provenance because dense vote was dropped");
+        assertNull(recoveredIn50.getMetadata().get("dense_rank"), "doc-sub has no dense_rank at 0.50");
+        assertEquals(2, recoveredIn50.getMetadata().get("sparse_rank"));
+
+        // ── Sweep 2: Threshold = 0.45 (Relaxed Threshold) ───────────────────────
+        RetrievalStrategySelector.BranchCandidateMetrics m45 =
+                sweepSelector.retrieveWithBranchMetrics("query", QueryIntent.UNKNOWN, "repo-1", RetrievalStrategy.HYBRID, 0.45, 10);
+
+        assertEquals(3, m45.denseCandidateCount(), "At 0.45 threshold, doc-sub (0.49) is retained in dense results");
+        assertTrue(m45.denseCandidates().stream().anyMatch(d -> d.getId().equals("doc-sub")),
+                "doc-sub (0.49) RETAINS its dense vote at 0.45 threshold!");
+
+        Document fusedIn45 = m45.rrfCandidates().stream()
+                .filter(d -> d.getId().equals("doc-sub"))
+                .findFirst()
+                .orElseThrow();
+        assertEquals(RetrievalConstants.PROVENANCE_DENSE_AND_SPARSE,
+                fusedIn45.getMetadata().get(RetrievalConstants.METADATA_FUSION_PROVENANCE),
+                "At 0.45, doc-sub achieves DENSE_AND_SPARSE dual-vote provenance");
+        assertNotNull(fusedIn45.getMetadata().get("dense_rank"), "doc-sub now receives a dense_rank (rank 3)");
+        assertNotNull(fusedIn45.getMetadata().get("sparse_rank"), "doc-sub receives a sparse_rank (rank 2)");
+
+        // Fused score at 0.45 is strictly higher than at 0.50 because of dual-branch reciprocal rank contribution!
+        double scoreAt50 = (Double) recoveredIn50.getMetadata().get("rrf_score");
+        double scoreAt45 = (Double) fusedIn45.getMetadata().get("rrf_score");
+        assertTrue(scoreAt45 > scoreAt50,
+                String.format("Dual-vote score at 0.45 (%.6f) must exceed single-vote score at 0.50 (%.6f)", scoreAt45, scoreAt50));
+
+        // ── Sweep 3: Threshold = 0.0 (Unthresholded Control) ─────────────────────
+        RetrievalStrategySelector.BranchCandidateMetrics m0 =
+                sweepSelector.retrieveWithBranchMetrics("query", QueryIntent.UNKNOWN, "repo-1", RetrievalStrategy.HYBRID, 0.0, 10);
+
+        assertEquals(4, m0.denseCandidateCount(), "At 0.0 unthresholded control, all 4 dense documents pass through");
+        assertTrue(m0.denseCandidates().stream().anyMatch(d -> d.getId().equals("doc-low")));
+    }
+
+    @Test
+    @DisplayName("Depth variation across Top-5 and Top-10 verifies rank composition and delivered context")
+    void testDepthVariationAcrossTop5AndRankComposition() {
+        RetrievalConfig retConfig = new RetrievalConfig();
+        TestLuceneStore testLucene = new TestLuceneStore(retConfig);
+        ReciprocalRankFusion rrf = new ReciprocalRankFusion(retConfig);
+        IntentRetrievalConfig intentConfig = new IntentRetrievalConfig();
+
+        RetrievalStrategySelector depthSelector = new RetrievalStrategySelector(
+                testVectorStore, testJdbcTemplate, symbolExtractor, intentConfig, archBuilder,
+                new ObjectMapper(), null, testLucene, rrf, retConfig, null, null
+        );
+
+        // Create 10 dense candidates
+        List<Document> denseList = new ArrayList<>();
+        for (int i = 1; i <= 10; i++) {
+            Map<String, Object> meta = new HashMap<>();
+            meta.put("chunkId", "doc-" + i);
+            meta.put("elementName", "elem" + i);
+            meta.put("filePath", "src/Doc" + i + ".java");
+            meta.put("startLine", i);
+            meta.put("endLine", i + 10);
+            denseList.add(new Document("doc-" + i, "Dense content " + i, meta)
+                    .mutate().score(1.0 - (i * 0.05)).build());
+        }
+        testVectorStore.defaultSearchResults = denseList;
+
+        // Depth 5
+        RetrievalStrategySelector.BranchCandidateMetrics mDepth5 =
+                depthSelector.retrieveWithBranchMetrics("query", QueryIntent.SEARCH, "repo-1", RetrievalStrategy.DENSE, -1.0, 5);
+        assertEquals(5, mDepth5.denseCandidateCount(), "Requested depth 5 must yield exactly 5 dense candidates");
+        assertEquals(5, mDepth5.finalDocuments().size());
+
+        // Depth 10
+        RetrievalStrategySelector.BranchCandidateMetrics mDepth10 =
+                depthSelector.retrieveWithBranchMetrics("query", QueryIntent.SEARCH, "repo-1", RetrievalStrategy.DENSE, -1.0, 10);
+        assertEquals(10, mDepth10.denseCandidateCount(), "Requested depth 10 must yield 10 dense candidates");
+        assertEquals(10, mDepth10.finalDocuments().size());
+
+        // Top 5 rank order is identical and stable
+        for (int i = 0; i < 5; i++) {
+            assertEquals(mDepth5.finalDocuments().get(i).getId(), mDepth10.finalDocuments().get(i).getId());
+        }
+    }
+
+    @Test
+    @DisplayName("WORKFLOW strategy executes metadata lookups for multiple detected symbols")
+    void testWorkflowMultiSymbolMetadataLookup() {
+        selector.retrieve("How does ApiClient execute() in Command?", QueryIntent.WORKFLOW, "test-repo");
+
+        // Should have queried for ApiClient, execute, Command
+        boolean queriedApiClient = testJdbcTemplate.executedQueries.stream()
+                .anyMatch(q -> q.contains("metadata->>'elementName' = ?") || q.contains("metadata->>'className' = ?"));
+        assertTrue(queriedApiClient, "WORKFLOW strategy must query SQL metadata for symbols in multi-symbol query");
+        assertTrue(testJdbcTemplate.executedQueries.size() >= 2, "Must execute lookups for multiple symbols");
+    }
+
+    @Test
+    @DisplayName("Parent enrichment disabled short-circuits without querying parent chunk IDs")
+    void testParentEnrichmentDisabled() {
+        config.setParentEnrichmentEnabled(false);
+
+        Map<String, Object> methodMeta = new HashMap<>();
+        methodMeta.put("type", "METHOD");
+        methodMeta.put("chunkId", "M1");
+        methodMeta.put("parentChunkId", "PARENT_CLASS_1");
+        Document methodDoc = new Document("method code", methodMeta);
+
+        testJdbcTemplate.defaultMethodResponse = List.of(methodDoc);
+
+        List<Document> docs = selector.retrieve("doSomething()", QueryIntent.METHOD, "test-repo");
+        assertNotNull(docs);
+        assertEquals(1, docs.size());
+        assertEquals("M1", docs.get(0).getMetadata().get("chunkId"));
+
+        boolean queriedParent = testJdbcTemplate.executedQueries.stream()
+                .anyMatch(q -> q.contains("metadata->>'chunkId' = ANY (?)"));
+        assertFalse(queriedParent, "Parent query must not be executed when parent enrichment is disabled");
+
+        config.setParentEnrichmentEnabled(true);
+    }
+
+    @Test
+    @DisplayName("Parent slot strategy RESERVED_SLOT limits admitted parent class summaries")
+    void testParentSlotStrategyReservedSlot() {
+        config.setParentEnrichmentEnabled(true);
+        config.setParentSlotStrategy("RESERVED_SLOT");
+        config.setMaxParentSlots(1);
+
+        Map<String, Object> m1 = new HashMap<>();
+        m1.put("type", "METHOD");
+        m1.put("chunkId", "M1");
+        m1.put("parentChunkId", "P1");
+        m1.put("filePath", "src/M1.java");
+        m1.put("elementName", "m1");
+
+        Map<String, Object> m2 = new HashMap<>();
+        m2.put("type", "METHOD");
+        m2.put("chunkId", "M2");
+        m2.put("parentChunkId", "P2");
+        m2.put("filePath", "src/M2.java");
+        m2.put("elementName", "m2");
+
+        Map<String, Object> p1Meta = new HashMap<>();
+        p1Meta.put("type", "CLASS");
+        p1Meta.put("chunkId", "P1");
+        p1Meta.put("className", "ParentClass1");
+        p1Meta.put("filePath", "src/P1.java");
+        Document p1Doc = new Document("class 1", p1Meta);
+
+        Map<String, Object> p2Meta = new HashMap<>();
+        p2Meta.put("type", "CLASS");
+        p2Meta.put("chunkId", "P2");
+        p2Meta.put("className", "ParentClass2");
+        p2Meta.put("filePath", "src/P2.java");
+        Document p2Doc = new Document("class 2", p2Meta);
+
+        testJdbcTemplate.parentResponses.put("P1", p1Doc);
+        testJdbcTemplate.parentResponses.put("P2", p2Doc);
+        testVectorStore.defaultSearchResults = List.of(new Document("d1", m1), new Document("d2", m2));
+
+        List<Document> docs = selector.retrieve("query", QueryIntent.METHOD, "test-repo");
+        assertNotNull(docs);
+
+        long parentCount = docs.stream()
+                .filter(d -> d.getMetadata() != null && Boolean.TRUE.equals(d.getMetadata().get("is_parent_context")))
+                .count();
+
+        assertEquals(1, parentCount, "RESERVED_SLOT with maxParentSlots=1 must admit exactly 1 parent summary");
+
+        config.setParentSlotStrategy("PREPEND");
+    }
+
+    @Test
+    @DisplayName("SEARCH strategy falls back to candidate search when exact metadata returns empty")
+    void testSearchFallbackToCandidateSearch() {
+        testJdbcTemplate.defaultMethodResponse = List.of();
+        testJdbcTemplate.defaultClassResponse = List.of();
+
+        Map<String, Object> candidateMeta = new HashMap<>();
+        candidateMeta.put("type", "METHOD");
+        candidateMeta.put("elementName", "fallbackMethod");
+        candidateMeta.put("chunkId", "CAND_1");
+        candidateMeta.put("filePath", "src/Fallback.java");
+        testVectorStore.defaultSearchResults = List.of(new Document("fallback code", candidateMeta));
+
+        List<Document> docs = selector.retrieve("fallbackMethod", QueryIntent.SEARCH, "test-repo");
+        assertNotNull(docs);
+        assertFalse(docs.isEmpty(), "Must fall back to candidate search when exact metadata is empty");
+        assertEquals("CAND_1", docs.get(0).getMetadata().get("chunkId"));
+    }
+
     // ── Test doubles ──────────────────────────────────────────
 
     private static class RetrievalStrategyStrategyWrapper extends RetrievalStrategySelector {
@@ -832,6 +1336,21 @@ class RetrievalStrategySelectorTest {
         }
 
         @Override
+        public boolean isGenerationReady(String repositoryId) {
+            return !throwError;
+        }
+
+        @Override
+        public boolean hasIndex(String repositoryId) {
+            return !throwError;
+        }
+
+        @Override
+        public Optional<String> getCurrentGeneration(String repositoryId) {
+            return throwError ? Optional.empty() : Optional.of("test_gen");
+        }
+
+        @Override
         public List<Document> searchUnscoped(String queryStr, int topK) {
             callCount++;
             if (throwError) {
@@ -844,7 +1363,9 @@ class RetrievalStrategySelectorTest {
     private static class TestVectorStore implements VectorStore {
         List<Document> defaultSearchResults = List.of();
         boolean throwError = false;
+        boolean filterByThreshold = false;
         int callCount = 0;
+        SearchRequest lastSearchRequest;
 
         @Override public void add(List<Document> documents) {}
         @Override public void delete(List<String> idList) {}
@@ -860,8 +1381,24 @@ class RetrievalStrategySelectorTest {
         @Override
         public List<Document> similaritySearch(SearchRequest request) {
             callCount++;
+            this.lastSearchRequest = request;
             if (throwError) {
                 throw new RuntimeException("Simulated VectorStore failure");
+            }
+            if (filterByThreshold && request != null && request.getSimilarityThreshold() > 0.0) {
+                List<Document> filtered = new ArrayList<>();
+                for (Document doc : defaultSearchResults) {
+                    double score = doc.getScore() != null ? doc.getScore() : 0.0;
+                    if (score >= request.getSimilarityThreshold()) {
+                        filtered.add(doc);
+                    }
+                }
+                int limit = (request.getTopK() > 0) ? Math.min(filtered.size(), request.getTopK()) : filtered.size();
+                return filtered.subList(0, limit);
+            }
+            if (request != null && request.getTopK() > 0) {
+                int limit = Math.min(defaultSearchResults.size(), request.getTopK());
+                return defaultSearchResults.subList(0, limit);
             }
             return defaultSearchResults;
         }

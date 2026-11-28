@@ -43,40 +43,286 @@ public class IntentRetrievalConfig {
     // ── Adaptive Top-K per Intent ─────────────────────────────
 
     @Value("${astra.retrieval.topk.method:5}")
-    private int methodTopK;
+    private int methodTopK = 5;
 
     @Value("${astra.retrieval.topk.class:8}")
-    private int classTopK;
+    private int classTopK = 8;
 
     @Value("${astra.retrieval.topk.package:15}")
-    private int packageTopK;
+    private int packageTopK = 15;
 
     @Value("${astra.retrieval.topk.architecture:20}")
-    private int architectureTopK;
+    private int architectureTopK = 20;
 
     @Value("${astra.retrieval.topk.workflow:10}")
-    private int workflowTopK;
+    private int workflowTopK = 10;
 
     @Value("${astra.retrieval.topk.relationship:12}")
-    private int relationshipTopK;
+    private int relationshipTopK = 12;
 
     @Value("${astra.retrieval.topk.search:5}")
-    private int searchTopK;
+    private int searchTopK = 5;
 
     @Value("${astra.retrieval.topk.design:15}")
-    private int designTopK;
+    private int designTopK = 15;
 
     @Value("${astra.retrieval.topk.unknown:5}")
-    private int unknownTopK;
+    private int unknownTopK = 5;
+
+    public static final double BASELINE_SIMILARITY_THRESHOLD = 0.50;
+    public static final int BASELINE_RAW_FETCH_MULTIPLIER = 2;
+    public static final int BASELINE_ARCHITECTURE_CANDIDATE_CAP = 5;
+    public static final boolean BASELINE_PARENT_ENRICHMENT_ENABLED = true;
+    public static final String BASELINE_PARENT_SLOT_STRATEGY = "PREPEND";
+    public static final int BASELINE_MAX_PARENT_SLOTS = 1;
+    public static final double BASELINE_TEST_DEMOTION = 35.0;
+    public static final double BASELINE_SYMBOL_BONUS_ELEMENT = 100.0;
+    public static final double BASELINE_SYMBOL_BONUS_FRAGMENT = 90.0;
+    public static final double BASELINE_SYMBOL_BONUS_CLASS = 80.0;
+    public static final boolean BASELINE_DIVERSITY_ENABLED = false;
+    public static final int BASELINE_MAX_SIBLING_CHUNKS = 2;
 
     @Value("${astra.retrieval.raw-fetch-multiplier:2}")
-    private int rawFetchMultiplier;
+    private int rawFetchMultiplier = BASELINE_RAW_FETCH_MULTIPLIER;
 
     @Value("${astra.retrieval.similarity-threshold:0.50}")
-    private double similarityThreshold = 0.50;
+    private double similarityThreshold = BASELINE_SIMILARITY_THRESHOLD;
+
+    @Value("${astra.retrieval.architecture-candidate-cap:5}")
+    private int architectureCandidateCap = BASELINE_ARCHITECTURE_CANDIDATE_CAP;
+
+    @Value("${astra.retrieval.parent-enrichment.enabled:true}")
+    private boolean parentEnrichmentEnabled = BASELINE_PARENT_ENRICHMENT_ENABLED;
+
+    @Value("${astra.retrieval.parent-slot-strategy:PREPEND}")
+    private String parentSlotStrategy = BASELINE_PARENT_SLOT_STRATEGY;
+
+    @Value("${astra.retrieval.max-parent-slots:1}")
+    private int maxParentSlots = BASELINE_MAX_PARENT_SLOTS;
+
+    @Value("${astra.retrieval.rerank.test-demotion:35.0}")
+    private double testDemotion = BASELINE_TEST_DEMOTION;
+
+    @Value("${astra.retrieval.rerank.symbol-bonus-element:100.0}")
+    private double symbolBonusElement = BASELINE_SYMBOL_BONUS_ELEMENT;
+
+    @Value("${astra.retrieval.rerank.symbol-bonus-fragment:90.0}")
+    private double symbolBonusFragment = BASELINE_SYMBOL_BONUS_FRAGMENT;
+
+    @Value("${astra.retrieval.rerank.symbol-bonus-class:80.0}")
+    private double symbolBonusClass = BASELINE_SYMBOL_BONUS_CLASS;
+
+    @Value("${astra.retrieval.rerank.diversity.enabled:false}")
+    private boolean diversityEnabled = BASELINE_DIVERSITY_ENABLED;
+
+    @Value("${astra.retrieval.rerank.max-sibling-chunks:2}")
+    private int maxSiblingChunks = BASELINE_MAX_SIBLING_CHUNKS;
 
     @Value("${astra.debug.intent:true}")
     private boolean debugIntentEnabled;
+
+    /**
+     * Immutable profile exposing the complete effective retrieval and fusion parameters
+     * for a given query intent.
+     */
+    public record IntentRetrievalProfile(
+            QueryIntent intent,
+            int finalTopK,
+            int rawTopK,
+            int effectiveCandidateDepth,
+            int denseBranchDepth,
+            int sparseBranchDepth,
+            int rrfDepth,
+            double similarityThreshold,
+            int architectureCandidateCap,
+            boolean parentEnrichmentEnabled,
+            String parentSlotStrategy,
+            int maxParentSlots
+    ) {
+        public IntentRetrievalProfile(
+                QueryIntent intent,
+                int finalTopK,
+                int rawTopK,
+                int effectiveCandidateDepth,
+                int denseBranchDepth,
+                int sparseBranchDepth,
+                int rrfDepth,
+                double similarityThreshold,
+                int architectureCandidateCap
+        ) {
+            this(intent, finalTopK, rawTopK, effectiveCandidateDepth, denseBranchDepth,
+                    sparseBranchDepth, rrfDepth, similarityThreshold, architectureCandidateCap,
+                    BASELINE_PARENT_ENRICHMENT_ENABLED, BASELINE_PARENT_SLOT_STRATEGY, BASELINE_MAX_PARENT_SLOTS);
+        }
+    }
+
+    /**
+     * Returns the full effective retrieval profile for the given intent.
+     */
+    public IntentRetrievalProfile getProfile(QueryIntent intent) {
+        int finalK = getFinalTopK(intent);
+        int rawK = getRawTopK(intent);
+        int candDepth = getEffectiveCandidateDepth(intent);
+        return new IntentRetrievalProfile(
+                intent,
+                finalK,
+                rawK,
+                candDepth,
+                candDepth,
+                candDepth,
+                candDepth,
+                similarityThreshold,
+                architectureCandidateCap,
+                parentEnrichmentEnabled,
+                parentSlotStrategy,
+                maxParentSlots
+        );
+    }
+
+    /**
+     * Returns the effective candidate depth fetched upstream for this intent.
+     * For ARCHITECTURE, candidate searches are capped by {@code architectureCandidateCap} (default 5)
+     * to prevent broad term searches from overwhelming structural architectural context.
+     * For other intents, candidate depth equals {@code getRawTopK(intent)}.
+     */
+    public int getEffectiveCandidateDepth(QueryIntent intent) {
+        return getEffectiveCandidateDepth(intent, getRawTopK(intent));
+    }
+
+    /**
+     * Returns the effective candidate depth given a requested raw top-K.
+     * Applies the architecture candidate cap when intent is ARCHITECTURE.
+     */
+    public int getEffectiveCandidateDepth(QueryIntent intent, int requestedRawTopK) {
+        int baseDepth = requestedRawTopK > 0 ? requestedRawTopK : getRawTopK(intent);
+        if (intent == QueryIntent.ARCHITECTURE) {
+            return Math.min(baseDepth, architectureCandidateCap);
+        }
+        return baseDepth;
+    }
+
+    /**
+     * Effective dense branch fetch depth for the given intent.
+     */
+    public int getEffectiveDenseBranchDepth(QueryIntent intent) {
+        return getEffectiveCandidateDepth(intent);
+    }
+
+    /**
+     * Effective sparse branch fetch depth for the given intent.
+     */
+    public int getEffectiveSparseBranchDepth(QueryIntent intent) {
+        return getEffectiveCandidateDepth(intent);
+    }
+
+    /**
+     * Effective RRF fusion depth for the given intent.
+     */
+    public int getEffectiveRrfDepth(QueryIntent intent) {
+        return getEffectiveCandidateDepth(intent);
+    }
+
+    /**
+     * Effective final return depth after reranking for the given intent.
+     */
+    public int getEffectiveFinalDepth(QueryIntent intent) {
+        return getFinalTopK(intent);
+    }
+
+    /**
+     * Effective dense similarity threshold.
+     */
+    public double getEffectiveThreshold(QueryIntent intent) {
+        return similarityThreshold;
+    }
+
+    public boolean isParentEnrichmentEnabled() {
+        return parentEnrichmentEnabled;
+    }
+
+    public void setParentEnrichmentEnabled(boolean parentEnrichmentEnabled) {
+        this.parentEnrichmentEnabled = parentEnrichmentEnabled;
+    }
+
+    public String getParentSlotStrategy() {
+        return parentSlotStrategy;
+    }
+
+    public void setParentSlotStrategy(String parentSlotStrategy) {
+        this.parentSlotStrategy = (parentSlotStrategy != null && !parentSlotStrategy.isBlank())
+                ? parentSlotStrategy.trim().toUpperCase(java.util.Locale.ROOT)
+                : BASELINE_PARENT_SLOT_STRATEGY;
+    }
+
+    public int getMaxParentSlots() {
+        return maxParentSlots;
+    }
+
+    public void setMaxParentSlots(int maxParentSlots) {
+        this.maxParentSlots = Math.max(0, maxParentSlots);
+    }
+
+    public double getTestDemotion() {
+        return testDemotion;
+    }
+
+    public void setTestDemotion(double testDemotion) {
+        this.testDemotion = testDemotion;
+    }
+
+    public double getSymbolBonusElement() {
+        return symbolBonusElement;
+    }
+
+    public void setSymbolBonusElement(double symbolBonusElement) {
+        this.symbolBonusElement = symbolBonusElement;
+    }
+
+    public double getSymbolBonusFragment() {
+        return symbolBonusFragment;
+    }
+
+    public void setSymbolBonusFragment(double symbolBonusFragment) {
+        this.symbolBonusFragment = symbolBonusFragment;
+    }
+
+    public double getSymbolBonusClass() {
+        return symbolBonusClass;
+    }
+
+    public void setSymbolBonusClass(double symbolBonusClass) {
+        this.symbolBonusClass = symbolBonusClass;
+    }
+
+    public int getArchitectureCandidateCap() {
+        return architectureCandidateCap;
+    }
+
+    public void setArchitectureCandidateCap(int architectureCandidateCap) {
+        this.architectureCandidateCap = architectureCandidateCap;
+    }
+
+    public int getRawFetchMultiplier() {
+        return rawFetchMultiplier;
+    }
+
+    public void setRawFetchMultiplier(int rawFetchMultiplier) {
+        this.rawFetchMultiplier = rawFetchMultiplier;
+    }
+
+    public void setSimilarityThreshold(double similarityThreshold) {
+        this.similarityThreshold = similarityThreshold;
+    }
+
+    public void setMethodTopK(int methodTopK) { this.methodTopK = methodTopK; }
+    public void setClassTopK(int classTopK) { this.classTopK = classTopK; }
+    public void setPackageTopK(int packageTopK) { this.packageTopK = packageTopK; }
+    public void setArchitectureTopK(int architectureTopK) { this.architectureTopK = architectureTopK; }
+    public void setWorkflowTopK(int workflowTopK) { this.workflowTopK = workflowTopK; }
+    public void setRelationshipTopK(int relationshipTopK) { this.relationshipTopK = relationshipTopK; }
+    public void setSearchTopK(int searchTopK) { this.searchTopK = searchTopK; }
+    public void setDesignTopK(int designTopK) { this.designTopK = designTopK; }
+    public void setUnknownTopK(int unknownTopK) { this.unknownTopK = unknownTopK; }
 
     /**
      * Returns the final Top-K for a given intent (how many results to return after reranking).
@@ -148,6 +394,22 @@ public class IntentRetrievalConfig {
 
     public void setNeutralRetrievalScore(double neutralRetrievalScore) {
         this.neutralRetrievalScore = neutralRetrievalScore;
+    }
+
+    public boolean isDiversityEnabled() {
+        return diversityEnabled;
+    }
+
+    public void setDiversityEnabled(boolean diversityEnabled) {
+        this.diversityEnabled = diversityEnabled;
+    }
+
+    public int getMaxSiblingChunks() {
+        return maxSiblingChunks;
+    }
+
+    public void setMaxSiblingChunks(int maxSiblingChunks) {
+        this.maxSiblingChunks = maxSiblingChunks;
     }
 
     // ── Chunk-Type Weights per Intent ─────────────────────────

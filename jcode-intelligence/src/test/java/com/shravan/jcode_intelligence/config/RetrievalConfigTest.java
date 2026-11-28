@@ -26,10 +26,19 @@ class RetrievalConfigTest {
         assertEquals(2.0f, config.getClassNameBoost(), 0.001f);
         assertEquals(1.5f, config.getFilePathBoost(), 0.001f);
         assertEquals(1.5f, config.getSignatureBoost(), 0.001f);
+        assertEquals(1.0f, config.getPackageNameBoost(), 0.001f);
         assertEquals(60, config.getRrfK());
         assertEquals(0.5, config.getDefaultDenseWeight(), 0.001);
         assertEquals(0.5, config.getDefaultSparseWeight(), 0.001);
+        assertEquals(100, config.getMaxCandidateDepth());
         assertEquals(4, config.getExecutorCorePoolSize());
+
+        // Check baseline constants
+        assertEquals(60, RetrievalConfig.BASELINE_RRF_K);
+        assertEquals(0.5, RetrievalConfig.BASELINE_DENSE_WEIGHT, 0.001);
+        assertEquals(0.5, RetrievalConfig.BASELINE_SPARSE_WEIGHT, 0.001);
+        assertEquals(100, RetrievalConfig.BASELINE_MAX_CANDIDATE_DEPTH);
+        assertEquals(1.0f, RetrievalConfig.BASELINE_PACKAGE_NAME_BOOST, 0.001f);
     }
 
     @Test
@@ -100,6 +109,10 @@ class RetrievalConfigTest {
         RetrievalConfig config = new RetrievalConfig();
         config.setContentBoost(-0.5f);
         assertThrows(IllegalArgumentException.class, config::validate);
+
+        config = new RetrievalConfig();
+        config.setPackageNameBoost(-0.1f);
+        assertThrows(IllegalArgumentException.class, config::validate);
     }
 
     @Test
@@ -107,6 +120,10 @@ class RetrievalConfigTest {
     void testValidationRrfAndExecutorParameters() {
         RetrievalConfig config = new RetrievalConfig();
         config.setRrfK(0);
+        assertThrows(IllegalArgumentException.class, config::validate);
+
+        config = new RetrievalConfig();
+        config.setMaxCandidateDepth(0);
         assertThrows(IllegalArgumentException.class, config::validate);
 
         config = new RetrievalConfig();

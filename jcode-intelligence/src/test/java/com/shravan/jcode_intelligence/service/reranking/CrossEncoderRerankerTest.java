@@ -144,4 +144,69 @@ class CrossEncoderRerankerTest {
         assertDoesNotThrow(reranker::close);
         assertDoesNotThrow(reranker::close);
     }
+
+    @Test
+    @DisplayName("Reports fallback reason, sequence length token limit, and reranked prefix limit")
+    void testReportsFallbackReasonAndTokenLimits() {
+        CrossEncoderReranker reranker = new CrossEncoderReranker(
+                heuristicReranker,
+                true,
+                "missing/model.onnx",
+                "missing/tokenizer.json",
+                512,
+                10
+        );
+
+        List<Document> docs = List.of(
+                Document.builder().id("1").text("doc 1").metadata(Map.of("type", "CLASS")).build(),
+                Document.builder().id("2").text("doc 2").metadata(Map.of("type", "METHOD")).build()
+        );
+
+        List<Document> result = reranker.rerank(docs, "test query", QueryIntent.METHOD, 2);
+
+        CrossEncoderReranker.CrossEncoderReport report = reranker.getLastReport();
+        assertNotNull(report);
+        assertEquals("heuristic", report.actualReranker());
+        assertTrue(report.fallbackTriggered());
+        assertNotNull(report.fallbackReason());
+        assertTrue(report.fallbackReason().contains("missing/model.onnx") || report.fallbackReason().contains("not found"));
+        assertEquals(512, report.modelInputTokenLimit());
+        assertEquals(10, report.rerankedPrefix());
+
+        // Document metadata tagging
+        assertNotNull(result.get(0).getMetadata());
+        assertEquals("heuristic", result.get(0).getMetadata().get("reranker_actual"));
+        assertEquals(512, result.get(0).getMetadata().get("reranker_token_limit"));
+        assertEquals(10, result.get(0).getMetadata().get("reranker_prefix"));
+
+        reranker.close();
+    }
+
+    @Test
+    @DisplayName("Reports fallback reason when cross-encoder is disabled")
+    void testReportsFallbackWhenDisabled() {
+        CrossEncoderReranker reranker = new CrossEncoderReranker(
+                heuristicReranker,
+                false,
+                "models/model.onnx",
+                "models/tokenizer.json",
+                256,
+                8
+        );
+
+        List<Document> docs = List.of(
+                Document.builder().id("1").text("doc 1").metadata(Map.of("type", "CLASS")).build()
+        );
+
+        reranker.rerank(docs, "query", QueryIntent.CLASS, 1);
+        CrossEncoderReranker.CrossEncoderReport report = reranker.getLastReport();
+        assertNotNull(report);
+        assertEquals("heuristic", report.actualReranker());
+        assertTrue(report.fallbackTriggered());
+        assertTrue(report.fallbackReason().contains("disabled"));
+        assertEquals(256, report.modelInputTokenLimit());
+        assertEquals(8, report.rerankedPrefix());
+
+        reranker.close();
+    }
 }

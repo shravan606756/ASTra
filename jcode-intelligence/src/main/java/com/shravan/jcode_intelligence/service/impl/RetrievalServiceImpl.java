@@ -148,14 +148,37 @@ public class RetrievalServiceImpl implements RetrievalService {
         Map<String, Integer> routeCounts = computeRouteCounts(rawDocuments);
 
         // Step 3: Rerank with intent-aware weights using selected reranking strategy
-        String targetSymbol = (symbolExtractor != null) ? symbolExtractor.extract(query).orElse(null) : null;
+        List<String> targetSymbols = (symbolExtractor != null) ? symbolExtractor.extractAll(query) : List.of();
+        String targetSymbol = !targetSymbols.isEmpty() ? targetSymbols.get(0) : null;
         int finalTopK = resolveFinalTopK(intent, topK);
         long rerankStartTime = System.currentTimeMillis();
         List<Document> ranked;
+        String actualRerankerName = (selectedReranker != null) ? selectedReranker.name() : "heuristic";
+        String fallbackReason = null;
+        int modelInputTokenLimit = 0;
+        int rerankedPrefix = rawDocuments.size();
+
         if (selectedReranker instanceof CrossEncoderReranker ce) {
             ranked = ce.rerank(rawDocuments, query, intent, targetSymbol, finalTopK);
+            CrossEncoderReranker.CrossEncoderReport rep = ce.getLastReport();
+            if (rep != null) {
+                actualRerankerName = rep.actualReranker();
+                fallbackReason = rep.fallbackReason();
+                modelInputTokenLimit = rep.modelInputTokenLimit();
+                rerankedPrefix = rep.rerankedPrefix();
+            } else {
+                actualRerankerName = ce.isInitialized() ? "cross-encoder" : "heuristic";
+                modelInputTokenLimit = ce.getSequenceLength();
+                rerankedPrefix = Math.min(rawDocuments.size(), ce.getMaxCandidates());
+            }
+        } else if (selectedReranker instanceof RetrievalReranker rr && targetSymbols != null && targetSymbols.size() > 1) {
+            ranked = rr.rerankWithSymbols(rawDocuments, intent, targetSymbols, finalTopK);
+            actualRerankerName = rr.name();
+            rerankedPrefix = rawDocuments.size();
         } else if (selectedReranker != null) {
             ranked = selectedReranker.rerank(rawDocuments, intent, targetSymbol, finalTopK);
+            actualRerankerName = selectedReranker.name();
+            rerankedPrefix = rawDocuments.size();
         } else {
             ranked = rawDocuments;
         }
@@ -172,7 +195,21 @@ public class RetrievalServiceImpl implements RetrievalService {
         // Step 4: Log retrieval analytics (Phase 10)
         logRetrievalAnalytics(query, intent, rawDocuments, ranked, duration, repositoryId, routeCounts, strategyResultName);
 
-        return new RetrievalDiagnostics(ranked, rawDocuments, routeCounts, intent, effectiveStrategy, strategyResultName, duration, candidateDuration, rerankDuration);
+        return new RetrievalDiagnostics(
+                ranked,
+                rawDocuments,
+                routeCounts,
+                intent,
+                effectiveStrategy,
+                strategyResultName,
+                duration,
+                candidateDuration,
+                rerankDuration,
+                actualRerankerName,
+                fallbackReason,
+                modelInputTokenLimit,
+                rerankedPrefix
+        );
     }
 
     @Override

@@ -352,8 +352,17 @@ public class QueryBenchmarkResultDTO {
         private double ndcgAt25;
         private double contextPrecision;
         private double contextRecall;
+        private Integer firstRelevantRank;
 
         public QueryQualityMetricsDTO() {
+        }
+
+        public Integer getFirstRelevantRank() {
+            return firstRelevantRank;
+        }
+
+        public void setFirstRelevantRank(Integer firstRelevantRank) {
+            this.firstRelevantRank = firstRelevantRank;
         }
 
         public double getHitRateAt3() {

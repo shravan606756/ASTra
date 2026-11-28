@@ -33,6 +33,8 @@ class RetrievalServiceImplTest {
         strategySelector = mock(RetrievalStrategySelector.class);
         reranker = mock(RetrievalReranker.class);
         when(reranker.name()).thenReturn("heuristic");
+        when(reranker.rerankWithSymbols(anyList(), any(), anyList(), anyInt()))
+                .thenAnswer(inv -> reranker.rerank(inv.getArgument(0), inv.getArgument(1), (String) null, inv.getArgument(3)));
         symbolExtractor = new SymbolExtractor();
         intentConfig = new IntentRetrievalConfig() {
             @Override public int getFinalTopK(QueryIntent intent) { return 5; }
@@ -185,5 +187,47 @@ class RetrievalServiceImplTest {
         assertEquals("custom", diag.rerankingStrategy());
         assertEquals(1, diag.documents().size());
         assertEquals("custom-d1", diag.documents().get(0).getId());
+    }
+
+    @Test
+    @DisplayName("Diagnostics reports actual reranker, fallback reason, and token limits when cross-encoder falls back")
+    void testDiagnosticsReportsCrossEncoderFallbackDetails() {
+        com.shravan.jcode_intelligence.service.reranking.CrossEncoderReranker ce =
+                new com.shravan.jcode_intelligence.service.reranking.CrossEncoderReranker(
+                        reranker,
+                        true,
+                        "nonexistent/model.onnx",
+                        "nonexistent/tokenizer.json",
+                        512,
+                        10
+                );
+
+        RetrievalServiceImpl serviceWithCe = new RetrievalServiceImpl(
+                intentClassifier,
+                strategySelector,
+                reranker,
+                symbolExtractor,
+                intentConfig,
+                retrievalConfig,
+                List.of(ce)
+        );
+
+        when(strategySelector.retrieve(any(), any(), any(), any()))
+                .thenReturn(List.of(new Document("d1", "content", Map.of("type", "METHOD"))));
+        when(reranker.rerank(anyList(), any(QueryIntent.class), nullable(String.class), anyInt()))
+                .thenReturn(List.of(new Document("d1", "content", Map.of("type", "METHOD"))));
+
+        RetrievalService.RetrievalDiagnostics diag = serviceWithCe.retrieveWithDiagnostics(
+                "explain method", 5, "repo-1", ChatMode.AUTO, RetrievalStrategy.HYBRID, "cross-encoder");
+
+        assertNotNull(diag);
+        assertEquals("cross-encoder", diag.rerankingStrategy(), "Requested reranker strategy should be cross-encoder");
+        assertEquals("heuristic", diag.getActualReranker(), "Actual executed reranker must be heuristic due to fallback");
+        assertNotNull(diag.getFallbackReason());
+        assertTrue(diag.getFallbackReason().contains("nonexistent/model.onnx") || diag.getFallbackReason().contains("not found"));
+        assertEquals(512, diag.getModelInputTokenLimit());
+        assertEquals(10, diag.getRerankedPrefix());
+
+        ce.close();
     }
 }

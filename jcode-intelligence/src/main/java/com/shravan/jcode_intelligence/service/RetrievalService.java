@@ -35,8 +35,29 @@ public interface RetrievalService {
             String rerankingStrategy,
             long durationMs,
             long candidateRetrievalLatencyMs,
-            long rerankingLatencyMs
+            long rerankingLatencyMs,
+            String actualReranker,
+            String fallbackReason,
+            int modelInputTokenLimit,
+            int rerankedPrefix
     ) {
+        public RetrievalDiagnostics(
+                List<Document> documents,
+                List<Document> rawDocuments,
+                Map<String, Integer> candidateCountsPerRoute,
+                QueryIntent intent,
+                RetrievalStrategy retrievalStrategy,
+                String rerankingStrategy,
+                long durationMs,
+                long candidateRetrievalLatencyMs,
+                long rerankingLatencyMs
+        ) {
+            this(documents, rawDocuments, candidateCountsPerRoute, intent, retrievalStrategy,
+                    rerankingStrategy, durationMs, candidateRetrievalLatencyMs, rerankingLatencyMs,
+                    rerankingStrategy != null ? rerankingStrategy : "heuristic", null, 0,
+                    documents != null ? documents.size() : 0);
+        }
+
         public RetrievalDiagnostics(
                 List<Document> documents,
                 List<Document> rawDocuments,
@@ -46,7 +67,8 @@ public interface RetrievalService {
                 String rerankingStrategy,
                 long durationMs
         ) {
-            this(documents, rawDocuments, candidateCountsPerRoute, intent, retrievalStrategy, rerankingStrategy, durationMs, durationMs, 0L);
+            this(documents, rawDocuments, candidateCountsPerRoute, intent, retrievalStrategy,
+                    rerankingStrategy, durationMs, durationMs, 0L);
         }
 
         public List<Document> getDocuments() { return documents; }
@@ -55,6 +77,10 @@ public interface RetrievalService {
         public QueryIntent getIntent() { return intent; }
         public RetrievalStrategy getRetrievalStrategy() { return retrievalStrategy; }
         public String getRerankingStrategy() { return rerankingStrategy; }
+        public String getActualReranker() { return actualReranker; }
+        public String getFallbackReason() { return fallbackReason; }
+        public int getModelInputTokenLimit() { return modelInputTokenLimit; }
+        public int getRerankedPrefix() { return rerankedPrefix; }
         public long getDurationMs() { return durationMs; }
         public long getCandidateRetrievalLatencyMs() { return candidateRetrievalLatencyMs; }
         public long getRerankingLatencyMs() { return rerankingLatencyMs; }

@@ -44,6 +44,21 @@ public class CrossEncoderReranker implements RerankingStrategy, AutoCloseable {
 
     private static final Logger log = LoggerFactory.getLogger(CrossEncoderReranker.class);
 
+    public static final int BASELINE_SEQUENCE_LENGTH = 512;
+    public static final int BASELINE_MAX_CANDIDATES = 10;
+
+    /**
+     * Diagnostic report recording actual reranker execution, fallback triggers,
+     * token constraints, and scored prefix boundaries.
+     */
+    public record CrossEncoderReport(
+            String actualReranker,
+            boolean fallbackTriggered,
+            String fallbackReason,
+            int modelInputTokenLimit,
+            int rerankedPrefix
+    ) {}
+
     private final RetrievalReranker heuristicReranker;
     private final boolean enabled;
     private final String modelPath;
@@ -53,6 +68,8 @@ public class CrossEncoderReranker implements RerankingStrategy, AutoCloseable {
 
     private volatile boolean initialized = false;
     private volatile boolean initFailed = false;
+    private volatile String initFailureReason = null;
+    private volatile CrossEncoderReport lastReport;
     private OrtEnvironment env;
     private OrtSession session;
     private HuggingFaceTokenizer tokenizer;
@@ -120,23 +137,27 @@ public class CrossEncoderReranker implements RerankingStrategy, AutoCloseable {
                 : new ArrayList<>(documents);
 
         if (!enabled) {
-            return truncate(heuristicRanked, finalTopK);
+            this.lastReport = new CrossEncoderReport("heuristic", true, "Cross-encoder disabled (astra.reranker.cross-encoder.enabled=false)", sequenceLength, maxCandidates);
+            return truncate(tagDocuments(heuristicRanked, lastReport), finalTopK);
         }
 
         if (query == null || query.isBlank()) {
             log.debug("Query is empty; falling back to heuristic reranking");
-            return truncate(heuristicRanked, finalTopK);
+            this.lastReport = new CrossEncoderReport("heuristic", true, "Query is empty or blank", sequenceLength, maxCandidates);
+            return truncate(tagDocuments(heuristicRanked, lastReport), finalTopK);
         }
 
         // Phase 2: Ensure lazy ONNX session initialization
         if (!ensureInitialized()) {
-            return truncate(heuristicRanked, finalTopK);
+            this.lastReport = new CrossEncoderReport("heuristic", true, initFailureReason != null ? initFailureReason : "ONNX session initialization failed", sequenceLength, maxCandidates);
+            return truncate(tagDocuments(heuristicRanked, lastReport), finalTopK);
         }
 
         try {
             int candidateLimit = Math.min(heuristicRanked.size(), maxCandidates);
             if (candidateLimit == 0) {
-                return truncate(heuristicRanked, finalTopK);
+                this.lastReport = new CrossEncoderReport("heuristic", true, "No candidates available for cross-encoding", sequenceLength, maxCandidates);
+                return truncate(tagDocuments(heuristicRanked, lastReport), finalTopK);
             }
 
             List<Document> prefixToScore = new ArrayList<>(heuristicRanked.subList(0, candidateLimit));
@@ -162,10 +183,12 @@ public class CrossEncoderReranker implements RerankingStrategy, AutoCloseable {
             }
             result.addAll(remainder);
 
-            return truncate(result, finalTopK);
+            this.lastReport = new CrossEncoderReport("cross-encoder", false, null, sequenceLength, candidateLimit);
+            return truncate(tagDocuments(result, lastReport), finalTopK);
         } catch (Exception e) {
             log.error("Cross-encoder inference failed: {}. Falling back to heuristic reranking.", e.getMessage(), e);
-            return truncate(heuristicRanked, finalTopK);
+            this.lastReport = new CrossEncoderReport("heuristic", true, "Cross-encoder inference error: " + e.getMessage(), sequenceLength, maxCandidates);
+            return truncate(tagDocuments(heuristicRanked, lastReport), finalTopK);
         }
     }
 
@@ -300,14 +323,16 @@ public class CrossEncoderReranker implements RerankingStrategy, AutoCloseable {
             Path tPath = Paths.get(tokenizerPath);
 
             if (!Files.exists(mPath)) {
-                log.warn("Cross-encoder ONNX model file not found at: {}. Falling back to heuristic reranking.", modelPath);
+                this.initFailureReason = "Cross-encoder ONNX model file not found at: " + modelPath;
+                log.warn("{}. Falling back to heuristic reranking.", initFailureReason);
                 initFailed = true;
                 initialized = true;
                 return false;
             }
 
             if (!Files.exists(tPath)) {
-                log.warn("Cross-encoder tokenizer file not found at: {}. Falling back to heuristic reranking.", tokenizerPath);
+                this.initFailureReason = "Cross-encoder tokenizer file not found at: " + tokenizerPath;
+                log.warn("{}. Falling back to heuristic reranking.", initFailureReason);
                 initFailed = true;
                 initialized = true;
                 return false;
@@ -321,13 +346,42 @@ public class CrossEncoderReranker implements RerankingStrategy, AutoCloseable {
             log.info("Cross-encoder ONNX session successfully initialized (model={}, tokenizer={}, seqLen={}, maxCandidates={})",
                     modelPath, tokenizerPath, sequenceLength, maxCandidates);
             initFailed = false;
+            initFailureReason = null;
         } catch (Throwable e) {
-            log.warn("Failed to initialize Cross-Encoder ONNX session/tokenizer: {}. Falling back to heuristic reranking.", e.getMessage());
+            this.initFailureReason = "Failed to initialize Cross-Encoder ONNX session/tokenizer: " + e.getMessage();
+            log.warn("{}. Falling back to heuristic reranking.", initFailureReason);
             initFailed = true;
         } finally {
             initialized = true;
         }
         return !initFailed;
+    }
+
+    private List<Document> tagDocuments(List<Document> docs, CrossEncoderReport report) {
+        if (docs == null || docs.isEmpty() || report == null) {
+            return docs != null ? docs : List.of();
+        }
+        List<Document> tagged = new ArrayList<>(docs.size());
+        for (Document d : docs) {
+            if (d == null) continue;
+            Map<String, Object> meta = new LinkedHashMap<>(d.getMetadata() != null ? d.getMetadata() : Map.of());
+            meta.put("reranker_actual", report.actualReranker());
+            if (report.fallbackReason() != null) {
+                meta.put("reranker_fallback_reason", report.fallbackReason());
+            }
+            meta.put("reranker_token_limit", report.modelInputTokenLimit());
+            meta.put("reranker_prefix", report.rerankedPrefix());
+            tagged.add(d.mutate().metadata(meta).build());
+        }
+        return tagged;
+    }
+
+    public CrossEncoderReport getLastReport() {
+        return lastReport;
+    }
+
+    public String getLastFallbackReason() {
+        return lastReport != null ? lastReport.fallbackReason() : null;
     }
 
     private List<Document> truncate(List<Document> docs, int topK) {

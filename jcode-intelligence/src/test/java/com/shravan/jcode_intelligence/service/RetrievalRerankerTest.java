@@ -246,4 +246,145 @@ class RetrievalRerankerTest {
         List<Document> top10 = reranker.rerank(docs, QueryIntent.METHOD, null, 10);
         assertEquals(10, top10.size());
     }
+
+    @Test
+    @DisplayName("Multi-symbol matching awards bonuses for any matching symbol in multi-symbol queries")
+    void testMultiSymbolMatching() {
+        Map<String, Object> m1 = new HashMap<>();
+        m1.put("type", "METHOD");
+        m1.put("elementName", "execute");
+        m1.put("className", "Command");
+        Document d1 = new Document("d1", "execute code", m1);
+
+        Map<String, Object> m2 = new HashMap<>();
+        m2.put("type", "CLASS");
+        m2.put("className", "ApiClient");
+        m2.put("elementName", "ApiClient");
+        Document d2 = new Document("d2", "ApiClient code", m2);
+
+        Map<String, Object> m3 = new HashMap<>();
+        m3.put("type", "METHOD");
+        m3.put("elementName", "unrelated");
+        Document d3 = new Document("d3", "unrelated code", m3);
+
+        List<Document> result = reranker.rerankWithSymbols(List.of(d3, d2, d1), QueryIntent.WORKFLOW, List.of("ApiClient", "execute"), 3);
+
+        assertEquals(3, result.size());
+        // Both d1 and d2 received symbol bonuses, so both should outrank unrelated d3
+        assertTrue(result.indexOf(d1) < result.indexOf(d3));
+        assertTrue(result.indexOf(d2) < result.indexOf(d3));
+    }
+
+    @Test
+    @DisplayName("Test-source demotion heavily demotes test files compared to production sources")
+    void testSourceDemotion() {
+        Map<String, Object> prodMeta = new HashMap<>();
+        prodMeta.put("type", "METHOD");
+        prodMeta.put("elementName", "parse");
+        prodMeta.put("filePath", "src/main/java/com/shravan/Parser.java");
+        Document prodDoc = new Document("prod", "prod code", prodMeta);
+
+        Map<String, Object> testMeta = new HashMap<>();
+        testMeta.put("type", "METHOD");
+        testMeta.put("elementName", "parse");
+        testMeta.put("filePath", "src/test/java/com/shravan/ParserTest.java");
+        Document testDoc = new Document("test", "test code", testMeta);
+
+        List<Document> result = reranker.rerank(List.of(testDoc, prodDoc), QueryIntent.METHOD, "parse", 2);
+
+        assertEquals("prod", result.get(0).getId(), "Production source must rank first due to -35 test demotion");
+        assertEquals("test", result.get(1).getId());
+    }
+
+    @Test
+    @DisplayName("RESERVED_SLOT parent slot policy prevents parent class summaries from crowding out primary method chunks")
+    void testReservedSlotPreventsMethodDisplacement() {
+        config.setParentSlotStrategy("RESERVED_SLOT");
+        config.setMaxParentSlots(1);
+
+        // 3 parent class summaries
+        Document p1 = new Document("p1", "parent 1", Map.of("type", "CLASS", "className", "P1", "is_parent_context", true));
+        Document p2 = new Document("p2", "parent 2", Map.of("type", "CLASS", "className", "P2", "is_parent_context", true));
+        Document p3 = new Document("p3", "parent 3", Map.of("type", "CLASS", "className", "P3", "is_parent_context", true));
+
+        // 2 method chunks
+        Document m1 = new Document("m1", "method 1", Map.of("type", "METHOD", "elementName", "runTask", RetrievalConstants.METADATA_DENSE_SCORE, 0.9));
+        Document m2 = new Document("m2", "method 2", Map.of("type", "METHOD", "elementName", "doStep", RetrievalConstants.METADATA_DENSE_SCORE, 0.8));
+
+        // In METHOD intent at finalTopK=3:
+        // Under RESERVED_SLOT with maxParentSlots=1, at most 1 parent is admitted into top 3, allowing both methods to be included!
+        List<Document> result = reranker.rerank(List.of(p1, p2, p3, m1, m2), QueryIntent.METHOD, "runTask", 3);
+
+        assertEquals(3, result.size());
+        assertTrue(result.contains(m1), "Matching method m1 must be included in top 3");
+        assertTrue(result.contains(m2), "Method m2 must be included in top 3 and not displaced by parent summaries");
+        long parentCount = result.stream().filter(d -> Boolean.TRUE.equals(d.getMetadata().get("is_parent_context"))).count();
+        assertEquals(1, parentCount, "At most 1 parent summary admitted into top 3 under RESERVED_SLOT");
+
+        config.setParentSlotStrategy("PREPEND");
+    }
+
+    @Test
+    @DisplayName("Diversity reranking prevents sibling overloads from monopolizing top ranks")
+    void testDiversityRerankingPreventsSiblingOverloadMonopoly() {
+        // 4 overloads of VoidVisitorAdapter::visit
+        Document v1 = new Document("v1", "visit 1", Map.of("type", "METHOD", "className", "VoidVisitorAdapter", "elementName", "visit", RetrievalConstants.METADATA_DENSE_SCORE, 0.95));
+        Document v2 = new Document("v2", "visit 2", Map.of("type", "METHOD", "className", "VoidVisitorAdapter", "elementName", "visit", RetrievalConstants.METADATA_DENSE_SCORE, 0.94));
+        Document v3 = new Document("v3", "visit 3", Map.of("type", "METHOD", "className", "VoidVisitorAdapter", "elementName", "visit", RetrievalConstants.METADATA_DENSE_SCORE, 0.93));
+        Document v4 = new Document("v4", "visit 4", Map.of("type", "METHOD", "className", "VoidVisitorAdapter", "elementName", "visit", RetrievalConstants.METADATA_DENSE_SCORE, 0.92));
+
+        // 1 complementary method Node::accept
+        Document acc = new Document("acc", "accept", Map.of("type", "METHOD", "className", "Node", "elementName", "accept", RetrievalConstants.METADATA_DENSE_SCORE, 0.85));
+
+        // 1. Without diversity enabled (baseline), all 4 visits occupy top 4, pushing acc to rank 5
+        config.setDiversityEnabled(false);
+        List<Document> baselineResult = reranker.rerank(List.of(v1, v2, v3, v4, acc), QueryIntent.METHOD, "visit", 3);
+        assertEquals(3, baselineResult.size());
+        assertEquals("v1", baselineResult.get(0).getId());
+        assertEquals("v2", baselineResult.get(1).getId());
+        assertEquals("v3", baselineResult.get(2).getId());
+        assertFalse(baselineResult.contains(acc), "Without diversity, acc is pushed out of top 3 by sibling overloads");
+
+        // 2. With diversity enabled and maxSiblingChunks = 2, only 2 visits occupy top 2, admitting acc into rank 3!
+        config.setDiversityEnabled(true);
+        config.setMaxSiblingChunks(2);
+        List<Document> diverseTop3 = reranker.rerank(List.of(v1, v2, v3, v4, acc), QueryIntent.METHOD, "visit", 3);
+        assertEquals(3, diverseTop3.size());
+        assertEquals("v1", diverseTop3.get(0).getId());
+        assertEquals("v2", diverseTop3.get(1).getId());
+        assertEquals("acc", diverseTop3.get(2).getId(), "With diversity, acc enters top 3 because 3rd sibling overload is deferred");
+
+        // 3. At top 5, all overloads are preserved (deferred siblings fill remaining slots)
+        List<Document> diverseTop5 = reranker.rerank(List.of(v1, v2, v3, v4, acc), QueryIntent.METHOD, "visit", 5);
+        assertEquals(5, diverseTop5.size());
+        assertTrue(diverseTop5.contains(v3), "Deferred sibling v3 is preserved in top 5");
+        assertTrue(diverseTop5.contains(v4), "Deferred sibling v4 is preserved in top 5");
+
+        config.setDiversityEnabled(false);
+    }
+
+    @Test
+    @DisplayName("Same-named classes and members across different packages do not share sibling group")
+    void testSameNamedMembersAcrossDifferentPackagesDoNotCollide() {
+        config.setDiversityEnabled(true);
+        config.setMaxSiblingChunks(1);
+
+        // Document in package com.github.javaparser.ast
+        Document d1 = new Document("d1", "node 1", Map.of(
+                "type", "CLASS", "className", "Node", "elementName", "Node", "packageName", "com.github.javaparser.ast",
+                RetrievalConstants.METADATA_DENSE_SCORE, 0.95));
+
+        // Document in package org.somewhere.else with same class name "Node"
+        Document d2 = new Document("d2", "node 2", Map.of(
+                "type", "CLASS", "className", "Node", "elementName", "Node", "packageName", "org.somewhere.else",
+                RetrievalConstants.METADATA_DENSE_SCORE, 0.94));
+
+        // Under maxSiblingChunks=1, both d1 and d2 MUST be admitted because their packages differ!
+        List<Document> result = reranker.rerank(List.of(d1, d2), QueryIntent.CLASS, "Node", 2);
+        assertEquals(2, result.size());
+        assertEquals("d1", result.get(0).getId());
+        assertEquals("d2", result.get(1).getId(), "d2 must not be treated as sibling of d1 because packages differ");
+
+        config.setDiversityEnabled(false);
+    }
 }

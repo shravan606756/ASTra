@@ -160,6 +160,34 @@ class PackageSummaryGeneratorTest {
         assertTrue(summary.getContent().contains("additional top-level types omitted from package summary"));
     }
 
+    @Test
+    @DisplayName("Package summary includes records, enums, interfaces and classes with census and budget invariants")
+    void testPackageSummaryWithRecordsAndEnums() {
+        PackageSummaryGenerator.Accumulator acc = generator.createAccumulator();
+
+        CodeChunk classChunk = createChunk("com.example.types", "CLASS", "User", 0);
+        CodeChunk recordChunk = createChunk("com.example.types", "RECORD", "Point", 0);
+        CodeChunk enumChunk = createChunk("com.example.types", "ENUM", "Role", 0);
+        CodeChunk ifaceChunk = createChunk("com.example.types", "INTERFACE", "Identifiable", 0);
+
+        acc.accumulate(List.of(classChunk, recordChunk, enumChunk, ifaceChunk));
+
+        List<CodeChunk> summaries = acc.generateSummaries();
+        assertEquals(1, summaries.size());
+
+        CodeChunk summary = summaries.get(0);
+        String content = summary.getContent();
+        assertTrue(content.contains("Total 4 top-level types"));
+        assertTrue(content.contains("- CLASS User"));
+        assertTrue(content.contains("- RECORD Point"));
+        assertTrue(content.contains("- ENUM Role"));
+        assertTrue(content.contains("- INTERFACE Identifiable"));
+        assertTrue(content.contains("CLASS: 1"));
+        assertTrue(content.contains("RECORD: 1"));
+        assertTrue(content.contains("ENUM: 1"));
+        assertTrue(content.contains("INTERFACE: 1"));
+    }
+
     private CodeChunk createChunk(String pkg, String type, String name, int depth) {
         CodeChunk chunk = new CodeChunk();
         chunk.setId("chunk-" + name);

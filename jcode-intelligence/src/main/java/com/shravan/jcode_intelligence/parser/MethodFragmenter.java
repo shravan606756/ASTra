@@ -17,7 +17,9 @@ import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 
 /**
  * Splits oversized methods and constructors into semantically meaningful
@@ -87,8 +89,11 @@ public class MethodFragmenter implements CodeFragmenter {
         List<Statement> statements = body.getStatements();
         int originalLength = declaration.toString().length();
 
+        String enclosingClass = extractor.getEnclosingClassName(declaration);
+        String packageName = extractor.getPackageName(cu);
+
         List<Statement> currentFragmentStatements = new ArrayList<>();
-        List<Statement> previousFragmentStatements = new ArrayList<>();
+        List<Statement> allPrecedingStatements = new ArrayList<>();
         StringBuilder currentFragmentText = new StringBuilder();
 
         int fragmentIndex = 0;
@@ -103,24 +108,27 @@ public class MethodFragmenter implements CodeFragmenter {
                 // First flush any accumulated normal statements
                 if (currentFragmentText.length() > 0) {
                     int fragmentEndLine = (i > 0) ? extractor.getEndLine(statements.get(i - 1)) : fragmentStartLine;
-                    String contextPreamble = extractVariableContext(previousFragmentStatements);
-                    String fullContent = formatFragmentContent(signature, contextPreamble, currentFragmentText.toString(), fragmentIndex);
+                    String contextPreamble = extractVariableContext(allPrecedingStatements);
+                    String fullContent = formatFragmentContent(signature, contextPreamble, currentFragmentText.toString(), fragmentIndex, enclosingClass, packageName);
 
                     CodeChunk chunk = buildFragmentChunk(declaration, cu, parentChunkId, methodName, signature, fullContent, fragmentIndex, originalLength, callableType);
                     chunk.setStartLine(fragmentStartLine);
                     chunk.setEndLine(fragmentEndLine);
                     fragments.add(chunk);
 
-                    previousFragmentStatements = new ArrayList<>(currentFragmentStatements);
+                    allPrecedingStatements.addAll(currentFragmentStatements);
                     currentFragmentStatements = new ArrayList<>();
                     currentFragmentText = new StringBuilder();
                     fragmentIndex++;
                 }
 
-                // Apply fallback line-based sub-fragmentation to the giant single statement
+                // Apply fallback line-based sub-fragmentation to the giant single statement preserving all characters
                 fragmentIndex = subFragmentSingleStatement(
                         stmt, stmtText, declaration, cu, parentChunkId, methodName, signature,
-                        fragmentIndex, originalLength, previousFragmentStatements, fragments, callableType);
+                        fragmentIndex, originalLength, allPrecedingStatements, fragments, callableType,
+                        enclosingClass, packageName);
+
+                allPrecedingStatements.add(stmt);
 
                 if (i + 1 < statements.size()) {
                     fragmentStartLine = extractor.getStartLine(statements.get(i + 1));
@@ -134,8 +142,8 @@ public class MethodFragmenter implements CodeFragmenter {
 
                 int fragmentEndLine = (i > 0) ? extractor.getEndLine(statements.get(i - 1)) : fragmentStartLine;
 
-                String contextPreamble = extractVariableContext(previousFragmentStatements);
-                String fullContent = formatFragmentContent(signature, contextPreamble, currentFragmentText.toString(), fragmentIndex);
+                String contextPreamble = extractVariableContext(allPrecedingStatements);
+                String fullContent = formatFragmentContent(signature, contextPreamble, currentFragmentText.toString(), fragmentIndex, enclosingClass, packageName);
 
                 CodeChunk chunk = buildFragmentChunk(
                         declaration, cu, parentChunkId, methodName, signature,
@@ -144,7 +152,7 @@ public class MethodFragmenter implements CodeFragmenter {
                 chunk.setEndLine(fragmentEndLine);
                 fragments.add(chunk);
 
-                previousFragmentStatements = new ArrayList<>(currentFragmentStatements);
+                allPrecedingStatements.addAll(currentFragmentStatements);
                 currentFragmentStatements = new ArrayList<>();
                 currentFragmentText = new StringBuilder();
                 fragmentIndex++;
@@ -159,8 +167,8 @@ public class MethodFragmenter implements CodeFragmenter {
         if (currentFragmentText.length() > 0) {
             int fragmentEndLine = extractor.getEndLine(statements.get(statements.size() - 1));
 
-            String contextPreamble = extractVariableContext(previousFragmentStatements);
-            String fullContent = formatFragmentContent(signature, contextPreamble, currentFragmentText.toString(), fragmentIndex);
+            String contextPreamble = extractVariableContext(allPrecedingStatements);
+            String fullContent = formatFragmentContent(signature, contextPreamble, currentFragmentText.toString(), fragmentIndex, enclosingClass, packageName);
 
             CodeChunk chunk = buildFragmentChunk(
                     declaration, cu, parentChunkId, methodName, signature,
@@ -175,7 +183,9 @@ public class MethodFragmenter implements CodeFragmenter {
     }
 
     /**
-     * Fallback sub-fragmentation for giant single AST statements (e.g. 50,000-character generated switch blocks).
+     * Fallback sub-fragmentation for giant single AST statements (e.g. 50,000-character generated switch blocks
+     * or single-line array initializers). Preserves 100% of characters across sub-fragments without dropping suffixes,
+     * maintaining deterministic ordering and explicit line/part continuation markers.
      */
     private int subFragmentSingleStatement(Statement stmt,
                                            String stmtText,
@@ -186,9 +196,11 @@ public class MethodFragmenter implements CodeFragmenter {
                                            String signature,
                                            int startFragmentIndex,
                                            int originalLength,
-                                           List<Statement> previousFragmentStatements,
+                                           List<Statement> allPrecedingStatements,
                                            List<CodeChunk> fragments,
-                                           ChunkType callableType) {
+                                           ChunkType callableType,
+                                           String enclosingClass,
+                                           String packageName) {
 
         int maxFragmentChars = budgetEstimator.getMaxFragmentBudget();
         String[] lines = stmtText.split("\r?\n");
@@ -197,47 +209,80 @@ public class MethodFragmenter implements CodeFragmenter {
         int currentFragmentIndex = startFragmentIndex;
 
         int stmtStartLine = extractor.getStartLine(stmt);
-        int stmtEndLine = extractor.getEndLine(stmt);
+        int subBufferStartLine = stmtStartLine;
+        int subBufferEndLine = stmtStartLine;
 
-        for (String line : lines) {
+        for (int lineIdx = 0; lineIdx < lines.length; lineIdx++) {
+            String line = lines[lineIdx];
+            int currentLineNumber = (stmtStartLine > 0) ? stmtStartLine + lineIdx : -1;
+
+            // If appending this line exceeds budget, flush accumulated buffer first
             if (currentSubBuffer.length() > 0 && currentSubBuffer.length() + line.length() > maxFragmentChars) {
-                String contextPreamble = extractVariableContext(previousFragmentStatements);
-                String fullContent = formatFragmentContent(signature, contextPreamble, currentSubBuffer.toString(), currentFragmentIndex);
+                String contextPreamble = extractVariableContext(allPrecedingStatements);
+                String fullContent = formatFragmentContent(signature, contextPreamble, currentSubBuffer.toString(), currentFragmentIndex, enclosingClass, packageName);
 
                 CodeChunk chunk = buildFragmentChunk(declaration, cu, parentChunkId, methodName, signature, fullContent, currentFragmentIndex, originalLength, callableType);
-                chunk.setStartLine(stmtStartLine);
-                chunk.setEndLine(stmtEndLine);
+                chunk.setStartLine(subBufferStartLine);
+                chunk.setEndLine(subBufferEndLine);
                 fragments.add(chunk);
 
                 currentSubBuffer = new StringBuilder();
                 currentFragmentIndex++;
             }
 
-            currentSubBuffer.append(line).append("\n");
+            // If the single line itself exceeds maxFragmentChars, partition it iteratively so NO characters are discarded
+            if (line.length() > maxFragmentChars) {
+                int partNumber = 1;
+                while (line.length() > maxFragmentChars) {
+                    if (currentSubBuffer.length() > 0) {
+                        String contextPreamble = extractVariableContext(allPrecedingStatements);
+                        String fullContent = formatFragmentContent(signature, contextPreamble, currentSubBuffer.toString(), currentFragmentIndex, enclosingClass, packageName);
 
-            // If a single line is absurdly large (> maxFragmentChars), truncate or hard-cut that line safely
-            if (currentSubBuffer.length() > maxFragmentChars) {
-                String contextPreamble = extractVariableContext(previousFragmentStatements);
-                String lineText = currentSubBuffer.substring(0, Math.min(currentSubBuffer.length(), maxFragmentChars));
-                String fullContent = formatFragmentContent(signature, contextPreamble, lineText + "\n// ... [sub-fragment line cut]", currentFragmentIndex);
+                        CodeChunk chunk = buildFragmentChunk(declaration, cu, parentChunkId, methodName, signature, fullContent, currentFragmentIndex, originalLength, callableType);
+                        chunk.setStartLine(subBufferStartLine);
+                        chunk.setEndLine(currentLineNumber);
+                        fragments.add(chunk);
 
-                CodeChunk chunk = buildFragmentChunk(declaration, cu, parentChunkId, methodName, signature, fullContent, currentFragmentIndex, originalLength, callableType);
-                chunk.setStartLine(stmtStartLine);
-                chunk.setEndLine(stmtEndLine);
-                fragments.add(chunk);
+                        currentSubBuffer = new StringBuilder();
+                        currentFragmentIndex++;
+                    }
 
-                currentSubBuffer = new StringBuilder();
-                currentFragmentIndex++;
+                    int sliceLen = Math.min(line.length(), maxFragmentChars);
+                    String sliceText = line.substring(0, sliceLen);
+                    line = line.substring(sliceLen);
+
+                    String contextPreamble = extractVariableContext(allPrecedingStatements);
+                    String explicitContinuation = String.format("\n// ... [sub-fragment line continued in part %d]", partNumber + 1);
+                    String fullContent = formatFragmentContent(signature, contextPreamble, sliceText + explicitContinuation, currentFragmentIndex, enclosingClass, packageName);
+
+                    CodeChunk chunk = buildFragmentChunk(declaration, cu, parentChunkId, methodName, signature, fullContent, currentFragmentIndex, originalLength, callableType);
+                    chunk.setStartLine(currentLineNumber);
+                    chunk.setEndLine(currentLineNumber);
+                    fragments.add(chunk);
+
+                    currentFragmentIndex++;
+                    partNumber++;
+                }
+
+                currentSubBuffer.append(line).append("\n");
+                subBufferStartLine = currentLineNumber;
+                subBufferEndLine = currentLineNumber;
+            } else {
+                if (currentSubBuffer.length() == 0) {
+                    subBufferStartLine = currentLineNumber;
+                }
+                currentSubBuffer.append(line).append("\n");
+                subBufferEndLine = currentLineNumber;
             }
         }
 
         if (currentSubBuffer.length() > 0) {
-            String contextPreamble = extractVariableContext(previousFragmentStatements);
-            String fullContent = formatFragmentContent(signature, contextPreamble, currentSubBuffer.toString(), currentFragmentIndex);
+            String contextPreamble = extractVariableContext(allPrecedingStatements);
+            String fullContent = formatFragmentContent(signature, contextPreamble, currentSubBuffer.toString(), currentFragmentIndex, enclosingClass, packageName);
 
             CodeChunk chunk = buildFragmentChunk(declaration, cu, parentChunkId, methodName, signature, fullContent, currentFragmentIndex, originalLength, callableType);
-            chunk.setStartLine(stmtStartLine);
-            chunk.setEndLine(stmtEndLine);
+            chunk.setStartLine(subBufferStartLine);
+            chunk.setEndLine(subBufferEndLine);
             fragments.add(chunk);
 
             currentFragmentIndex++;
@@ -247,31 +292,73 @@ public class MethodFragmenter implements CodeFragmenter {
     }
 
     /**
-     * Extracts top-level variable declarations ONLY from the immediately preceding fragment.
+     * Extracts in-scope variable declarations across ALL preceding fragments (not merely the immediately preceding one),
+     * preventing variable loss when intervening fragments contain only executable logic.
+     * Enforces a compact preamble budget and explicitly reports omitted declarations if exceeded.
      */
     private String extractVariableContext(List<Statement> precedingStatements) {
         if (precedingStatements == null || precedingStatements.isEmpty()) {
             return "";
         }
 
-        StringBuilder sb = new StringBuilder();
+        Set<String> seenVariableNames = new LinkedHashSet<>();
+        List<String> declarations = new ArrayList<>();
+
         for (Statement stmt : precedingStatements) {
             if (stmt instanceof ExpressionStmt exprStmt &&
                     exprStmt.getExpression() instanceof VariableDeclarationExpr varExpr) {
-                sb.append("    ").append(varExpr.toString()).append(";\n");
+                boolean anyNew = false;
+                for (var v : varExpr.getVariables()) {
+                    if (seenVariableNames.add(v.getNameAsString())) {
+                        anyNew = true;
+                    }
+                }
+                if (anyNew) {
+                    declarations.add("    " + varExpr.toString() + ";\n");
+                }
             }
         }
 
-        if (sb.length() == 0) {
+        if (declarations.isEmpty()) {
             return "";
         }
 
-        return "// Declarations from preceding fragment:\n" + sb.toString();
+        int maxPreambleChars = 600;
+        int omittedCount = 0;
+        int totalChars = 0;
+
+        List<String> retained = new ArrayList<>();
+        for (int i = declarations.size() - 1; i >= 0; i--) {
+            String decl = declarations.get(i);
+            if (totalChars + decl.length() <= maxPreambleChars) {
+                retained.add(0, decl);
+                totalChars += decl.length();
+            } else {
+                omittedCount++;
+            }
+        }
+
+        StringBuilder sb = new StringBuilder();
+        sb.append("// Declarations from preceding fragment(s):\n");
+        if (omittedCount > 0) {
+            sb.append(String.format("    // ... %d earlier in-scope declaration(s) omitted for budget\n", omittedCount));
+        }
+        for (String decl : retained) {
+            sb.append(decl);
+        }
+
+        return sb.toString();
     }
 
-    private String formatFragmentContent(String signature, String contextPreamble, String body, int fragmentIndex) {
+    private String formatFragmentContent(String signature, String contextPreamble, String body, int fragmentIndex,
+                                         String enclosingClass, String packageName) {
         StringBuilder sb = new StringBuilder();
-        sb.append(String.format("// Fragment %d of method\n%s {\n", fragmentIndex, signature));
+        sb.append(String.format("// Fragment %d of method\n", fragmentIndex));
+        if (enclosingClass != null && !enclosingClass.isBlank()) {
+            String fullOwner = (packageName != null && !packageName.isBlank()) ? packageName + "." + enclosingClass : enclosingClass;
+            sb.append(String.format("// Enclosing type: %s\n", fullOwner));
+        }
+        sb.append(signature).append(" {\n");
         if (!contextPreamble.isBlank()) {
             sb.append(contextPreamble);
         }

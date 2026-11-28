@@ -576,6 +576,241 @@ public class HierarchicalChunkingTest {
     }
 
     // ═══════════════════════════════════════════════════════════
+    // Test 7: Exact source reconstruction on giant lines
+    // ═══════════════════════════════════════════════════════════
+
+    @Test
+    void testExactSourceReconstructionAndNoCharacterLossInGiantLines() {
+        ChunkingConfig tinyConfig = createConfig(300, 150);
+        ChunkBudgetEstimator tinyEstimator = new CharBasedBudgetEstimator(tinyConfig);
+        MetadataExtractor extractor = new MetadataExtractor();
+        ClassSummaryBuilder summaryBuilder = new ClassSummaryBuilder();
+        MethodFragmenter fragmenter = new MethodFragmenter(extractor, tinyEstimator);
+        ChunkGenerator gen = new ChunkGenerator(extractor, summaryBuilder, fragmenter, tinyEstimator);
+        AstVisitor visitor = new AstVisitor(gen);
+
+        // A single statement with a giant 500-char string literal on one line
+        String giantPayload = "A".repeat(500);
+        String code = """
+                package com.example.giant;
+
+                public class GiantLineService {
+                    public void processGiant() {
+                        System.out.println("%s");
+                    }
+                }
+                """.formatted(giantPayload);
+
+        List<CodeChunk> chunks = parseFromVisitor(code, visitor);
+        List<CodeChunk> fragments = chunks.stream()
+                .filter(c -> "METHOD_FRAGMENT".equals(c.getType()))
+                .toList();
+
+        assertFalse(fragments.isEmpty(), "Must produce sub-fragments for giant line");
+
+        // Collect all fragment bodies and verify the entire 500-char payload is preserved without truncation
+        StringBuilder reconstructedPayload = new StringBuilder();
+        for (CodeChunk frag : fragments) {
+            String content = frag.getContent();
+            for (char ch : content.toCharArray()) {
+                if (ch == 'A') {
+                    reconstructedPayload.append(ch);
+                }
+            }
+            assertTrue(frag.getContentLength() <= tinyEstimator.getMaxDocumentBudget(),
+                    "Each fragment must stay strictly within document budget");
+        }
+
+        assertEquals(500, reconstructedPayload.length(),
+                "Every single character of the oversized single line must be preserved across sub-fragments without dropping suffixes");
+
+        // Verify explicit continuation marker exists
+        boolean hasContinuationMarker = fragments.stream()
+                .anyMatch(f -> f.getContent().contains("// ... [sub-fragment line continued"));
+        assertTrue(hasContinuationMarker, "Sub-fragmented giant line must explicitly mark continuation");
+    }
+
+    // ═══════════════════════════════════════════════════════════
+    // Test 8: Multi-group local variable retention across intervening fragments
+    // ═══════════════════════════════════════════════════════════
+
+    @Test
+    void testMultiGroupLocalVariablesRetainedAcrossNonDeclaringInterveningFragments() {
+        ChunkingConfig tinyConfig = createConfig(100, 60);
+        ChunkBudgetEstimator tinyEstimator = new CharBasedBudgetEstimator(tinyConfig);
+        MetadataExtractor extractor = new MetadataExtractor();
+        ClassSummaryBuilder summaryBuilder = new ClassSummaryBuilder();
+        MethodFragmenter fragmenter = new MethodFragmenter(extractor, tinyEstimator);
+        ChunkGenerator gen = new ChunkGenerator(extractor, summaryBuilder, fragmenter, tinyEstimator);
+        AstVisitor visitor = new AstVisitor(gen);
+
+        // Group 0 declares a & b. Group 1 only executes without declarations. Group 2 executes.
+        String code = """
+                package com.example.scope;
+
+                public class ScopeService {
+                    public void execute() {
+                        String rootA = "seedA";
+                        int rootB = 100;
+                        System.out.println("intervening step 1 with heavy statements but no declarations");
+                        System.out.println("intervening step 2 with heavy statements but no declarations");
+                        System.out.println("third group referencing earlier locals: " + rootA + rootB);
+                    }
+                }
+                """;
+
+        List<CodeChunk> chunks = parseFromVisitor(code, visitor);
+        List<CodeChunk> fragments = chunks.stream()
+                .filter(c -> "METHOD_FRAGMENT".equals(c.getType()))
+                .toList();
+
+        assertTrue(fragments.size() >= 3, "Expected at least 3 fragments due to small budget");
+
+        // In the 3rd fragment (index 2), rootA and rootB must be present in the declarations preamble
+        CodeChunk thirdFragment = fragments.get(2);
+        assertTrue(thirdFragment.getContent().contains("rootA"),
+                "Variables declared in group 0 must be retained in group 2 even when group 1 has no declarations");
+        assertTrue(thirdFragment.getContent().contains("rootB"),
+                "Variables declared in group 0 must be retained in group 2 even when group 1 has no declarations");
+    }
+
+    // ═══════════════════════════════════════════════════════════
+    // Test 9: Compact package, owner, hierarchy & class purpose header in callables
+    // ═══════════════════════════════════════════════════════════
+
+    @Test
+    void testCompactPackageOwnerHierarchyClassPurposeHeaderInCallables() {
+        String code = """
+                package com.example.order;
+
+                /**
+                 * Handles enterprise order processing and payment verification.
+                 */
+                public class OrderService extends BaseService implements OrderProcessor {
+                    public OrderService() {}
+                    public void placeOrder(String orderId) {
+                        System.out.println(orderId);
+                    }
+                }
+                """;
+
+        List<CodeChunk> chunks = parseAndChunk(code);
+
+        CodeChunk methodChunk = chunks.stream()
+                .filter(c -> "METHOD".equals(c.getType()))
+                .findFirst().orElseThrow();
+
+        String content = methodChunk.getContent();
+        assertTrue(content.contains("// Package: com.example.order"), "Must contain package header");
+        assertTrue(content.contains("// Enclosing: OrderService extends BaseService implements OrderProcessor"),
+                "Must contain enclosing class with hierarchy");
+        assertTrue(content.contains("// Class Purpose: Handles enterprise order processing and payment verification."),
+                "Must extract concise 1-sentence class purpose from Javadoc");
+        assertTrue(content.contains("public void placeOrder(String orderId)"),
+                "Must retain complete callable body");
+
+        CodeChunk ctorChunk = chunks.stream()
+                .filter(c -> "CONSTRUCTOR".equals(c.getType()))
+                .findFirst().orElseThrow();
+        assertTrue(ctorChunk.getContent().contains("// Enclosing: OrderService"), "Constructor must have enclosing header");
+    }
+
+    // ═══════════════════════════════════════════════════════════
+    // Test 10: Record decomposition with components, constructors, fields & nested enums
+    // ═══════════════════════════════════════════════════════════
+
+    @Test
+    void testRecordDecompositionWithComponentsConstructorsFieldsAndNestedTypes() {
+        String code = """
+                package com.example.geo;
+
+                public record Point(int x, int y) {
+                    public static final Point ORIGIN = new Point(0, 0);
+
+                    public Point {
+                        if (x < 0 || y < 0) throw new IllegalArgumentException();
+                    }
+
+                    public int manhattanDistance() {
+                        return Math.abs(x) + Math.abs(y);
+                    }
+
+                    public enum Axis { X, Y }
+                }
+                """;
+
+        List<CodeChunk> chunks = parseAndChunk(code);
+
+        assertChunkCount(chunks, "RECORD", 1);
+        assertChunkCount(chunks, "FIELD", 1);
+        assertChunkCount(chunks, "CONSTRUCTOR", 1);
+        assertChunkCount(chunks, "METHOD", 1);
+        assertChunkCount(chunks, "ENUM", 1);
+
+        CodeChunk recordChunk = findChunkByType(chunks, "RECORD");
+        assertTrue(recordChunk.getContent().contains("record Point(int x, int y)"),
+                "Record summary must capture record components in header");
+
+        CodeChunk fieldChunk = findChunkByType(chunks, "FIELD");
+        assertEquals("ORIGIN", fieldChunk.getElementName());
+        assertTrue(fieldChunk.getContent().contains("Point ORIGIN"));
+
+        CodeChunk ctorChunk = findChunkByType(chunks, "CONSTRUCTOR");
+        assertTrue(ctorChunk.getContent().contains("throw new IllegalArgumentException"));
+
+        CodeChunk enumChunk = findChunkByType(chunks, "ENUM");
+        assertEquals("Axis", enumChunk.getElementName());
+        assertEquals("Point", enumChunk.getOuterClassName());
+    }
+
+    // ═══════════════════════════════════════════════════════════
+    // Test 11: Multi-variable field declaration captures all declared variables
+    // ═══════════════════════════════════════════════════════════
+
+    @Test
+    void testMultiVariableFieldDeclarationCapturesAllVariables() {
+        String code = """
+                package com.example.geom;
+
+                public class Box {
+                    private int width, height, depth;
+                }
+                """;
+
+        List<CodeChunk> chunks = parseAndChunk(code);
+        CodeChunk fieldChunk = findChunkByType(chunks, "FIELD");
+        assertNotNull(fieldChunk);
+        assertEquals("width", fieldChunk.getElementName());
+        assertNotNull(fieldChunk.getRelationships());
+        assertTrue(fieldChunk.getRelationships().containsKey("declaresVariables"));
+        assertEquals(List.of("width", "height", "depth"), fieldChunk.getRelationships().get("declaresVariables"));
+        assertTrue(fieldChunk.getContent().contains("private int width, height, depth;"));
+    }
+
+    // ═══════════════════════════════════════════════════════════
+    // Test 12: DocumentConverter ensures context reaches embedded text
+    // ═══════════════════════════════════════════════════════════
+
+    @Test
+    void testDocumentConverterEnsuresContextReachesEmbeddedText() {
+        DocumentConverter converter = new DocumentConverter();
+        CodeChunk rawChunk = new CodeChunk();
+        rawChunk.setType("METHOD");
+        rawChunk.setPackageName("com.example.service");
+        rawChunk.setClassName("PaymentService");
+        rawChunk.setElementName("charge");
+        rawChunk.setLogicalId("com.example.service.PaymentService::METHOD::charge");
+        rawChunk.setContent("public void charge(double amt) { process(amt); }");
+
+        org.springframework.ai.document.Document doc = converter.convert(rawChunk);
+        String embeddedText = doc.getText();
+        assertTrue(embeddedText.contains("// Package: com.example.service"));
+        assertTrue(embeddedText.contains("// Enclosing: PaymentService"));
+        assertTrue(embeddedText.contains("// Logical ID: com.example.service.PaymentService::METHOD::charge"));
+        assertTrue(embeddedText.contains("public void charge(double amt)"));
+    }
+
+    // ═══════════════════════════════════════════════════════════
     // Utility methods
     // ═══════════════════════════════════════════════════════════
 

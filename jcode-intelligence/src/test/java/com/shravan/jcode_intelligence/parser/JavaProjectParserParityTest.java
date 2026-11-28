@@ -161,4 +161,43 @@ class JavaProjectParserParityTest {
         List<CodeChunk> chunks = defaultParser.parse(tempDir);
         assertFalse(chunks.isEmpty(), "Default discovery constructor must successfully discover and parse sources");
     }
+
+    @Test
+    @DisplayName("Parser parity with records, nested records, and multi-variable fields")
+    void testParserParityWithRecordsAndMultiVariableFields(@TempDir Path tempDir) throws IOException {
+        Path complexFile = tempDir.resolve("src/main/java/com/example/ComplexData.java");
+        Files.createDirectories(complexFile.getParent());
+        Files.writeString(complexFile, """
+                package com.example;
+
+                public class ComplexData {
+                    private int width, height, depth;
+
+                    public record Coordinate(double latitude, double longitude) {
+                        public static final Coordinate ORIGIN = new Coordinate(0.0, 0.0);
+                        public Coordinate {
+                            if (latitude < -90.0 || latitude > 90.0) throw new IllegalArgumentException();
+                        }
+                    }
+
+                    public void compute() {
+                        System.out.println("compute");
+                    }
+                }
+                """);
+
+        List<Path> discoveredFiles = discovery.discoverJavaFiles(tempDir);
+        List<CodeChunk> rootChunks = parser.parse(tempDir);
+        List<CodeChunk> listChunks = parser.parse(discoveredFiles);
+
+        assertEquals(rootChunks.size(), listChunks.size());
+        for (int i = 0; i < rootChunks.size(); i++) {
+            CodeChunk c1 = rootChunks.get(i);
+            CodeChunk c2 = listChunks.get(i);
+            assertEquals(c1.getId(), c2.getId());
+            assertEquals(c1.getType(), c2.getType());
+            assertEquals(c1.getElementName(), c2.getElementName());
+            assertEquals(c1.getContent(), c2.getContent());
+        }
+    }
 }

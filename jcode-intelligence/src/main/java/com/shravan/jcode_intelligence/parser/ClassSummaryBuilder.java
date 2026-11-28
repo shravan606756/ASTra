@@ -145,6 +145,8 @@ public class ClassSummaryBuilder implements TypeSummaryBuilder {
 
         sb.append(" {\n");
 
+        appendFieldsFromMembers(sb, declaration);
+        appendConstructorsFromMembers(sb, declaration);
         appendMethodsFromMembers(sb, declaration);
 
         sb.append("}\n");
@@ -375,6 +377,17 @@ public class ClassSummaryBuilder implements TypeSummaryBuilder {
                 sb.append("    ").append(constructor.getDeclarationAsString(true, true, true));
                 sb.append("\n");
                 count++;
+            }
+        }
+        if (declaration instanceof RecordDeclaration rec) {
+            var compactCtors = rec.getCompactConstructors();
+            if (!compactCtors.isEmpty()) {
+                if (constructors.isEmpty()) {
+                    sb.append("\n    // Constructors\n");
+                }
+                for (CompactConstructorDeclaration cc : compactCtors) {
+                    sb.append("    ").append(cc.getNameAsString()).append(";\n");
+                }
             }
         }
     }

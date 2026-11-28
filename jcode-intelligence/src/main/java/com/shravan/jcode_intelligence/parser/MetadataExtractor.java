@@ -167,6 +167,42 @@ public class MetadataExtractor {
                 .orElse("");
     }
 
+    /**
+     * Returns all declared variable names for a multi-variable field declaration.
+     */
+    public List<String> getAllFieldNames(FieldDeclaration field) {
+        return field.getVariables().stream()
+                .map(v -> v.getNameAsString())
+                .toList();
+    }
+
+    /**
+     * Extracts a concise one-line class purpose summary from a class Javadoc comment.
+     */
+    public String extractClassPurpose(String javadoc) {
+        if (javadoc == null || javadoc.isBlank()) {
+            return "";
+        }
+        String clean = javadoc.replaceAll("/\\*+\\s*", "")
+                .replaceAll("\\s*\\*+/", "")
+                .replaceAll("(?m)^\\s*\\*\\s*", "")
+                .trim();
+        if (clean.isBlank()) {
+            return "";
+        }
+        int periodIdx = clean.indexOf('.');
+        int newlineIdx = clean.indexOf('\n');
+        int endIdx = clean.length();
+        if (periodIdx > 0 && periodIdx < endIdx) endIdx = periodIdx + 1;
+        if (newlineIdx > 0 && newlineIdx < endIdx) endIdx = newlineIdx;
+
+        String firstSentence = clean.substring(0, Math.min(clean.length(), Math.max(1, endIdx))).trim();
+        if (firstSentence.length() > 180) {
+            firstSentence = firstSentence.substring(0, 177) + "...";
+        }
+        return firstSentence;
+    }
+
     // ── Signature extraction ──────────────────────────────────
 
     public String getMethodSignature(MethodDeclaration method) {

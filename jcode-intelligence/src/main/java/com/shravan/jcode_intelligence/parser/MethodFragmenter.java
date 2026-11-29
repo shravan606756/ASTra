@@ -421,8 +421,8 @@ public class MethodFragmenter implements CodeFragmenter {
         chunk.setLogicalId(logicalId);
 
         String fragmentChunkId = (parentChunkId != null && !parentChunkId.isBlank())
-                ? parentChunkId + "::" + ChunkType.METHOD_FRAGMENT.name() + "::" + memberKey + "#fragment" + fragmentIndex
-                : ChunkType.METHOD_FRAGMENT.name() + "::" + memberKey + "#fragment" + fragmentIndex;
+                ? parentChunkId + "::" + ChunkType.METHOD_FRAGMENT.name() + "::" + callableTypeName + "::" + memberKey + "#fragment" + fragmentIndex
+                : ChunkType.METHOD_FRAGMENT.name() + "::" + callableTypeName + "::" + memberKey + "#fragment" + fragmentIndex;
         chunk.setId(fragmentChunkId);
 
         return chunk;

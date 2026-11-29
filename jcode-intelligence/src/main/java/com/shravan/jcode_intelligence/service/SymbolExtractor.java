@@ -118,6 +118,13 @@ public class SymbolExtractor {
                 // Retain className as class symbol; do not treat suffix as a method or primary symbol.
                 continue;
             }
+            if (Character.isUpperCase(memberOrSuffix.charAt(0)) && !qualMatcher.group(0).contains("()")) {
+                // Nested/inner type reference (e.g. Map.Entry, ParserConfiguration.LanguageLevel)
+                if (!isCommonWord(memberOrSuffix) && seen.add(memberOrSuffix)) {
+                    classSymbols.add(memberOrSuffix);
+                }
+                continue;
+            }
             if (!isCommonWord(memberOrSuffix) && seen.add(memberOrSuffix)) {
                 methodSymbols.add(memberOrSuffix);
                 if (unparenthesizedDottedMember.isEmpty()) {

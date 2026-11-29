@@ -371,14 +371,16 @@ public class RetrievalReranker implements RerankingStrategy {
         double classBonus = (config != null) ? config.getSymbolBonusClass() : IntentRetrievalConfig.BASELINE_SYMBOL_BONUS_CLASS;
 
         double bonus = 0.0;
+        boolean elementMatched = false;
         if (symbol.equalsIgnoreCase(elementName) || symbol.equalsIgnoreCase(methodName)) {
-            bonus = Math.max(bonus, elemBonus);
+            bonus += elemBonus;
+            elementMatched = true;
         }
         if (symbol.equalsIgnoreCase(className)) {
-            bonus = Math.max(bonus, classBonus);
+            bonus += classBonus;
         }
-        if (elementName.startsWith(symbol + "#")) {
-            bonus = Math.max(bonus, fragBonus);
+        if (!elementMatched && elementName.startsWith(symbol + "#")) {
+            bonus += fragBonus;
         }
         return bonus;
     }

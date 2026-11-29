@@ -82,6 +82,15 @@ class QueryIntentClassifierTest {
     }
 
     @Test
+    @DisplayName("Method names containing factory, lifecycle, or pattern signals resolve to METHOD")
+    void testMethodNamesContainingSignalsResolveToMethod() {
+        assertEquals(QueryIntent.METHOD, classifier.classify("Explain createFactory()"));
+        assertEquals(QueryIntent.METHOD, classifier.classify("Explain lifecycle()"));
+        assertEquals(QueryIntent.METHOD, classifier.classify("How does processPipeline() work?"));
+        assertEquals(QueryIntent.METHOD, classifier.classify("What does getPackages() return?"));
+    }
+
+    @Test
     @DisplayName("Gracefully handles null and blank queries")
     void testNullAndBlank() {
         assertEquals(QueryIntent.UNKNOWN, classifier.classify(null));

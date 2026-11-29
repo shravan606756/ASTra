@@ -43,6 +43,10 @@ public class QueryIntentClassifier {
     private static final Pattern CAMEL_CASE_PATTERN =
             Pattern.compile("\\b[a-z]+[A-Z][a-zA-Z0-9]*\\b");
 
+    /** Matches identifier tokens (method calls with parens and camelCase identifiers) to strip before broad signal matching */
+    private static final Pattern IDENTIFIER_STRIP_PATTERN =
+            Pattern.compile("\\b[a-zA-Z0-9_]+\\s*\\([^)]*\\)|\\b[a-z]+[A-Z][a-zA-Z0-9]*\\b");
+
     // ── Verb/Noun Signal Keywords ─────────────────────────────
 
     private static final String[] ARCHITECTURE_SIGNALS = {
@@ -139,20 +143,25 @@ public class QueryIntentClassifier {
             return QueryIntent.ARCHITECTURE;
         }
 
+        // Strip identifier tokens (method calls like \w+() and camelCase words) so that method names
+        // containing words like "factory", "pattern", "pipeline", "lifecycle", or "packages" do not falsely trigger broad signals
+        String strippedForSignals = IDENTIFIER_STRIP_PATTERN.matcher(query).replaceAll(" ")
+                .toLowerCase(Locale.ROOT).trim();
+
         // Priority 3: Workflow multi-step signals (take precedence over bare method parens to prevent false positive single-method hijacking)
-        if (matchesAny(lower, WORKFLOW_SIGNALS)) {
+        if (matchesAny(strippedForSignals, WORKFLOW_SIGNALS)) {
             log.info("Intent classified as WORKFLOW for query: '{}'", query);
             return QueryIntent.WORKFLOW;
         }
 
         // Priority 4: Package structure signals
-        if (matchesAny(lower, PACKAGE_SIGNALS)) {
+        if (matchesAny(strippedForSignals, PACKAGE_SIGNALS)) {
             log.info("Intent classified as PACKAGE for query: '{}'", query);
             return QueryIntent.PACKAGE;
         }
 
         // Priority 5: Design pattern signals
-        if (matchesAny(lower, DESIGN_SIGNALS)) {
+        if (matchesAny(strippedForSignals, DESIGN_SIGNALS)) {
             log.info("Intent classified as DESIGN for query: '{}'", query);
             return QueryIntent.DESIGN;
         }

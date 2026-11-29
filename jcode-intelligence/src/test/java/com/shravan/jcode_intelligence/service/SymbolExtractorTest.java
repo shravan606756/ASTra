@@ -248,4 +248,26 @@ class SymbolExtractorTest {
         String query3 = "Explain Node.remove method";
         assertEquals(Optional.of("remove"), extractor.extract(query3));
     }
+
+    @Test
+    @DisplayName("Nested type references such as Map.Entry and ParserConfiguration.LanguageLevel are treated as class symbols")
+    void testNestedTypeReferencesTreatedAsClassSymbols() {
+        SymbolExtractor.ExtractedSymbols detailedEntry =
+                extractor.extractDetailed("How to use Map.Entry in HashMap?");
+
+        assertTrue(detailedEntry.classSymbols().contains("Map"));
+        assertTrue(detailedEntry.classSymbols().contains("Entry"));
+        assertFalse(detailedEntry.methodSymbols().contains("Entry"),
+                "Entry must not be classified as a method symbol");
+        assertEquals(Optional.of("Map"), detailedEntry.primarySymbol());
+
+        SymbolExtractor.ExtractedSymbols detailedLangLevel =
+                extractor.extractDetailed("Configure ParserConfiguration.LanguageLevel for Java 17");
+
+        assertTrue(detailedLangLevel.classSymbols().contains("ParserConfiguration"));
+        assertTrue(detailedLangLevel.classSymbols().contains("LanguageLevel"));
+        assertFalse(detailedLangLevel.methodSymbols().contains("LanguageLevel"),
+                "LanguageLevel must not be classified as a method symbol");
+        assertEquals(Optional.of("ParserConfiguration"), detailedLangLevel.primarySymbol());
+    }
 }

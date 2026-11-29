@@ -748,7 +748,8 @@ public class HierarchicalChunkingTest {
         assertFalse(fragments.isEmpty(), "Must produce fragments");
         for (CodeChunk frag : fragments) {
             assertTrue(frag.getStartLine() >= 5, "Start line must be within method");
-            assertTrue(frag.getEndLine() <= 11, "End line must be clamped to statement / method end line, actual: " + frag.getEndLine());
+            assertTrue(frag.getEndLine() <= 11,
+                    "End line must be clamped to statement / method end line, actual: " + frag.getEndLine());
             assertTrue(frag.getStartLine() <= frag.getEndLine(), "Start line must be <= end line");
         }
     }
@@ -766,8 +767,10 @@ public class HierarchicalChunkingTest {
         assertFalse(chunks.isEmpty());
         for (CodeChunk chunk : chunks) {
             assertEquals("v2", chunk.getIdentityVersion(), "CodeChunk must have identityVersion v2");
-            org.springframework.ai.document.Document doc = new com.shravan.jcode_intelligence.converter.DocumentConverter().convert(chunk);
-            assertEquals("v2", doc.getMetadata().get("identity_version"), "Converted document must carry identity_version=v2");
+            org.springframework.ai.document.Document doc = new com.shravan.jcode_intelligence.converter.DocumentConverter()
+                    .convert(chunk);
+            assertEquals("v2", doc.getMetadata().get("identity_version"),
+                    "Converted document must carry identity_version=v2");
         }
     }
 
@@ -953,6 +956,231 @@ public class HierarchicalChunkingTest {
         assertTrue(embeddedText.contains("// Enclosing: PaymentService"));
         assertTrue(embeddedText.contains("// Logical ID: com.example.service.PaymentService::METHOD::charge"));
         assertTrue(embeddedText.contains("public void charge(double amt)"));
+    }
+
+    // ═══════════════════════════════════════════════════════════
+    // Test 13: Top-level enum emits nested types such as records and classes
+    // ═══════════════════════════════════════════════════════════
+
+    @Test
+    void testTopLevelEnumEmitsNestedTypesSuchAsRecordsAndClasses() {
+        String code = """
+                package com.example.status;
+
+                public enum OperationStatus {
+                    SUCCESS,
+                    FAILURE;
+
+                    private final String code;
+
+                    OperationStatus() {
+                        this.code = name();
+                    }
+
+                    public String getCode() {
+                        return code;
+                    }
+
+                    public record StatusDetail(String message, int errorCode) {
+                        public boolean isCritical() {
+                            return errorCode >= 500;
+                        }
+                    }
+
+                    public static class Metadata {
+                        private final long timestamp = System.currentTimeMillis();
+
+                        public long getTimestamp() {
+                            return timestamp;
+                        }
+                    }
+                }
+                """;
+
+        List<CodeChunk> chunks = parseAndChunk(code);
+
+        assertChunkCount(chunks, "ENUM", 1);
+        assertChunkCount(chunks, "FIELD", 2);
+        assertChunkCount(chunks, "CONSTRUCTOR", 1);
+        assertChunkCount(chunks, "METHOD", 3);
+        assertChunkCount(chunks, "RECORD", 1);
+        assertChunkCount(chunks, "CLASS", 1);
+
+        CodeChunk enumChunk = findChunkByType(chunks, "ENUM");
+        assertNotNull(enumChunk);
+        assertEquals("OperationStatus", enumChunk.getElementName());
+
+        CodeChunk recordChunk = findChunkByType(chunks, "RECORD");
+        assertNotNull(recordChunk);
+        assertEquals("StatusDetail", recordChunk.getElementName());
+        assertEquals("OperationStatus", recordChunk.getOuterClassName());
+        assertEquals(enumChunk.getId(), recordChunk.getParentChunkId());
+        assertEquals(1, recordChunk.getNestingDepth());
+
+        CodeChunk classChunk = findChunkByType(chunks, "CLASS");
+        assertNotNull(classChunk);
+        assertEquals("Metadata", classChunk.getElementName());
+        assertEquals("OperationStatus", classChunk.getOuterClassName());
+        assertEquals(enumChunk.getId(), classChunk.getParentChunkId());
+        assertEquals(1, classChunk.getNestingDepth());
+    }
+
+    // ═══════════════════════════════════════════════════════════
+    // Test 14: Fragmented constructor and same-named method do not collide
+    // ═══════════════════════════════════════════════════════════
+
+    @Test
+    void testFragmentedConstructorAndSameNamedMethodDoNotCollide() {
+        ChunkingConfig tinyConfig = createConfig(100, 60);
+        ChunkBudgetEstimator tinyEstimator = new CharBasedBudgetEstimator(tinyConfig);
+        MetadataExtractor extractor = new MetadataExtractor();
+        ClassSummaryBuilder summaryBuilder = new ClassSummaryBuilder();
+        MethodFragmenter fragmenter = new MethodFragmenter(extractor, tinyEstimator);
+        ChunkGenerator gen = new ChunkGenerator(extractor, summaryBuilder, fragmenter, tinyEstimator);
+        AstVisitor visitor = new AstVisitor(gen);
+
+        String code = """
+                package com.example.service;
+
+                public class Handler {
+                    public Handler(String input) {
+                        System.out.println("ctor fragment statement one: " + input);
+                        System.out.println("ctor fragment statement two: " + input);
+                        System.out.println("ctor fragment statement three: " + input);
+                    }
+
+                    public void Handler(String input) {
+                        System.out.println("method fragment statement one: " + input);
+                        System.out.println("method fragment statement two: " + input);
+                        System.out.println("method fragment statement three: " + input);
+                    }
+                }
+                """;
+
+        List<CodeChunk> chunks = parseFromVisitor(code, visitor);
+        List<CodeChunk> fragments = chunks.stream()
+                .filter(c -> "METHOD_FRAGMENT".equals(c.getType()))
+                .toList();
+
+        assertFalse(fragments.isEmpty(), "Fragments must be produced");
+
+        List<CodeChunk> ctorFrags = fragments.stream()
+                .filter(c -> c.getParentCallableId() != null && c.getParentCallableId().contains("::CONSTRUCTOR::"))
+                .toList();
+        List<CodeChunk> methodFrags = fragments.stream()
+                .filter(c -> c.getParentCallableId() != null && c.getParentCallableId().contains("::METHOD::"))
+                .toList();
+
+        assertFalse(ctorFrags.isEmpty(), "Constructor fragments must be present");
+        assertFalse(methodFrags.isEmpty(), "Method fragments must be present");
+
+        for (CodeChunk cf : ctorFrags) {
+            assertTrue(cf.getId().contains("::CONSTRUCTOR::"),
+                    "Constructor fragment chunk ID must contain CONSTRUCTOR: " + cf.getId());
+        }
+        for (CodeChunk mf : methodFrags) {
+            assertTrue(mf.getId().contains("::METHOD::"),
+                    "Method fragment chunk ID must contain METHOD: " + mf.getId());
+        }
+
+        Set<String> allIds = fragments.stream().map(CodeChunk::getId).collect(Collectors.toSet());
+        assertEquals(fragments.size(), allIds.size(), "All fragment IDs must be unique without collisions");
+    }
+
+    // ═══════════════════════════════════════════════════════════
+    // Test 15: Method and constructor varargs overloads have distinct chunk and document IDs
+    // ═══════════════════════════════════════════════════════════
+
+    @Test
+    void testMethodAndConstructorVarargsOverloadsHaveDistinctChunkAndDocumentIds() {
+        String code = """
+                package com.example.varargs;
+
+                public class VarargsService {
+                    public VarargsService(String val) {
+                        System.out.println(val);
+                    }
+
+                    public VarargsService(String... vals) {
+                        System.out.println(vals.length);
+                    }
+
+                    public void handle(String val) {
+                        System.out.println(val);
+                    }
+
+                    public void handle(String... vals) {
+                        System.out.println(vals.length);
+                    }
+                }
+                """;
+
+        List<CodeChunk> chunks = parseAndChunk(code);
+
+        List<CodeChunk> ctors = chunks.stream().filter(c -> "CONSTRUCTOR".equals(c.getType())).toList();
+        assertEquals(2, ctors.size(), "Must have 2 constructor chunks");
+        assertNotEquals(ctors.get(0).getId(), ctors.get(1).getId(), "Constructor chunk IDs must differ");
+        assertNotEquals(
+                DocumentIdGenerator.generateDeterministicId(ctors.get(0)),
+                DocumentIdGenerator.generateDeterministicId(ctors.get(1)),
+                "Constructor deterministic document IDs must differ"
+        );
+        assertTrue(ctors.stream().anyMatch(c -> c.getId().contains("VarargsService(String)")));
+        assertTrue(ctors.stream().anyMatch(c -> c.getId().contains("VarargsService(String...)")));
+
+        List<CodeChunk> methods = chunks.stream().filter(c -> "METHOD".equals(c.getType())).toList();
+        assertEquals(2, methods.size(), "Must have 2 method chunks");
+        assertNotEquals(methods.get(0).getId(), methods.get(1).getId(), "Method chunk IDs must differ");
+        assertNotEquals(
+                DocumentIdGenerator.generateDeterministicId(methods.get(0)),
+                DocumentIdGenerator.generateDeterministicId(methods.get(1)),
+                "Method deterministic document IDs must differ"
+        );
+        assertTrue(methods.stream().anyMatch(c -> c.getId().contains("handle(String)")));
+        assertTrue(methods.stream().anyMatch(c -> c.getId().contains("handle(String...)")));
+    }
+
+    // ═══════════════════════════════════════════════════════════
+    // Test 16: Record with compact and delegating no-arg constructor
+    // ═══════════════════════════════════════════════════════════
+
+    @Test
+    void testRecordWithCompactAndDelegatingNoArgConstructor() {
+        String code = """
+                package com.example.records;
+
+                public record User(String name, int age) {
+                    public User {
+                        if (age < 0) throw new IllegalArgumentException("negative age");
+                    }
+
+                    public User() {
+                        this("anonymous", 0);
+                    }
+                }
+                """;
+
+        List<CodeChunk> chunks = parseAndChunk(code);
+
+        List<CodeChunk> ctors = chunks.stream().filter(c -> "CONSTRUCTOR".equals(c.getType())).toList();
+        assertEquals(2, ctors.size(), "Expected compact constructor and delegating no-arg constructor");
+
+        CodeChunk compactCtor = ctors.stream()
+                .filter(c -> c.getId().contains("User(String,int)"))
+                .findFirst().orElseThrow();
+        CodeChunk noArgCtor = ctors.stream()
+                .filter(c -> c.getId().contains("User()"))
+                .findFirst().orElseThrow();
+
+        assertNotEquals(compactCtor.getId(), noArgCtor.getId(), "Chunk IDs must not collide");
+        assertNotEquals(
+                DocumentIdGenerator.generateDeterministicId(compactCtor),
+                DocumentIdGenerator.generateDeterministicId(noArgCtor),
+                "Deterministic storage UUIDs must differ"
+        );
+        assertEquals("User(String,int)", compactCtor.getSignature());
+        assertEquals("User()", noArgCtor.getIdentityKey());
+        assertTrue(noArgCtor.getSignature().contains("User()"));
     }
 
     // ═══════════════════════════════════════════════════════════

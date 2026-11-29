@@ -420,4 +420,28 @@ class RetrievalRerankerTest {
         assertEquals("dPrimaryOnly", result.get(1).getId(), "Document matching primary target must rank ahead of secondary-only match");
         assertEquals("dSecondaryOnly", result.get(2).getId(), "Secondary-only match must not take a slot ahead of the primary target");
     }
+
+    @Test
+    @DisplayName("Exact class query grants combined element and class bonuses to matching type chunks")
+    void testExactClassQueryReceivesCombinedElementAndClassBonus() {
+        // Doc 1: CLASS chunk where both elementName and className match "OrderService"
+        Document dClass = new Document("dClass", "class OrderService {}", Map.of(
+                "type", "CLASS", "className", "OrderService", "elementName", "OrderService",
+                RetrievalConstants.METADATA_DENSE_SCORE, 0.80));
+
+        // Doc 2: METHOD chunk inside OrderService where only className matches
+        Document dMethod = new Document("dMethod", "void process() {}", Map.of(
+                "type", "METHOD", "className", "OrderService", "elementName", "process",
+                RetrievalConstants.METADATA_DENSE_SCORE, 0.85));
+
+        // Doc 3: Unrelated class
+        Document dOther = new Document("dOther", "class OtherService {}", Map.of(
+                "type", "CLASS", "className", "OtherService", "elementName", "OtherService",
+                RetrievalConstants.METADATA_DENSE_SCORE, 0.90));
+
+        List<Document> result = reranker.rerank(List.of(dOther, dMethod, dClass), QueryIntent.CLASS, "OrderService", 3);
+
+        assertEquals(3, result.size());
+        assertEquals("dClass", result.get(0).getId(), "Exact class chunk with both element and class match must rank #1");
+    }
 }

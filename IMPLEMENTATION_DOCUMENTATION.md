@@ -1478,23 +1478,31 @@ The current release introduces **Identity Scheme Version 2 (`v2`)**, updating pr
 Trigger a full reindex through the CLI or REST API:
 ```bash
 # Via Companion CLI:
-astra index /path/to/repository --force
+astra index /path/to/repository my-repo
 
 # Or via REST API:
-curl -X POST "http://localhost:8080/api/v1/index?path=/path/to/repository&force=true"
+curl -X POST http://localhost:8080/api/v1/index/local \
+  -H 'Content-Type: application/json' \
+  -d '{"projectPath":"/path/to/repository","repositoryId":"my-repo"}'
 ```
-When running the streaming indexing pipeline, `StreamingIndexingService` cleans up obsolete dense vectors automatically upon staging completion.
+Obsolete-vector cleanup runs only for streaming reindexes of a previously indexed repository. Cleanup runs after successful streaming indexing and can fail independently (e.g. if transient database errors occur during deletion, indexing itself completes without failure).
 
-#### Option B: SQL Migration & Sweep for PostgreSQL Dense Store
-To sweep legacy `v1` documents directly from the database:
+#### Option B: SQL Verification & Manual Sweep for PostgreSQL Dense Store
+Because obsolete-vector cleanup runs only for streaming reindexes and can fail independently, verify whether legacy `v1` rows remain in the dense store:
+
 ```sql
--- Sweep all legacy v1 documents lacking the v2 identity tag:
-DELETE FROM vector_store
-WHERE metadata->>'identity_version' IS NULL
-   OR metadata->>'identity_version' != 'v2';
+-- Verify remaining legacy rows for a specific repository:
+SELECT count(*) FROM vector_store
+WHERE metadata->>'repositoryId' = 'my-repo'
+  AND (metadata->>'identity_version' IS NULL OR metadata->>'identity_version' != 'v2');
 
--- Or sweep for a specific repository:
+-- Manual sweep procedure for remaining legacy rows in the repository:
 DELETE FROM vector_store
 WHERE metadata->>'repositoryId' = 'my-repo'
   AND (metadata->>'identity_version' IS NULL OR metadata->>'identity_version' != 'v2');
+
+-- Global sweep across all repositories:
+DELETE FROM vector_store
+WHERE metadata->>'identity_version' IS NULL
+   OR metadata->>'identity_version' != 'v2';
 ```

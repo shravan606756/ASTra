@@ -536,32 +536,36 @@ public class RetrievalStrategySelector {
 
             case HYBRID -> {
                 boolean sparseReady = isSparseGenerationReady(repositoryId);
-                CompletableFuture<List<Document>> denseFuture = CompletableFuture.supplyAsync(
-                        () -> filterStaleRevisions(performVectorSearch(query, rawTopK, repositoryId), repositoryId),
+                CompletableFuture<BranchResult> denseFuture = CompletableFuture.supplyAsync(
+                        () -> new BranchResult(performVectorSearch(query, rawTopK, repositoryId), false),
                         retrievalExecutor
                 ).exceptionally(ex -> {
                     log.warn("Dense branch failed in hybrid search: {}", ex.getMessage());
-                    return List.of();
+                    return new BranchResult(List.of(), true);
                 });
 
-                CompletableFuture<List<Document>> sparseFuture = sparseReady
+                CompletableFuture<BranchResult> sparseFuture = sparseReady
                         ? CompletableFuture.supplyAsync(
-                                () -> filterStaleRevisions(performSparseSearch(query, rawTopK, repositoryId), repositoryId),
+                                () -> new BranchResult(performSparseSearch(query, rawTopK, repositoryId), false),
                                 retrievalExecutor
                         ).exceptionally(ex -> {
                             log.warn("Sparse branch failed in hybrid search: {}", ex.getMessage());
-                            return List.of();
+                            return new BranchResult(List.of(), true);
                         })
-                        : CompletableFuture.completedFuture(List.of());
+                        : CompletableFuture.completedFuture(new BranchResult(List.of(), true));
 
-                yield denseFuture.thenCombine(sparseFuture, (denseDocs, sparseDocs) -> {
-                    List<Document> filteredDense = filterStaleRevisions(denseDocs, repositoryId);
-                    List<Document> filteredSparse = filterStaleRevisions(sparseDocs, repositoryId);
-                    boolean denseAvailable = filteredDense != null && !filteredDense.isEmpty();
-                    boolean sparseAvailable = filteredSparse != null && !filteredSparse.isEmpty();
+                yield denseFuture.thenCombine(sparseFuture, (denseRes, sparseRes) -> {
+                    List<Document> filteredDense = filterStaleRevisions(denseRes.documents(), repositoryId);
+                    List<Document> filteredSparse = filterStaleRevisions(sparseRes.documents(), repositoryId);
 
-                    if (!sparseReady || (!sparseAvailable && denseAvailable && luceneStore != null && retrievalConfig.isSparseEnabled())) {
-                        log.warn("Sparse index unready or empty for repository '{}'; reporting degraded dense-only retrieval", repositoryId);
+                    boolean denseStale = !denseRes.documents().isEmpty() && filteredDense.isEmpty();
+                    boolean denseFailed = denseRes.failed() || denseStale;
+
+                    boolean sparseStale = !sparseRes.documents().isEmpty() && filteredSparse.isEmpty();
+                    boolean sparseFailed = !sparseReady || sparseRes.failed() || sparseStale;
+
+                    if (sparseFailed && !denseFailed) {
+                        log.warn("Sparse index unready or failed for repository '{}'; reporting degraded dense-only retrieval", repositoryId);
                         List<Document> degraded = new ArrayList<>(filteredDense.size());
                         for (Document d : filteredDense) {
                             Map<String, Object> meta = new LinkedHashMap<>(d.getMetadata() != null ? d.getMetadata() : Map.of());
@@ -570,16 +574,19 @@ public class RetrievalStrategySelector {
                             degraded.add(d.mutate().metadata(meta).build());
                         }
                         return degraded;
-                    } else if (!denseAvailable && sparseAvailable) {
-                        log.warn("Dense search failed or empty for repository '{}'; reporting degraded sparse-only retrieval", repositoryId);
+                    } else if (denseFailed && !sparseFailed) {
+                        log.warn("Dense search failed for repository '{}'; reporting degraded sparse-only retrieval", repositoryId);
                         List<Document> degraded = new ArrayList<>(filteredSparse.size());
                         for (Document d : filteredSparse) {
                             Map<String, Object> meta = new LinkedHashMap<>(d.getMetadata() != null ? d.getMetadata() : Map.of());
                             meta.put(RetrievalConstants.METADATA_RETRIEVAL_STATUS, RetrievalConstants.STATUS_DEGRADED_DENSE_FAILED);
-                            meta.put(RetrievalConstants.METADATA_DEGRADED_REASON, "Dense vector branch failed or returned no results for repository " + repositoryId);
+                            meta.put(RetrievalConstants.METADATA_DEGRADED_REASON, "Dense vector branch failed for repository " + repositoryId);
                             degraded.add(d.mutate().metadata(meta).build());
                         }
                         return degraded;
+                    } else if (denseFailed && sparseFailed) {
+                        log.warn("Both dense and sparse branches failed in hybrid search for repository '{}'", repositoryId);
+                        return List.of();
                     } else {
                         List<Document> fused = rrf.fuse(filteredDense, filteredSparse, intent, rawTopK);
                         List<Document> tagged = new ArrayList<>(fused.size());
@@ -594,6 +601,8 @@ public class RetrievalStrategySelector {
             }
         };
     }
+
+    private record BranchResult(List<Document> documents, boolean failed) {}
 
     private boolean isSparseGenerationReady(String repositoryId) {
         if (luceneStore == null || !retrievalConfig.isSparseEnabled()) {
@@ -670,7 +679,10 @@ public class RetrievalStrategySelector {
             }
         } catch (Exception e) {
             log.warn("Sparse search failed for query '{}': {}", query, e.getMessage());
-            return List.of();
+            if (e instanceof RuntimeException re) {
+                throw re;
+            }
+            throw new RuntimeException("Sparse search failed: " + e.getMessage(), e);
         }
     }
 
@@ -1080,7 +1092,10 @@ public class RetrievalStrategySelector {
             return tagged;
         } catch (Exception e) {
             log.warn("Vector similarity search failed for query '{}': {}", query, e.getMessage());
-            return List.of();
+            if (e instanceof RuntimeException re) {
+                throw re;
+            }
+            throw new RuntimeException("Vector similarity search failed: " + e.getMessage(), e);
         }
     }
 

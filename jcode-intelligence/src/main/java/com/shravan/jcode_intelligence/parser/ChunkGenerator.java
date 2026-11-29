@@ -77,6 +77,7 @@ public class ChunkGenerator {
         generateFieldChunks(declaration, cu, chunkId, chunks);
         generateConstructorChunks(declaration, cu, chunkId, chunks);
         generateMethodChunks(declaration, cu, chunkId, chunks);
+        generateNestedTypeChunks(declaration, cu, chunkId, 1, chunks);
 
         log.info("Generated {} chunk(s) for ENUM '{}'", chunks.size(), declaration.getNameAsString());
         return chunks;

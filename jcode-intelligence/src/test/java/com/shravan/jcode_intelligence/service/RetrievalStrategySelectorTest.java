@@ -364,6 +364,49 @@ class RetrievalStrategySelectorTest {
     }
 
     @Test
+    @DisplayName("Ready sparse search with zero hits alongside dense hits reports STATUS_COHERENT with fusion route and rank provenance")
+    void testReadySparseSearchWithZeroHitsProducesCoherentFusionProvenance() throws Exception {
+        RetrievalConfig retConfig = new RetrievalConfig();
+        retConfig.setSparseEnabled(true);
+        retConfig.setIndexDir(tempDir.resolve("sparse-zero-hits").toString());
+        LuceneGenerationStore realLucene = new LuceneGenerationStore(retConfig, new LuceneDocumentMapper(), new LuceneQueryBuilder(retConfig));
+
+        String repoId = "ready-repo";
+        var session = realLucene.stageGeneration(repoId);
+        // Index a document about something completely different so "doWork" returns 0 hits in sparse search
+        session.writeDocuments(List.of(new Document("sparse-other", "void unrelatedMethod() {}", Map.of(
+                "repositoryId", repoId, "elementName", "unrelatedMethod"))));
+        realLucene.publishGeneration(session);
+
+        VectorStore mockVs = mock(VectorStore.class);
+        Document denseDoc = new Document("dense-1", "void doWork() {}", Map.of(
+                "repositoryId", repoId, "elementName", "doWork", "type", "METHOD"));
+        when(mockVs.similaritySearch(any(SearchRequest.class))).thenReturn(List.of(denseDoc));
+
+        ReciprocalRankFusion realRrf = new ReciprocalRankFusion(retConfig);
+        RetrievalStrategySelector selector = new RetrievalStrategySelector(
+                mockVs, testJdbcTemplate, symbolExtractor, config, archBuilder,
+                new ObjectMapper(), null, realLucene, realRrf, retConfig, null, null);
+
+        List<Document> results = selector.retrieve("doWork", QueryIntent.METHOD, repoId, RetrievalStrategy.HYBRID);
+
+        assertFalse(results.isEmpty(), "Should return fused dense results");
+        Document resDoc = results.get(0);
+        assertEquals(RetrievalConstants.STATUS_COHERENT,
+                resDoc.getMetadata().get(RetrievalConstants.METADATA_RETRIEVAL_STATUS),
+                "Successful search with zero sparse hits must remain STATUS_COHERENT rather than degraded");
+        assertEquals(RetrievalConstants.PROVENANCE_DENSE_ONLY,
+                resDoc.getMetadata().get(RetrievalConstants.METADATA_FUSION_PROVENANCE),
+                "Fusion provenance must be recorded as DENSE_ONLY");
+        assertNotNull(resDoc.getMetadata().get(RetrievalConstants.METADATA_RRF_SCORE),
+                "RRF score must be present");
+        assertEquals(1, resDoc.getMetadata().get(RetrievalConstants.METADATA_DENSE_RANK),
+                "Dense rank provenance must be recorded");
+
+        realLucene.close();
+    }
+
+    @Test
     @DisplayName("Stale revision candidates from previous generations are filtered out during retrieval")
     void testStaleRevisionFiltering() throws Exception {
         RetrievalConfig retConfig = new RetrievalConfig();

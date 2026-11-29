@@ -173,13 +173,13 @@ class CrossEncoderRerankerTest {
         assertNotNull(report.fallbackReason());
         assertTrue(report.fallbackReason().contains("missing/model.onnx") || report.fallbackReason().contains("not found"));
         assertEquals(512, report.modelInputTokenLimit());
-        assertEquals(10, report.rerankedPrefix());
+        assertEquals(0, report.rerankedPrefix());
 
         // Document metadata tagging
         assertNotNull(result.get(0).getMetadata());
         assertEquals("heuristic", result.get(0).getMetadata().get("reranker_actual"));
         assertEquals(512, result.get(0).getMetadata().get("reranker_token_limit"));
-        assertEquals(10, result.get(0).getMetadata().get("reranker_prefix"));
+        assertEquals(0, result.get(0).getMetadata().get("reranker_prefix"));
 
         reranker.close();
     }
@@ -207,7 +207,7 @@ class CrossEncoderRerankerTest {
         assertTrue(report.fallbackTriggered());
         assertTrue(report.fallbackReason().contains("disabled"));
         assertEquals(256, report.modelInputTokenLimit());
-        assertEquals(8, report.rerankedPrefix());
+        assertEquals(0, report.rerankedPrefix());
 
         reranker.close();
     }
@@ -360,6 +360,35 @@ class CrossEncoderRerankerTest {
                         || outcome.documents().get(0).getMetadata().get("reranker_fallback_reason").toString().contains("not found"));
             }
         }
+
+        reranker.close();
+    }
+
+    @Test
+    @DisplayName("Fallback reports zero rerankedPrefix when cross-encoder is skipped, even with fewer documents than maxCandidates")
+    void testFallbackReportsZeroRerankedPrefixWithFewerDocumentsThanMaxCandidates() {
+        CrossEncoderReranker reranker = new CrossEncoderReranker(
+                heuristicReranker,
+                false, // disabled -> fallback
+                "nonexistent-models/model.onnx",
+                "nonexistent-models/tokenizer.json",
+                512,
+                10 // maxCandidates = 10
+        );
+
+        List<Document> docs = List.of(
+                Document.builder().id("1").text("doc 1").metadata(Map.of("type", "CLASS")).build(),
+                Document.builder().id("2").text("doc 2").metadata(Map.of("type", "METHOD")).build()
+        ); // 2 docs < maxCandidates (10)
+
+        CrossEncoderReranker.RerankOutcome outcome = reranker.rerankWithReport(docs, "search query", QueryIntent.METHOD, 5);
+
+        assertNotNull(outcome);
+        CrossEncoderReranker.CrossEncoderReport report = outcome.report();
+        assertNotNull(report);
+        assertTrue(report.fallbackTriggered(), "Fallback must be triggered");
+        assertEquals("heuristic", report.actualReranker());
+        assertEquals(0, report.rerankedPrefix(), "Fallback must report 0 for rerankedPrefix, not maxCandidates");
 
         reranker.close();
     }

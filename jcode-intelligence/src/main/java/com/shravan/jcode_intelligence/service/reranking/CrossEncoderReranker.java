@@ -165,26 +165,26 @@ public class CrossEncoderReranker implements RerankingStrategy, AutoCloseable {
         }
 
         if (!enabled) {
-            CrossEncoderReport report = new CrossEncoderReport("heuristic", true, "Cross-encoder disabled (astra.reranker.cross-encoder.enabled=false)", sequenceLength, maxCandidates);
+            CrossEncoderReport report = new CrossEncoderReport("heuristic", true, "Cross-encoder disabled (astra.reranker.cross-encoder.enabled=false)", sequenceLength, 0);
             return new RerankOutcome(truncate(tagDocuments(heuristicRanked, report), finalTopK), report);
         }
 
         if (query == null || query.isBlank()) {
             log.debug("Query is empty; falling back to heuristic reranking");
-            CrossEncoderReport report = new CrossEncoderReport("heuristic", true, "Query is empty or blank", sequenceLength, maxCandidates);
+            CrossEncoderReport report = new CrossEncoderReport("heuristic", true, "Query is empty or blank", sequenceLength, 0);
             return new RerankOutcome(truncate(tagDocuments(heuristicRanked, report), finalTopK), report);
         }
 
         // Phase 2: Ensure lazy ONNX session initialization
         if (!ensureInitialized()) {
-            CrossEncoderReport report = new CrossEncoderReport("heuristic", true, initFailureReason != null ? initFailureReason : "ONNX session initialization failed", sequenceLength, maxCandidates);
+            CrossEncoderReport report = new CrossEncoderReport("heuristic", true, initFailureReason != null ? initFailureReason : "ONNX session initialization failed", sequenceLength, 0);
             return new RerankOutcome(truncate(tagDocuments(heuristicRanked, report), finalTopK), report);
         }
 
         try {
             int candidateLimit = Math.min(heuristicRanked.size(), maxCandidates);
             if (candidateLimit == 0) {
-                CrossEncoderReport report = new CrossEncoderReport("heuristic", true, "No candidates available for cross-encoding", sequenceLength, maxCandidates);
+                CrossEncoderReport report = new CrossEncoderReport("heuristic", true, "No candidates available for cross-encoding", sequenceLength, 0);
                 return new RerankOutcome(truncate(tagDocuments(heuristicRanked, report), finalTopK), report);
             }
 
@@ -215,7 +215,7 @@ public class CrossEncoderReranker implements RerankingStrategy, AutoCloseable {
             return new RerankOutcome(truncate(tagDocuments(result, report), finalTopK), report);
         } catch (Exception e) {
             log.error("Cross-encoder inference failed: {}. Falling back to heuristic reranking.", e.getMessage(), e);
-            CrossEncoderReport report = new CrossEncoderReport("heuristic", true, "Cross-encoder inference error: " + e.getMessage(), sequenceLength, maxCandidates);
+            CrossEncoderReport report = new CrossEncoderReport("heuristic", true, "Cross-encoder inference error: " + e.getMessage(), sequenceLength, 0);
             return new RerankOutcome(truncate(tagDocuments(heuristicRanked, report), finalTopK), report);
         }
     }

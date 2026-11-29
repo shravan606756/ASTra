@@ -235,7 +235,7 @@ public class MetadataExtractor {
             return "";
         }
         String paramTypes = method.getParameters().stream()
-                .map(p -> p.getType().asString())
+                .map(p -> p.getType().asString() + (p.isVarArgs() ? "..." : ""))
                 .collect(Collectors.joining(","));
         return method.getNameAsString() + "(" + paramTypes + ")";
     }
@@ -245,7 +245,7 @@ public class MetadataExtractor {
             return "";
         }
         String paramTypes = constructor.getParameters().stream()
-                .map(p -> p.getType().asString())
+                .map(p -> p.getType().asString() + (p.isVarArgs() ? "..." : ""))
                 .collect(Collectors.joining(","));
         return constructor.getNameAsString() + "(" + paramTypes + ")";
     }
@@ -254,7 +254,12 @@ public class MetadataExtractor {
         if (compactCtor == null) {
             return "";
         }
-        return compactCtor.getNameAsString() + "()";
+        String paramTypes = compactCtor.findAncestor(RecordDeclaration.class)
+                .map(rec -> rec.getParameters().stream()
+                        .map(p -> p.getType().asString() + (p.isVarArgs() ? "..." : ""))
+                        .collect(Collectors.joining(",")))
+                .orElse("");
+        return compactCtor.getNameAsString() + "(" + paramTypes + ")";
     }
 
     // ── Chunk population ──────────────────────────────────────
@@ -307,9 +312,10 @@ public class MetadataExtractor {
 
             } else if (node instanceof CompactConstructorDeclaration compactCtor) {
 
+                String idKey = getCompactConstructorIdentityKey(compactCtor);
                 chunk.setElementName(compactCtor.getNameAsString());
-                chunk.setSignature(compactCtor.getNameAsString() + "()");
-                chunk.setIdentityKey(getCompactConstructorIdentityKey(compactCtor));
+                chunk.setSignature(idKey);
+                chunk.setIdentityKey(idKey);
 
             } else if (node instanceof FieldDeclaration field) {
 

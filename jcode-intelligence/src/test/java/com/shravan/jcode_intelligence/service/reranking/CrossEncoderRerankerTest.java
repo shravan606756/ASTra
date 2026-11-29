@@ -257,4 +257,53 @@ class CrossEncoderRerankerTest {
 
         reranker.close();
     }
+
+    @Test
+    @DisplayName("Cross-encoder prefix selection admits primary symbol matches ahead of secondary-only matches")
+    void testCrossEncoderPrefixSelectionPrioritizesPrimaryOverSecondaryOnly() {
+        CrossEncoderReranker reranker = new CrossEncoderReranker(
+                heuristicReranker,
+                false, // heuristic fallback mode to observe prefix selection directly
+                "models/model.onnx",
+                "models/tokenizer.json",
+                512,
+                2 // maxCandidates = 2: Only top 2 heuristic candidates are selected into prefix!
+        );
+
+        // Doc 1: Matches primary symbol "unlink" (element)
+        Document dPrimary = Document.builder()
+                .id("doc-primary")
+                .text("void unlink() {}")
+                .metadata(Map.of("elementName", "unlink", "className", "OtherClass", "type", "METHOD", "score", 0.5))
+                .build();
+
+        // Doc 2: Matches BOTH primary "unlink" and secondary "Node"
+        Document dBoth = Document.builder()
+                .id("doc-both")
+                .text("class Node { void unlink() {} }")
+                .metadata(Map.of("elementName", "unlink", "className", "Node", "type", "METHOD", "score", 0.5))
+                .build();
+
+        // Doc 3: Matches ONLY secondary "Node", but has higher retrieval score (0.99)
+        Document dSecondaryOnly = Document.builder()
+                .id("doc-secondary-only")
+                .text("class Node {}")
+                .metadata(Map.of("elementName", "Node", "className", "Node", "type", "CLASS", "score", 0.99))
+                .build();
+
+        List<Document> docs = List.of(dSecondaryOnly, dPrimary, dBoth);
+
+        // Rerank requesting top 2 candidates with primarySymbol="unlink" and symbols=["unlink", "Node"]
+        List<Document> result = reranker.rerank(
+                docs, "How does Node.remove call unlink()?", QueryIntent.METHOD, "unlink", List.of("unlink", "Node"), 2
+        );
+
+        assertEquals(2, result.size());
+        assertEquals("doc-both", result.get(0).getId(), "Document matching both symbols must rank #1");
+        assertEquals("doc-primary", result.get(1).getId(), "Document matching primary target must be selected in prefix ahead of secondary-only match");
+        assertFalse(result.stream().anyMatch(d -> "doc-secondary-only".equals(d.getId())),
+                "Secondary-only match must not displace the primary target from the prefix");
+
+        reranker.close();
+    }
 }

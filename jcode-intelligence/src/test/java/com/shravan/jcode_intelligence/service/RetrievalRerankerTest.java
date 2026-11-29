@@ -387,4 +387,37 @@ class RetrievalRerankerTest {
 
         config.setDiversityEnabled(false);
     }
+
+    @Test
+    @DisplayName("Multi-symbol reranking gives primary match precedence over secondary-only match and grants multi-symbol bonus")
+    void testPrimaryMatchPrecedenceOverSecondaryOnlyMatch() {
+        // Doc 1 (matches primary symbol "unlink" and secondary symbol "Node"): Method in Node class
+        Document dBoth = new Document("dBoth", "void unlink() {}", Map.of(
+                "type", "METHOD", "methodName", "unlink", "elementName", "unlink", "className", "Node",
+                RetrievalConstants.METADATA_DENSE_SCORE, 0.70));
+
+        // Doc 2 (matches primary symbol "unlink" ONLY): Method in another class
+        Document dPrimaryOnly = new Document("dPrimaryOnly", "void unlink() {}", Map.of(
+                "type", "METHOD", "methodName", "unlink", "elementName", "unlink", "className", "OtherClass",
+                RetrievalConstants.METADATA_DENSE_SCORE, 0.70));
+
+        // Doc 3 (matches secondary symbol "Node" ONLY): Has higher base retrieval score!
+        Document dSecondaryOnly = new Document("dSecondaryOnly", "class Node {}", Map.of(
+                "type", "CLASS", "className", "Node", "elementName", "Node",
+                RetrievalConstants.METADATA_DENSE_SCORE, 0.99));
+
+        // Primary: "unlink", Target symbols: ["unlink", "Node"]
+        List<Document> result = reranker.rerankWithSymbols(
+                List.of(dSecondaryOnly, dPrimaryOnly, dBoth),
+                QueryIntent.METHOD,
+                "unlink",
+                List.of("unlink", "Node"),
+                3
+        );
+
+        assertEquals(3, result.size());
+        assertEquals("dBoth", result.get(0).getId(), "Document matching both primary and secondary symbols must rank #1");
+        assertEquals("dPrimaryOnly", result.get(1).getId(), "Document matching primary target must rank ahead of secondary-only match");
+        assertEquals("dSecondaryOnly", result.get(2).getId(), "Secondary-only match must not take a slot ahead of the primary target");
+    }
 }

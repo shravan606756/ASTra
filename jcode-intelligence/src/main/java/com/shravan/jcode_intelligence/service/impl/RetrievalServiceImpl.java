@@ -161,27 +161,24 @@ public class RetrievalServiceImpl implements RetrievalService {
         int modelInputTokenLimit = 0;
         int rerankedPrefix = rawDocuments.size();
 
-        if (selectedReranker instanceof CrossEncoderReranker ce) {
-            ranked = ce.rerank(rawDocuments, query, intent, targetSymbol, targetSymbols, finalTopK);
-            CrossEncoderReranker.CrossEncoderReport rep = ce.getLastReport();
-            if (rep != null) {
-                actualRerankerName = rep.actualReranker();
-                fallbackReason = rep.fallbackReason();
-                modelInputTokenLimit = rep.modelInputTokenLimit();
-                rerankedPrefix = rep.rerankedPrefix();
-            } else {
-                actualRerankerName = ce.isInitialized() ? "cross-encoder" : "heuristic";
-                modelInputTokenLimit = ce.getSequenceLength();
-                rerankedPrefix = Math.min(rawDocuments.size(), ce.getMaxCandidates());
-            }
-        } else if (selectedReranker instanceof RetrievalReranker rr && targetSymbols != null && targetSymbols.size() > 1) {
-            ranked = rr.rerankWithSymbols(rawDocuments, intent, targetSymbols, finalTopK);
-            actualRerankerName = rr.name();
-            rerankedPrefix = rawDocuments.size();
-        } else if (selectedReranker != null) {
-            ranked = selectedReranker.rerank(rawDocuments, intent, targetSymbol, finalTopK);
+        if (selectedReranker != null) {
+            ranked = selectedReranker.rerank(rawDocuments, query, intent, targetSymbol, targetSymbols, finalTopK);
             actualRerankerName = selectedReranker.name();
             rerankedPrefix = rawDocuments.size();
+
+            if (selectedReranker instanceof CrossEncoderReranker ce) {
+                CrossEncoderReranker.CrossEncoderReport rep = ce.getLastReport();
+                if (rep != null) {
+                    actualRerankerName = rep.actualReranker();
+                    fallbackReason = rep.fallbackReason();
+                    modelInputTokenLimit = rep.modelInputTokenLimit();
+                    rerankedPrefix = rep.rerankedPrefix();
+                } else {
+                    actualRerankerName = ce.isInitialized() ? "cross-encoder" : "heuristic";
+                    modelInputTokenLimit = ce.getSequenceLength();
+                    rerankedPrefix = Math.min(rawDocuments.size(), ce.getMaxCandidates());
+                }
+            }
         } else {
             ranked = rawDocuments;
         }

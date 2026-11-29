@@ -144,7 +144,7 @@ public class CrossEncoderReranker implements RerankingStrategy, AutoCloseable {
         List<Document> heuristicRanked;
         if (heuristicReranker != null) {
             if (targetSymbols != null && !targetSymbols.isEmpty()) {
-                heuristicRanked = heuristicReranker.rerankWithSymbols(documents, intent, targetSymbols, documents.size());
+                heuristicRanked = heuristicReranker.rerankWithSymbols(documents, intent, targetSymbol, targetSymbols, documents.size());
             } else {
                 heuristicRanked = heuristicReranker.rerank(documents, intent, targetSymbol, documents.size());
             }

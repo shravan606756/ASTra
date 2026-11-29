@@ -219,4 +219,33 @@ class SymbolExtractorTest {
         assertEquals(Optional.of("AstObserver"), extractor.extract("AstObserver.class"));
         assertEquals(Optional.of("KotlinService"), extractor.extract("KotlinService.kt"));
     }
+
+    @Test
+    @DisplayName("Explicit parenthesized method takes priority over unparenthesized dotted member regardless of scan order")
+    void testExplicitParenthesizedMethodPrioritizedOverUnparenthesizedDottedMember() {
+        // Form 1: Dotted member first, then explicit parenthesized method
+        String query1 = "How does Node.remove call unlink()?";
+        assertEquals(Optional.of("unlink"), extractor.extract(query1),
+                "Explicit parenthesized method unlink() must take priority over unparenthesized Node.remove");
+
+        SymbolExtractor.ExtractedSymbols detailed1 = extractor.extractDetailed(query1);
+        assertEquals(Optional.of("unlink"), detailed1.primarySymbol());
+        assertTrue(detailed1.classSymbols().contains("Node"));
+        assertTrue(detailed1.methodSymbols().contains("remove"));
+        assertTrue(detailed1.methodSymbols().contains("unlink"));
+        assertTrue(detailed1.allSymbols().containsAll(List.of("Node", "remove", "unlink")));
+
+        // Form 2: Explicit parenthesized method first, then dotted member
+        String query2 = "In unlink(), why does Node.remove fail?";
+        assertEquals(Optional.of("unlink"), extractor.extract(query2),
+                "Explicit parenthesized method unlink() must take priority regardless of scan order");
+
+        SymbolExtractor.ExtractedSymbols detailed2 = extractor.extractDetailed(query2);
+        assertEquals(Optional.of("unlink"), detailed2.primarySymbol());
+        assertTrue(detailed2.allSymbols().containsAll(List.of("Node", "remove", "unlink")));
+
+        // Sole unparenthesized dotted member still resolves to that member when no parens exist
+        String query3 = "Explain Node.remove method";
+        assertEquals(Optional.of("remove"), extractor.extract(query3));
+    }
 }

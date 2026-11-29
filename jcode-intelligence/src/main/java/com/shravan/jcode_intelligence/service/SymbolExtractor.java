@@ -102,7 +102,8 @@ public class SymbolExtractor {
         Set<String> seen = new LinkedHashSet<>();
         List<String> methodSymbols = new ArrayList<>();
         List<String> classSymbols = new ArrayList<>();
-        Optional<String> primaryMethod = Optional.empty();
+        Optional<String> explicitParenthesizedMethod = Optional.empty();
+        Optional<String> unparenthesizedDottedMember = Optional.empty();
 
         // 1. Qualified calls or source-file references: JavaParser.parse(), Node.remove, MethodFragmenter.java
         Matcher qualMatcher = QUALIFIED_SYMBOL_PATTERN.matcher(query);
@@ -119,8 +120,8 @@ public class SymbolExtractor {
             }
             if (!isCommonWord(memberOrSuffix) && seen.add(memberOrSuffix)) {
                 methodSymbols.add(memberOrSuffix);
-                if (primaryMethod.isEmpty()) {
-                    primaryMethod = Optional.of(memberOrSuffix);
+                if (unparenthesizedDottedMember.isEmpty()) {
+                    unparenthesizedDottedMember = Optional.of(memberOrSuffix);
                 }
             }
         }
@@ -133,8 +134,8 @@ public class SymbolExtractor {
                 if (seen.add(method)) {
                     methodSymbols.add(method);
                 }
-                if (primaryMethod.isEmpty()) {
-                    primaryMethod = Optional.of(method);
+                if (explicitParenthesizedMethod.isEmpty()) {
+                    explicitParenthesizedMethod = Optional.of(method);
                 }
             }
         }
@@ -158,10 +159,15 @@ public class SymbolExtractor {
         }
 
         // Determine primary symbol in priority order:
-        // primary method (qualified or with parens) > first class name > first camelCase method
+        // 1. Explicit parenthesized method (method() or Type.method())
+        // 2. Unparenthesized dotted member (Type.member)
+        // 3. First class name
+        // 4. First standalone camelCase method
         Optional<String> primarySymbol;
-        if (primaryMethod.isPresent()) {
-            primarySymbol = primaryMethod;
+        if (explicitParenthesizedMethod.isPresent()) {
+            primarySymbol = explicitParenthesizedMethod;
+        } else if (unparenthesizedDottedMember.isPresent()) {
+            primarySymbol = unparenthesizedDottedMember;
         } else if (!classSymbols.isEmpty()) {
             primarySymbol = Optional.of(classSymbols.get(0));
         } else if (!methodSymbols.isEmpty()) {

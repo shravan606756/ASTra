@@ -1442,3 +1442,59 @@ The query/chunk pair is tokenized with `HuggingFaceTokenizer.encode(query, chunk
    ```bash
    mvn test -Dtest=JavaParserCrossEncoderCalibrationTest -Dastra.benchmark.cross-encoder=true
    ```
+
+---
+
+## 18. Storage Identity Compatibility and Reindex Migration Plan
+
+### Overview
+
+ASTra uses deterministic UUID primary keys for dense storage in PostgreSQL (`vector_store` table) and generation-scoped directories for sparse retrieval in Apache Lucene (`LuceneGenerationStore`). 
+
+The current release introduces **Identity Scheme Version 2 (`v2`)**, updating primary-key derivation in `DocumentIdGenerator` and chunk ID formats in `ChunkGenerator` and `MethodFragmenter`.
+
+### Version Comparison
+
+| Property | Version 1 (`v1` Legacy) | Version 2 (`v2` Current) |
+|---|---|---|
+| **Path Normalization** | Heuristic stripping of path segments (`/temp/`, `/tmp/`, `/repo-*/`) | Relativized strictly against known checkout root (`checkoutRoot.relativize()`), preserving legitimate repo directories |
+| **Callable Chunk ID** | Included modifiers, return type, parameter names, and throws clause | Formatted as `parentChunkId::TYPE::name(type1,type2,...)` |
+| **Nested Type Chunk ID** | Only immediate outer parent in owner chain | Complete ancestor owner chain: `package.Outer$Inner$DeeplyNested::TYPE` |
+| **ID Seed & UUID** | Volatile: harmless edits in modifiers/throws/parameter names changed UUID | Invariant: identity key only; harmless edits retain identical UUID |
+| **Metadata Tagging** | No version tag | Tagged with `"identity_version": "v2"` in document metadata |
+
+### Store Impact and Deduplication
+
+1. **Dense Store (PostgreSQL `vector_store`)**:
+   - Primary key is an RFC-4122 type 3 UUID computed from `repoId:normalizedPath:chunkId:identityKey:lineRange:fragmentIndex`.
+   - Because `v2` derives different coordinate seeds for paths, nested classes, and callables, reindexing without cleaning previous `v1` records will **orphan** existing `v1` rows (they will not overwrite or deduplicate in-place).
+2. **Sparse Store (Apache Lucene)**:
+   - Index directories are generation-scoped (`gen_<timestamp>_<uuid>`).
+   - A reindex stages a new isolated generation and atomically updates the repository's `current` pointer. Previous `v1` generations are superseded and unreferenced without leaving orphan documents in retrieval.
+
+### Reindex Procedures
+
+#### Option A: Full Application Reindex (Recommended)
+Trigger a full reindex through the CLI or REST API:
+```bash
+# Via Companion CLI:
+astra index /path/to/repository --force
+
+# Or via REST API:
+curl -X POST "http://localhost:8080/api/v1/index?path=/path/to/repository&force=true"
+```
+When running the streaming indexing pipeline, `StreamingIndexingService` cleans up obsolete dense vectors automatically upon staging completion.
+
+#### Option B: SQL Migration & Sweep for PostgreSQL Dense Store
+To sweep legacy `v1` documents directly from the database:
+```sql
+-- Sweep all legacy v1 documents lacking the v2 identity tag:
+DELETE FROM vector_store
+WHERE metadata->>'identity_version' IS NULL
+   OR metadata->>'identity_version' != 'v2';
+
+-- Or sweep for a specific repository:
+DELETE FROM vector_store
+WHERE metadata->>'repositoryId' = 'my-repo'
+  AND (metadata->>'identity_version' IS NULL OR metadata->>'identity_version' != 'v2');
+```

@@ -16,6 +16,45 @@ import java.util.UUID;
  */
 public final class DocumentIdGenerator {
 
+    /**
+     * Current storage identity scheme version.
+     *
+     * <p><b>Identity Scheme Version History:</b>
+     * <ul>
+     *   <li><b>v1</b>: Legacy scheme using heuristic path prefix stripping (which stripped legitimate
+     *       repo folders like {@code temp/}, {@code tmp/}, {@code repo-*}) and unnormalized callable
+     *       signatures in chunk IDs and seeds (which included volatile modifiers, throws clauses,
+     *       and parameter names).</li>
+     *   <li><b>v2 (current)</b>: Relativizes source paths against known checkout roots (preserving
+     *       repository directory structure), incorporates full enclosing owner chains for nested
+     *       types, and keys callables by stable identity key {@code name(paramType1,paramType2,...)}.</li>
+     * </ul>
+     *
+     * <p><b>Compatibility, Deduplication, and Store Migration:</b>
+     * <ul>
+     *   <li><b>Dense Store (pgvector / {@code vector_store} table)</b>:
+     *       Documents are keyed by deterministic UUID. Because v2 derives distinct seeds for paths
+     *       and callables, re-indexing an existing repository without cleaning up previous v1 records
+     *       will leave v1 rows orphaned (they will not be deduplicated in-place because their UUIDs differ).
+     *       <br><b>Migration / Reindex steps:</b>
+     *       <ol>
+     *         <li>Run a full repository reindex via {@code POST /api/v1/index} or CLI {@code astra index}.
+     *             In streaming indexing, {@code StreamingIndexingService} removes stale dense vectors
+     *             upon publish completion.</li>
+     *         <li>Alternatively, sweep legacy v1 rows directly:
+     *             {@code DELETE FROM vector_store WHERE metadata->>'repositoryId' = :repoId AND (metadata->>'identity_version' IS NULL OR metadata->>'identity_version' != 'v2');}</li>
+     *       </ol>
+     *   </li>
+     *   <li><b>Sparse Store (Apache Lucene)</b>:
+     *       Lucene indexes are managed by {@code LuceneGenerationStore} in generation-isolated directories
+     *       ({@code gen_<timestamp>_<uuid>}). Re-indexing stages a new isolated v2 generation and atomically
+     *       promotes it to {@code current}. Old generations are superseded and unreferenced without leaving
+     *       orphaned documents in sparse search.</li>
+     * </ul>
+     */
+    public static final String IDENTITY_VERSION = "v2";
+    public static final String METADATA_IDENTITY_VERSION = "identity_version";
+
     private static final java.util.regex.Pattern KNOWN_CHECKOUT_ROOT_PATTERN = java.util.regex.Pattern.compile(
             "(?i)^(?:(?:[a-zA-Z]:)?/(?:Users/[^/]+/AppData/Local/Temp|tmp|temp|var/tmp|(?:private/)?(?:tmp|var/folders/[^/]+/[^/]+/t))|AppData/Local/Temp)/(?:astra-repo-[^/]+|checkout-[^/]+|junit-?[a-zA-Z0-9_-]+)/(.*)$"
     );

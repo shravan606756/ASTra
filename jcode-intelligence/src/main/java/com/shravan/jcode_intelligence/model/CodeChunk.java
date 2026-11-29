@@ -18,6 +18,7 @@ public class CodeChunk {
     private String id;
     private String type;
     private String repositoryId;
+    private String identityVersion = "v2";
 
     // ── Hierarchy & Nesting ───────────────────────────────────
 
@@ -222,6 +223,14 @@ public class CodeChunk {
 
     public void setIdentityKey(String identityKey) {
         this.identityKey = identityKey;
+    }
+
+    public String getIdentityVersion() {
+        return identityVersion;
+    }
+
+    public void setIdentityVersion(String identityVersion) {
+        this.identityVersion = identityVersion;
     }
 
     public String getContent() {

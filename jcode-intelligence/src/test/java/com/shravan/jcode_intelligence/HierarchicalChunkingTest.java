@@ -23,7 +23,8 @@ import java.util.stream.Collectors;
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
- * Comprehensive test suite for the refined hierarchical AST-aware chunking system.
+ * Comprehensive test suite for the refined hierarchical AST-aware chunking
+ * system.
  */
 public class HierarchicalChunkingTest {
 
@@ -53,30 +54,30 @@ public class HierarchicalChunkingTest {
     void testNormalClassProducesHierarchicalChunks() {
         String code = """
                 package com.example.service;
-                
+
                 import java.util.List;
-                
+
                 /**
                  * Manages user accounts.
                  */
                 @Service
                 public class UserService extends BaseService implements Serializable {
-                
+
                     private final UserRepository repo;
                     private int maxRetries;
-                
+
                     public UserService(UserRepository repo) {
                         this.repo = repo;
                     }
-                
+
                     public User findById(long id) {
                         return repo.findById(id).orElseThrow();
                     }
-                
+
                     public List<User> findAll() {
                         return repo.findAll();
                     }
-                
+
                     private void validateUser(User user) {
                         if (user == null) throw new IllegalArgumentException();
                     }
@@ -125,21 +126,21 @@ public class HierarchicalChunkingTest {
     void testInnerClassesRepresentedAsClassWithNestingMetadata() {
         String code = """
                 package com.example;
-                
+
                 public class Outer {
                     private int x;
-                
+
                     public void outerMethod() {
                         System.out.println("outer");
                     }
-                
+
                     public static class Inner {
                         private String name;
-                
+
                         public void innerMethod() {
                             System.out.println("inner");
                         }
-                
+
                         public static class DeepInner {
                             public void deepMethod() {
                                 System.out.println("deep");
@@ -264,7 +265,8 @@ public class HierarchicalChunkingTest {
 
         assertFalse(fragments.isEmpty(), "Should produce fragments for oversized methods");
 
-        // Fragments from ServiceAlpha and ServiceBeta must have non-null, stable chunk IDs
+        // Fragments from ServiceAlpha and ServiceBeta must have non-null, stable chunk
+        // IDs
         for (CodeChunk frag : fragments) {
             assertNotNull(frag.getId(), "Fragment chunk ID must not be null");
             assertNotNull(frag.getParentChunkId(), "Fragment parentChunkId must not be null");
@@ -280,14 +282,17 @@ public class HierarchicalChunkingTest {
 
         assertFalse(alphaFrags.isEmpty(), "ServiceAlpha should have fragments");
         assertFalse(betaFrags.isEmpty(), "ServiceBeta should have fragments");
-        assertEquals(alphaFrags.size(), betaFrags.size(), "Both identical methods should produce the same number of fragments");
+        assertEquals(alphaFrags.size(), betaFrags.size(),
+                "Both identical methods should produce the same number of fragments");
 
         // Convert chunks to documents (which invokes DocumentIdGenerator)
         DocumentConverter converter = new DocumentConverter();
         List<org.springframework.ai.document.Document> docs = converter.convert(fragments);
 
-        Set<String> docIds = docs.stream().map(org.springframework.ai.document.Document::getId).collect(Collectors.toSet());
-        assertEquals(docs.size(), docIds.size(), "All converted fragment document IDs must be unique across classes in the same file");
+        Set<String> docIds = docs.stream().map(org.springframework.ai.document.Document::getId)
+                .collect(Collectors.toSet());
+        assertEquals(docs.size(), docIds.size(),
+                "All converted fragment document IDs must be unique across classes in the same file");
 
         for (int i = 0; i < alphaFrags.size(); i++) {
             CodeChunk aFrag = alphaFrags.get(i);
@@ -300,7 +305,8 @@ public class HierarchicalChunkingTest {
             String bDocId = DocumentIdGenerator.generateDeterministicId(bFrag);
 
             assertNotEquals(aDocId, bDocId,
-                    "Fragment document IDs must differ between ServiceAlpha and ServiceBeta for corresponding fragment index " + i);
+                    "Fragment document IDs must differ between ServiceAlpha and ServiceBeta for corresponding fragment index "
+                            + i);
         }
     }
 
@@ -352,14 +358,16 @@ public class HierarchicalChunkingTest {
         assertFalse(stringOverloadFrags.isEmpty(), "process(String) must produce fragments");
         assertFalse(intOverloadFrags.isEmpty(), "process(int) must produce fragments");
 
-        // Verify that chunk IDs and document UUIDs differ between corresponding fragments of the overloads
+        // Verify that chunk IDs and document UUIDs differ between corresponding
+        // fragments of the overloads
         for (int i = 0; i < Math.min(stringOverloadFrags.size(), intOverloadFrags.size()); i++) {
             CodeChunk strFrag = stringOverloadFrags.get(i);
             CodeChunk intFrag = intOverloadFrags.get(i);
 
             assertNotEquals(strFrag.getId(), intFrag.getId(),
                     "Fragment chunk IDs must differ between overloaded methods for fragment index " + i);
-            assertTrue(strFrag.getId().contains("process(String)"), "Chunk ID should incorporate String overload signature");
+            assertTrue(strFrag.getId().contains("process(String)"),
+                    "Chunk ID should incorporate String overload signature");
             assertTrue(intFrag.getId().contains("process(int)"), "Chunk ID should incorporate int overload signature");
 
             String strDocId = DocumentIdGenerator.generateDeterministicId(strFrag);
@@ -394,18 +402,23 @@ public class HierarchicalChunkingTest {
         assertEquals(2, methods.size(), "Should have 2 methods");
 
         CodeChunk intCalc = methods.stream().filter(m -> m.getSignature().contains("int a")).findFirst().orElseThrow();
-        CodeChunk doubleCalc = methods.stream().filter(m -> m.getSignature().contains("double a")).findFirst().orElseThrow();
+        CodeChunk doubleCalc = methods.stream().filter(m -> m.getSignature().contains("double a")).findFirst()
+                .orElseThrow();
 
         assertNotEquals(intCalc.getId(), doubleCalc.getId(), "Overloaded methods must have distinct chunk IDs");
         assertTrue(intCalc.getId().contains("calculate"), "Chunk ID must contain method name");
-        assertTrue(intCalc.getId().contains("int a") || intCalc.getId().contains("int"), "Chunk ID must contain overload signature");
-        assertTrue(doubleCalc.getId().contains("double a") || doubleCalc.getId().contains("double"), "Chunk ID must contain overload signature");
+        assertTrue(intCalc.getId().contains("int a") || intCalc.getId().contains("int"),
+                "Chunk ID must contain overload signature");
+        assertTrue(doubleCalc.getId().contains("double a") || doubleCalc.getId().contains("double"),
+                "Chunk ID must contain overload signature");
 
         List<CodeChunk> constructors = chunks.stream().filter(c -> "CONSTRUCTOR".equals(c.getType())).toList();
         assertEquals(2, constructors.size(), "Should have 2 constructors");
 
-        CodeChunk ctor1 = constructors.stream().filter(c -> !c.getSignature().contains("precision")).findFirst().orElseThrow();
-        CodeChunk ctor2 = constructors.stream().filter(c -> c.getSignature().contains("precision")).findFirst().orElseThrow();
+        CodeChunk ctor1 = constructors.stream().filter(c -> !c.getSignature().contains("precision")).findFirst()
+                .orElseThrow();
+        CodeChunk ctor2 = constructors.stream().filter(c -> c.getSignature().contains("precision")).findFirst()
+                .orElseThrow();
 
         assertNotEquals(ctor1.getId(), ctor2.getId(), "Overloaded constructors must have distinct chunk IDs");
         assertTrue(ctor1.getId().contains("Calculator(String)"));
@@ -434,7 +447,7 @@ public class HierarchicalChunkingTest {
                 package com.example.service;
 
                 public class OrderService {
-                    // Removed throws and public modifier, renamed parameters
+                    // Removed public and throws, renamed parameters
                     OrderService(String orderServiceName, int retryCount) {
                         // init
                     }
@@ -449,8 +462,10 @@ public class HierarchicalChunkingTest {
         List<CodeChunk> chunksBefore = parseAndChunk(codeBefore);
         List<CodeChunk> chunksAfter = parseAndChunk(codeAfter);
 
-        CodeChunk methodBefore = chunksBefore.stream().filter(c -> "METHOD".equals(c.getType())).findFirst().orElseThrow();
-        CodeChunk methodAfter = chunksAfter.stream().filter(c -> "METHOD".equals(c.getType())).findFirst().orElseThrow();
+        CodeChunk methodBefore = chunksBefore.stream().filter(c -> "METHOD".equals(c.getType())).findFirst()
+                .orElseThrow();
+        CodeChunk methodAfter = chunksAfter.stream().filter(c -> "METHOD".equals(c.getType())).findFirst()
+                .orElseThrow();
 
         // Chunk IDs must match exactly
         assertEquals(methodBefore.getId(), methodAfter.getId(),
@@ -463,8 +478,10 @@ public class HierarchicalChunkingTest {
                 "Method document UUID must remain invariant to harmless edits in callable signature");
 
         // Constructor chunk IDs and UUIDs must match exactly
-        CodeChunk ctorBefore = chunksBefore.stream().filter(c -> "CONSTRUCTOR".equals(c.getType())).findFirst().orElseThrow();
-        CodeChunk ctorAfter = chunksAfter.stream().filter(c -> "CONSTRUCTOR".equals(c.getType())).findFirst().orElseThrow();
+        CodeChunk ctorBefore = chunksBefore.stream().filter(c -> "CONSTRUCTOR".equals(c.getType())).findFirst()
+                .orElseThrow();
+        CodeChunk ctorAfter = chunksAfter.stream().filter(c -> "CONSTRUCTOR".equals(c.getType())).findFirst()
+                .orElseThrow();
 
         assertEquals(ctorBefore.getId(), ctorAfter.getId(),
                 "Constructor chunk ID must be invariant to harmless edits");
@@ -537,7 +554,8 @@ public class HierarchicalChunkingTest {
         for (CodeChunk frag : fragments) {
             assertNotNull(frag.getParentCallableId(), "Fragment must have non-null parentCallableId");
             assertNotNull(frag.getLogicalId(), "Fragment must have non-null logicalId");
-            assertTrue(frag.getParentCallableId().contains("::METHOD::"), "parentCallableId must reference parent METHOD");
+            assertTrue(frag.getParentCallableId().contains("::METHOD::"),
+                    "parentCallableId must reference parent METHOD");
             assertTrue(frag.getParentCallableId().contains("work"), "parentCallableId must contain method identity");
             assertTrue(frag.getLogicalId().endsWith("#fragment" + frag.getFragmentIndex()),
                     "logicalId must end with fragment index");
@@ -674,7 +692,8 @@ public class HierarchicalChunkingTest {
 
         assertFalse(fragments.isEmpty(), "Must produce sub-fragments for giant line");
 
-        // Collect all fragment bodies and verify the entire 500-char payload is preserved without truncation
+        // Collect all fragment bodies and verify the entire 500-char payload is
+        // preserved without truncation
         StringBuilder reconstructedPayload = new StringBuilder();
         for (CodeChunk frag : fragments) {
             String content = frag.getContent();
@@ -696,6 +715,62 @@ public class HierarchicalChunkingTest {
         assertTrue(hasContinuationMarker, "Sub-fragmented giant line must explicitly mark continuation");
     }
 
+    @Test
+    void testSubFragmentLineNumbersClampedToStatementEndLine() {
+        ChunkingConfig tinyConfig = createConfig(100, 60);
+        ChunkBudgetEstimator tinyEstimator = new CharBasedBudgetEstimator(tinyConfig);
+        MetadataExtractor extractor = new MetadataExtractor();
+        ClassSummaryBuilder summaryBuilder = new ClassSummaryBuilder();
+        MethodFragmenter fragmenter = new MethodFragmenter(extractor, tinyEstimator);
+        ChunkGenerator gen = new ChunkGenerator(extractor, summaryBuilder, fragmenter, tinyEstimator);
+        AstVisitor visitor = new AstVisitor(gen);
+
+        // A statement spanning lines 6 to 10 with multiple lines
+        String code = """
+                package com.example.subfrag;
+
+                public class MultiLineStatementService {
+                    public void process() {
+                        String result = "Line 1"
+                                + "Line 2 is long enough to trigger sub fragmentation"
+                                + "Line 3 is also long enough"
+                                + "Line 4 is the end";
+                        System.out.println(result);
+                    }
+                }
+                """;
+
+        List<CodeChunk> chunks = parseFromVisitor(code, visitor);
+        List<CodeChunk> fragments = chunks.stream()
+                .filter(c -> "METHOD_FRAGMENT".equals(c.getType()))
+                .toList();
+
+        assertFalse(fragments.isEmpty(), "Must produce fragments");
+        for (CodeChunk frag : fragments) {
+            assertTrue(frag.getStartLine() >= 5, "Start line must be within method");
+            assertTrue(frag.getEndLine() <= 11, "End line must be clamped to statement / method end line, actual: " + frag.getEndLine());
+            assertTrue(frag.getStartLine() <= frag.getEndLine(), "Start line must be <= end line");
+        }
+    }
+
+    @Test
+    void testDocumentMetadataContainsIdentityVersionV2() {
+        String code = """
+                package com.example.version;
+
+                public class VersionService {
+                    public void test() {}
+                }
+                """;
+        List<CodeChunk> chunks = parseAndChunk(code);
+        assertFalse(chunks.isEmpty());
+        for (CodeChunk chunk : chunks) {
+            assertEquals("v2", chunk.getIdentityVersion(), "CodeChunk must have identityVersion v2");
+            org.springframework.ai.document.Document doc = new com.shravan.jcode_intelligence.converter.DocumentConverter().convert(chunk);
+            assertEquals("v2", doc.getMetadata().get("identity_version"), "Converted document must carry identity_version=v2");
+        }
+    }
+
     // ═══════════════════════════════════════════════════════════
     // Test 8: Multi-group local variable retention across intervening fragments
     // ═══════════════════════════════════════════════════════════
@@ -710,7 +785,8 @@ public class HierarchicalChunkingTest {
         ChunkGenerator gen = new ChunkGenerator(extractor, summaryBuilder, fragmenter, tinyEstimator);
         AstVisitor visitor = new AstVisitor(gen);
 
-        // Group 0 declares a & b. Group 1 only executes without declarations. Group 2 executes.
+        // Group 0 declares a & b. Group 1 only executes without declarations. Group 2
+        // executes.
         String code = """
                 package com.example.scope;
 
@@ -732,7 +808,8 @@ public class HierarchicalChunkingTest {
 
         assertTrue(fragments.size() >= 3, "Expected at least 3 fragments due to small budget");
 
-        // In the 3rd fragment (index 2), rootA and rootB must be present in the declarations preamble
+        // In the 3rd fragment (index 2), rootA and rootB must be present in the
+        // declarations preamble
         CodeChunk thirdFragment = fragments.get(2);
         assertTrue(thirdFragment.getContent().contains("rootA"),
                 "Variables declared in group 0 must be retained in group 2 even when group 1 has no declarations");
@@ -778,11 +855,13 @@ public class HierarchicalChunkingTest {
         CodeChunk ctorChunk = chunks.stream()
                 .filter(c -> "CONSTRUCTOR".equals(c.getType()))
                 .findFirst().orElseThrow();
-        assertTrue(ctorChunk.getContent().contains("// Enclosing: OrderService"), "Constructor must have enclosing header");
+        assertTrue(ctorChunk.getContent().contains("// Enclosing: OrderService"),
+                "Constructor must have enclosing header");
     }
 
     // ═══════════════════════════════════════════════════════════
-    // Test 10: Record decomposition with components, constructors, fields & nested enums
+    // Test 10: Record decomposition with components, constructors, fields & nested
+    // enums
     // ═══════════════════════════════════════════════════════════
 
     @Test
@@ -913,9 +992,14 @@ public class HierarchicalChunkingTest {
     private ChunkingConfig createConfig(int maxMethodChars, int maxFragmentChars) {
         return new ChunkingConfig() {
             @Override
-            public int getMaxMethodChars() { return maxMethodChars; }
+            public int getMaxMethodChars() {
+                return maxMethodChars;
+            }
+
             @Override
-            public int getMaxFragmentChars() { return maxFragmentChars; }
+            public int getMaxFragmentChars() {
+                return maxFragmentChars;
+            }
         };
     }
 }

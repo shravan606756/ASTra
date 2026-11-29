@@ -101,7 +101,10 @@ public class MethodFragmenter implements CodeFragmenter {
 
         for (int i = 0; i < statements.size(); i++) {
             Statement stmt = statements.get(i);
-            String stmtText = stmt.toString();
+            String stmtText = stmt.getTokenRange()
+                    .map(Object::toString)
+                    .filter(s -> !s.isBlank())
+                    .orElseGet(stmt::toString);
 
             // If a single AST statement exceeds the fragment budget by itself (e.g. giant generated switch or array init)
             if (budgetEstimator.exceedsFragmentBudget(stmtText)) {
@@ -203,18 +206,25 @@ public class MethodFragmenter implements CodeFragmenter {
                                            String packageName) {
 
         int maxFragmentChars = budgetEstimator.getMaxFragmentBudget();
-        String[] lines = stmtText.split("\r?\n");
+        String effectiveStmtText = stmt.getTokenRange()
+                .map(Object::toString)
+                .filter(s -> !s.isBlank())
+                .orElse(stmtText);
+        String[] lines = effectiveStmtText.split("\r?\n");
 
         StringBuilder currentSubBuffer = new StringBuilder();
         int currentFragmentIndex = startFragmentIndex;
 
         int stmtStartLine = extractor.getStartLine(stmt);
+        int stmtEndLine = extractor.getEndLine(stmt);
         int subBufferStartLine = stmtStartLine;
         int subBufferEndLine = stmtStartLine;
 
         for (int lineIdx = 0; lineIdx < lines.length; lineIdx++) {
             String line = lines[lineIdx];
-            int currentLineNumber = (stmtStartLine > 0) ? stmtStartLine + lineIdx : -1;
+            int currentLineNumber = (stmtStartLine > 0)
+                    ? (stmtEndLine > 0 ? Math.min(stmtStartLine + lineIdx, stmtEndLine) : stmtStartLine + lineIdx)
+                    : -1;
 
             // If appending this line exceeds budget, flush accumulated buffer first
             if (currentSubBuffer.length() > 0 && currentSubBuffer.length() + line.length() > maxFragmentChars) {
@@ -222,8 +232,8 @@ public class MethodFragmenter implements CodeFragmenter {
                 String fullContent = formatFragmentContent(signature, contextPreamble, currentSubBuffer.toString(), currentFragmentIndex, enclosingClass, packageName);
 
                 CodeChunk chunk = buildFragmentChunk(declaration, cu, parentChunkId, methodName, signature, fullContent, currentFragmentIndex, originalLength, callableType);
-                chunk.setStartLine(subBufferStartLine);
-                chunk.setEndLine(subBufferEndLine);
+                chunk.setStartLine(clampLine(subBufferStartLine, stmtEndLine));
+                chunk.setEndLine(clampLine(subBufferEndLine, stmtEndLine));
                 fragments.add(chunk);
 
                 currentSubBuffer = new StringBuilder();
@@ -239,8 +249,8 @@ public class MethodFragmenter implements CodeFragmenter {
                         String fullContent = formatFragmentContent(signature, contextPreamble, currentSubBuffer.toString(), currentFragmentIndex, enclosingClass, packageName);
 
                         CodeChunk chunk = buildFragmentChunk(declaration, cu, parentChunkId, methodName, signature, fullContent, currentFragmentIndex, originalLength, callableType);
-                        chunk.setStartLine(subBufferStartLine);
-                        chunk.setEndLine(currentLineNumber);
+                        chunk.setStartLine(clampLine(subBufferStartLine, stmtEndLine));
+                        chunk.setEndLine(clampLine(currentLineNumber, stmtEndLine));
                         fragments.add(chunk);
 
                         currentSubBuffer = new StringBuilder();
@@ -256,8 +266,8 @@ public class MethodFragmenter implements CodeFragmenter {
                     String fullContent = formatFragmentContent(signature, contextPreamble, sliceText + explicitContinuation, currentFragmentIndex, enclosingClass, packageName);
 
                     CodeChunk chunk = buildFragmentChunk(declaration, cu, parentChunkId, methodName, signature, fullContent, currentFragmentIndex, originalLength, callableType);
-                    chunk.setStartLine(currentLineNumber);
-                    chunk.setEndLine(currentLineNumber);
+                    chunk.setStartLine(clampLine(currentLineNumber, stmtEndLine));
+                    chunk.setEndLine(clampLine(currentLineNumber, stmtEndLine));
                     fragments.add(chunk);
 
                     currentFragmentIndex++;
@@ -281,14 +291,20 @@ public class MethodFragmenter implements CodeFragmenter {
             String fullContent = formatFragmentContent(signature, contextPreamble, currentSubBuffer.toString(), currentFragmentIndex, enclosingClass, packageName);
 
             CodeChunk chunk = buildFragmentChunk(declaration, cu, parentChunkId, methodName, signature, fullContent, currentFragmentIndex, originalLength, callableType);
-            chunk.setStartLine(subBufferStartLine);
-            chunk.setEndLine(subBufferEndLine);
+            chunk.setStartLine(clampLine(subBufferStartLine, stmtEndLine));
+            chunk.setEndLine(clampLine(subBufferEndLine, stmtEndLine));
             fragments.add(chunk);
 
             currentFragmentIndex++;
         }
 
         return currentFragmentIndex;
+    }
+
+    private int clampLine(int line, int maxLine) {
+        if (line <= 0) return line;
+        if (maxLine > 0 && line > maxLine) return maxLine;
+        return line;
     }
 
     /**

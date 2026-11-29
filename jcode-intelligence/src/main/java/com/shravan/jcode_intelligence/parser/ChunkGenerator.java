@@ -16,6 +16,24 @@ import java.util.*;
 
 /**
  * Orchestrates hierarchical AST-aware chunk generation for Java source code.
+ *
+ * <h3>Chunk ID Scheme (Identity Version: v2)</h3>
+ * <ul>
+ *   <li><b>Type chunks (CLASS, INTERFACE, ENUM, RECORD)</b>:
+ *       Format: {@code [package.][EnclosingClass$...$]ClassName::TYPE}.
+ *       Deeply nested types include their complete outer enclosing ancestor chain.</li>
+ *   <li><b>Callable chunks (METHOD, CONSTRUCTOR)</b>:
+ *       Format: {@code parentChunkId::TYPE::name(paramType1,paramType2,...)}.
+ *       Callable identities exclude modifiers (e.g. {@code synchronized}), throws clauses,
+ *       and parameter names to maintain invariant chunk IDs across harmless signature edits.</li>
+ *   <li><b>Field chunks</b>:
+ *       Format: {@code parentChunkId::FIELD::fieldName}.</li>
+ * </ul>
+ *
+ * <h3>Compatibility & Store Reindexing</h3>
+ * <p>Transitioning from v1 to v2 changes chunk IDs and storage UUIDs for callables and nested types.
+ * Dense stores require reindexing or a sweep of legacy documents lacking {@code identity_version="v2"};
+ * sparse Lucene stores switch atomically on generation commit. See {@link com.shravan.jcode_intelligence.util.DocumentIdGenerator} for details.
  */
 @Component
 public class ChunkGenerator {

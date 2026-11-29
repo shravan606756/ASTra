@@ -64,12 +64,7 @@ public class PgVectorBulkWriter implements SmartLifecycle {
         this.jdbcTemplate = jdbcTemplate;
         this.config = config != null ? config : new EmbeddingQueueConfig();
         this.objectMapper = objectMapper != null ? objectMapper : new ObjectMapper();
-
-        String schema = (this.config.getSchemaName() != null && this.config.getSchemaName().matches("^[a-zA-Z_][a-zA-Z0-9_]*$"))
-                ? this.config.getSchemaName() : "public";
-        String table = (this.config.getTableName() != null && this.config.getTableName().matches("^[a-zA-Z_][a-zA-Z0-9_]*$"))
-                ? this.config.getTableName() : "vector_store";
-        this.targetTableName = schema + "." + table;
+        this.targetTableName = this.config.getQualifiedTableName();
         this.upsertSql = String.format("""
                 INSERT INTO %s (id, content, metadata, embedding)
                 VALUES (?::uuid, ?, ?::json, ?::vector)
@@ -78,6 +73,24 @@ public class PgVectorBulkWriter implements SmartLifecycle {
                     metadata = EXCLUDED.metadata,
                     embedding = EXCLUDED.embedding
                 """, targetTableName);
+    }
+
+    /**
+     * Returns the target schema-qualified table name for PGVector persistence.
+     *
+     * @return fully qualified target table name
+     */
+    public String getTargetTableName() {
+        return targetTableName;
+    }
+
+    /**
+     * Returns the parameterized SQL upsert statement.
+     *
+     * @return SQL upsert statement
+     */
+    public String getUpsertSql() {
+        return upsertSql;
     }
 
     /** Starts the configured daemon workers if the writer is not already running. */

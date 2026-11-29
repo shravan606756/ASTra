@@ -1,6 +1,8 @@
 package com.shravan.jcode_intelligence.sparse.analyzer;
 
 import org.apache.lucene.analysis.Analyzer;
+import org.apache.lucene.analysis.CharArraySet;
+import org.apache.lucene.analysis.StopFilter;
 import org.apache.lucene.analysis.TokenStream;
 import org.apache.lucene.analysis.Tokenizer;
 import org.apache.lucene.analysis.core.FlattenGraphFilter;
@@ -28,6 +30,16 @@ import static org.apache.lucene.analysis.miscellaneous.WordDelimiterGraphFilter.
  * <p>At index time, a {@link FlattenGraphFilter} is required to convert the graph
  * produced by {@link WordDelimiterGraphFilter} into a linear token stream acceptable
  * to Lucene's {@code IndexWriter}.
+ *
+ * <h3>Stopwords in Java Source Code</h3>
+ * <p>The baseline analyzers purposefully do <b>not</b> strip standard English stopwords.
+ * Common English stopwords (e.g. {@code "this"}, {@code "default"}, {@code "class"},
+ * {@code "new"}, {@code "for"}, {@code "while"}, {@code "return"}, {@code "case"})
+ * directly represent Java reserved keywords and syntax constructs. Stripping them degrades
+ * code intelligence queries targeting constructors ({@code "default constructor"}),
+ * loops ({@code "for loop"}), instantiations ({@code "new instance"}), or pattern matching.
+ * For ablation studies, {@link #createIndexAnalyzerWithStopwords(CharArraySet)} allows
+ * evaluating the impact of stopword removal under controlled experiments.
  */
 public class JavaSourceAnalyzer {
 
@@ -56,6 +68,25 @@ public class JavaSourceAnalyzer {
     }
 
     /**
+     * Creates an experimental index-time analyzer with an explicit stopword set for ablation studies.
+     */
+    public static Analyzer createIndexAnalyzerWithStopwords(CharArraySet stopWords) {
+        return new Analyzer() {
+            @Override
+            protected TokenStreamComponents createComponents(String fieldName) {
+                Tokenizer tokenizer = new StandardTokenizer();
+                TokenStream filter = new WordDelimiterGraphFilter(tokenizer, WORD_DELIMITER_FLAGS, null);
+                filter = new FlattenGraphFilter(filter);
+                filter = new LowerCaseFilter(filter);
+                if (stopWords != null && !stopWords.isEmpty()) {
+                    filter = new StopFilter(filter, stopWords);
+                }
+                return new TokenStreamComponents(tokenizer, filter);
+            }
+        };
+    }
+
+    /**
      * Creates a search-time analyzer suitable for Java source code queries.
      * Token chain: StandardTokenizer -> WordDelimiterGraphFilter -> LowerCaseFilter.
      */
@@ -66,6 +97,24 @@ public class JavaSourceAnalyzer {
                 Tokenizer tokenizer = new StandardTokenizer();
                 TokenStream filter = new WordDelimiterGraphFilter(tokenizer, WORD_DELIMITER_FLAGS, null);
                 filter = new LowerCaseFilter(filter);
+                return new TokenStreamComponents(tokenizer, filter);
+            }
+        };
+    }
+
+    /**
+     * Creates an experimental search-time analyzer with an explicit stopword set for ablation studies.
+     */
+    public static Analyzer createSearchAnalyzerWithStopwords(CharArraySet stopWords) {
+        return new Analyzer() {
+            @Override
+            protected TokenStreamComponents createComponents(String fieldName) {
+                Tokenizer tokenizer = new StandardTokenizer();
+                TokenStream filter = new WordDelimiterGraphFilter(tokenizer, WORD_DELIMITER_FLAGS, null);
+                filter = new LowerCaseFilter(filter);
+                if (stopWords != null && !stopWords.isEmpty()) {
+                    filter = new StopFilter(filter, stopWords);
+                }
                 return new TokenStreamComponents(tokenizer, filter);
             }
         };

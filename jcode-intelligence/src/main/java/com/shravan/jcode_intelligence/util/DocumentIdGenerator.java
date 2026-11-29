@@ -3,6 +3,8 @@ package com.shravan.jcode_intelligence.util;
 import com.shravan.jcode_intelligence.model.CodeChunk;
 
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.UUID;
 
 /**
@@ -14,20 +16,106 @@ import java.util.UUID;
  */
 public final class DocumentIdGenerator {
 
+    /**
+     * Current storage identity scheme version.
+     *
+     * <p><b>Identity Scheme Version History:</b>
+     * <ul>
+     *   <li><b>v1</b>: Legacy scheme using heuristic path prefix stripping (which stripped legitimate
+     *       repo folders like {@code temp/}, {@code tmp/}, {@code repo-*}) and unnormalized callable
+     *       signatures in chunk IDs and seeds (which included volatile modifiers, throws clauses,
+     *       and parameter names).</li>
+     *   <li><b>v2 (current)</b>: Relativizes source paths against known checkout roots (preserving
+     *       repository directory structure), incorporates full enclosing owner chains for nested
+     *       types, and keys callables by stable identity key {@code name(paramType1,paramType2,...)}.</li>
+     * </ul>
+     *
+     * <p><b>Compatibility, Deduplication, and Store Migration:</b>
+     * <ul>
+     *   <li><b>Dense Store (pgvector / {@code vector_store} table)</b>:
+     *       Documents are keyed by deterministic UUID. Because v2 derives distinct seeds for paths
+     *       and callables, re-indexing an existing repository without cleaning up previous v1 records
+     *       will leave v1 rows orphaned (they will not be deduplicated in-place because their UUIDs differ).
+     *       <br><b>Migration / Reindex steps:</b>
+     *       <ol>
+     *         <li>Run a full repository reindex via {@code POST /api/v1/index} or CLI {@code astra index}.
+     *             In streaming indexing, {@code StreamingIndexingService} removes stale dense vectors
+     *             upon publish completion.</li>
+     *         <li>Alternatively, sweep legacy v1 rows directly:
+     *             {@code DELETE FROM vector_store WHERE metadata->>'repositoryId' = :repoId AND (metadata->>'identity_version' IS NULL OR metadata->>'identity_version' != 'v2');}</li>
+     *       </ol>
+     *   </li>
+     *   <li><b>Sparse Store (Apache Lucene)</b>:
+     *       Lucene indexes are managed by {@code LuceneGenerationStore} in generation-isolated directories
+     *       ({@code gen_<timestamp>_<uuid>}). Re-indexing stages a new isolated v2 generation and atomically
+     *       promotes it to {@code current}. Old generations are superseded and unreferenced without leaving
+     *       orphaned documents in sparse search.</li>
+     * </ul>
+     */
+    public static final String IDENTITY_VERSION = "v2";
+    public static final String METADATA_IDENTITY_VERSION = "identity_version";
+
+    private static final java.util.regex.Pattern KNOWN_CHECKOUT_ROOT_PATTERN = java.util.regex.Pattern.compile(
+            "(?i)^(?:(?:[a-zA-Z]:)?/(?:Users/[^/]+/AppData/Local/Temp|tmp|temp|var/tmp|(?:private/)?(?:tmp|var/folders/[^/]+/[^/]+/t))|AppData/Local/Temp)/(?:astra-repo-[^/]+|checkout-[^/]+|junit-?[a-zA-Z0-9_-]+)/(.*)$"
+    );
+    private static final java.util.regex.Pattern TARGET_CHECKOUT_PATTERN = java.util.regex.Pattern.compile(
+            "(?i)^(?:.*?[/\\\\])?target/checkout/(.*)$"
+    );
+
     private DocumentIdGenerator() {}
 
     /**
      * Normalizes a file path for deterministic seed construction, replacing backslashes with
-     * forward slashes and stripping leading slashes and whitespace.
+     * forward slashes, stripping known temporary checkout root prefixes, and removing leading slashes.
      *
      * @param path file path
      * @return normalized path, or empty string if null/blank
      */
     public static String normalizeFilePath(String path) {
+        return normalizeFilePath(path, null);
+    }
+
+    /**
+     * Normalizes a file path against an optional known repository checkout root, relativizing if the file
+     * resides within the checkout root, or stripping anchored absolute temporary checkout root prefixes.
+     *
+     * @param path         file path
+     * @param checkoutRoot known repository checkout root (optional, nullable)
+     * @return normalized repository-relative path, or empty string if null/blank
+     */
+    public static String normalizeFilePath(String path, java.nio.file.Path checkoutRoot) {
         if (path == null || path.isBlank()) {
             return "";
         }
+        if (checkoutRoot != null) {
+            try {
+                java.nio.file.Path cp = java.nio.file.Path.of(path);
+                java.nio.file.Path root = checkoutRoot.toAbsolutePath().normalize();
+                java.nio.file.Path abs = cp.isAbsolute() ? cp.normalize() : root.resolve(cp).normalize();
+                if (abs.startsWith(root)) {
+                    java.nio.file.Path rel = root.relativize(abs);
+                    String relStr = rel.toString().replace('\\', '/').trim();
+                    while (relStr.startsWith("/")) {
+                        relStr = relStr.substring(1);
+                    }
+                    return relStr;
+                }
+            } catch (Exception ignored) {
+            }
+        }
         String normalized = path.replace('\\', '/').trim();
+        java.util.regex.Matcher m = KNOWN_CHECKOUT_ROOT_PATTERN.matcher(normalized);
+        if (m.matches() && m.group(1) != null && !m.group(1).isBlank()) {
+            normalized = m.group(1);
+        } else {
+            java.util.regex.Matcher tm = TARGET_CHECKOUT_PATTERN.matcher(normalized);
+            if (tm.matches() && tm.group(1) != null && !tm.group(1).isBlank()) {
+                normalized = tm.group(1);
+            }
+        }
+        if (normalized.length() >= 3 && Character.isLetter(normalized.charAt(0)) && normalized.charAt(1) == ':' && normalized.charAt(2) == '/') {
+            normalized = normalized.substring(3);
+        }
         while (normalized.startsWith("/")) {
             normalized = normalized.substring(1);
         }
@@ -60,7 +148,7 @@ public final class DocumentIdGenerator {
         String repo = (repositoryId != null && !repositoryId.isBlank()) ? repositoryId.trim() : "default";
         String normPath = normalizeFilePath(filePath);
         String safeChunkId = (chunkId != null && !chunkId.isBlank()) ? chunkId.trim() : "";
-        String safeSig = (signature != null && !signature.isBlank()) ? signature.trim() : "";
+        String safeSig = (signature != null && !signature.isBlank()) ? extractIdentityKeyFromSignature(signature.trim()) : "";
         String lineRange = (startLine > 0 || endLine > 0) ? (startLine + "-" + endLine) : "";
         String frag = (fragmentIndex != null) ? String.valueOf(fragmentIndex) : "";
 
@@ -102,19 +190,117 @@ public final class DocumentIdGenerator {
                 ? "default" : chunk.getRepositoryId();
         String chunkId = chunk.getId();
         if ((chunkId == null || chunkId.isBlank()) && chunk.getParentChunkId() != null && !chunk.getParentChunkId().isBlank()) {
-            String elem = chunk.getElementName() != null ? chunk.getElementName() : "";
+            String elem = (chunk.getIdentityKey() != null && !chunk.getIdentityKey().isBlank())
+                    ? chunk.getIdentityKey()
+                    : (chunk.getElementName() != null ? chunk.getElementName() : "");
             chunkId = chunk.getParentChunkId() + "::" + (chunk.getType() != null ? chunk.getType() : "CHUNK") + "::" + elem;
         }
+        String sigOrKey = (chunk.getIdentityKey() != null && !chunk.getIdentityKey().isBlank())
+                ? chunk.getIdentityKey()
+                : chunk.getSignature();
         return generateDeterministicId(
                 repoId,
                 chunk.getFilePath(),
                 chunkId,
-                chunk.getSignature(),
+                sigOrKey,
                 chunk.getStartLine(),
                 chunk.getEndLine(),
                 chunk.getFragmentIndex(),
                 chunk.getContent()
         );
+    }
+
+    /**
+     * Extracts a stable callable identity key {@code name(paramType1,paramType2,...)} from a
+     * signature or full declaration string, omitting modifiers, throws clause, and parameter names.
+     *
+     * @param signature raw declaration string or identity key
+     * @return stable identity key
+     */
+    public static String extractIdentityKeyFromSignature(String signature) {
+        if (signature == null || signature.isBlank()) {
+            return "";
+        }
+        String trimmed = signature.trim();
+        int openParen = trimmed.indexOf('(');
+        int closeParen = trimmed.lastIndexOf(')');
+        if (openParen < 0 || closeParen < openParen) {
+            // Not a callable signature (e.g. field declaration or type identifier)
+            return trimmed;
+        }
+
+        // 1. Extract callable name (the token immediately preceding '(')
+        String prefix = trimmed.substring(0, openParen).trim();
+        int lastSpace = prefix.lastIndexOf(' ');
+        int lastTab = prefix.lastIndexOf('\t');
+        int splitIdx = Math.max(lastSpace, lastTab);
+        String name = (splitIdx >= 0) ? prefix.substring(splitIdx + 1).trim() : prefix;
+        if (name.contains(">")) {
+            name = name.substring(name.lastIndexOf('>') + 1).trim();
+        }
+
+        // 2. Extract and sanitize parameter types
+        String paramsInside = trimmed.substring(openParen + 1, closeParen).trim();
+        if (paramsInside.isEmpty()) {
+            return name + "()";
+        }
+
+        // Split parameters by comma respecting angle brackets (generics)
+        List<String> rawParams = new ArrayList<>();
+        int depth = 0;
+        int start = 0;
+        for (int i = 0; i < paramsInside.length(); i++) {
+            char c = paramsInside.charAt(i);
+            if (c == '<') depth++;
+            else if (c == '>') depth--;
+            else if (c == ',' && depth == 0) {
+                rawParams.add(paramsInside.substring(start, i).trim());
+                start = i + 1;
+            }
+        }
+        if (start < paramsInside.length()) {
+            rawParams.add(paramsInside.substring(start).trim());
+        }
+
+        List<String> paramTypes = new ArrayList<>(rawParams.size());
+        for (String param : rawParams) {
+            String cleanParam = param.replaceAll("@[A-Za-z0-9_$.]+(?:\\([^)]*\\))?\\s*", "").trim();
+            cleanParam = cleanParam.replaceAll("^(?:final|volatile)\\s+", "").trim();
+
+            int pDepth = 0;
+            int lastSpaceOutsideGenerics = -1;
+            for (int i = 0; i < cleanParam.length(); i++) {
+                char c = cleanParam.charAt(i);
+                if (c == '<') pDepth++;
+                else if (c == '>') pDepth--;
+                else if (Character.isWhitespace(c) && pDepth == 0) {
+                    lastSpaceOutsideGenerics = i;
+                }
+            }
+
+            if (lastSpaceOutsideGenerics > 0) {
+                String typePart = cleanParam.substring(0, lastSpaceOutsideGenerics).trim();
+                String namePart = cleanParam.substring(lastSpaceOutsideGenerics + 1).trim();
+                if (isValidJavaIdentifier(namePart)) {
+                    paramTypes.add(typePart);
+                } else {
+                    paramTypes.add(cleanParam);
+                }
+            } else {
+                paramTypes.add(cleanParam);
+            }
+        }
+
+        return name + "(" + String.join(",", paramTypes) + ")";
+    }
+
+    private static boolean isValidJavaIdentifier(String s) {
+        if (s == null || s.isEmpty()) return false;
+        if (!Character.isJavaIdentifierStart(s.charAt(0))) return false;
+        for (int i = 1; i < s.length(); i++) {
+            if (!Character.isJavaIdentifierPart(s.charAt(i))) return false;
+        }
+        return true;
     }
 
     /**

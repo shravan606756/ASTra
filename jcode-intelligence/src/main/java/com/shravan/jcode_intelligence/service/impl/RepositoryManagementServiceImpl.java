@@ -1,5 +1,6 @@
 package com.shravan.jcode_intelligence.service.impl;
 
+import com.shravan.jcode_intelligence.config.EmbeddingQueueConfig;
 import com.shravan.jcode_intelligence.service.RepositoryConcurrencyManager;
 import com.shravan.jcode_intelligence.service.RepositoryManagementService;
 import com.shravan.jcode_intelligence.sparse.store.LuceneGenerationStore;
@@ -12,6 +13,7 @@ import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -28,23 +30,34 @@ public class RepositoryManagementServiceImpl implements RepositoryManagementServ
     private final JdbcTemplate jdbcTemplate;
     private final RepositoryConcurrencyManager concurrencyManager;
     private final LuceneGenerationStore luceneGenerationStore;
+    private final EmbeddingQueueConfig config;
+    private final String targetTableName;
 
     public RepositoryManagementServiceImpl(JdbcTemplate jdbcTemplate) {
-        this(jdbcTemplate, new RepositoryConcurrencyManager(), null);
+        this(jdbcTemplate, new RepositoryConcurrencyManager(), null, null);
     }
 
     public RepositoryManagementServiceImpl(JdbcTemplate jdbcTemplate,
             RepositoryConcurrencyManager concurrencyManager) {
-        this(jdbcTemplate, concurrencyManager, null);
+        this(jdbcTemplate, concurrencyManager, null, null);
+    }
+
+    public RepositoryManagementServiceImpl(JdbcTemplate jdbcTemplate,
+            RepositoryConcurrencyManager concurrencyManager,
+            LuceneGenerationStore luceneGenerationStore) {
+        this(jdbcTemplate, concurrencyManager, luceneGenerationStore, null);
     }
 
     @Autowired
     public RepositoryManagementServiceImpl(JdbcTemplate jdbcTemplate,
             @Autowired(required = false) RepositoryConcurrencyManager concurrencyManager,
-            @Autowired(required = false) LuceneGenerationStore luceneGenerationStore) {
+            @Autowired(required = false) LuceneGenerationStore luceneGenerationStore,
+            @Autowired(required = false) EmbeddingQueueConfig config) {
         this.jdbcTemplate = jdbcTemplate;
         this.concurrencyManager = concurrencyManager != null ? concurrencyManager : new RepositoryConcurrencyManager();
         this.luceneGenerationStore = luceneGenerationStore;
+        this.config = config != null ? config : new EmbeddingQueueConfig();
+        this.targetTableName = this.config.getQualifiedTableName();
     }
 
     @jakarta.annotation.PostConstruct
@@ -293,6 +306,48 @@ public class RepositoryManagementServiceImpl implements RepositoryManagementServ
                 throw re;
             }
             throw new RuntimeException("Failed to retrieve existing vector IDs for repository " + safeRepoId, e);
+        }
+    }
+
+    @Override
+    public int retagVectorGeneration(Collection<String> vectorIds, String generationId) {
+        if (vectorIds == null || vectorIds.isEmpty()) {
+            return 0;
+        }
+        List<String> validIds = vectorIds.stream()
+                .filter(id -> id != null && !id.isBlank())
+                .map(String::trim)
+                .distinct()
+                .toList();
+        if (validIds.isEmpty()) {
+            return 0;
+        }
+        try {
+            int totalUpdated = 0;
+            if (generationId != null && !generationId.isBlank()) {
+                String sql = "UPDATE " + targetTableName + " SET metadata = jsonb_set(metadata, '{generationId}', to_jsonb(?::text)) WHERE id = ?::uuid";
+                int[][] batchResults = jdbcTemplate.batchUpdate(sql, validIds, 500, (ps, id) -> {
+                    ps.setString(1, generationId);
+                    ps.setString(2, id);
+                });
+                for (int[] batch : batchResults) {
+                    for (int count : batch) {
+                        if (count > 0) totalUpdated += count;
+                    }
+                }
+            } else {
+                String sql = "UPDATE " + targetTableName + " SET metadata = metadata - 'generationId' WHERE id = ?::uuid";
+                int[][] batchResults = jdbcTemplate.batchUpdate(sql, validIds, 500, (ps, id) -> ps.setString(1, id));
+                for (int[] batch : batchResults) {
+                    for (int count : batch) {
+                        if (count > 0) totalUpdated += count;
+                    }
+                }
+            }
+            return totalUpdated;
+        } catch (Exception e) {
+            log.warn("Failed to retag vector generation metadata: {}", e.getMessage());
+            return 0;
         }
     }
 }

@@ -18,6 +18,12 @@ import java.util.Map;
 @Configuration
 public class RetrievalConfig {
 
+    public static final int BASELINE_RRF_K = 60;
+    public static final double BASELINE_DENSE_WEIGHT = 0.5;
+    public static final double BASELINE_SPARSE_WEIGHT = 0.5;
+    public static final int BASELINE_MAX_CANDIDATE_DEPTH = 100;
+    public static final float BASELINE_PACKAGE_NAME_BOOST = 1.0f;
+
     @Value("${astra.retrieval.strategy:HYBRID}")
     private RetrievalStrategy strategy = RetrievalStrategy.HYBRID;
 
@@ -54,14 +60,20 @@ public class RetrievalConfig {
     @Value("${astra.retrieval.sparse.boost.signature:1.5}")
     private float signatureBoost = 1.5f;
 
+    @Value("${astra.retrieval.sparse.boost.package-name:1.0}")
+    private float packageNameBoost = BASELINE_PACKAGE_NAME_BOOST;
+
     @Value("${astra.retrieval.rrf.k:60}")
-    private int rrfK = 60;
+    private int rrfK = BASELINE_RRF_K;
 
     @Value("${astra.retrieval.rrf.weight.dense:0.5}")
-    private double defaultDenseWeight = 0.5;
+    private double defaultDenseWeight = BASELINE_DENSE_WEIGHT;
 
     @Value("${astra.retrieval.rrf.weight.sparse:0.5}")
-    private double defaultSparseWeight = 0.5;
+    private double defaultSparseWeight = BASELINE_SPARSE_WEIGHT;
+
+    @Value("${astra.retrieval.max-candidate-depth:100}")
+    private int maxCandidateDepth = BASELINE_MAX_CANDIDATE_DEPTH;
 
     @Value("${astra.retrieval.executor.core-pool-size:4}")
     private int executorCorePoolSize = 4;
@@ -104,11 +116,15 @@ public class RetrievalConfig {
                 || Float.isNaN(elementNameBoost) || elementNameBoost < 0.0f
                 || Float.isNaN(classNameBoost) || classNameBoost < 0.0f
                 || Float.isNaN(filePathBoost) || filePathBoost < 0.0f
-                || Float.isNaN(signatureBoost) || signatureBoost < 0.0f) {
+                || Float.isNaN(signatureBoost) || signatureBoost < 0.0f
+                || Float.isNaN(packageNameBoost) || packageNameBoost < 0.0f) {
             throw new IllegalArgumentException("Field boosts must be non-negative");
         }
         if (rrfK < 1) {
             throw new IllegalArgumentException("astra.retrieval.rrf.k must be >= 1, got: " + rrfK);
+        }
+        if (maxCandidateDepth < 1) {
+            throw new IllegalArgumentException("astra.retrieval.max-candidate-depth must be >= 1, got: " + maxCandidateDepth);
         }
         if (Double.isNaN(defaultDenseWeight) || defaultDenseWeight < 0.0) {
             throw new IllegalArgumentException("defaultDenseWeight must be non-negative, got: " + defaultDenseWeight);
@@ -215,6 +231,22 @@ public class RetrievalConfig {
 
     public void setSignatureBoost(float signatureBoost) {
         this.signatureBoost = signatureBoost;
+    }
+
+    public float getPackageNameBoost() {
+        return packageNameBoost;
+    }
+
+    public void setPackageNameBoost(float packageNameBoost) {
+        this.packageNameBoost = packageNameBoost;
+    }
+
+    public int getMaxCandidateDepth() {
+        return maxCandidateDepth;
+    }
+
+    public void setMaxCandidateDepth(int maxCandidateDepth) {
+        this.maxCandidateDepth = maxCandidateDepth;
     }
 
     public int getRrfK() {

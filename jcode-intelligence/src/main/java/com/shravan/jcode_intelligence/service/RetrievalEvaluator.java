@@ -166,6 +166,7 @@ public class RetrievalEvaluator {
         metrics.setPrecisionAt25(computePrecision(relevanceGrades, 25));
 
         metrics.setReciprocalRank(computeReciprocalRank(relevanceGrades));
+        metrics.setFirstRelevantRank(computeFirstRelevantRank(relevanceGrades));
 
         metrics.setNdcgAt3(computeNdcg(relevanceGrades, 3, groundTruths));
         metrics.setNdcgAt5(computeNdcg(relevanceGrades, 5, groundTruths));
@@ -175,6 +176,27 @@ public class RetrievalEvaluator {
         metrics.setContextRecall(totalRelevantGt > 0 ? (double) satisfiedRelevantGts.size() / totalRelevantGt : 0.0);
 
         return metrics;
+    }
+
+    /**
+     * Evaluates quality metrics specifically for the delivered context boundary
+     * (e.g. topK budgeted documents).
+     */
+    public QueryQualityMetricsDTO evaluateDeliveredContext(List<Document> deliveredDocuments,
+                                                           List<RelevantChunkDefinition> groundTruths) {
+        return evaluateQuery(deliveredDocuments, groundTruths, null, deliveredDocuments != null ? deliveredDocuments.size() : 0);
+    }
+
+    private Integer computeFirstRelevantRank(List<Integer> grades) {
+        if (grades == null || grades.isEmpty()) {
+            return 0;
+        }
+        for (int i = 0; i < grades.size(); i++) {
+            if (grades.get(i) >= relevanceThreshold) {
+                return i + 1;
+            }
+        }
+        return 0;
     }
 
     /**

@@ -125,7 +125,7 @@ public class IndexingServicePipelineSelectionTest {
                 .thenReturn(new PipelineSelection(IndexingPipeline.EXISTING, IndexingPipeline.EXISTING, false, null));
 
         List<CodeChunk> chunks = List.of(createChunk("c1", "User"), createChunk("c2", "UserService"));
-        when(mockParser.parse(eligibleFiles)).thenReturn(chunks);
+        when(mockParser.parse(any(Path.class), eq(eligibleFiles))).thenReturn(chunks);
 
         List<Document> docs = List.of(
                 new Document("User", Map.of("chunkId", "c1")),
@@ -144,7 +144,7 @@ public class IndexingServicePipelineSelectionTest {
         int indexedCount = service.indexProject(".", "repo-normal");
 
         assertEquals(2, indexedCount);
-        verify(mockParser).parse(eligibleFiles);
+        verify(mockParser).parse(Path.of("."), eligibleFiles);
         verify(mockParser, never()).parse(any(Path.class));
         verify(mockJdbcTemplate).update(argThat(sql -> sql != null && sql.contains("DELETE FROM vector_store") && sql.contains("metadata->>'repositoryId'")), eq("repo-normal"));
         verify(mockVectorStore).add(docs);
@@ -175,7 +175,7 @@ public class IndexingServicePipelineSelectionTest {
                         "streaming pipeline (#31) is not yet available; falling back to existing pipeline"));
 
         List<CodeChunk> chunks = List.of(createChunk("c1", "Large1"), createChunk("c2", "Large2"));
-        when(mockParser.parse(eligibleFiles)).thenReturn(chunks);
+        when(mockParser.parse(any(Path.class), eq(eligibleFiles))).thenReturn(chunks);
 
         IndexingServiceImpl service = new IndexingServiceImpl(
                 mockParser, mockConverter, mockVectorStore, mockGitService,
@@ -188,7 +188,7 @@ public class IndexingServicePipelineSelectionTest {
         int indexedCount = service.indexProject(".", "repo-large");
 
         assertEquals(2, indexedCount);
-        verify(mockParser).parse(eligibleFiles);
+        verify(mockParser).parse(Path.of("."), eligibleFiles);
         verify(mockParser, never()).parse(any(Path.class));
         verify(mockJdbcTemplate).update(argThat(sql -> sql != null && sql.contains("DELETE FROM vector_store") && sql.contains("metadata->>'repositoryId'")), eq("repo-large"));
         assertFalse(concurrencyManager.isLocked("repo-large"), "Lock must be released");
@@ -212,7 +212,7 @@ public class IndexingServicePipelineSelectionTest {
         when(mockClassifier.classify(any(Path.class))).thenReturn(result);
         when(mockSelector.select(eq(result), eq("repo-streaming")))
                 .thenReturn(new PipelineSelection(IndexingPipeline.STREAMING, IndexingPipeline.STREAMING, false, null));
-        when(mockStreamingService.index(eq("repo-streaming"), eq(eligibleFiles))).thenReturn(50);
+        when(mockStreamingService.index(eq("repo-streaming"), any(Path.class), eq(eligibleFiles))).thenReturn(50);
 
         IndexingServiceImpl service = new IndexingServiceImpl(
                 mockParser, mockConverter, mockVectorStore, mockGitService,
@@ -225,8 +225,8 @@ public class IndexingServicePipelineSelectionTest {
         int indexedCount = service.indexProject(".", "repo-streaming");
 
         assertEquals(50, indexedCount);
-        verify(mockStreamingService).index("repo-streaming", eligibleFiles);
-        verify(mockParser, never()).parse(anyList());
+        verify(mockStreamingService).index("repo-streaming", Path.of("."), eligibleFiles);
+        verify(mockParser, never()).parse(any(Path.class), anyList());
         verify(mockParser, never()).parse(any(Path.class));
         verify(mockJdbcTemplate, never()).update(anyString(), anyString());
         verify(mockVectorStore, never()).add(anyList());
@@ -253,7 +253,7 @@ public class IndexingServicePipelineSelectionTest {
                 .thenReturn(new PipelineSelection(IndexingPipeline.STREAMING, IndexingPipeline.STREAMING, false, null));
 
         List<CodeChunk> chunks = List.of(createChunk("c1", "Stream1"));
-        when(mockParser.parse(eligibleFiles)).thenReturn(chunks);
+        when(mockParser.parse(any(Path.class), eq(eligibleFiles))).thenReturn(chunks);
 
         // streamingIndexingService is null, so it falls back to EXISTING pipeline with eligibleFiles
         IndexingServiceImpl service = new IndexingServiceImpl(
@@ -267,7 +267,7 @@ public class IndexingServicePipelineSelectionTest {
         int indexedCount = service.indexProject(".", "repo-streaming-fallback");
 
         assertEquals(1, indexedCount);
-        verify(mockParser).parse(eligibleFiles);
+        verify(mockParser).parse(Path.of("."), eligibleFiles);
         verify(mockParser, never()).parse(any(Path.class));
         verify(mockJdbcTemplate).update(argThat(sql -> sql != null && sql.contains("DELETE FROM vector_store") && sql.contains("metadata->>'repositoryId'")), eq("repo-streaming-fallback"));
         assertFalse(concurrencyManager.isLocked("repo-streaming-fallback"), "Lock must be released");
@@ -293,7 +293,7 @@ public class IndexingServicePipelineSelectionTest {
                 .thenReturn(new PipelineSelection(IndexingPipeline.STREAMING, IndexingPipeline.STREAMING, false, null));
 
         List<CodeChunk> chunks = List.of(createChunk("c1", "StreamQueue"));
-        when(mockParser.parse(eligibleFiles)).thenReturn(chunks);
+        when(mockParser.parse(any(Path.class), eq(eligibleFiles))).thenReturn(chunks);
 
         IndexingServiceImpl service = new IndexingServiceImpl(
                 mockParser, mockConverter, mockVectorStore, mockGitService,
@@ -306,8 +306,8 @@ public class IndexingServicePipelineSelectionTest {
         int indexedCount = service.indexProject(".", "repo-queue-fallback");
 
         assertEquals(1, indexedCount);
-        verify(mockStreamingService, never()).index(anyString(), anyList());
-        verify(mockParser).parse(eligibleFiles);
+        verify(mockStreamingService, never()).index(anyString(), any(Path.class), anyList());
+        verify(mockParser).parse(Path.of("."), eligibleFiles);
         verify(mockJdbcTemplate).update(argThat(sql -> sql != null && sql.contains("DELETE FROM vector_store") && sql.contains("metadata->>'repositoryId'")), eq("repo-queue-fallback"));
         assertFalse(concurrencyManager.isLocked("repo-queue-fallback"), "Lock must be released");
     }
@@ -336,7 +336,7 @@ public class IndexingServicePipelineSelectionTest {
         when(emptyModelProvider.getIfAvailable()).thenReturn(null);
 
         List<CodeChunk> chunks = List.of(createChunk("c1", "StreamModel"));
-        when(mockParser.parse(eligibleFiles)).thenReturn(chunks);
+        when(mockParser.parse(any(Path.class), eq(eligibleFiles))).thenReturn(chunks);
 
         IndexingServiceImpl service = new IndexingServiceImpl(
                 mockParser, mockConverter, mockVectorStore, mockGitService,
@@ -349,8 +349,8 @@ public class IndexingServicePipelineSelectionTest {
         int indexedCount = service.indexProject(".", "repo-model-fallback");
 
         assertEquals(1, indexedCount);
-        verify(mockStreamingService, never()).index(anyString(), anyList());
-        verify(mockParser).parse(eligibleFiles);
+        verify(mockStreamingService, never()).index(anyString(), any(Path.class), anyList());
+        verify(mockParser).parse(Path.of("."), eligibleFiles);
         verify(mockJdbcTemplate).update(argThat(sql -> sql != null && sql.contains("DELETE FROM vector_store") && sql.contains("metadata->>'repositoryId'")), eq("repo-model-fallback"));
         assertFalse(concurrencyManager.isLocked("repo-model-fallback"), "Lock must be released");
     }
@@ -373,7 +373,7 @@ public class IndexingServicePipelineSelectionTest {
         when(mockClassifier.classify(any(Path.class))).thenReturn(result);
         when(mockSelector.select(eq(result), eq("repo-stream-ioe")))
                 .thenReturn(new PipelineSelection(IndexingPipeline.STREAMING, IndexingPipeline.STREAMING, false, null));
-        when(mockStreamingService.index(eq("repo-stream-ioe"), eq(eligibleFiles)))
+        when(mockStreamingService.index(eq("repo-stream-ioe"), any(Path.class), eq(eligibleFiles)))
                 .thenThrow(new IOException("Streaming disk fault"));
 
         IndexingServiceImpl service = new IndexingServiceImpl(
@@ -407,7 +407,7 @@ public class IndexingServicePipelineSelectionTest {
         when(mockClassifier.classify(any(Path.class))).thenReturn(result);
         when(mockSelector.select(eq(result), eq("repo-stream-re")))
                 .thenReturn(new PipelineSelection(IndexingPipeline.STREAMING, IndexingPipeline.STREAMING, false, null));
-        when(mockStreamingService.index(eq("repo-stream-re"), eq(eligibleFiles)))
+        when(mockStreamingService.index(eq("repo-stream-re"), any(Path.class), eq(eligibleFiles)))
                 .thenThrow(new RuntimeException("Queue buffer overflow"));
 
         IndexingServiceImpl service = new IndexingServiceImpl(

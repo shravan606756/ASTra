@@ -65,4 +65,16 @@ public interface RepositoryManagementService {
     default Set<String> getRepositoryVectorIds(String repositoryId) {
         return Collections.emptySet();
     }
+
+    /**
+     * Retags the generation ID in vector store metadata for specific vector IDs back to an active generation.
+     * Used on streaming job failure to restore overwritten pre-existing rows.
+     *
+     * @param vectorIds    collection of vector record UUIDs to retag
+     * @param generationId generation ID to restore (or null to remove generationId)
+     * @return count of updated vector rows
+     */
+    default int retagVectorGeneration(Collection<String> vectorIds, String generationId) {
+        return 0;
+    }
 }

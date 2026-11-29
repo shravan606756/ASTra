@@ -24,11 +24,19 @@ import java.util.List;
  * in the previous implementation, where both the class visit and
  * individual method/constructor visits produced overlapping chunks.
  *
- * <p><b>Key design decision:</b> We override the {@code visit} methods
- * but do NOT call {@code super.visit()} for ClassOrInterfaceDeclaration.
- * This prevents the VoidVisitorAdapter from descending into inner classes
- * and generating duplicate chunks — inner class decomposition is handled
- * recursively by ChunkGenerator.
+ * <p><b>Key design decisions & exclusions:</b>
+ * <ul>
+ *   <li>We override the {@code visit} methods but do NOT call {@code super.visit()} for
+ *       ClassOrInterfaceDeclaration. This prevents the VoidVisitorAdapter from descending into
+ *       inner classes and generating duplicate chunks — inner class decomposition is handled
+ *       recursively by ChunkGenerator.</li>
+ *   <li><b>Local & Anonymous Types Exclusion:</b> Local classes declared inside method bodies
+ *       and anonymous class expressions (e.g. {@code new Runnable() {...}}) are intentionally
+ *       excluded from top-level and inner type chunking. Their scope is strictly confined to the
+ *       enclosing method execution logic, and decomposing them into standalone chunks would create
+ *       orphaned type summaries that crowd candidate pools. Instead, their full source characters
+ *       and behavior are faithfully preserved within their enclosing callable chunk (or its fragments).</li>
+ * </ul>
  */
 @Component
 public class AstVisitor extends VoidVisitorAdapter<List<CodeChunk>> {

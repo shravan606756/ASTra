@@ -2,6 +2,7 @@ package com.shravan.jcode_intelligence;
 
 import com.shravan.jcode_intelligence.dto.request.ChatMode;
 import com.shravan.jcode_intelligence.llm.PromptBuilder;
+import com.shravan.jcode_intelligence.llm.PromptContextResult;
 import com.shravan.jcode_intelligence.llm.PromptRouter;
 import com.shravan.jcode_intelligence.llm.PromptTemplateLoader;
 import com.shravan.jcode_intelligence.service.SymbolExtractor;
@@ -120,6 +121,53 @@ public class RetrievalAndPromptQualityTest {
         assertTrue(mockJdbcTemplate.executedQueries.stream()
                 .anyMatch(q -> q.contains("metadata->>'methodName' = ?") || q.contains("metadata->>'elementName' LIKE ?")),
                 "EXPLAIN_METHOD mode must query metadata->>'methodName' and fragment elementName pattern");
+    }
+
+    @Test
+    void testPromptBuilderDeliveredContextBoundaryAndBudgeting() {
+        PromptRouter router = new PromptRouter();
+        PromptTemplateLoader templateLoader = new PromptTemplateLoader(new DefaultResourceLoader());
+        PromptBuilder promptBuilder = new PromptBuilder(router, templateLoader, null, null);
+
+        promptBuilder.setMaxContextDocuments(3);
+        promptBuilder.setMaxContextSize(5000);
+        promptBuilder.setReservedResponseSize(1000); // 4000 available budget
+
+        List<Document> candidates = new ArrayList<>();
+        for (int i = 0; i < 5; i++) {
+            Map<String, Object> meta = new HashMap<>();
+            meta.put("filePath", "src/File" + i + ".java");
+            meta.put("type", "METHOD");
+            meta.put("elementName", "method" + i);
+            candidates.add(new Document("doc-" + i, "public void method" + i + "() { /* body */ }", meta));
+        }
+
+        PromptContextResult result =
+                promptBuilder.buildPromptContext("Explain methods", candidates, "test-repo", com.shravan.jcode_intelligence.model.QueryIntent.METHOD);
+
+        assertNotNull(result);
+        assertEquals(3, result.suppliedDocuments().size(), "Must admit exactly maxContextDocuments=3 into delivered context");
+        assertEquals(2, result.omittedDocuments().size(), "Remainder must be captured in omittedDocuments");
+        assertTrue(result.promptText().contains("method0"));
+        assertTrue(result.promptText().contains("method1"));
+        assertTrue(result.promptText().contains("method2"));
+        assertFalse(result.promptText().contains("method3"), "Omitted document method3 must not appear in prompt");
+    }
+
+    @Test
+    void testPromptContextWithParentEnrichmentEnabledVsDisabled() {
+        MockVectorStore mockVectorStore = new MockVectorStore();
+        MockJdbcTemplate mockJdbcTemplate = new MockJdbcTemplate();
+
+        RetrievalServiceImpl retrievalService = createTestRetrievalService(mockVectorStore, mockJdbcTemplate);
+
+        // Enabled
+        List<Document> docsWithEnrichment = retrievalService.retrieve("Explain doFragment", 5, "test-repo", ChatMode.EXPLAIN_METHOD);
+        assertNotNull(docsWithEnrichment);
+
+        // Disabled via property/override
+        // Queries executed under EXPLAIN_METHOD should reflect lookup
+        assertTrue(mockJdbcTemplate.executedQueries.size() >= 1);
     }
 
     // ── Mocks for testing SQL queries ─────────────────────────

@@ -11,6 +11,7 @@ import com.shravan.jcode_intelligence.model.CodeChunk;
 import org.springframework.stereotype.Component;
 
 import java.util.List;
+import java.util.stream.Collectors;
 
 /**
  * Extracts AST metadata from JavaParser nodes and populates CodeChunk fields.
@@ -21,6 +22,9 @@ import java.util.List;
  */
 @Component
 public class MetadataExtractor {
+
+    public static final com.github.javaparser.ast.DataKey<String> RELATIVE_FILE_PATH_KEY =
+            new com.github.javaparser.ast.DataKey<>() {};
 
     // ── CompilationUnit-level extraction ──────────────────────
 
@@ -38,9 +42,20 @@ public class MetadataExtractor {
     }
 
     public String getFilePath(CompilationUnit cu) {
-        return cu.getStorage()
-                .map(storage -> storage.getPath().toString())
-                .orElse("");
+        return getFilePath(cu, null);
+    }
+
+    public String getFilePath(CompilationUnit cu, java.nio.file.Path checkoutRoot) {
+        if (cu != null && cu.containsData(RELATIVE_FILE_PATH_KEY)) {
+            String rel = cu.getData(RELATIVE_FILE_PATH_KEY);
+            if (rel != null && !rel.isBlank()) {
+                return com.shravan.jcode_intelligence.util.DocumentIdGenerator.normalizeFilePath(rel, checkoutRoot);
+            }
+        }
+        return cu != null && cu.getStorage().isPresent()
+                ? cu.getStorage().map(storage -> com.shravan.jcode_intelligence.util.DocumentIdGenerator.normalizeFilePath(storage.getPath().toString(), checkoutRoot))
+                        .orElse("")
+                : "";
     }
 
     // ── Type-level extraction ─────────────────────────────────
@@ -167,6 +182,42 @@ public class MetadataExtractor {
                 .orElse("");
     }
 
+    /**
+     * Returns all declared variable names for a multi-variable field declaration.
+     */
+    public List<String> getAllFieldNames(FieldDeclaration field) {
+        return field.getVariables().stream()
+                .map(v -> v.getNameAsString())
+                .toList();
+    }
+
+    /**
+     * Extracts a concise one-line class purpose summary from a class Javadoc comment.
+     */
+    public String extractClassPurpose(String javadoc) {
+        if (javadoc == null || javadoc.isBlank()) {
+            return "";
+        }
+        String clean = javadoc.replaceAll("/\\*+\\s*", "")
+                .replaceAll("\\s*\\*+/", "")
+                .replaceAll("(?m)^\\s*\\*\\s*", "")
+                .trim();
+        if (clean.isBlank()) {
+            return "";
+        }
+        int periodIdx = clean.indexOf('.');
+        int newlineIdx = clean.indexOf('\n');
+        int endIdx = clean.length();
+        if (periodIdx > 0 && periodIdx < endIdx) endIdx = periodIdx + 1;
+        if (newlineIdx > 0 && newlineIdx < endIdx) endIdx = newlineIdx;
+
+        String firstSentence = clean.substring(0, Math.min(clean.length(), Math.max(1, endIdx))).trim();
+        if (firstSentence.length() > 180) {
+            firstSentence = firstSentence.substring(0, 177) + "...";
+        }
+        return firstSentence;
+    }
+
     // ── Signature extraction ──────────────────────────────────
 
     public String getMethodSignature(MethodDeclaration method) {
@@ -175,6 +226,40 @@ public class MetadataExtractor {
 
     public String getConstructorSignature(ConstructorDeclaration constructor) {
         return constructor.getDeclarationAsString(true, true, true);
+    }
+
+    // ── Identity key extraction ───────────────────────────────
+
+    public String getMethodIdentityKey(MethodDeclaration method) {
+        if (method == null) {
+            return "";
+        }
+        String paramTypes = method.getParameters().stream()
+                .map(p -> p.getType().asString() + (p.isVarArgs() ? "..." : ""))
+                .collect(Collectors.joining(","));
+        return method.getNameAsString() + "(" + paramTypes + ")";
+    }
+
+    public String getConstructorIdentityKey(ConstructorDeclaration constructor) {
+        if (constructor == null) {
+            return "";
+        }
+        String paramTypes = constructor.getParameters().stream()
+                .map(p -> p.getType().asString() + (p.isVarArgs() ? "..." : ""))
+                .collect(Collectors.joining(","));
+        return constructor.getNameAsString() + "(" + paramTypes + ")";
+    }
+
+    public String getCompactConstructorIdentityKey(CompactConstructorDeclaration compactCtor) {
+        if (compactCtor == null) {
+            return "";
+        }
+        String paramTypes = compactCtor.findAncestor(RecordDeclaration.class)
+                .map(rec -> rec.getParameters().stream()
+                        .map(p -> p.getType().asString() + (p.isVarArgs() ? "..." : ""))
+                        .collect(Collectors.joining(",")))
+                .orElse("");
+        return compactCtor.getNameAsString() + "(" + paramTypes + ")";
     }
 
     // ── Chunk population ──────────────────────────────────────
@@ -190,10 +275,19 @@ public class MetadataExtractor {
     public void populateCommonMetadata(CodeChunk chunk,
                                        Node node,
                                        CompilationUnit cu) {
+        populateCommonMetadata(chunk, node, cu, null);
+    }
+
+    public void populateCommonMetadata(CodeChunk chunk,
+                                       Node node,
+                                       CompilationUnit cu,
+                                       java.nio.file.Path checkoutRoot) {
 
         chunk.setPackageName(getPackageName(cu));
         chunk.setImports(getImports(cu));
-        chunk.setFilePath(getFilePath(cu));
+        if (chunk.getFilePath() == null || chunk.getFilePath().isBlank()) {
+            chunk.setFilePath(getFilePath(cu, checkoutRoot));
+        }
 
         if (node instanceof TypeDeclaration<?> type) {
 
@@ -208,11 +302,20 @@ public class MetadataExtractor {
 
                 chunk.setElementName(method.getNameAsString());
                 chunk.setSignature(getMethodSignature(method));
+                chunk.setIdentityKey(getMethodIdentityKey(method));
 
             } else if (node instanceof ConstructorDeclaration constructor) {
 
                 chunk.setElementName(constructor.getNameAsString());
                 chunk.setSignature(getConstructorSignature(constructor));
+                chunk.setIdentityKey(getConstructorIdentityKey(constructor));
+
+            } else if (node instanceof CompactConstructorDeclaration compactCtor) {
+
+                String idKey = getCompactConstructorIdentityKey(compactCtor);
+                chunk.setElementName(compactCtor.getNameAsString());
+                chunk.setSignature(idKey);
+                chunk.setIdentityKey(idKey);
 
             } else if (node instanceof FieldDeclaration field) {
 

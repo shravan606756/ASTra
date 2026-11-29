@@ -33,6 +33,12 @@ class RetrievalServiceImplTest {
         strategySelector = mock(RetrievalStrategySelector.class);
         reranker = mock(RetrievalReranker.class);
         when(reranker.name()).thenReturn("heuristic");
+        when(reranker.rerankWithSymbols(anyList(), any(), anyList(), anyInt()))
+                .thenAnswer(inv -> reranker.rerank(inv.getArgument(0), inv.getArgument(1), (String) null, inv.getArgument(3)));
+        when(reranker.rerankWithSymbols(anyList(), any(), any(), anyList(), anyInt()))
+                .thenAnswer(inv -> reranker.rerank(inv.getArgument(0), inv.getArgument(1), (String) inv.getArgument(2), inv.getArgument(4)));
+        when(reranker.rerank(anyList(), anyString(), any(), any(), any(), anyInt()))
+                .thenAnswer(inv -> reranker.rerank(inv.getArgument(0), inv.getArgument(2), (String) inv.getArgument(3), inv.getArgument(5)));
         symbolExtractor = new SymbolExtractor();
         intentConfig = new IntentRetrievalConfig() {
             @Override public int getFinalTopK(QueryIntent intent) { return 5; }
@@ -185,5 +191,138 @@ class RetrievalServiceImplTest {
         assertEquals("custom", diag.rerankingStrategy());
         assertEquals(1, diag.documents().size());
         assertEquals("custom-d1", diag.documents().get(0).getId());
+    }
+
+    @Test
+    @DisplayName("Diagnostics reports actual reranker, fallback reason, and token limits when cross-encoder falls back")
+    void testDiagnosticsReportsCrossEncoderFallbackDetails() {
+        com.shravan.jcode_intelligence.service.reranking.CrossEncoderReranker ce =
+                new com.shravan.jcode_intelligence.service.reranking.CrossEncoderReranker(
+                        reranker,
+                        true,
+                        "nonexistent/model.onnx",
+                        "nonexistent/tokenizer.json",
+                        512,
+                        10
+                );
+
+        RetrievalServiceImpl serviceWithCe = new RetrievalServiceImpl(
+                intentClassifier,
+                strategySelector,
+                reranker,
+                symbolExtractor,
+                intentConfig,
+                retrievalConfig,
+                List.of(ce)
+        );
+
+        when(strategySelector.retrieve(any(), any(), any(), any()))
+                .thenReturn(List.of(new Document("d1", "content", Map.of("type", "METHOD"))));
+        when(reranker.rerank(anyList(), any(QueryIntent.class), nullable(String.class), anyInt()))
+                .thenReturn(List.of(new Document("d1", "content", Map.of("type", "METHOD"))));
+
+        RetrievalService.RetrievalDiagnostics diag = serviceWithCe.retrieveWithDiagnostics(
+                "explain method", 5, "repo-1", ChatMode.AUTO, RetrievalStrategy.HYBRID, "cross-encoder");
+
+        assertNotNull(diag);
+        assertEquals("cross-encoder", diag.rerankingStrategy(), "Requested reranker strategy should be cross-encoder");
+        assertEquals("heuristic", diag.getActualReranker(), "Actual executed reranker must be heuristic due to fallback");
+        assertNotNull(diag.getFallbackReason());
+        assertTrue(diag.getFallbackReason().contains("nonexistent/model.onnx") || diag.getFallbackReason().contains("not found"));
+        assertEquals(512, diag.getModelInputTokenLimit());
+        assertEquals(0, diag.getRerankedPrefix());
+
+        ce.close();
+    }
+
+    @Test
+    @DisplayName("Retrieval with qualified call Node.remove() passes primary symbol and all extracted symbols to cross-encoder")
+    void testRetrievalWithQualifiedCallPassesPrimaryAndAllSymbolsToCrossEncoder() {
+        com.shravan.jcode_intelligence.service.reranking.CrossEncoderReranker ce =
+                mock(com.shravan.jcode_intelligence.service.reranking.CrossEncoderReranker.class);
+        when(ce.name()).thenReturn("cross-encoder");
+
+        RetrievalServiceImpl serviceWithCe = new RetrievalServiceImpl(
+                intentClassifier,
+                strategySelector,
+                reranker,
+                new SymbolExtractor(),
+                intentConfig,
+                retrievalConfig,
+                List.of(ce)
+        );
+
+        when(strategySelector.retrieve(any(), any(), any(), any()))
+                .thenReturn(List.of(new Document("d1", "content", Map.of("type", "METHOD"))));
+        when(ce.rerankWithReport(anyList(), anyString(), nullable(QueryIntent.class), anyString(), anyList(), anyInt()))
+                .thenReturn(new com.shravan.jcode_intelligence.service.reranking.CrossEncoderReranker.RerankOutcome(
+                        List.of(new Document("d1", "content", Map.of("type", "METHOD"))), null));
+        when(ce.rerank(anyList(), anyString(), nullable(QueryIntent.class), anyString(), anyList(), anyInt()))
+                .thenReturn(List.of(new Document("d1", "content", Map.of("type", "METHOD"))));
+
+        RetrievalService.RetrievalDiagnostics diag = serviceWithCe.retrieveWithDiagnostics(
+                "Explain Node.remove() method", 5, "repo-1", ChatMode.AUTO, RetrievalStrategy.HYBRID, "cross-encoder");
+
+        assertNotNull(diag);
+        // Verify that ce.rerankWithReport was called with targetSymbol = "remove" (primary-symbol priority)
+        // and targetSymbols containing both "Node" and "remove"
+        org.mockito.ArgumentCaptor<String> primaryCaptor = org.mockito.ArgumentCaptor.forClass(String.class);
+        @SuppressWarnings("unchecked")
+        org.mockito.ArgumentCaptor<List<String>> allSymbolsCaptor = org.mockito.ArgumentCaptor.forClass(List.class);
+
+        verify(ce).rerankWithReport(anyList(), anyString(), nullable(QueryIntent.class), primaryCaptor.capture(), allSymbolsCaptor.capture(), anyInt());
+
+        assertEquals("remove", primaryCaptor.getValue(), "Primary symbol must be 'remove' rather than discovery-order 'Node'");
+        assertEquals(List.of("Node", "remove"), allSymbolsCaptor.getValue(), "All extracted symbols must be passed to cross-encoder");
+    }
+
+    @Test
+    @DisplayName("Injected custom strategy overriding multi-symbol overload is called with all extracted symbols")
+    void testCustomRerankingStrategyMultiSymbolOverloadInvoked() {
+        java.util.concurrent.atomic.AtomicBoolean customCalled = new java.util.concurrent.atomic.AtomicBoolean(false);
+        List<String> capturedSymbols = new ArrayList<>();
+        java.util.concurrent.atomic.AtomicReference<String> capturedPrimary = new java.util.concurrent.atomic.AtomicReference<>();
+
+        com.shravan.jcode_intelligence.service.reranking.RerankingStrategy customStrategy =
+                new com.shravan.jcode_intelligence.service.reranking.RerankingStrategy() {
+            @Override
+            public String name() {
+                return "custom-multi-symbol";
+            }
+
+            @Override
+            public List<Document> rerank(List<Document> documents, QueryIntent intent, String targetSymbol, int finalTopK) {
+                return documents;
+            }
+
+            @Override
+            public List<Document> rerank(List<Document> documents, String query, QueryIntent intent,
+                                         String targetSymbol, List<String> targetSymbols, int finalTopK) {
+                customCalled.set(true);
+                capturedPrimary.set(targetSymbol);
+                if (targetSymbols != null) {
+                    capturedSymbols.addAll(targetSymbols);
+                }
+                return documents;
+            }
+        };
+
+        RetrievalServiceImpl customService = new RetrievalServiceImpl(
+                intentClassifier, strategySelector, reranker, symbolExtractor, intentConfig, retrievalConfig, List.of(customStrategy)
+        );
+
+        Document doc = new Document("d1", "class Node { void remove() {} }", Map.of("type", "CLASS"));
+        when(strategySelector.retrieve(anyString(), any(), anyString(), any()))
+                .thenReturn(List.of(doc));
+
+        RetrievalService.RetrievalDiagnostics result = customService.retrieveWithDiagnostics(
+                "How does Node.remove call unlink()?", 5, "repo-1", ChatMode.EXPLAIN_METHOD, RetrievalStrategy.HYBRID, "custom-multi-symbol"
+        );
+
+        assertNotNull(result);
+        assertTrue(customCalled.get(), "Custom strategy's multi-symbol rerank overload must be invoked");
+        assertEquals("unlink", capturedPrimary.get(), "Primary target symbol must be 'unlink'");
+        assertTrue(capturedSymbols.containsAll(List.of("Node", "remove", "unlink")),
+                "All extracted symbols must be forwarded to custom strategy");
     }
 }

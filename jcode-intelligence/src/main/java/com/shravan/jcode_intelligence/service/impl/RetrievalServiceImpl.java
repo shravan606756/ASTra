@@ -148,14 +148,47 @@ public class RetrievalServiceImpl implements RetrievalService {
         Map<String, Integer> routeCounts = computeRouteCounts(rawDocuments);
 
         // Step 3: Rerank with intent-aware weights using selected reranking strategy
-        String targetSymbol = (symbolExtractor != null) ? symbolExtractor.extract(query).orElse(null) : null;
+        SymbolExtractor.ExtractedSymbols detailedSymbols = (symbolExtractor != null)
+                ? symbolExtractor.extractDetailed(query)
+                : new SymbolExtractor.ExtractedSymbols(Optional.empty(), List.of(), List.of(), List.of());
+        String targetSymbol = detailedSymbols.primarySymbol().orElse(null);
+        List<String> targetSymbols = detailedSymbols.allSymbols();
         int finalTopK = resolveFinalTopK(intent, topK);
         long rerankStartTime = System.currentTimeMillis();
         List<Document> ranked;
-        if (selectedReranker instanceof CrossEncoderReranker ce) {
-            ranked = ce.rerank(rawDocuments, query, intent, targetSymbol, finalTopK);
-        } else if (selectedReranker != null) {
-            ranked = selectedReranker.rerank(rawDocuments, intent, targetSymbol, finalTopK);
+        String actualRerankerName = (selectedReranker != null) ? selectedReranker.name() : "heuristic";
+        String fallbackReason = null;
+        int modelInputTokenLimit = 0;
+        int rerankedPrefix = rawDocuments.size();
+
+        if (selectedReranker != null) {
+            if (selectedReranker instanceof CrossEncoderReranker ce) {
+                CrossEncoderReranker.RerankOutcome outcome = ce.rerankWithReport(
+                        rawDocuments, query, intent, targetSymbol, targetSymbols, finalTopK);
+                if (outcome != null && outcome.documents() != null) {
+                    ranked = outcome.documents();
+                    CrossEncoderReranker.CrossEncoderReport rep = outcome.report();
+                    if (rep != null) {
+                        actualRerankerName = rep.actualReranker();
+                        fallbackReason = rep.fallbackReason();
+                        modelInputTokenLimit = rep.modelInputTokenLimit();
+                        rerankedPrefix = rep.rerankedPrefix();
+                    } else {
+                        actualRerankerName = ce.isInitialized() ? "cross-encoder" : "heuristic";
+                        modelInputTokenLimit = ce.getSequenceLength();
+                        rerankedPrefix = Math.min(rawDocuments.size(), ce.getMaxCandidates());
+                    }
+                } else {
+                    ranked = ce.rerank(rawDocuments, query, intent, targetSymbol, targetSymbols, finalTopK);
+                    actualRerankerName = ce.isInitialized() ? "cross-encoder" : "heuristic";
+                    modelInputTokenLimit = ce.getSequenceLength();
+                    rerankedPrefix = Math.min(rawDocuments.size(), ce.getMaxCandidates());
+                }
+            } else {
+                ranked = selectedReranker.rerank(rawDocuments, query, intent, targetSymbol, targetSymbols, finalTopK);
+                actualRerankerName = selectedReranker.name();
+                rerankedPrefix = rawDocuments.size();
+            }
         } else {
             ranked = rawDocuments;
         }
@@ -172,7 +205,21 @@ public class RetrievalServiceImpl implements RetrievalService {
         // Step 4: Log retrieval analytics (Phase 10)
         logRetrievalAnalytics(query, intent, rawDocuments, ranked, duration, repositoryId, routeCounts, strategyResultName);
 
-        return new RetrievalDiagnostics(ranked, rawDocuments, routeCounts, intent, effectiveStrategy, strategyResultName, duration, candidateDuration, rerankDuration);
+        return new RetrievalDiagnostics(
+                ranked,
+                rawDocuments,
+                routeCounts,
+                intent,
+                effectiveStrategy,
+                strategyResultName,
+                duration,
+                candidateDuration,
+                rerankDuration,
+                actualRerankerName,
+                fallbackReason,
+                modelInputTokenLimit,
+                rerankedPrefix
+        );
     }
 
     @Override

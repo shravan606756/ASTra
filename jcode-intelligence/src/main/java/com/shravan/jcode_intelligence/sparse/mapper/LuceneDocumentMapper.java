@@ -1,6 +1,7 @@
 package com.shravan.jcode_intelligence.sparse.mapper;
 
 import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
 import com.google.gson.reflect.TypeToken;
 import org.apache.lucene.document.Document;
 import org.apache.lucene.document.Field;
@@ -24,7 +25,20 @@ import java.util.Map;
 @Component
 public class LuceneDocumentMapper {
 
-    private final Gson gson = new Gson();
+    private final Gson gson = new GsonBuilder()
+            .setObjectToNumberStrategy(in -> {
+                String value = in.nextString();
+                try {
+                    long l = Long.parseLong(value);
+                    if (l >= Integer.MIN_VALUE && l <= Integer.MAX_VALUE) {
+                        return (int) l;
+                    }
+                    return l;
+                } catch (NumberFormatException e) {
+                    return Double.parseDouble(value);
+                }
+            })
+            .create();
     private static final Type MAP_TYPE = new TypeToken<Map<String, Object>>() {}.getType();
 
     /**

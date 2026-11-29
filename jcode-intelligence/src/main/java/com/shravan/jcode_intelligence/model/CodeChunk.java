@@ -18,6 +18,7 @@ public class CodeChunk {
     private String id;
     private String type;
     private String repositoryId;
+    private String identityVersion = "v2";
 
     // ── Hierarchy & Nesting ───────────────────────────────────
 
@@ -46,6 +47,7 @@ public class CodeChunk {
     // ── Source & Signature ────────────────────────────────────
 
     private String signature;
+    private String identityKey;
     private String content;
     private String language;
 
@@ -84,6 +86,18 @@ public class CodeChunk {
      * Null for non-fragment chunks.
      */
     private String methodName;
+
+    /**
+     * Identity of the enclosing callable (method or constructor) when this chunk
+     * is a METHOD_FRAGMENT. Null for non-fragment chunks.
+     */
+    private String parentCallableId;
+
+    /**
+     * Stable logical identifier for this chunk (e.g. callable identity + fragment index).
+     * If not explicitly set, defaults to {@link #getId()}.
+     */
+    private String logicalId;
 
     // ── Diagnostics & Sizing ──────────────────────────────────
 
@@ -203,6 +217,22 @@ public class CodeChunk {
         this.signature = signature;
     }
 
+    public String getIdentityKey() {
+        return identityKey;
+    }
+
+    public void setIdentityKey(String identityKey) {
+        this.identityKey = identityKey;
+    }
+
+    public String getIdentityVersion() {
+        return identityVersion;
+    }
+
+    public void setIdentityVersion(String identityVersion) {
+        this.identityVersion = identityVersion;
+    }
+
     public String getContent() {
         return content;
     }
@@ -292,6 +322,22 @@ public class CodeChunk {
 
     public void setMethodName(String methodName) {
         this.methodName = methodName;
+    }
+
+    public String getParentCallableId() {
+        return parentCallableId;
+    }
+
+    public void setParentCallableId(String parentCallableId) {
+        this.parentCallableId = parentCallableId;
+    }
+
+    public String getLogicalId() {
+        return logicalId != null ? logicalId : id;
+    }
+
+    public void setLogicalId(String logicalId) {
+        this.logicalId = logicalId;
     }
 
     public int getContentLength() {

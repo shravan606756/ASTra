@@ -6,6 +6,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
+import java.util.List;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -107,5 +108,166 @@ class SymbolExtractorTest {
         assertTrue(extractor.extract("Where can we find it?").isEmpty());
         assertTrue(extractor.extract("").isEmpty());
         assertTrue(extractor.extract(null).isEmpty());
+    }
+
+    @Test
+    @DisplayName("extractAll extracts multiple distinct symbols preserving order")
+    void testExtractAllMultipleSymbols() {
+        var symbols = extractor.extractAll("How does ApiClient call execute() in Command?");
+        assertNotNull(symbols);
+        assertTrue(symbols.contains("execute"), "Should contain method symbol 'execute'");
+        assertTrue(symbols.contains("ApiClient"), "Should contain class symbol 'ApiClient'");
+        assertTrue(symbols.contains("Command"), "Should contain class symbol 'Command'");
+        assertEquals(3, symbols.size());
+    }
+
+    @Test
+    @DisplayName("extractDetailed partitions symbols into methods, classes, and primary")
+    void testExtractDetailedRoles() {
+        SymbolExtractor.ExtractedSymbols detailed =
+                extractor.extractDetailed("How does JavaParser.parse() create a CompilationUnit?");
+
+        assertTrue(detailed.hasMultiple());
+        assertTrue(detailed.primarySymbol().isPresent());
+        assertEquals("parse", detailed.primarySymbol().get());
+
+        assertTrue(detailed.methodSymbols().contains("parse"));
+        assertTrue(detailed.classSymbols().contains("JavaParser"));
+        assertTrue(detailed.classSymbols().contains("CompilationUnit"));
+    }
+
+    @Test
+    @DisplayName("extractDetailed handles multi-symbol workflow queries without parens")
+    void testExtractDetailedWorkflowWithoutParens() {
+        SymbolExtractor.ExtractedSymbols detailed =
+                extractor.extractDetailed("Trace data flow from ChunkGenerator to MethodFragmenter");
+
+        assertTrue(detailed.hasMultiple());
+        assertEquals(Optional.of("ChunkGenerator"), detailed.primarySymbol());
+        assertEquals(List.of("ChunkGenerator", "MethodFragmenter"), detailed.classSymbols());
+        assertTrue(detailed.methodSymbols().isEmpty());
+    }
+
+    @Test
+    @DisplayName("extractDetailed handles standalone camelCase method and container class")
+    void testExtractDetailedCamelCaseAndClass() {
+        SymbolExtractor.ExtractedSymbols detailed =
+                extractor.extractDetailed("How does doFragment work in MethodFragmenter?");
+
+        assertTrue(detailed.hasMultiple());
+        assertEquals(Optional.of("MethodFragmenter"), detailed.primarySymbol());
+        assertTrue(detailed.classSymbols().contains("MethodFragmenter"));
+        assertTrue(detailed.methodSymbols().contains("doFragment"));
+    }
+
+    @Test
+    @DisplayName("Qualified call Node.remove() extracts 'remove' as primarySymbol and retains both in allSymbols")
+    void testQualifiedCallNodeRemove() {
+        SymbolExtractor.ExtractedSymbols detailedWithParens =
+                extractor.extractDetailed("Explain Node.remove() method");
+
+        assertTrue(detailedWithParens.hasMultiple());
+        assertEquals(Optional.of("remove"), detailedWithParens.primarySymbol(),
+                "Primary symbol must be 'remove' (method callable) rather than 'Node' (container class)");
+        assertEquals(List.of("Node", "remove"), detailedWithParens.allSymbols());
+        assertEquals(List.of("Node"), detailedWithParens.classSymbols());
+        assertEquals(List.of("remove"), detailedWithParens.methodSymbols());
+        assertEquals(Optional.of("remove"), extractor.extract("Explain Node.remove() method"));
+
+        // Without parens: "Explain Node.remove method"
+        SymbolExtractor.ExtractedSymbols detailedNoParens =
+                extractor.extractDetailed("Explain Node.remove method");
+
+        assertTrue(detailedNoParens.hasMultiple());
+        assertEquals(Optional.of("remove"), detailedNoParens.primarySymbol());
+        assertEquals(List.of("Node", "remove"), detailedNoParens.allSymbols());
+        assertEquals(Optional.of("remove"), extractor.extract("Explain Node.remove method"));
+    }
+
+    @Test
+    @DisplayName("Distinguishes source-file suffix .java from qualified methods, retaining class symbol for MethodFragmenter.java")
+    void testSourceFileSuffixDistinguishedFromQualifiedMethod() {
+        // Query naming only MethodFragmenter.java
+        Optional<String> symbolExact = extractor.extract("MethodFragmenter.java");
+        assertTrue(symbolExact.isPresent());
+        assertEquals("MethodFragmenter", symbolExact.get(),
+                "Must extract capitalized class name 'MethodFragmenter' rather than suffix 'java'");
+
+        // Query with natural language referencing MethodFragmenter.java
+        Optional<String> symbolNL = extractor.extract("How does MethodFragmenter.java work?");
+        assertTrue(symbolNL.isPresent());
+        assertEquals("MethodFragmenter", symbolNL.get());
+
+        // Detailed extraction for MethodFragmenter.java
+        SymbolExtractor.ExtractedSymbols detailed = extractor.extractDetailed("How does MethodFragmenter.java work?");
+        assertEquals(Optional.of("MethodFragmenter"), detailed.primarySymbol());
+        assertEquals(List.of("MethodFragmenter"), detailed.classSymbols());
+        assertTrue(detailed.methodSymbols().isEmpty(), "Source-file suffix 'java' must not be recorded as a method symbol");
+        assertEquals(List.of("MethodFragmenter"), detailed.allSymbols());
+
+        // Detailed extraction when query references both a source file and an explicit method call
+        SymbolExtractor.ExtractedSymbols detailedWithMethod =
+                extractor.extractDetailed("In MethodFragmenter.java, explain doFragment() implementation");
+        assertTrue(detailedWithMethod.hasMultiple());
+        assertEquals(Optional.of("doFragment"), detailedWithMethod.primarySymbol(),
+                "Explicit method call doFragment() must take priority over file's class name");
+        assertTrue(detailedWithMethod.classSymbols().contains("MethodFragmenter"));
+        assertTrue(detailedWithMethod.methodSymbols().contains("doFragment"));
+        assertFalse(detailedWithMethod.methodSymbols().contains("java"), "Suffix 'java' must never be in methodSymbols");
+
+        // Other source-file suffixes (.class, .kt)
+        assertEquals(Optional.of("AstObserver"), extractor.extract("AstObserver.class"));
+        assertEquals(Optional.of("KotlinService"), extractor.extract("KotlinService.kt"));
+    }
+
+    @Test
+    @DisplayName("Explicit parenthesized method takes priority over unparenthesized dotted member regardless of scan order")
+    void testExplicitParenthesizedMethodPrioritizedOverUnparenthesizedDottedMember() {
+        // Form 1: Dotted member first, then explicit parenthesized method
+        String query1 = "How does Node.remove call unlink()?";
+        assertEquals(Optional.of("unlink"), extractor.extract(query1),
+                "Explicit parenthesized method unlink() must take priority over unparenthesized Node.remove");
+
+        SymbolExtractor.ExtractedSymbols detailed1 = extractor.extractDetailed(query1);
+        assertEquals(Optional.of("unlink"), detailed1.primarySymbol());
+        assertTrue(detailed1.classSymbols().contains("Node"));
+        assertTrue(detailed1.methodSymbols().contains("remove"));
+        assertTrue(detailed1.methodSymbols().contains("unlink"));
+        assertTrue(detailed1.allSymbols().containsAll(List.of("Node", "remove", "unlink")));
+
+        // Form 2: Explicit parenthesized method first, then dotted member
+        String query2 = "In unlink(), why does Node.remove fail?";
+        assertEquals(Optional.of("unlink"), extractor.extract(query2),
+                "Explicit parenthesized method unlink() must take priority regardless of scan order");
+
+        SymbolExtractor.ExtractedSymbols detailed2 = extractor.extractDetailed(query2);
+        assertEquals(Optional.of("unlink"), detailed2.primarySymbol());
+        assertTrue(detailed2.allSymbols().containsAll(List.of("Node", "remove", "unlink")));
+
+        // Sole unparenthesized dotted member still resolves to that member when no parens exist
+        String query3 = "Explain Node.remove method";
+        assertEquals(Optional.of("remove"), extractor.extract(query3));
+    }
+
+    @Test
+    @DisplayName("Nested type references such as Map.Entry and ParserConfiguration.LanguageLevel are treated as class symbols")
+    void testNestedTypeReferencesTreatedAsClassSymbols() {
+        SymbolExtractor.ExtractedSymbols detailedEntry =
+                extractor.extractDetailed("How to use Map.Entry in HashMap?");
+
+        assertTrue(detailedEntry.classSymbols().contains("Map"));
+        assertTrue(detailedEntry.classSymbols().contains("Entry"));
+        assertFalse(detailedEntry.methodSymbols().contains("Entry"),
+                "Entry must not be classified as a method symbol");
+        assertEquals(Optional.of("Map"), detailedEntry.primarySymbol());
+
+        SymbolExtractor.ExtractedSymbols detailedLangLevel =
+                extractor.extractDetailed("Configure ParserConfiguration.LanguageLevel for Java 17");
+
+        assertTrue(detailedLangLevel.classSymbols().contains("ParserConfiguration"));
+        assertTrue(detailedLangLevel.classSymbols().contains("LanguageLevel"));
+        assertFalse(detailedLangLevel.methodSymbols().contains("LanguageLevel"),
+                "LanguageLevel must not be classified as a method symbol");
+        assertEquals(Optional.of("ParserConfiguration"), detailedLangLevel.primarySymbol());
     }
 }

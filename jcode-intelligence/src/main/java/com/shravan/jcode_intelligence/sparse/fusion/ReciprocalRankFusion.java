@@ -2,6 +2,7 @@ package com.shravan.jcode_intelligence.sparse.fusion;
 
 import com.shravan.jcode_intelligence.config.RetrievalConfig;
 import com.shravan.jcode_intelligence.model.QueryIntent;
+import com.shravan.jcode_intelligence.service.RetrievalConstants;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.ai.document.Document;
@@ -168,7 +169,11 @@ public class ReciprocalRankFusion {
             return a.id.compareTo(b.id);
         });
 
-        int max = (limit > 0) ? Math.min(sorted.size(), limit) : sorted.size();
+        int maxAllowed = (config != null && config.getMaxCandidateDepth() > 0)
+                ? config.getMaxCandidateDepth()
+                : Integer.MAX_VALUE;
+        int targetLimit = (limit > 0) ? Math.min(limit, maxAllowed) : Math.min(sorted.size(), maxAllowed);
+        int max = Math.min(sorted.size(), targetLimit);
         List<Document> result = new ArrayList<>(max);
 
         for (int i = 0; i < max; i++) {
@@ -177,17 +182,68 @@ public class ReciprocalRankFusion {
             Document canonical = (cand.denseDocument != null) ? cand.denseDocument : cand.sparseDocument;
 
             Map<String, Object> metadata = new LinkedHashMap<>(canonical.getMetadata() != null ? canonical.getMetadata() : Map.of());
-            metadata.put(com.shravan.jcode_intelligence.service.RetrievalConstants.METADATA_RRF_SCORE, cand.score);
+            metadata.put(RetrievalConstants.METADATA_RRF_SCORE, cand.score);
             metadata.put("rrf_score", cand.score);
             metadata.put("score", cand.score);
+            metadata.put(RetrievalConstants.METADATA_RRF_RANK, i + 1);
+            metadata.put("rrf_rank", i + 1);
+
             if (cand.denseRank > 0) {
+                metadata.put(RetrievalConstants.METADATA_DENSE_RANK, cand.denseRank);
                 metadata.put("dense_rank", cand.denseRank);
             }
             if (cand.sparseRank > 0) {
+                metadata.put(RetrievalConstants.METADATA_SPARSE_RANK, cand.sparseRank);
                 metadata.put("sparse_rank", cand.sparseRank);
             }
 
-            result.add(new Document(canonical.getId(), canonical.getText(), metadata));
+            String provenance;
+            if (cand.denseRank > 0 && cand.sparseRank > 0) {
+                provenance = RetrievalConstants.PROVENANCE_DENSE_AND_SPARSE;
+            } else if (cand.denseRank > 0) {
+                provenance = RetrievalConstants.PROVENANCE_DENSE_ONLY;
+            } else {
+                provenance = RetrievalConstants.PROVENANCE_SPARSE_ONLY;
+            }
+            metadata.put(RetrievalConstants.METADATA_FUSION_PROVENANCE, provenance);
+            metadata.put("fusion_provenance", provenance);
+
+            if (cand.denseDocument != null) {
+                Double ds = extractCandidateDenseScore(cand.denseDocument);
+                if (ds != null) {
+                    metadata.put(RetrievalConstants.METADATA_DENSE_SCORE, ds);
+                }
+            }
+            if (cand.sparseDocument != null) {
+                Double ss = extractCandidateSparseScore(cand.sparseDocument);
+                if (ss != null) {
+                    metadata.put(RetrievalConstants.METADATA_SPARSE_SCORE, ss);
+                    metadata.put("sparse_score", ss);
+                }
+            }
+
+            Set<String> routes = new LinkedHashSet<>();
+            Object existingRoutes = metadata.get(RetrievalConstants.METADATA_RETRIEVAL_ROUTES);
+            if (existingRoutes instanceof Collection<?> coll) {
+                for (Object r : coll) {
+                    if (r != null) routes.add(r.toString());
+                }
+            } else if (existingRoutes instanceof String s && !s.isBlank()) {
+                routes.add(s);
+            }
+            if (cand.denseRank > 0) {
+                routes.add(RetrievalConstants.ROUTE_VECTOR);
+            }
+            if (cand.sparseRank > 0) {
+                routes.add(RetrievalConstants.ROUTE_SPARSE);
+            }
+            metadata.put(RetrievalConstants.METADATA_RETRIEVAL_ROUTES, routes);
+
+            Document doc = canonical.mutate()
+                    .metadata(metadata)
+                    .score(cand.score)
+                    .build();
+            result.add(doc);
         }
 
         log.debug("RRF fused {} dense and {} sparse candidates into {} results (limit: {})",
@@ -196,6 +252,36 @@ public class ReciprocalRankFusion {
                 result.size(), limit);
 
         return result;
+    }
+
+    private Double extractCandidateDenseScore(Document doc) {
+        if (doc == null) return null;
+        Map<String, Object> meta = doc.getMetadata();
+        if (meta != null) {
+            Object ds = meta.get(RetrievalConstants.METADATA_DENSE_SCORE);
+            if (ds instanceof Number num) return num.doubleValue();
+        }
+        if (doc.getScore() != null) return doc.getScore();
+        if (meta != null) {
+            Object s = meta.get("score");
+            if (s instanceof Number num) return num.doubleValue();
+        }
+        return null;
+    }
+
+    private Double extractCandidateSparseScore(Document doc) {
+        if (doc == null) return null;
+        Map<String, Object> meta = doc.getMetadata();
+        if (meta != null) {
+            Object ss = meta.get("sparse_score");
+            if (ss instanceof Number num) return num.doubleValue();
+        }
+        if (doc.getScore() != null) return doc.getScore();
+        if (meta != null) {
+            Object s = meta.get("score");
+            if (s instanceof Number num) return num.doubleValue();
+        }
+        return null;
     }
 
     /**

@@ -2,8 +2,10 @@ package com.shravan.jcode_intelligence.service;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.ObjectReader;
+import com.shravan.jcode_intelligence.config.EmbeddingQueueConfig;
 import com.shravan.jcode_intelligence.config.IntentRetrievalConfig;
 import com.shravan.jcode_intelligence.config.RetrievalConfig;
+import com.shravan.jcode_intelligence.config.VectorStoreConfig;
 import com.shravan.jcode_intelligence.model.QueryIntent;
 import com.shravan.jcode_intelligence.model.RetrievalStrategy;
 import com.shravan.jcode_intelligence.sparse.fusion.ReciprocalRankFusion;
@@ -61,10 +63,13 @@ public class RetrievalStrategySelector {
     private final LuceneGenerationStore luceneStore;
     private final ReciprocalRankFusion rrf;
     private final RetrievalConfig retrievalConfig;
+    private final VectorStoreConfig vectorStoreConfig;
+    private final EmbeddingQueueConfig embeddingQueueConfig;
+    private final String targetTableName;
 
     /**
      * Constructs a {@code RetrievalStrategySelector} with full dependencies, including
-     * optional Lucene generation store and Reciprocal Rank Fusion components.
+     * optional Lucene generation store, Reciprocal Rank Fusion, and custom table/schema configuration.
      *
      * @param vectorStore                underlying vector store for semantic similarity lookups
      * @param jdbcTemplate               JDBC template for direct metadata SQL queries
@@ -76,6 +81,8 @@ public class RetrievalStrategySelector {
      * @param luceneStore                Lucene sparse generation store for BM25 retrieval (optional)
      * @param rrf                        Reciprocal Rank Fusion component for hybrid merging (optional)
      * @param retrievalConfig            sparse and retrieval configuration (optional)
+     * @param vectorStoreConfig          vector store naming and schema configuration (optional)
+     * @param embeddingQueueConfig       embedding queue and persistence configuration (optional)
      */
     @Autowired
     public RetrievalStrategySelector(VectorStore vectorStore,
@@ -87,7 +94,9 @@ public class RetrievalStrategySelector {
                                       @Autowired(required = false) @Qualifier("retrievalExecutor") Executor retrievalExecutor,
                                       @Autowired(required = false) LuceneGenerationStore luceneStore,
                                       @Autowired(required = false) ReciprocalRankFusion rrf,
-                                      @Autowired(required = false) RetrievalConfig retrievalConfig) {
+                                      @Autowired(required = false) RetrievalConfig retrievalConfig,
+                                      @Autowired(required = false) VectorStoreConfig vectorStoreConfig,
+                                      @Autowired(required = false) EmbeddingQueueConfig embeddingQueueConfig) {
         this.vectorStore = vectorStore;
         this.jdbcTemplate = jdbcTemplate;
         this.symbolExtractor = symbolExtractor;
@@ -100,6 +109,33 @@ public class RetrievalStrategySelector {
         this.retrievalExecutor = (retrievalExecutor != null) ? retrievalExecutor : createDefaultExecutor(corePoolSize);
         this.luceneStore = luceneStore;
         this.rrf = (rrf != null) ? rrf : new ReciprocalRankFusion(this.retrievalConfig);
+        this.vectorStoreConfig = vectorStoreConfig;
+        this.embeddingQueueConfig = embeddingQueueConfig;
+
+        if (vectorStoreConfig != null) {
+            this.targetTableName = vectorStoreConfig.getQualifiedTableName();
+        } else if (embeddingQueueConfig != null) {
+            this.targetTableName = embeddingQueueConfig.getQualifiedTableName();
+        } else {
+            this.targetTableName = "public.vector_store";
+        }
+    }
+
+    /**
+     * Overload accepting sparse and retrieval configuration without custom schema configurations.
+     */
+    public RetrievalStrategySelector(VectorStore vectorStore,
+                                      JdbcTemplate jdbcTemplate,
+                                      SymbolExtractor symbolExtractor,
+                                      IntentRetrievalConfig config,
+                                      ArchitectureContextBuilder architectureContextBuilder,
+                                      ObjectMapper objectMapper,
+                                      Executor retrievalExecutor,
+                                      LuceneGenerationStore luceneStore,
+                                      ReciprocalRankFusion rrf,
+                                      RetrievalConfig retrievalConfig) {
+        this(vectorStore, jdbcTemplate, symbolExtractor, config, architectureContextBuilder,
+                objectMapper, retrievalExecutor, luceneStore, rrf, retrievalConfig, null, null);
     }
 
     /**
@@ -112,7 +148,7 @@ public class RetrievalStrategySelector {
                                       ArchitectureContextBuilder architectureContextBuilder,
                                       ObjectMapper objectMapper,
                                       Executor retrievalExecutor) {
-        this(vectorStore, jdbcTemplate, symbolExtractor, config, architectureContextBuilder, objectMapper, retrievalExecutor, null, null, null);
+        this(vectorStore, jdbcTemplate, symbolExtractor, config, architectureContextBuilder, objectMapper, retrievalExecutor, null, null, null, null, null);
     }
 
     /**
@@ -124,7 +160,7 @@ public class RetrievalStrategySelector {
                                       IntentRetrievalConfig config,
                                       ArchitectureContextBuilder architectureContextBuilder,
                                       ObjectMapper objectMapper) {
-        this(vectorStore, jdbcTemplate, symbolExtractor, config, architectureContextBuilder, objectMapper, null, null, null, null);
+        this(vectorStore, jdbcTemplate, symbolExtractor, config, architectureContextBuilder, objectMapper, null, null, null, null, null, null);
     }
 
     /**
@@ -135,7 +171,16 @@ public class RetrievalStrategySelector {
                                       SymbolExtractor symbolExtractor,
                                       IntentRetrievalConfig config,
                                       ArchitectureContextBuilder architectureContextBuilder) {
-        this(vectorStore, jdbcTemplate, symbolExtractor, config, architectureContextBuilder, null, null, null, null, null);
+        this(vectorStore, jdbcTemplate, symbolExtractor, config, architectureContextBuilder, null, null, null, null, null, null, null);
+    }
+
+    /**
+     * Returns the target schema-qualified table name queried by metadata lookups.
+     *
+     * @return fully qualified table name
+     */
+    public String getTargetTableName() {
+        return targetTableName;
     }
 
     private static Executor createDefaultExecutor(int corePoolSize) {
@@ -195,6 +240,265 @@ public class RetrievalStrategySelector {
     }
 
     /**
+     * Diagnostic record capturing isolated branch candidate metrics (dense, sparse, RRF,
+     * SQL metadata lookups, and parent context enrichment) to allow fine-grained observation
+     * of retrieval quality, lost dense votes, overlap, and score distributions.
+     */
+    public record BranchCandidateMetrics(
+            QueryIntent intent,
+            RetrievalStrategy strategy,
+            String query,
+            String repositoryId,
+            double similarityThreshold,
+            int requestedRawTopK,
+            int effectiveCandidateDepth,
+            int denseCandidateCount,
+            int sparseCandidateCount,
+            int rrfFusedCount,
+            int intersectionCount,
+            int denseOnlyCount,
+            int sparseOnlyCount,
+            int sqlCandidateCount,
+            int parentEnrichmentCount,
+            int deduplicatedFinalCount,
+            List<Document> denseCandidates,
+            List<Document> sparseCandidates,
+            List<Document> rrfCandidates,
+            List<Document> sqlCandidates,
+            List<Document> parentDocuments,
+            List<Document> finalDocuments,
+            long denseLatencyMs,
+            long sparseLatencyMs,
+            long rrfLatencyMs,
+            long totalLatencyMs
+    ) {}
+
+    /**
+     * Returns the full effective retrieval and fusion profile for the given intent.
+     */
+    public IntentRetrievalConfig.IntentRetrievalProfile getIntentProfile(QueryIntent intent) {
+        return (config != null)
+                ? config.getProfile(intent)
+                : new IntentRetrievalConfig().getProfile(intent);
+    }
+
+    /**
+     * Returns the effective upstream candidate search depth for this intent.
+     */
+    public int getEffectiveCandidateDepth(QueryIntent intent) {
+        return (config != null) ? config.getEffectiveCandidateDepth(intent) : 10;
+    }
+
+    /**
+     * Returns the effective candidate depth given a requested raw top-K.
+     */
+    public int getEffectiveCandidateDepth(QueryIntent intent, int requestedTopK) {
+        return (config != null) ? config.getEffectiveCandidateDepth(intent, requestedTopK) : requestedTopK;
+    }
+
+    /**
+     * Returns the effective similarity threshold configured for dense vector lookups.
+     */
+    public double getEffectiveSimilarityThreshold() {
+        return (config != null) ? config.getSimilarityThreshold() : IntentRetrievalConfig.BASELINE_SIMILARITY_THRESHOLD;
+    }
+
+    /**
+     * Executes retrieval while capturing isolated metrics for each pipeline branch
+     * (dense, sparse, RRF fusion, SQL metadata lookups, and parent enrichment).
+     */
+    public BranchCandidateMetrics retrieveWithBranchMetrics(String query, QueryIntent intent, String repositoryId,
+                                                             RetrievalStrategy strategy) {
+        return retrieveWithBranchMetrics(query, intent, repositoryId, strategy, -1.0, -1);
+    }
+
+    /**
+     * Executes retrieval with explicit threshold and candidate depth overrides to support
+     * controlled sweep experiments and ablation studies.
+     */
+    public BranchCandidateMetrics retrieveWithBranchMetrics(String query, QueryIntent intent, String repositoryId,
+                                                             RetrievalStrategy strategy, double overrideThreshold,
+                                                             int overrideRawTopK) {
+        long totalStart = System.currentTimeMillis();
+        RetrievalStrategy effectiveStrategy = resolveStrategy(strategy);
+        int rawTopK = (overrideRawTopK > 0)
+                ? overrideRawTopK
+                : (config != null ? config.getRawTopK(intent) : 10);
+        int candidateDepth = (config != null)
+                ? config.getEffectiveCandidateDepth(intent, rawTopK)
+                : rawTopK;
+        double threshold = (overrideThreshold >= 0.0)
+                ? overrideThreshold
+                : (config != null ? config.getSimilarityThreshold() : IntentRetrievalConfig.BASELINE_SIMILARITY_THRESHOLD);
+
+        // 1. Dense branch
+        long denseStart = System.currentTimeMillis();
+        List<Document> denseCandidates = (effectiveStrategy != RetrievalStrategy.SPARSE)
+                ? filterStaleRevisions(performVectorSearch(query, candidateDepth, repositoryId, threshold), repositoryId)
+                : List.of();
+        long denseLatency = System.currentTimeMillis() - denseStart;
+
+        // 2. Sparse branch
+        long sparseStart = System.currentTimeMillis();
+        boolean sparseReady = isSparseGenerationReady(repositoryId);
+        List<Document> sparseCandidates = (effectiveStrategy != RetrievalStrategy.DENSE && sparseReady)
+                ? filterStaleRevisions(performSparseSearch(query, candidateDepth, repositoryId), repositoryId)
+                : List.of();
+        long sparseLatency = System.currentTimeMillis() - sparseStart;
+
+        // 3. Fusion branch
+        long rrfStart = System.currentTimeMillis();
+        List<Document> rrfCandidates;
+        if (effectiveStrategy == RetrievalStrategy.DENSE) {
+            rrfCandidates = denseCandidates;
+        } else if (effectiveStrategy == RetrievalStrategy.SPARSE) {
+            rrfCandidates = sparseCandidates;
+        } else {
+            if (!sparseReady || sparseCandidates.isEmpty()) {
+                rrfCandidates = denseCandidates;
+            } else if (denseCandidates.isEmpty()) {
+                rrfCandidates = sparseCandidates;
+            } else {
+                rrfCandidates = rrf.fuse(denseCandidates, sparseCandidates, intent, candidateDepth);
+            }
+        }
+        long rrfLatency = System.currentTimeMillis() - rrfStart;
+
+        Set<String> denseIds = new HashSet<>();
+        for (Document d : denseCandidates) {
+            denseIds.add(getDeduplicationKey(d));
+        }
+
+        Set<String> sparseIds = new HashSet<>();
+        for (Document d : sparseCandidates) {
+            sparseIds.add(getDeduplicationKey(d));
+        }
+
+        int intersectionCount = 0;
+        int denseOnlyCount = 0;
+        int sparseOnlyCount = 0;
+
+        for (String id : denseIds) {
+            if (sparseIds.contains(id)) {
+                intersectionCount++;
+            } else {
+                denseOnlyCount++;
+            }
+        }
+        for (String id : sparseIds) {
+            if (!denseIds.contains(id)) {
+                sparseOnlyCount++;
+            }
+        }
+
+        // 4. Intent-specific SQL lookups
+        List<Document> sqlCandidates = extractIntentSqlDocs(query, intent, repositoryId);
+
+        // 5. Combine and Deduplicate
+        List<Document> rawPool = new ArrayList<>(sqlCandidates.size() + rrfCandidates.size());
+        rawPool.addAll(sqlCandidates);
+        rawPool.addAll(rrfCandidates);
+        List<Document> deduplicated = deduplicate(rawPool);
+
+        // 6. Parent Enrichment
+        List<Document> finalWithParents = enrichWithParentContext(deduplicated, repositoryId);
+        int parentCount = Math.max(0, finalWithParents.size() - deduplicated.size());
+        List<Document> parentDocs = (parentCount > 0)
+                ? finalWithParents.subList(0, parentCount)
+                : List.of();
+
+        long totalLatency = System.currentTimeMillis() - totalStart;
+
+        return new BranchCandidateMetrics(
+                intent,
+                effectiveStrategy,
+                query,
+                repositoryId,
+                threshold,
+                rawTopK,
+                candidateDepth,
+                denseCandidates.size(),
+                sparseCandidates.size(),
+                rrfCandidates.size(),
+                intersectionCount,
+                denseOnlyCount,
+                sparseOnlyCount,
+                sqlCandidates.size(),
+                parentCount,
+                finalWithParents.size(),
+                denseCandidates,
+                sparseCandidates,
+                rrfCandidates,
+                sqlCandidates,
+                parentDocs,
+                finalWithParents,
+                denseLatency,
+                sparseLatency,
+                rrfLatency,
+                totalLatency
+        );
+    }
+
+    private List<Document> extractIntentSqlDocs(String query, QueryIntent intent, String repositoryId) {
+        if (query == null || query.isBlank()) {
+            return List.of();
+        }
+        Optional<String> symbol = symbolExtractor.extract(query);
+        return switch (intent) {
+            case METHOD -> symbol.map(s -> lookupMethodBySymbol(s, repositoryId)).orElse(List.of());
+            case CLASS -> symbol.map(s -> {
+                List<Document> list = new ArrayList<>(lookupClassBySymbol(s, repositoryId));
+                if (!list.isEmpty()) {
+                    String pkg = String.valueOf(list.get(0).getMetadata().getOrDefault("packageName", ""));
+                    if (!pkg.isBlank()) {
+                        list.addAll(lookupByPackageName(pkg, repositoryId));
+                    }
+                }
+                return list;
+            }).orElse(List.of());
+            case PACKAGE -> {
+                List<Document> structural = new ArrayList<>();
+                structural.addAll(lookupByType("PACKAGE", repositoryId));
+                structural.addAll(lookupTopLevelClasses(repositoryId));
+                structural.addAll(lookupByType("INTERFACE", repositoryId));
+                structural.addAll(lookupByType("RECORD", repositoryId));
+                yield structural;
+            }
+            case WORKFLOW -> {
+                List<Document> list = new ArrayList<>();
+                for (String s : symbolExtractor.extractAll(query).stream().limit(3).toList()) {
+                    list.addAll(lookupByMetadata(s, repositoryId));
+                    list.addAll(lookupClassMembers(s, repositoryId));
+                }
+                yield list;
+            }
+            case RELATIONSHIP -> {
+                List<Document> list = new ArrayList<>();
+                for (String s : symbolExtractor.extractAll(query).stream().limit(3).toList()) {
+                    list.addAll(lookupByMetadata(s, repositoryId));
+                }
+                yield list;
+            }
+            case SEARCH -> symbol.map(s -> {
+                List<Document> list = new ArrayList<>(lookupByMetadata(s, repositoryId));
+                list.addAll(lookupBySignature(s, repositoryId));
+                return list;
+            }).orElse(List.of());
+            case DESIGN -> {
+                List<Document> list = new ArrayList<>();
+                list.addAll(lookupByType("PACKAGE", repositoryId));
+                list.addAll(lookupByType("INTERFACE", repositoryId));
+                symbol.ifPresent(s -> list.addAll(lookupByMetadata(s, repositoryId)));
+                yield list;
+            }
+            case ARCHITECTURE -> architectureContextBuilder != null
+                    ? architectureContextBuilder.buildContext(repositoryId).toFlatDocumentList()
+                    : List.of();
+            case UNKNOWN -> symbol.map(s -> lookupByMetadata(s, repositoryId)).orElse(List.of());
+        };
+    }
+
+    /**
      * Resolves the effective retrieval strategy, falling back to configuration or HYBRID.
      */
     private RetrievalStrategy resolveStrategy(RetrievalStrategy strategy) {
@@ -226,7 +530,7 @@ public class RetrievalStrategySelector {
 
         return switch (effectiveStrategy) {
             case DENSE -> CompletableFuture.supplyAsync(
-                    () -> performVectorSearch(query, rawTopK, repositoryId),
+                    () -> filterStaleRevisions(performVectorSearch(query, rawTopK, repositoryId), repositoryId),
                     retrievalExecutor
             ).exceptionally(ex -> {
                 log.warn("Vector candidate search failed: {}", ex.getMessage());
@@ -234,7 +538,7 @@ public class RetrievalStrategySelector {
             });
 
             case SPARSE -> CompletableFuture.supplyAsync(
-                    () -> performSparseSearch(query, rawTopK, repositoryId),
+                    () -> filterStaleRevisions(performSparseSearch(query, rawTopK, repositoryId), repositoryId),
                     retrievalExecutor
             ).exceptionally(ex -> {
                 log.warn("Sparse candidate search failed: {}", ex.getMessage());
@@ -242,26 +546,108 @@ public class RetrievalStrategySelector {
             });
 
             case HYBRID -> {
-                CompletableFuture<List<Document>> denseFuture = CompletableFuture.supplyAsync(
-                        () -> performVectorSearch(query, rawTopK, repositoryId),
+                boolean sparseReady = isSparseGenerationReady(repositoryId);
+                CompletableFuture<BranchResult> denseFuture = CompletableFuture.supplyAsync(
+                        () -> new BranchResult(performVectorSearch(query, rawTopK, repositoryId), false),
                         retrievalExecutor
                 ).exceptionally(ex -> {
                     log.warn("Dense branch failed in hybrid search: {}", ex.getMessage());
-                    return List.of();
+                    return new BranchResult(List.of(), true);
                 });
 
-                CompletableFuture<List<Document>> sparseFuture = CompletableFuture.supplyAsync(
-                        () -> performSparseSearch(query, rawTopK, repositoryId),
-                        retrievalExecutor
-                ).exceptionally(ex -> {
-                    log.warn("Sparse branch failed in hybrid search: {}", ex.getMessage());
-                    return List.of();
-                });
+                CompletableFuture<BranchResult> sparseFuture = sparseReady
+                        ? CompletableFuture.supplyAsync(
+                                () -> new BranchResult(performSparseSearch(query, rawTopK, repositoryId), false),
+                                retrievalExecutor
+                        ).exceptionally(ex -> {
+                            log.warn("Sparse branch failed in hybrid search: {}", ex.getMessage());
+                            return new BranchResult(List.of(), true);
+                        })
+                        : CompletableFuture.completedFuture(new BranchResult(List.of(), true));
 
-                yield denseFuture.thenCombine(sparseFuture, (denseDocs, sparseDocs) ->
-                        rrf.fuse(denseDocs, sparseDocs, intent, rawTopK));
+                yield denseFuture.thenCombine(sparseFuture, (denseRes, sparseRes) -> {
+                    List<Document> filteredDense = filterStaleRevisions(denseRes.documents(), repositoryId);
+                    List<Document> filteredSparse = filterStaleRevisions(sparseRes.documents(), repositoryId);
+
+                    boolean denseStale = !denseRes.documents().isEmpty() && filteredDense.isEmpty();
+                    boolean denseFailed = denseRes.failed() || denseStale;
+
+                    boolean sparseStale = !sparseRes.documents().isEmpty() && filteredSparse.isEmpty();
+                    boolean sparseFailed = !sparseReady || sparseRes.failed() || sparseStale;
+
+                    if (sparseFailed && !denseFailed) {
+                        log.warn("Sparse index unready or failed for repository '{}'; reporting degraded dense-only retrieval", repositoryId);
+                        List<Document> degraded = new ArrayList<>(filteredDense.size());
+                        for (Document d : filteredDense) {
+                            Map<String, Object> meta = new LinkedHashMap<>(d.getMetadata() != null ? d.getMetadata() : Map.of());
+                            meta.put(RetrievalConstants.METADATA_RETRIEVAL_STATUS, RetrievalConstants.STATUS_DEGRADED_SPARSE_UNAVAILABLE);
+                            meta.put(RetrievalConstants.METADATA_DEGRADED_REASON, "Sparse index generation is unavailable or unready for repository " + repositoryId);
+                            degraded.add(d.mutate().metadata(meta).build());
+                        }
+                        return degraded;
+                    } else if (denseFailed && !sparseFailed) {
+                        log.warn("Dense search failed for repository '{}'; reporting degraded sparse-only retrieval", repositoryId);
+                        List<Document> degraded = new ArrayList<>(filteredSparse.size());
+                        for (Document d : filteredSparse) {
+                            Map<String, Object> meta = new LinkedHashMap<>(d.getMetadata() != null ? d.getMetadata() : Map.of());
+                            meta.put(RetrievalConstants.METADATA_RETRIEVAL_STATUS, RetrievalConstants.STATUS_DEGRADED_DENSE_FAILED);
+                            meta.put(RetrievalConstants.METADATA_DEGRADED_REASON, "Dense vector branch failed for repository " + repositoryId);
+                            degraded.add(d.mutate().metadata(meta).build());
+                        }
+                        return degraded;
+                    } else if (denseFailed && sparseFailed) {
+                        log.warn("Both dense and sparse branches failed in hybrid search for repository '{}'", repositoryId);
+                        return List.of();
+                    } else {
+                        List<Document> fused = rrf.fuse(filteredDense, filteredSparse, intent, rawTopK);
+                        List<Document> tagged = new ArrayList<>(fused.size());
+                        for (Document d : fused) {
+                            Map<String, Object> meta = new LinkedHashMap<>(d.getMetadata() != null ? d.getMetadata() : Map.of());
+                            meta.putIfAbsent(RetrievalConstants.METADATA_RETRIEVAL_STATUS, RetrievalConstants.STATUS_COHERENT);
+                            tagged.add(d.mutate().metadata(meta).build());
+                        }
+                        return tagged;
+                    }
+                });
             }
         };
+    }
+
+    private record BranchResult(List<Document> documents, boolean failed) {}
+
+    private boolean isSparseGenerationReady(String repositoryId) {
+        if (luceneStore == null || !retrievalConfig.isSparseEnabled()) {
+            return false;
+        }
+        if (repositoryId != null && !repositoryId.isBlank()) {
+            return luceneStore.isGenerationReady(repositoryId);
+        }
+        return true;
+    }
+
+    private List<Document> filterStaleRevisions(List<Document> docs, String repositoryId) {
+        if (docs == null || docs.isEmpty() || luceneStore == null || repositoryId == null || repositoryId.isBlank()) {
+            return docs != null ? docs : List.of();
+        }
+        Optional<String> activeGenOpt = luceneStore.getCurrentGeneration(repositoryId);
+        if (activeGenOpt.isEmpty()) {
+            return docs;
+        }
+        String activeGen = activeGenOpt.get();
+        List<Document> filtered = new ArrayList<>(docs.size());
+        for (Document d : docs) {
+            if (d == null) continue;
+            Object genObj = d.getMetadata() != null ? d.getMetadata().get(RetrievalConstants.METADATA_GENERATION_ID) : null;
+            if (genObj instanceof String genStr && !genStr.isBlank()) {
+                if (luceneStore.isStaleGeneration(repositoryId, genStr)) {
+                    log.debug("Filtering stale candidate {} from prior generation {} (active generation: {})",
+                            d.getId(), genStr, activeGen);
+                    continue;
+                }
+            }
+            filtered.add(d);
+        }
+        return filtered;
     }
 
     /**
@@ -292,7 +678,7 @@ public class RetrievalStrategySelector {
      * @param repositoryId repository identifier (nullable for unscoped search)
      * @return sparse matching documents
      */
-    private List<Document> performSparseSearch(String query, int limit, String repositoryId) {
+    List<Document> performSparseSearch(String query, int limit, String repositoryId) {
         if (luceneStore == null || !retrievalConfig.isSparseEnabled()) {
             return List.of();
         }
@@ -304,7 +690,10 @@ public class RetrievalStrategySelector {
             }
         } catch (Exception e) {
             log.warn("Sparse search failed for query '{}': {}", query, e.getMessage());
-            return List.of();
+            if (e instanceof RuntimeException re) {
+                throw re;
+            }
+            throw new RuntimeException("Sparse search failed: " + e.getMessage(), e);
         }
     }
 
@@ -454,7 +843,10 @@ public class RetrievalStrategySelector {
 
         // Supplementary candidate search for specific terms in user query (e.g. "security", "jwt", "kafka")
         if (query != null && !query.isBlank()) {
-            List<Document> candidateDocs = fetchCandidates(query, Math.min(rawTopK, 5), repositoryId, strategy, QueryIntent.ARCHITECTURE);
+            int candidateDepth = (config != null)
+                    ? config.getEffectiveCandidateDepth(QueryIntent.ARCHITECTURE, rawTopK)
+                    : Math.min(rawTopK, 5);
+            List<Document> candidateDocs = fetchCandidates(query, candidateDepth, repositoryId, strategy, QueryIntent.ARCHITECTURE);
             for (Document cdoc : candidateDocs) {
                 String type = String.valueOf(cdoc.getMetadata().getOrDefault("type", ""));
                 if (!"FIELD".equalsIgnoreCase(type)) { // Zero fields!
@@ -469,19 +861,19 @@ public class RetrievalStrategySelector {
     /**
      * WORKFLOW: Broader context — METHODS + CLASSES + declared member methods.
      * Connects multiple components for end-to-end flow explanation.
-     * Executes metadata lookups and candidate search concurrently.
+     * Executes metadata lookups and candidate search concurrently across all detected symbols.
      */
     private List<Document> retrieveForWorkflow(String query, int rawTopK, String repositoryId, RetrievalStrategy strategy) {
-        Optional<String> symbol = symbolExtractor.extract(query);
+        List<String> symbols = symbolExtractor.extractAll(query);
 
         CompletableFuture<List<Document>> metadataFuture = CompletableFuture.supplyAsync(
                 () -> {
                     List<Document> metaDocs = new ArrayList<>();
-                    // Symbol lookup and declared member methods if present
-                    symbol.ifPresent(s -> {
+                    // Symbol lookup and declared member methods for all detected symbols (bounded to top 3)
+                    for (String s : symbols.stream().limit(3).toList()) {
                         metaDocs.addAll(lookupByMetadata(s, repositoryId));
                         metaDocs.addAll(lookupClassMembers(s, repositoryId));
-                    });
+                    }
                     return metaDocs;
                 },
                 retrievalExecutor
@@ -507,20 +899,20 @@ public class RetrievalStrategySelector {
 
     /**
      * RELATIONSHIP: CLASS + METHOD + INTERFACE with wider Top-K.
-     * Focus on metadata relationships.
+     * Focus on metadata relationships across multiple interacting symbols.
      * Executes metadata lookups and candidate search concurrently.
      */
     private List<Document> retrieveForRelationship(String query, int rawTopK, String repositoryId, RetrievalStrategy strategy) {
-        Optional<String> symbol = symbolExtractor.extract(query);
+        List<String> symbols = symbolExtractor.extractAll(query);
 
         CompletableFuture<List<Document>> metadataFuture = CompletableFuture.supplyAsync(
                 () -> {
                     List<Document> metaDocs = new ArrayList<>();
-                    symbol.ifPresent(s -> {
+                    for (String s : symbols.stream().limit(3).toList()) {
                         List<Document> exact = lookupByMetadata(s, repositoryId);
                         metaDocs.addAll(exact);
                         log.info("RELATIONSHIP strategy: symbol '{}' returned {} doc(s)", s, exact.size());
-                    });
+                    }
                     return metaDocs;
                 },
                 retrievalExecutor
@@ -650,12 +1042,32 @@ public class RetrievalStrategySelector {
      * @param repositoryId target repository ID (optional, nullable)
      * @return list of similar documents
      */
-    private List<Document> performVectorSearch(String query, int limit, String repositoryId) {
+    List<Document> performVectorSearch(String query, int limit, String repositoryId) {
+        double threshold = (config != null)
+                ? config.getSimilarityThreshold()
+                : IntentRetrievalConfig.BASELINE_SIMILARITY_THRESHOLD;
+        return performVectorSearch(query, limit, repositoryId, threshold);
+    }
+
+    /**
+     * Performs vector similarity search with an explicit similarity threshold.
+     * When {@code similarityThreshold <= 0.0}, no similarity filter is applied (unthresholded control).
+     *
+     * @param query               natural language query
+     * @param limit               maximum number of documents to return
+     * @param repositoryId        target repository ID (optional, nullable)
+     * @param similarityThreshold cosine similarity cutoff threshold (<= 0.0 for unthresholded control)
+     * @return list of similar documents
+     */
+    List<Document> performVectorSearch(String query, int limit, String repositoryId, double similarityThreshold) {
         try {
             SearchRequest.Builder builder = SearchRequest.builder()
                     .query(query)
-                    .topK(limit)
-                    .similarityThreshold(config.getSimilarityThreshold());
+                    .topK(limit);
+
+            if (similarityThreshold > 0.0) {
+                builder.similarityThreshold(similarityThreshold);
+            }
 
             if (repositoryId != null && !repositoryId.isBlank()) {
                 builder.filterExpression("repositoryId == '" + repositoryId + "'");
@@ -691,7 +1103,10 @@ public class RetrievalStrategySelector {
             return tagged;
         } catch (Exception e) {
             log.warn("Vector similarity search failed for query '{}': {}", query, e.getMessage());
-            return List.of();
+            if (e instanceof RuntimeException re) {
+                throw re;
+            }
+            throw new RuntimeException("Vector similarity search failed: " + e.getMessage(), e);
         }
     }
 
@@ -712,13 +1127,13 @@ public class RetrievalStrategySelector {
             Object[] params;
 
             if (repositoryId != null && !repositoryId.isBlank()) {
-                sql = "SELECT content, metadata FROM vector_store " +
+                sql = "SELECT id, content, metadata FROM " + targetTableName + " " +
                       "WHERE metadata->>'type' IN ('CLASS', 'INTERFACE', 'RECORD', 'ENUM') " +
                       "AND (metadata->>'className' = ? OR metadata->>'elementName' = ?) " +
                       "AND metadata->>'repositoryId' = ?";
                 params = new Object[]{className, className, repositoryId};
             } else {
-                sql = "SELECT content, metadata FROM vector_store " +
+                sql = "SELECT id, content, metadata FROM " + targetTableName + " " +
                       "WHERE metadata->>'type' IN ('CLASS', 'INTERFACE', 'RECORD', 'ENUM') " +
                       "AND (metadata->>'className' = ? OR metadata->>'elementName' = ?)";
                 params = new Object[]{className, className};
@@ -744,13 +1159,13 @@ public class RetrievalStrategySelector {
             Object[] params;
 
             if (repositoryId != null && !repositoryId.isBlank()) {
-                sql = "SELECT content, metadata FROM vector_store " +
+                sql = "SELECT id, content, metadata FROM " + targetTableName + " " +
                       "WHERE ((metadata->>'className' = ? AND metadata->>'type' IN ('CLASS', 'INTERFACE', 'RECORD', 'ENUM')) " +
                       "OR metadata->>'elementName' = ? OR metadata->>'methodName' = ? OR metadata->>'elementName' LIKE ?) " +
                       "AND metadata->>'repositoryId' = ?";
                 params = new Object[]{symbol, symbol, symbol, symbol + "#%", repositoryId};
             } else {
-                sql = "SELECT content, metadata FROM vector_store " +
+                sql = "SELECT id, content, metadata FROM " + targetTableName + " " +
                       "WHERE (metadata->>'className' = ? AND metadata->>'type' IN ('CLASS', 'INTERFACE', 'RECORD', 'ENUM')) " +
                       "OR metadata->>'elementName' = ? OR metadata->>'methodName' = ? OR metadata->>'elementName' LIKE ?";
                 params = new Object[]{symbol, symbol, symbol, symbol + "#%"};
@@ -776,12 +1191,12 @@ public class RetrievalStrategySelector {
             Object[] params;
 
             if (repositoryId != null && !repositoryId.isBlank()) {
-                sql = "SELECT content, metadata FROM vector_store " +
+                sql = "SELECT id, content, metadata FROM " + targetTableName + " " +
                       "WHERE (metadata->>'elementName' = ? OR metadata->>'methodName' = ? OR metadata->>'elementName' LIKE ?) " +
                       "AND metadata->>'repositoryId' = ?";
                 params = new Object[]{methodName, methodName, methodName + "#%", repositoryId};
             } else {
-                sql = "SELECT content, metadata FROM vector_store " +
+                sql = "SELECT id, content, metadata FROM " + targetTableName + " " +
                       "WHERE metadata->>'elementName' = ? OR metadata->>'methodName' = ? OR metadata->>'elementName' LIKE ?";
                 params = new Object[]{methodName, methodName, methodName + "#%"};
             }
@@ -807,12 +1222,12 @@ public class RetrievalStrategySelector {
             Object[] params;
 
             if (repositoryId != null && !repositoryId.isBlank()) {
-                sql = "SELECT content, metadata FROM vector_store " +
+                sql = "SELECT id, content, metadata FROM " + targetTableName + " " +
                       "WHERE metadata->>'className' = ? AND metadata->>'type' IN ('METHOD', 'CONSTRUCTOR') " +
                       "AND metadata->>'repositoryId' = ? LIMIT 20";
                 params = new Object[]{className, repositoryId};
             } else {
-                sql = "SELECT content, metadata FROM vector_store " +
+                sql = "SELECT id, content, metadata FROM " + targetTableName + " " +
                       "WHERE metadata->>'className' = ? AND metadata->>'type' IN ('METHOD', 'CONSTRUCTOR') LIMIT 20";
                 params = new Object[]{className};
             }
@@ -837,11 +1252,11 @@ public class RetrievalStrategySelector {
             Object[] params;
 
             if (repositoryId != null && !repositoryId.isBlank()) {
-                sql = "SELECT content, metadata FROM vector_store " +
+                sql = "SELECT id, content, metadata FROM " + targetTableName + " " +
                       "WHERE metadata->>'type' = ? AND metadata->>'repositoryId' = ?";
                 params = new Object[]{type, repositoryId};
             } else {
-                sql = "SELECT content, metadata FROM vector_store WHERE metadata->>'type' = ?";
+                sql = "SELECT id, content, metadata FROM " + targetTableName + " WHERE metadata->>'type' = ?";
                 params = new Object[]{type};
             }
 
@@ -864,12 +1279,12 @@ public class RetrievalStrategySelector {
             Object[] params;
 
             if (repositoryId != null && !repositoryId.isBlank()) {
-                sql = "SELECT content, metadata FROM vector_store " +
+                sql = "SELECT id, content, metadata FROM " + targetTableName + " " +
                       "WHERE metadata->>'type' = 'CLASS' AND (metadata->>'nestingDepth' = '0' OR metadata->>'nestingDepth' IS NULL) " +
                       "AND metadata->>'repositoryId' = ?";
                 params = new Object[]{repositoryId};
             } else {
-                sql = "SELECT content, metadata FROM vector_store " +
+                sql = "SELECT id, content, metadata FROM " + targetTableName + " " +
                       "WHERE metadata->>'type' = 'CLASS' AND (metadata->>'nestingDepth' = '0' OR metadata->>'nestingDepth' IS NULL)";
                 params = new Object[]{};
             }
@@ -894,11 +1309,11 @@ public class RetrievalStrategySelector {
             Object[] params;
 
             if (repositoryId != null && !repositoryId.isBlank()) {
-                sql = "SELECT content, metadata FROM vector_store " +
+                sql = "SELECT id, content, metadata FROM " + targetTableName + " " +
                       "WHERE metadata->>'type' = 'PACKAGE' AND metadata->>'packageName' = ? AND metadata->>'repositoryId' = ?";
                 params = new Object[]{packageName, repositoryId};
             } else {
-                sql = "SELECT content, metadata FROM vector_store " +
+                sql = "SELECT id, content, metadata FROM " + targetTableName + " " +
                       "WHERE metadata->>'type' = 'PACKAGE' AND metadata->>'packageName' = ?";
                 params = new Object[]{packageName};
             }
@@ -923,11 +1338,11 @@ public class RetrievalStrategySelector {
             Object[] params;
 
             if (repositoryId != null && !repositoryId.isBlank()) {
-                sql = "SELECT content, metadata FROM vector_store " +
+                sql = "SELECT id, content, metadata FROM " + targetTableName + " " +
                       "WHERE metadata->>'signature' ILIKE ? AND metadata->>'repositoryId' = ?";
                 params = new Object[]{"%" + symbol + "%", repositoryId};
             } else {
-                sql = "SELECT content, metadata FROM vector_store " +
+                sql = "SELECT id, content, metadata FROM " + targetTableName + " " +
                       "WHERE metadata->>'signature' ILIKE ?";
                 params = new Object[]{"%" + symbol + "%"};
             }
@@ -958,10 +1373,10 @@ public class RetrievalStrategySelector {
             String[] idArray = chunkIds.toArray(new String[0]);
 
             if (repositoryId != null && !repositoryId.isBlank()) {
-                sql = "SELECT content, metadata FROM vector_store WHERE metadata->>'chunkId' = ANY (?) AND metadata->>'repositoryId' = ?";
+                sql = "SELECT id, content, metadata FROM " + targetTableName + " WHERE metadata->>'chunkId' = ANY (?) AND metadata->>'repositoryId' = ?";
                 params = new Object[]{idArray, repositoryId};
             } else {
-                sql = "SELECT content, metadata FROM vector_store WHERE metadata->>'chunkId' = ANY (?)";
+                sql = "SELECT id, content, metadata FROM " + targetTableName + " WHERE metadata->>'chunkId' = ANY (?)";
                 params = new Object[]{idArray};
             }
 
@@ -1009,7 +1424,8 @@ public class RetrievalStrategySelector {
      */
     @SuppressWarnings("unchecked")
     private List<Document> executeQuery(String sql, Object[] params, String route) {
-        return jdbcTemplate.query(sql, params, (rs, rowNum) -> {
+        List<Document> docs = jdbcTemplate.query(sql, params, (rs, rowNum) -> {
+            String id = rs.getString("id");
             String content = rs.getString("content");
             String metadataJson = rs.getString("metadata");
             Map<String, Object> metadata = parseMetadataJson(metadataJson);
@@ -1018,8 +1434,25 @@ public class RetrievalStrategySelector {
                 routes.add(route);
                 metadata.put(RetrievalConstants.METADATA_RETRIEVAL_ROUTES, routes);
             }
-            return new Document(content, metadata);
+            return (id != null && !id.isBlank())
+                    ? new Document(id, content, metadata)
+                    : new Document(content, metadata);
         });
+        return filterStaleRevisions(docs, extractRepoIdFromParams(params));
+    }
+
+    private String extractRepoIdFromParams(Object[] params) {
+        if (params == null || params.length == 0) {
+            return null;
+        }
+        for (Object p : params) {
+            if (p instanceof String s && LuceneGenerationStore.isValidRepositoryId(s)) {
+                if (luceneStore != null && (luceneStore.isGenerationReady(s) || luceneStore.getCurrentGeneration(s).isPresent())) {
+                    return s;
+                }
+            }
+        }
+        return null;
     }
 
     /**
@@ -1057,6 +1490,10 @@ public class RetrievalStrategySelector {
      */
     private List<Document> enrichWithParentContext(List<Document> documents, String repositoryId) {
         if (documents == null || documents.isEmpty()) {
+            return documents;
+        }
+
+        if (config != null && (!config.isParentEnrichmentEnabled() || "DISABLED".equalsIgnoreCase(config.getParentSlotStrategy()))) {
             return documents;
         }
 
@@ -1113,15 +1550,29 @@ public class RetrievalStrategySelector {
                 for (Document parent : parents) {
                     String parentKey = getDeduplicationKey(parent);
                     if (existingKeys.add(parentKey)) {
-                        parentDocuments.add(parent);
+                        Map<String, Object> taggedMeta = new LinkedHashMap<>(parent.getMetadata() != null ? parent.getMetadata() : Map.of());
+                        taggedMeta.put("is_parent_context", true);
+                        Set<String> routes = new LinkedHashSet<>(extractRoutes(taggedMeta));
+                        routes.add(RetrievalConstants.ROUTE_PARENT);
+                        taggedMeta.put(RetrievalConstants.METADATA_RETRIEVAL_ROUTES, routes);
+                        parentDocuments.add(parent.mutate().metadata(taggedMeta).build());
                     }
                 }
             }
         }
 
         if (!parentDocuments.isEmpty()) {
-            log.info("Enriched retrieval with {} parent class summary document(s)", parentDocuments.size());
-            List<Document> enriched = new ArrayList<>(parentDocuments);
+            int maxParentSlots = (config != null) ? config.getMaxParentSlots() : IntentRetrievalConfig.BASELINE_MAX_PARENT_SLOTS;
+            String slotStrategy = (config != null) ? config.getParentSlotStrategy() : IntentRetrievalConfig.BASELINE_PARENT_SLOT_STRATEGY;
+
+            List<Document> admittedParents = parentDocuments;
+            if ("RESERVED_SLOT".equalsIgnoreCase(slotStrategy) && maxParentSlots > 0 && parentDocuments.size() > maxParentSlots) {
+                admittedParents = parentDocuments.subList(0, maxParentSlots);
+            }
+
+            log.info("Enriched retrieval with {} parent class summary document(s) (admitted {}, strategy={})",
+                    parentDocuments.size(), admittedParents.size(), slotStrategy);
+            List<Document> enriched = new ArrayList<>(admittedParents);
             enriched.addAll(documents);
             return enriched;
         }
@@ -1194,13 +1645,30 @@ public class RetrievalStrategySelector {
         if (denseScore != null) {
             safeMeta.put(RetrievalConstants.METADATA_DENSE_SCORE, denseScore);
         }
+        Double sparseScore = extractSparseScore(doc);
+        if (sparseScore != null) {
+            safeMeta.put("sparse_score", sparseScore);
+        }
+        Double fusedScore = extractFusedScore(doc);
+        if (fusedScore != null) {
+            safeMeta.put(RetrievalConstants.METADATA_RRF_SCORE, fusedScore);
+            safeMeta.put("rrf_score", fusedScore);
+        }
 
         Set<String> routes = extractRoutes(safeMeta);
         safeMeta.put(RetrievalConstants.METADATA_RETRIEVAL_ROUTES, routes);
 
+        Double effectiveScore = (fusedScore != null) ? fusedScore :
+                ((denseScore != null) ? denseScore :
+                ((sparseScore != null) ? sparseScore : doc.getScore()));
+
+        if (effectiveScore != null) {
+            safeMeta.put("score", effectiveScore);
+        }
+
         return doc.mutate()
                 .metadata(safeMeta)
-                .score(denseScore != null ? denseScore : doc.getScore())
+                .score(effectiveScore)
                 .build();
     }
 
@@ -1258,7 +1726,6 @@ public class RetrievalStrategySelector {
 
         Double survivorDense = extractDenseScore(survivor);
         Double duplicateDense = extractDenseScore(duplicate);
-
         Double maxDense = null;
         if (survivorDense != null && duplicateDense != null) {
             maxDense = Math.max(survivorDense, duplicateDense);
@@ -1266,6 +1733,28 @@ public class RetrievalStrategySelector {
             maxDense = survivorDense;
         } else if (duplicateDense != null) {
             maxDense = duplicateDense;
+        }
+
+        Double survivorSparse = extractSparseScore(survivor);
+        Double duplicateSparse = extractSparseScore(duplicate);
+        Double maxSparse = null;
+        if (survivorSparse != null && duplicateSparse != null) {
+            maxSparse = Math.max(survivorSparse, duplicateSparse);
+        } else if (survivorSparse != null) {
+            maxSparse = survivorSparse;
+        } else if (duplicateSparse != null) {
+            maxSparse = duplicateSparse;
+        }
+
+        Double survivorFused = extractFusedScore(survivor);
+        Double duplicateFused = extractFusedScore(duplicate);
+        Double maxFused = null;
+        if (survivorFused != null && duplicateFused != null) {
+            maxFused = Math.max(survivorFused, duplicateFused);
+        } else if (survivorFused != null) {
+            maxFused = survivorFused;
+        } else if (duplicateFused != null) {
+            maxFused = duplicateFused;
         }
 
         Set<String> survivorRoutes = extractRoutes(survivor.getMetadata());
@@ -1280,16 +1769,32 @@ public class RetrievalStrategySelector {
         if (maxDense != null) {
             mergedMeta.put(RetrievalConstants.METADATA_DENSE_SCORE, maxDense);
         }
+        if (maxSparse != null) {
+            mergedMeta.put("sparse_score", maxSparse);
+        }
+        if (maxFused != null) {
+            mergedMeta.put(RetrievalConstants.METADATA_RRF_SCORE, maxFused);
+            mergedMeta.put("rrf_score", maxFused);
+        }
         mergedMeta.put(RetrievalConstants.METADATA_RETRIEVAL_ROUTES, unionRoutes);
+
+        Double effectiveScore = (maxFused != null) ? maxFused :
+                ((maxDense != null) ? maxDense :
+                ((maxSparse != null) ? maxSparse : base.getScore()));
+
+        if (effectiveScore != null) {
+            mergedMeta.put("score", effectiveScore);
+        }
 
         return base.mutate()
                 .metadata(mergedMeta)
-                .score(maxDense != null ? maxDense : base.getScore())
+                .score(effectiveScore)
                 .build();
     }
 
     /**
      * Extracts dense score from a document's metadata or score property.
+     * Prevents treating RRF fused scores or sparse-only BM25 scores as dense scores.
      */
     private Double extractDenseScore(Document doc) {
         if (doc == null) return null;
@@ -1299,6 +1804,14 @@ public class RetrievalStrategySelector {
             if (ds instanceof Number num) {
                 return num.doubleValue();
             }
+        }
+        // If document is fused with RRF, doc.getScore() and score are RRF scores, not dense scores
+        if (meta != null && (meta.containsKey(RetrievalConstants.METADATA_RRF_SCORE) || meta.containsKey("rrf_score"))) {
+            return null;
+        }
+        // If document only came from sparse route with sparse_score and not vector route, not dense
+        if (meta != null && meta.containsKey("sparse_score") && !extractRoutes(meta).contains(RetrievalConstants.ROUTE_VECTOR)) {
+            return null;
         }
         if (doc.getScore() != null) {
             return doc.getScore();
@@ -1312,6 +1825,28 @@ public class RetrievalStrategySelector {
             if (dist instanceof Number num) {
                 return 1.0 - num.doubleValue();
             }
+        }
+        return null;
+    }
+
+    private Double extractFusedScore(Document doc) {
+        if (doc == null) return null;
+        Map<String, Object> meta = doc.getMetadata();
+        if (meta != null) {
+            Object rrf = meta.get(RetrievalConstants.METADATA_RRF_SCORE);
+            if (rrf instanceof Number num) return num.doubleValue();
+            Object rrf2 = meta.get("rrf_score");
+            if (rrf2 instanceof Number num) return num.doubleValue();
+        }
+        return null;
+    }
+
+    private Double extractSparseScore(Document doc) {
+        if (doc == null) return null;
+        Map<String, Object> meta = doc.getMetadata();
+        if (meta != null) {
+            Object ss = meta.get("sparse_score");
+            if (ss instanceof Number num) return num.doubleValue();
         }
         return null;
     }
@@ -1341,10 +1876,11 @@ public class RetrievalStrategySelector {
 
     /**
      * Computes a deterministic deduplication key for a document based on repository ID,
-     * file path, line boundaries, and chunk type. Safely handles null metadata maps.
+     * file path, line boundaries, chunk type, and signature/identity. Safely handles null metadata maps.
+     * Keeps distinct package summaries and distinct equal-span fragments separate.
      *
      * @param doc document to generate key for
-     * @return deduplication key formatted as {@code repo:path:startLine:endLine:type}
+     * @return deduplication key formatted safely per type
      */
     private String getDeduplicationKey(Document doc) {
         if (doc == null) {
@@ -1355,12 +1891,41 @@ public class RetrievalStrategySelector {
             return doc.getId() != null ? doc.getId() : String.valueOf(doc.hashCode());
         }
         String repoId = String.valueOf(meta.getOrDefault("repositoryId", "default"));
-        String filePath = String.valueOf(meta.getOrDefault("filePath", ""));
-        String canonicalPath = extractCanonicalPath(filePath);
-        String startLine = String.valueOf(meta.getOrDefault("startLine", "0"));
-        String endLine = String.valueOf(meta.getOrDefault("endLine", "0"));
         String type = String.valueOf(meta.getOrDefault("type", ""));
 
-        return String.format("%s:%s:%s:%s:%s", repoId, canonicalPath, startLine, endLine, type);
+        // Package summaries have no filePath/line range, key by package identity
+        if ("PACKAGE".equalsIgnoreCase(type)) {
+            String pkg = meta.containsKey("packageName") && meta.get("packageName") != null
+                    ? String.valueOf(meta.get("packageName"))
+                    : String.valueOf(meta.getOrDefault("elementName", ""));
+            return repoId + ":PACKAGE:" + pkg;
+        }
+
+        String filePath = String.valueOf(meta.getOrDefault("filePath", ""));
+        String canonicalPath = extractCanonicalPath(filePath);
+
+        // Method fragments: key by chunkId / logicalId or fragment coordinates to keep equal-span fragments distinct
+        if ("METHOD_FRAGMENT".equalsIgnoreCase(type)) {
+            Object chunkId = meta.get("chunkId");
+            if (chunkId != null && !String.valueOf(chunkId).isBlank()) {
+                return repoId + ":" + canonicalPath + ":METHOD_FRAGMENT:" + String.valueOf(chunkId).trim();
+            }
+            Object logicalId = meta.get("logicalId");
+            if (logicalId != null && !String.valueOf(logicalId).isBlank()) {
+                return repoId + ":" + canonicalPath + ":METHOD_FRAGMENT:" + String.valueOf(logicalId).trim();
+            }
+            String fragIdx = String.valueOf(meta.getOrDefault("fragmentIndex", "0"));
+            String elem = String.valueOf(meta.getOrDefault("elementName", ""));
+            return repoId + ":" + canonicalPath + ":METHOD_FRAGMENT:" + elem + "#frag" + fragIdx;
+        }
+
+        // Methods, constructors, and fields: include signature or element name to keep overloads distinct
+        String startLine = String.valueOf(meta.getOrDefault("startLine", "0"));
+        String endLine = String.valueOf(meta.getOrDefault("endLine", "0"));
+        String sig = String.valueOf(meta.getOrDefault("signature", ""));
+        String elem = String.valueOf(meta.getOrDefault("elementName", ""));
+        String memberKey = !sig.isBlank() ? sig : elem;
+
+        return String.format("%s:%s:%s:%s:%s:%s", repoId, canonicalPath, startLine, endLine, type, memberKey);
     }
 }

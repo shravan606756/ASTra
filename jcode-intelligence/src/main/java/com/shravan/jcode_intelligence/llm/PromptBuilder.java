@@ -508,13 +508,37 @@ public class PromptBuilder {
         return new BudgetResult(budgetedDocuments, omittedDocuments);
     }
 
+    public int getMaxContextDocuments() {
+        return maxContextDocuments;
+    }
+
+    public void setMaxContextDocuments(int maxContextDocuments) {
+        this.maxContextDocuments = maxContextDocuments;
+    }
+
+    public int getMaxContextSize() {
+        return maxContextSize;
+    }
+
+    public void setMaxContextSize(int maxContextSize) {
+        this.maxContextSize = maxContextSize;
+    }
+
+    public int getReservedResponseSize() {
+        return reservedResponseSize;
+    }
+
+    public void setReservedResponseSize(int reservedResponseSize) {
+        this.reservedResponseSize = reservedResponseSize;
+    }
+
     /**
      * Estimates document character length including block markdown framing overhead.
      *
      * @param doc document to measure
      * @return estimated character count
      */
-    private int calculateSize(Document doc) {
+    public int calculateSize(Document doc) {
         if (doc == null || doc.getText() == null) {
             return 0;
         }

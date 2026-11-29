@@ -18,6 +18,7 @@ import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.*;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -786,5 +787,151 @@ class LuceneGenerationStoreTest {
         assertFalse(results.isEmpty(), "Search must recover and return published results rather than empty");
         assertEquals("doc-3", results.get(0).getId());
         assertEquals(1, store.getDocumentCount(repoId));
+    }
+
+    @Test
+    @DisplayName("Surface generation identity, readiness, and revision metadata across lifecycle")
+    void testGenerationIdentityAndReadinessLifecycle() throws IOException {
+        String repoId = "readiness-repo";
+
+        // Initial unindexed state
+        assertFalse(store.isGenerationReady(repoId));
+        assertTrue(store.getCurrentGeneration(repoId).isEmpty());
+        assertTrue(store.getActiveGenerationInfo(repoId).isEmpty());
+        assertFalse(store.validateGenerationSnapshot(repoId, "nonexistent"));
+
+        // Stage generation with explicit revision
+        String revision = "commit-abc1234";
+        LuceneGenerationStore.StagingSession session = store.stageGeneration(repoId, revision);
+        assertEquals(revision, session.getRevision());
+        String stagedGenName = session.getGenerationName();
+
+        // While staging, published index is still not ready
+        assertFalse(store.isGenerationReady(repoId));
+
+        Document doc = new Document("doc-1", "class Alpha { void beta() {} }",
+                Map.of("repositoryId", repoId, "className", "Alpha", "elementName", "beta", "chunkId", "c1"));
+        session.writeDocuments(List.of(doc));
+
+        // Publish generation
+        store.publishGeneration(session);
+
+        // Verify readiness and surfaced generation state
+        assertTrue(store.isGenerationReady(repoId));
+        assertEquals(Optional.of(stagedGenName), store.getCurrentGeneration(repoId));
+        assertTrue(store.validateGenerationSnapshot(repoId, stagedGenName));
+        assertFalse(store.validateGenerationSnapshot(repoId, "gen-different"));
+
+        Optional<LuceneGenerationStore.GenerationInfo> infoOpt = store.getActiveGenerationInfo(repoId);
+        assertTrue(infoOpt.isPresent());
+        LuceneGenerationStore.GenerationInfo info = infoOpt.get();
+        assertEquals(repoId, info.repositoryId());
+        assertEquals(stagedGenName, info.generationId());
+        assertEquals(revision, info.revision());
+        assertTrue(info.ready());
+        assertEquals(1, info.documentCount());
+        assertTrue(info.timestamp() > 0);
+    }
+
+    @Test
+    @DisplayName("Corrupt or missing generation pointer is reported as unready")
+    void testCorruptedGenerationPointerReportedAsUnready() throws IOException {
+        String repoId = "corrupt-pointer-repo";
+        LuceneGenerationStore.StagingSession session = store.stageGeneration(repoId);
+        session.writeDocuments(List.of(new Document("doc-1", "class Alpha {}", Map.of("repositoryId", repoId, "chunkId", "c1"))));
+        store.publishGeneration(session);
+        assertTrue(store.isGenerationReady(repoId));
+
+        // Corrupt CURRENT to point to missing directory
+        Path repoDir = tempDir.resolve("sparse-index").resolve(repoId);
+        Files.writeString(repoDir.resolve("CURRENT"), "gen_missing_nonexistent_directory");
+
+        assertFalse(store.isGenerationReady(repoId), "Missing generation directory must report unready");
+        assertTrue(store.getCurrentGeneration(repoId).isEmpty(), "Missing generation directory must return empty Optional");
+        assertTrue(store.getActiveGenerationInfo(repoId).isEmpty());
+    }
+
+    @Test
+    @DisplayName("Staging discard on failure preserves prior active published generation")
+    void testStagingDiscardPreservesPriorActiveGeneration() throws IOException {
+        String repoId = "rollback-test-repo";
+
+        // Publish stable generation 1
+        LuceneGenerationStore.StagingSession gen1 = store.stageGeneration(repoId, "rev-1");
+        gen1.writeDocuments(List.of(new Document("doc-v1", "class StableService {}", Map.of("repositoryId", repoId, "chunkId", "c1"))));
+        store.publishGeneration(gen1);
+        String gen1Name = gen1.getGenerationName();
+        assertTrue(store.isGenerationReady(repoId));
+        assertEquals(Optional.of(gen1Name), store.getCurrentGeneration(repoId));
+
+        // Stage generation 2 which fails mid-way
+        LuceneGenerationStore.StagingSession gen2 = store.stageGeneration(repoId, "rev-2");
+        gen2.writeDocuments(List.of(new Document("doc-v2", "class BrokenService {}", Map.of("repositoryId", repoId, "chunkId", "c2"))));
+        // Discard gen 2
+        store.discardGeneration(gen2);
+
+        // Generation 1 must remain active and fully searchable
+        assertTrue(store.isGenerationReady(repoId));
+        assertEquals(Optional.of(gen1Name), store.getCurrentGeneration(repoId));
+        List<Document> searchResults = store.search(repoId, "StableService", 5);
+        assertEquals(1, searchResults.size());
+        assertEquals("doc-v1", searchResults.get(0).getId());
+    }
+
+    @Test
+    @DisplayName("isStaleGeneration distinguishes active, in-flight staging, unpublished, and older generations")
+    void testIsStaleGenerationLifecycleAndPublishedHistory() throws IOException {
+        String repoId = "stale-gen-test-repo";
+
+        // Step 1: Initial state before any generation exists
+        assertFalse(store.isStaleGeneration(repoId, "gen_1_uuid"));
+        assertFalse(store.isStaleGeneration(repoId, null));
+
+        // Step 2: Publish Generation 1
+        LuceneGenerationStore.StagingSession gen1 = store.stageGeneration(repoId, "rev-1");
+        gen1.writeDocuments(List.of(new Document("doc-1", "class GenOne {}", Map.of("repositoryId", repoId))));
+        store.publishGeneration(gen1);
+        String gen1Name = gen1.getGenerationName();
+
+        // gen1 is CURRENT -> not stale
+        assertFalse(store.isStaleGeneration(repoId, gen1Name));
+        assertTrue(store.isPublishedGeneration(repoId, gen1Name));
+
+        // Step 3: Active in-flight staging session gen2
+        LuceneGenerationStore.StagingSession gen2 = store.stageGeneration(repoId, "rev-2");
+        String gen2Name = gen2.getGenerationName();
+        assertTrue(store.isStagingGeneration(gen2Name));
+        // In-flight staging generation must NOT be considered stale
+        assertFalse(store.isStaleGeneration(repoId, gen2Name));
+
+        // Step 4: Discard gen2 (simulating failed reindex)
+        store.discardGeneration(gen2);
+        assertFalse(store.isStagingGeneration(gen2Name));
+        // Unpublished generation with timestamp >= activeGen must NOT be considered stale
+        assertFalse(store.isStaleGeneration(repoId, gen2Name));
+        assertFalse(store.isPublishedGeneration(repoId, gen2Name));
+
+        // Step 5: Strictly older generation (older timestamp or in history) must be considered stale
+        Long activeTs = LuceneGenerationStore.extractGenerationTimestamp(gen1Name);
+        assertNotNull(activeTs);
+        String olderGenName = "gen_" + (activeTs - 10_000L) + "_older";
+        assertTrue(store.isStaleGeneration(repoId, olderGenName));
+        assertTrue(store.isStaleGeneration(repoId, "gen_old_9999"));
+
+        // Step 6: Publish Generation 3 (superseding Generation 1)
+        LuceneGenerationStore.StagingSession gen3 = store.stageGeneration(repoId, "rev-3");
+        gen3.writeDocuments(List.of(new Document("doc-3", "class GenThree {}", Map.of("repositoryId", repoId))));
+        store.publishGeneration(gen3);
+        String gen3Name = gen3.getGenerationName();
+
+        // gen3 is now CURRENT -> not stale
+        assertFalse(store.isStaleGeneration(repoId, gen3Name));
+        // gen1 was published before gen3 -> now stale!
+        assertTrue(store.isStaleGeneration(repoId, gen1Name));
+
+        List<String> published = store.getPublishedGenerations(repoId);
+        assertTrue(published.contains(gen1Name));
+        assertTrue(published.contains(gen3Name));
+        assertFalse(published.contains(gen2Name));
     }
 }

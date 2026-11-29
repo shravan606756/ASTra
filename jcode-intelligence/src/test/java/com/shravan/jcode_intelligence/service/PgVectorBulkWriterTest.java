@@ -660,5 +660,54 @@ class PgVectorBulkWriterTest {
             assertTrue(r.acknowledgement().isCompletedExceptionally());
         }
     }
+
+    @Test
+    @DisplayName("Bulk writer honors configured non-default schema and table name in upsert statement")
+    void testCustomSchemaAndTableNameFormatting() {
+        EmbeddingQueueConfig customConfig = new EmbeddingQueueConfig(
+                100, 20, 5, 100, 1, 2, 10,
+                "analytics", "code_vectors");
+
+        PgVectorBulkWriter customWriter = new PgVectorBulkWriter(
+                queue, mockJdbcTemplate, customConfig, new ObjectMapper());
+
+        assertEquals("analytics.code_vectors", customWriter.getTargetTableName());
+        assertTrue(customWriter.getUpsertSql().contains("INSERT INTO analytics.code_vectors"),
+                "Upsert SQL must target configured schema and table: " + customWriter.getUpsertSql());
+    }
+
+    @Test
+    @DisplayName("Bulk writer sanitizes schema and table names against SQL injection, falling back to public.vector_store")
+    void testSqlIdentifierSanitizationFallback() {
+        EmbeddingQueueConfig dangerousConfig = new EmbeddingQueueConfig(
+                100, 20, 5, 100, 1, 2, 10,
+                "public; DROP TABLE users; --", "vector_store --");
+
+        PgVectorBulkWriter safeWriter = new PgVectorBulkWriter(
+                queue, mockJdbcTemplate, dangerousConfig, new ObjectMapper());
+
+        assertEquals("public.vector_store", safeWriter.getTargetTableName());
+        assertTrue(safeWriter.getUpsertSql().contains("INSERT INTO public.vector_store"));
+    }
+
+    @Test
+    @DisplayName("EmbeddedRecord propagates generationId and revision attributes into persistent metadata")
+    void testRecordMetadataPropagatesGenerationAndRevision() {
+        String jobId = "job-gen-test";
+        queue.registerJob(jobId, "repo-gen");
+
+        String id = EmbeddedRecord.generateDeterministicId("repo-gen", "chunk-1", "void test() {}");
+        Map<String, Object> meta = Map.of(
+                "generationId", "gen_20261127_001",
+                "revision", "git-rev-987654",
+                "elementName", "test"
+        );
+
+        EmbeddedRecord record = new EmbeddedRecord(id, jobId, "repo-gen", "void test() {}", meta, new float[]{0.25f}, new CompletableFuture<>());
+
+        assertEquals("gen_20261127_001", record.metadata().get("generationId"));
+        assertEquals("git-rev-987654", record.metadata().get("revision"));
+        assertEquals("repo-gen", record.repositoryId());
+    }
 }
 

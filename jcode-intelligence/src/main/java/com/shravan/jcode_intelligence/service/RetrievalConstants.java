@@ -37,4 +37,78 @@ public final class RetrievalConstants {
      * Route identifier for parent class summary context enrichment candidates.
      */
     public static final String ROUTE_PARENT = "parent";
+
+    /**
+     * Route identifier for sparse BM25 candidate search.
+     */
+    public static final String ROUTE_SPARSE = "sparse";
+
+    /**
+     * Metadata key for dense rank (1-based) prior to fusion.
+     */
+    public static final String METADATA_DENSE_RANK = "dense_rank";
+
+    /**
+     * Metadata key for sparse rank (1-based) prior to fusion.
+     */
+    public static final String METADATA_SPARSE_RANK = "sparse_rank";
+
+    /**
+     * Metadata key for fused RRF rank (1-based).
+     */
+    public static final String METADATA_RRF_RANK = "rrf_rank";
+
+    /**
+     * Metadata key for sparse BM25 score.
+     */
+    public static final String METADATA_SPARSE_SCORE = "sparse_score";
+
+    /**
+     * Metadata key for fusion candidate provenance ("DENSE_AND_SPARSE", "DENSE_ONLY", "SPARSE_ONLY").
+     */
+    public static final String METADATA_FUSION_PROVENANCE = "fusion_provenance";
+
+    public static final String PROVENANCE_DENSE_AND_SPARSE = "DENSE_AND_SPARSE";
+    public static final String PROVENANCE_DENSE_ONLY = "DENSE_ONLY";
+    public static final String PROVENANCE_SPARSE_ONLY = "SPARSE_ONLY";
+
+    /**
+     * Metadata key for retrieval snapshot coherence and degradation status.
+     */
+    public static final String METADATA_RETRIEVAL_STATUS = "retrievalStatus";
+
+    /**
+     * Metadata key for degraded retrieval explanation.
+     */
+    public static final String METADATA_DEGRADED_REASON = "degradedReason";
+
+    /**
+     * Metadata key for generation identity.
+     */
+    public static final String METADATA_GENERATION_ID = "generationId";
+
+    /**
+     * Metadata key for repository revision or commit hash.
+     */
+    public static final String METADATA_REVISION = "revision";
+
+    /**
+     * Retrieval status indicating both dense and sparse branches completed coherently.
+     */
+    public static final String STATUS_COHERENT = "coherent";
+
+    /**
+     * Retrieval status indicating sparse index is unready, disabled, or unavailable.
+     */
+    public static final String STATUS_DEGRADED_SPARSE_UNAVAILABLE = "degraded:sparse_unavailable";
+
+    /**
+     * Retrieval status indicating dense vector branch failed or timed out.
+     */
+    public static final String STATUS_DEGRADED_DENSE_FAILED = "degraded:dense_failed";
+
+    /**
+     * Retrieval status indicating branch or revision mismatch between stores.
+     */
+    public static final String STATUS_DEGRADED_BRANCH_MISMATCH = "degraded:branch_mismatch";
 }

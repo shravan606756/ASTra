@@ -30,6 +30,7 @@ import org.springframework.beans.factory.ObjectProvider;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -507,5 +508,157 @@ class StreamingIndexingServiceSparseTest {
         verify(repoMgmtService, never()).deleteRepositoryVectors(anyString());
         // Since lookup failed before writes occurred, repository must not be marked inconsistent
         verify(repoMgmtService, never()).markRepositoryInconsistent(eq(repoId), anyString());
+    }
+
+    @Test
+    @DisplayName("Reindexing across unchanged, edited, deleted and renamed files publishes exact sparse snapshot and cleans obsolete dense vectors while retaining unchanged rows")
+    void testReindexUnchangedEditedDeletedRenamedFilesLifecycle() throws Exception {
+        String repoId = "reindex-parity-repo";
+
+        // Initial pre-existing dense vector IDs representing:
+        // - id-unchanged: file remains unchanged
+        // - id-edited-v1: file was edited in this revision
+        // - id-deleted: file was removed from the repo
+        // - id-old-named: file was renamed to NewName.java
+        String idUnchanged = "id-unchanged";
+        String idEditedV1 = "id-edited-v1";
+        String idDeleted = "id-deleted";
+        String idOldNamed = "id-old-named";
+        Set<String> preExistingIds = Set.of(idUnchanged, idEditedV1, idDeleted, idOldNamed);
+
+        when(repoMgmtService.getRepositoryVectorIds(eq(repoId))).thenReturn(preExistingIds);
+
+        // Files in the new revision: Unchanged.java, Edited.java, Renamed.java
+        Path fileUnchanged = tempDir.resolve("Unchanged.java");
+        Path fileEdited = tempDir.resolve("Edited.java");
+        Path fileRenamed = tempDir.resolve("Renamed.java");
+
+        CodeChunk chunkUnchanged = new CodeChunk();
+        chunkUnchanged.setId("c-unchanged");
+        chunkUnchanged.setContent("public class Unchanged {}");
+
+        CodeChunk chunkEdited = new CodeChunk();
+        chunkEdited.setId("c-edited");
+        chunkEdited.setContent("public class Edited { void v2() {} }");
+
+        CodeChunk chunkRenamed = new CodeChunk();
+        chunkRenamed.setId("c-renamed");
+        chunkRenamed.setContent("public class Renamed {}");
+
+        when(parser.parse(List.of(fileUnchanged))).thenReturn(List.of(chunkUnchanged));
+        when(parser.parse(List.of(fileEdited))).thenReturn(List.of(chunkEdited));
+        when(parser.parse(List.of(fileRenamed))).thenReturn(List.of(chunkRenamed));
+
+        // When helper is called, it simulates queue staging
+        String idEditedV2 = "id-edited-v2";
+        String idRenamedNew = "id-renamed-new";
+        Set<String> newPersistedIds = Set.of(idUnchanged, idEditedV2, idRenamedNew);
+
+        when(embeddingQueue.awaitJobCompletion(anyString(), any(Duration.class))).thenReturn(newPersistedIds);
+        when(embeddingQueue.getPersistedRecordIds(anyString())).thenReturn(newPersistedIds);
+
+        LuceneGenerationStore spyStore = spy(store);
+
+        StreamingIndexingService service = new StreamingIndexingService(
+                parser, converter, budgetValidator, summaryGenerator,
+                largeRepoConfig, chunkingConfig, embeddingQueue, modelProvider,
+                repoMgmtService, helper, null, spyStore
+        );
+
+        int submittedDocs = service.index(repoId, List.of(fileUnchanged, fileEdited, fileRenamed), "commit-v2");
+
+        // Verify:
+        // 1. Exactly 3 documents were submitted
+        assertEquals(3, submittedDocs);
+
+        // 2. Sparse generation was published (exact snapshot of the 3 new files)
+        verify(spyStore).publishGeneration(any(LuceneGenerationStore.StagingSession.class));
+        assertTrue(spyStore.isGenerationReady(repoId));
+
+        // 3. Post-success cleanup deleted obsolete vector IDs:
+        // obsolete = preExisting - newPersisted = {idEditedV1, idDeleted, idOldNamed}
+        // idUnchanged was in newPersisted, so it was retained!
+        Set<String> expectedObsolete = Set.of(idEditedV1, idDeleted, idOldNamed);
+        verify(repoMgmtService).deleteVectorsByIds(argThat(ids ->
+                ids.size() == 3 && ids.containsAll(expectedObsolete) && !ids.contains(idUnchanged)));
+    }
+
+    @Test
+    @DisplayName("Publication failure after streaming persistence discards sparse session and reports store divergence")
+    void testPublicationFailureAfterPersistenceDiscardsSparseAndReportsDivergence() throws Exception {
+        String repoId = "pub-fail-repo";
+        Path file1 = tempDir.resolve("PubFail.java");
+
+        CodeChunk c1 = new CodeChunk();
+        c1.setId("c-pub-fail");
+        c1.setContent("public class PubFail {}");
+
+        when(parser.parse(List.of(file1))).thenReturn(List.of(c1));
+        when(repoMgmtService.getRepositoryVectorIds(eq(repoId))).thenReturn(Collections.emptySet());
+        when(embeddingQueue.awaitJobCompletion(anyString(), any(Duration.class))).thenReturn(Set.of("p-pub-1"));
+        when(embeddingQueue.getPersistedRecordIds(anyString())).thenReturn(Set.of("p-pub-1"));
+
+        LuceneGenerationStore failingStore = mock(LuceneGenerationStore.class);
+        LuceneGenerationStore.StagingSession mockSession = mock(LuceneGenerationStore.StagingSession.class);
+        when(mockSession.getGenerationName()).thenReturn("gen-pub-fail");
+        when(failingStore.stageGeneration(eq(repoId))).thenReturn(mockSession);
+        when(failingStore.stageGeneration(eq(repoId), any())).thenReturn(mockSession);
+        doThrow(new IOException("Disk I/O error atomic pointer swap failed")).when(failingStore).publishGeneration(mockSession);
+
+        StreamingIndexingService service = new StreamingIndexingService(
+                parser, converter, budgetValidator, summaryGenerator,
+                largeRepoConfig, chunkingConfig, embeddingQueue, modelProvider,
+                repoMgmtService, helper, null, failingStore
+        );
+
+        RuntimeException thrown = assertThrows(RuntimeException.class, () -> service.index(repoId, List.of(file1)));
+        assertTrue(thrown.getMessage().contains("Sparse publish failed after streaming persistence"));
+
+        // Verify uncommitted sparse session was discarded
+        verify(failingStore).discardGeneration(mockSession);
+    }
+
+    @Test
+    @DisplayName("Failed streaming reindex retags overwritten pre-existing vectors back to prior active generation")
+    void testFailedStreamingReindexRetagsOverwrittenVectors() throws Exception {
+        String repoId = "reindex-fail-retag-repo";
+        Path file1 = tempDir.resolve("FailRetagFile.java");
+
+        CodeChunk c1 = new CodeChunk();
+        c1.setId("c-retag-1");
+        c1.setContent("public class FailRetagTest {}");
+
+        when(parser.parse(List.of(file1))).thenReturn(List.of(c1));
+
+        String priorActiveGen = "gen_100000_prioractive";
+        LuceneGenerationStore spyStore = spy(store);
+        doReturn(java.util.Optional.of(priorActiveGen)).when(spyStore).getCurrentGeneration(eq(repoId));
+
+        // Repository had 1 pre-existing vector: "retained-vec-id"
+        when(repoMgmtService.getRepositoryVectorIds(eq(repoId))).thenReturn(Set.of("retained-vec-id"));
+
+        // During failed job, both "retained-vec-id" (overwritten) and "new-vec-id" were persisted
+        when(embeddingQueue.getPersistedRecordIds(anyString())).thenReturn(Set.of("retained-vec-id", "new-vec-id"));
+
+        // Simulate failure during worker execution
+        doThrow(new RuntimeException("Worker failure during batch execution"))
+                .when(helper).embedAndStage(eq(repoId), anyString(), anyList());
+
+        StreamingIndexingService service = new StreamingIndexingService(
+                parser, converter, budgetValidator, summaryGenerator,
+                largeRepoConfig, chunkingConfig, embeddingQueue, modelProvider,
+                repoMgmtService, helper, null, spyStore
+        );
+
+        assertThrows(RuntimeException.class, () -> service.index(repoId, List.of(file1)));
+
+        // Newly added vector must be rolled back
+        verify(repoMgmtService).deleteVectorsByIds(eq(Set.of("new-vec-id")));
+        // Retained vector must NOT be deleted
+        verify(repoMgmtService, never()).deleteVectorsByIds(argThat(set -> set.contains("retained-vec-id")));
+        // Retag overwritten vector back to priorActiveGen must be invoked
+        verify(repoMgmtService).retagVectorGeneration(eq(Set.of("retained-vec-id")), eq(priorActiveGen));
+        // Repository marked inconsistent
+        verify(repoMgmtService).markRepositoryInconsistent(eq(repoId), anyString());
     }
 }

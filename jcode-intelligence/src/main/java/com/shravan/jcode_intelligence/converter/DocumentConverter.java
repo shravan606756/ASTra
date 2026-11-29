@@ -38,6 +38,8 @@ public class DocumentConverter {
         putIfNotNull(metadata, "className", chunk.getClassName());
         putIfNotNull(metadata, "elementName", chunk.getElementName());
         putIfNotNull(metadata, "signature", chunk.getSignature());
+        putIfNotNull(metadata, "identityKey", chunk.getIdentityKey());
+        putIfNotNull(metadata, "identity_version", chunk.getIdentityVersion() != null ? chunk.getIdentityVersion() : "v2");
         putIfNotNull(metadata, "filePath", chunk.getFilePath());
 
         metadata.put("startLine", chunk.getStartLine());
@@ -72,6 +74,8 @@ public class DocumentConverter {
         // ── Fragment metadata ─────────────────────────────────
         putIfNotNull(metadata, "fragmentIndex", chunk.getFragmentIndex());
         putIfNotNull(metadata, "methodName", chunk.getMethodName());
+        putIfNotNull(metadata, "parentCallableId", chunk.getParentCallableId());
+        putIfNotNull(metadata, "logicalId", chunk.getLogicalId());
 
         // ── Chunk ID for parent-child lookups ─────────────────
         putIfNotNull(metadata, "chunkId", chunk.getId());
@@ -89,6 +93,23 @@ public class DocumentConverter {
         }
 
         String content = chunk.getContent() != null ? chunk.getContent() : "";
+        // Ensure enclosing context and versioned identities reach embedded text if not already present in raw chunk
+        if (!content.isBlank() && chunk.getClassName() != null && !chunk.getClassName().isBlank()) {
+            if (!content.startsWith("// Package:") && !content.startsWith("// Enclosing:")
+                    && !content.startsWith("package ") && !content.startsWith("// (default package)")
+                    && !content.startsWith("Package:") && !content.startsWith("// Fragment")) {
+                StringBuilder sb = new StringBuilder();
+                if (chunk.getPackageName() != null && !chunk.getPackageName().isBlank()) {
+                    sb.append("// Package: ").append(chunk.getPackageName()).append("\n");
+                }
+                sb.append("// Enclosing: ").append(chunk.getClassName()).append("\n");
+                if (chunk.getLogicalId() != null && !chunk.getLogicalId().isBlank()) {
+                    sb.append("// Logical ID: ").append(chunk.getLogicalId()).append("\n");
+                }
+                sb.append(content);
+                content = sb.toString();
+            }
+        }
         String docId = DocumentIdGenerator.generateDeterministicId(chunk);
         return new Document(docId, content, metadata);
     }

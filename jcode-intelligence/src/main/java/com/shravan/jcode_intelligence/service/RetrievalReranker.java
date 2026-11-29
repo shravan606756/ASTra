@@ -60,6 +60,39 @@ public class RetrievalReranker implements RerankingStrategy {
     @Override
     public List<Document> rerank(List<Document> documents, QueryIntent intent,
                                   String targetSymbol, int finalTopK) {
+        List<String> symbols = (targetSymbol != null && !targetSymbol.isBlank())
+                ? List.of(targetSymbol)
+                : List.of();
+        return rerankWithSymbols(documents, intent, targetSymbol, symbols, finalTopK);
+    }
+
+    @Override
+    public List<Document> rerank(List<Document> documents, String query, QueryIntent intent,
+                                 String targetSymbol, List<String> targetSymbols, int finalTopK) {
+        return rerankWithSymbols(documents, intent, targetSymbol, targetSymbols, finalTopK);
+    }
+
+    /**
+     * Backward-compatible overload without explicit primary symbol.
+     */
+    public List<Document> rerankWithSymbols(List<Document> documents, QueryIntent intent,
+                                            List<String> targetSymbols, int finalTopK) {
+        String primary = (targetSymbols != null && !targetSymbols.isEmpty()) ? targetSymbols.get(0) : null;
+        return rerankWithSymbols(documents, intent, primary, targetSymbols, finalTopK);
+    }
+
+    /**
+     * Reranks the given documents with multi-symbol role matching and parent slot policies.
+     *
+     * @param documents     retrieved documents to rerank
+     * @param intent        query intent
+     * @param primarySymbol primary target symbol extracted from query (nullable)
+     * @param targetSymbols list of primary and secondary symbols extracted from the query
+     * @param finalTopK     maximum documents to return
+     * @return reranked and trimmed list of documents
+     */
+    public List<Document> rerankWithSymbols(List<Document> documents, QueryIntent intent,
+                                            String primarySymbol, List<String> targetSymbols, int finalTopK) {
         if (documents == null || documents.isEmpty()) {
             return List.of();
         }
@@ -95,7 +128,7 @@ public class RetrievalReranker implements RerankingStrategy {
             if (intent == QueryIntent.ARCHITECTURE && "FIELD".equalsIgnoreCase(type)) {
                 continue; // Zero FIELD chunks for ARCHITECTURE!
             }
-            double score = calculateScore(doc, intent, targetSymbol, weights, hasAnyScoredCandidate, minScore, maxScore);
+            double score = calculateScore(doc, intent, primarySymbol, targetSymbols, weights, hasAnyScoredCandidate, minScore, maxScore);
             scored.add(new ScoredDocument(doc, score, i));
         }
 
@@ -108,10 +141,80 @@ public class RetrievalReranker implements RerankingStrategy {
             return Integer.compare(a.originalIndex, b.originalIndex);
         });
 
-        int limit = Math.min(scored.size(), finalTopK);
-        List<Document> result = new ArrayList<>(limit);
-        for (int i = 0; i < limit; i++) {
-            result.add(scored.get(i).document);
+        String slotStrategy = (config != null) ? config.getParentSlotStrategy() : IntentRetrievalConfig.BASELINE_PARENT_SLOT_STRATEGY;
+        int maxParentSlots = (config != null) ? config.getMaxParentSlots() : IntentRetrievalConfig.BASELINE_MAX_PARENT_SLOTS;
+        boolean diversity = (config != null) && config.isDiversityEnabled();
+        int maxSiblings = (config != null) ? config.getMaxSiblingChunks() : IntentRetrievalConfig.BASELINE_MAX_SIBLING_CHUNKS;
+
+        List<Document> result = new ArrayList<>(Math.min(scored.size(), finalTopK));
+        if ("RESERVED_SLOT".equalsIgnoreCase(slotStrategy)) {
+            int parentCount = 0;
+            List<ScoredDocument> deferredParents = new ArrayList<>();
+            List<ScoredDocument> deferredSiblings = new ArrayList<>();
+            Map<String, Integer> siblingCounts = new HashMap<>();
+
+            for (ScoredDocument sd : scored) {
+                boolean isParent = isParentContextDocument(sd.document);
+                if (isParent) {
+                    if (parentCount < maxParentSlots && result.size() < finalTopK) {
+                        result.add(sd.document);
+                        parentCount++;
+                    } else {
+                        deferredParents.add(sd);
+                    }
+                } else {
+                    if (diversity) {
+                        String siblingKey = buildSiblingKey(sd.document);
+                        int count = siblingCounts.getOrDefault(siblingKey, 0);
+                        if (count < maxSiblings) {
+                            if (result.size() < finalTopK) {
+                                result.add(sd.document);
+                                siblingCounts.put(siblingKey, count + 1);
+                            }
+                        } else {
+                            deferredSiblings.add(sd);
+                        }
+                    } else {
+                        if (result.size() < finalTopK) {
+                            result.add(sd.document);
+                        }
+                    }
+                }
+            }
+            for (ScoredDocument ds : deferredSiblings) {
+                if (result.size() >= finalTopK) break;
+                result.add(ds.document);
+            }
+            for (ScoredDocument dp : deferredParents) {
+                if (result.size() >= finalTopK) break;
+                result.add(dp.document);
+            }
+        } else {
+            if (diversity) {
+                Map<String, Integer> siblingCounts = new HashMap<>();
+                List<ScoredDocument> deferredSiblings = new ArrayList<>();
+                for (ScoredDocument sd : scored) {
+                    String siblingKey = buildSiblingKey(sd.document);
+                    int count = siblingCounts.getOrDefault(siblingKey, 0);
+                    if (count < maxSiblings) {
+                        if (result.size() < finalTopK) {
+                            result.add(sd.document);
+                            siblingCounts.put(siblingKey, count + 1);
+                        }
+                    } else {
+                        deferredSiblings.add(sd);
+                    }
+                }
+                for (ScoredDocument ds : deferredSiblings) {
+                    if (result.size() >= finalTopK) break;
+                    result.add(ds.document);
+                }
+            } else {
+                int limit = Math.min(scored.size(), finalTopK);
+                for (int i = 0; i < limit; i++) {
+                    result.add(scored.get(i).document);
+                }
+            }
         }
 
         if (log.isDebugEnabled()) {
@@ -121,17 +224,36 @@ public class RetrievalReranker implements RerankingStrategy {
         return result;
     }
 
+    private boolean isParentContextDocument(Document doc) {
+        if (doc == null || doc.getMetadata() == null) return false;
+        Map<String, Object> meta = doc.getMetadata();
+        if (Boolean.TRUE.equals(meta.get("is_parent_context"))) return true;
+        Object routes = meta.get(RetrievalConstants.METADATA_RETRIEVAL_ROUTES);
+        if (routes instanceof Collection<?> c && c.contains(RetrievalConstants.ROUTE_PARENT)) return true;
+        if (routes instanceof String s && s.contains(RetrievalConstants.ROUTE_PARENT)) return true;
+        return false;
+    }
+
+    private String buildSiblingKey(Document doc) {
+        if (doc == null || doc.getMetadata() == null) return "";
+        Map<String, Object> meta = doc.getMetadata();
+        String packageName = String.valueOf(meta.getOrDefault("packageName", ""));
+        String filePath = String.valueOf(meta.getOrDefault("filePath", ""));
+        String className = String.valueOf(meta.getOrDefault("className", ""));
+        String elementName = String.valueOf(meta.getOrDefault("elementName", ""));
+        String type = String.valueOf(meta.getOrDefault("type", ""));
+        String scope = !packageName.isBlank() ? packageName : (!filePath.isBlank() ? filePath : "");
+        return scope + "::" + className + "::" + type + "::" + elementName;
+    }
+
     /**
      * Calculates the composite reranking score for a document.
      */
     private double calculateScore(Document doc, QueryIntent intent,
-                                   String targetSymbol, Map<String, Double> weights,
+                                   String primarySymbol, List<String> targetSymbols, Map<String, Double> weights,
                                    boolean hasAnyScoredCandidate, Double minScore, Double maxScore) {
         Map<String, Object> meta = doc.getMetadata();
         String type = (meta != null) ? String.valueOf(meta.getOrDefault("type", "")) : "";
-        String elementName = (meta != null) ? String.valueOf(meta.getOrDefault("elementName", "")) : "";
-        String methodName = (meta != null) ? String.valueOf(meta.getOrDefault("methodName", "")) : "";
-        String className = (meta != null) ? String.valueOf(meta.getOrDefault("className", "")) : "";
 
         double score = 0.0;
 
@@ -155,20 +277,46 @@ public class RetrievalReranker implements RerankingStrategy {
             score += config.getWRetrieval() * norm;
         }
 
-        // Factor 3: Exact symbol match
-        if (targetSymbol != null && !targetSymbol.isBlank()) {
-            double symbolBonus = 0.0;
-            if (targetSymbol.equalsIgnoreCase(elementName) || targetSymbol.equalsIgnoreCase(methodName)) {
-                symbolBonus += 100.0;
+        // Factor 3: Exact symbol match (distinguishing primary target vs secondary supporting symbols)
+        if (targetSymbols != null && !targetSymbols.isEmpty()) {
+            String effectivePrimary = (primarySymbol != null && !primarySymbol.isBlank())
+                    ? primarySymbol
+                    : targetSymbols.get(0);
+
+            double primaryBonus = computeSymbolBonus(doc, effectivePrimary);
+            boolean matchesPrimary = primaryBonus > 0.0;
+
+            double secondaryBonusTotal = 0.0;
+            int matchedSecondaryCount = 0;
+            for (String targetSymbol : targetSymbols) {
+                if (targetSymbol == null || targetSymbol.isBlank() || targetSymbol.equalsIgnoreCase(effectivePrimary)) {
+                    continue;
+                }
+                double secBonus = computeSymbolBonus(doc, targetSymbol);
+                if (secBonus > 0.0) {
+                    secondaryBonusTotal += secBonus;
+                    matchedSecondaryCount++;
+                }
             }
-            if (targetSymbol.equalsIgnoreCase(className)) {
-                symbolBonus += 80.0;
+
+            // Secondary matches provide supportive bonus (25% weight)
+            double secondaryContribution = secondaryBonusTotal * 0.25;
+
+            // Multi-symbol bonus for documents matching both primary target and secondary symbols
+            double multiSymbolBonus = (matchesPrimary && matchedSecondaryCount > 0)
+                    ? (config != null ? config.getSymbolBonusElement() * 0.25 : 25.0)
+                    : 0.0;
+
+            double totalSymbolBonus;
+            if (matchesPrimary) {
+                // Primary match takes precedence over secondary-only matches
+                totalSymbolBonus = primaryBonus + secondaryContribution + multiSymbolBonus;
+            } else {
+                // Secondary-only match without primary symbol match
+                totalSymbolBonus = secondaryContribution;
             }
-            // Partial match for fragments (e.g., "doFragment#0" matches "doFragment")
-            if (elementName.startsWith(targetSymbol + "#")) {
-                symbolBonus += 90.0;
-            }
-            score += config.getWSymbol() * symbolBonus;
+
+            score += config.getWSymbol() * totalSymbolBonus;
         }
 
         // Factor 4: Metadata completeness tie-breaker (kept strictly below w_retrieval)
@@ -198,12 +346,43 @@ public class RetrievalReranker implements RerankingStrategy {
         // Factor 6: Production preference / test demotion
         if (meta != null) {
             String filePath = String.valueOf(meta.getOrDefault("filePath", "")).toLowerCase(Locale.ROOT).replace('\\', '/');
-            if (filePath.contains("/src/test/") || filePath.contains("test_sourcecode") || filePath.contains("-testing/")) {
-                score -= 35.0;
+            if (filePath.contains("src/test/") || filePath.contains("/test/") || filePath.contains("test_sourcecode") || filePath.contains("-testing/")) {
+                score -= (config != null ? config.getTestDemotion() : IntentRetrievalConfig.BASELINE_TEST_DEMOTION);
             }
         }
 
         return score;
+    }
+
+    /**
+     * Computes the raw symbol match bonus of a candidate document against an individual symbol.
+     */
+    private double computeSymbolBonus(Document doc, String symbol) {
+        if (symbol == null || symbol.isBlank() || doc == null) {
+            return 0.0;
+        }
+        Map<String, Object> meta = doc.getMetadata();
+        String elementName = (meta != null) ? String.valueOf(meta.getOrDefault("elementName", "")) : "";
+        String methodName = (meta != null) ? String.valueOf(meta.getOrDefault("methodName", "")) : "";
+        String className = (meta != null) ? String.valueOf(meta.getOrDefault("className", "")) : "";
+
+        double elemBonus = (config != null) ? config.getSymbolBonusElement() : IntentRetrievalConfig.BASELINE_SYMBOL_BONUS_ELEMENT;
+        double fragBonus = (config != null) ? config.getSymbolBonusFragment() : IntentRetrievalConfig.BASELINE_SYMBOL_BONUS_FRAGMENT;
+        double classBonus = (config != null) ? config.getSymbolBonusClass() : IntentRetrievalConfig.BASELINE_SYMBOL_BONUS_CLASS;
+
+        double bonus = 0.0;
+        boolean elementMatched = false;
+        if (symbol.equalsIgnoreCase(elementName) || symbol.equalsIgnoreCase(methodName)) {
+            bonus += elemBonus;
+            elementMatched = true;
+        }
+        if (symbol.equalsIgnoreCase(className)) {
+            bonus += classBonus;
+        }
+        if (!elementMatched && elementName.startsWith(symbol + "#")) {
+            bonus += fragBonus;
+        }
+        return bonus;
     }
 
     /**

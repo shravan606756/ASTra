@@ -67,6 +67,7 @@ public class LuceneQueryBuilder {
             addFieldQuery(tokenClauses, "elementName", token, retrievalConfig.getElementNameBoost());
             addFieldQuery(tokenClauses, "className", token, retrievalConfig.getClassNameBoost());
             addFieldQuery(tokenClauses, "filePath", token, retrievalConfig.getFilePathBoost());
+            addFieldQuery(tokenClauses, "packageName", token, retrievalConfig.getPackageNameBoost());
             addFieldQuery(tokenClauses, "signature", token, retrievalConfig.getSignatureBoost());
             addFieldQuery(tokenClauses, "content", token, retrievalConfig.getContentBoost());
 

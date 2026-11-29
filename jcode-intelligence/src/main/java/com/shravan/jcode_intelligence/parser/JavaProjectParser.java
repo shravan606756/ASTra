@@ -36,10 +36,14 @@ public class JavaProjectParser {
 
     public List<CompilationUnit> parseCompilationUnits(Path projectRoot) throws IOException {
         List<Path> files = discovery.discover(projectRoot);
-        return parseCompilationUnits(files);
+        return parseCompilationUnits(projectRoot, files);
     }
 
     public List<CompilationUnit> parseCompilationUnits(List<Path> files) {
+        return parseCompilationUnits(null, files);
+    }
+
+    public List<CompilationUnit> parseCompilationUnits(Path projectRoot, List<Path> files) {
         List<CompilationUnit> units = new ArrayList<>();
         if (files == null) {
             return units;
@@ -49,7 +53,9 @@ public class JavaProjectParser {
             try {
                 ParseResult<CompilationUnit> result = javaParser.parse(path);
                 if (result.isSuccessful() && result.getResult().isPresent()) {
-                    units.add(result.getResult().get());
+                    CompilationUnit cu = result.getResult().get();
+                    attachRelativePath(cu, path, projectRoot);
+                    units.add(cu);
                 } else {
                     log.error("Failed to parse file: {} | Problems: {}", path, result.getProblems());
                 }
@@ -70,7 +76,7 @@ public class JavaProjectParser {
      */
     public List<CodeChunk> parse(Path projectRoot) throws IOException {
         List<Path> files = discovery.discover(projectRoot);
-        return parse(files);
+        return parse(projectRoot, files);
     }
 
     /**
@@ -86,6 +92,17 @@ public class JavaProjectParser {
      * @return list of parsed CodeChunks for all valid files
      */
     public List<CodeChunk> parse(List<Path> files) {
+        return parse(null, files);
+    }
+
+    /**
+     * Parses the specified list of Java source files into {@link CodeChunk}s relativized against the given checkout root.
+     *
+     * @param projectRoot known repository checkout root (optional, nullable)
+     * @param files       list of Java source file paths to parse
+     * @return list of parsed CodeChunks for all valid files
+     */
+    public List<CodeChunk> parse(Path projectRoot, List<Path> files) {
         List<CodeChunk> chunks = new ArrayList<>();
         if (files == null) {
             return chunks;
@@ -95,8 +112,10 @@ public class JavaProjectParser {
             try {
                 ParseResult<CompilationUnit> result = javaParser.parse(path);
                 if (result.isSuccessful() && result.getResult().isPresent()) {
+                    CompilationUnit cu = result.getResult().get();
+                    attachRelativePath(cu, path, projectRoot);
                     List<CodeChunk> fileChunks = new ArrayList<>();
-                    visitor.visit(result.getResult().get(), fileChunks);
+                    visitor.visit(cu, fileChunks);
                     chunks.addAll(fileChunks);
                 } else {
                     log.error("Failed to parse file: {} | Problems: {}", path, result.getProblems());
@@ -107,5 +126,23 @@ public class JavaProjectParser {
         }
 
         return chunks;
+    }
+
+    private void attachRelativePath(CompilationUnit cu, Path path, Path projectRoot) {
+        if (projectRoot != null && path != null && cu != null) {
+            try {
+                Path absPath = path.toAbsolutePath().normalize();
+                Path absRoot = projectRoot.toAbsolutePath().normalize();
+                if (absPath.startsWith(absRoot)) {
+                    Path rel = absRoot.relativize(absPath);
+                    String relStr = rel.toString().replace('\\', '/').trim();
+                    while (relStr.startsWith("/")) {
+                        relStr = relStr.substring(1);
+                    }
+                    cu.setData(MetadataExtractor.RELATIVE_FILE_PATH_KEY, relStr);
+                }
+            } catch (Exception ignored) {
+            }
+        }
     }
 }

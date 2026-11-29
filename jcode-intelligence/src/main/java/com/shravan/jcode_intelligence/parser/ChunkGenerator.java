@@ -1,6 +1,7 @@
 package com.shravan.jcode_intelligence.parser;
 
 import com.github.javaparser.ast.CompilationUnit;
+import com.github.javaparser.ast.Node;
 import com.github.javaparser.ast.body.*;
 import com.shravan.jcode_intelligence.model.ChunkType;
 import com.shravan.jcode_intelligence.model.CodeChunk;
@@ -15,6 +16,24 @@ import java.util.*;
 
 /**
  * Orchestrates hierarchical AST-aware chunk generation for Java source code.
+ *
+ * <h3>Chunk ID Scheme (Identity Version: v2)</h3>
+ * <ul>
+ *   <li><b>Type chunks (CLASS, INTERFACE, ENUM, RECORD)</b>:
+ *       Format: {@code [package.][EnclosingClass$...$]ClassName::TYPE}.
+ *       Deeply nested types include their complete outer enclosing ancestor chain.</li>
+ *   <li><b>Callable chunks (METHOD, CONSTRUCTOR)</b>:
+ *       Format: {@code parentChunkId::TYPE::name(paramType1,paramType2,...)}.
+ *       Callable identities exclude modifiers (e.g. {@code synchronized}), throws clauses,
+ *       and parameter names to maintain invariant chunk IDs across harmless signature edits.</li>
+ *   <li><b>Field chunks</b>:
+ *       Format: {@code parentChunkId::FIELD::fieldName}.</li>
+ * </ul>
+ *
+ * <h3>Compatibility & Store Reindexing</h3>
+ * <p>Transitioning from v1 to v2 changes chunk IDs and storage UUIDs for callables and nested types.
+ * Dense stores require reindexing or a sweep of legacy documents lacking {@code identity_version="v2"};
+ * sparse Lucene stores switch atomically on generation commit. See {@link com.shravan.jcode_intelligence.util.DocumentIdGenerator} for details.
  */
 @Component
 public class ChunkGenerator {
@@ -58,6 +77,7 @@ public class ChunkGenerator {
         generateFieldChunks(declaration, cu, chunkId, chunks);
         generateConstructorChunks(declaration, cu, chunkId, chunks);
         generateMethodChunks(declaration, cu, chunkId, chunks);
+        generateNestedTypeChunks(declaration, cu, chunkId, 1, chunks);
 
         log.info("Generated {} chunk(s) for ENUM '{}'", chunks.size(), declaration.getNameAsString());
         return chunks;
@@ -74,7 +94,10 @@ public class ChunkGenerator {
         List<CodeChunk> chunks = new ArrayList<>();
         chunks.add(typeChunk);
 
+        generateFieldChunks(declaration, cu, chunkId, chunks);
+        generateConstructorChunks(declaration, cu, chunkId, chunks);
         generateMethodChunks(declaration, cu, chunkId, chunks);
+        generateNestedTypeChunks(declaration, cu, chunkId, 1, chunks);
 
         log.info("Generated {} chunk(s) for RECORD '{}'", chunks.size(), declaration.getNameAsString());
         return chunks;
@@ -119,6 +142,7 @@ public class ChunkGenerator {
                                      String parentChunkId,
                                      List<CodeChunk> chunks) {
 
+        String header = buildCallableContextHeader(declaration, cu);
         for (FieldDeclaration field : declaration.getFields()) {
             CodeChunk chunk = new CodeChunk();
             chunk.setType(ChunkType.FIELD.name());
@@ -128,20 +152,29 @@ public class ChunkGenerator {
             chunk.setId(buildMemberChunkId(parentChunkId, ChunkType.FIELD, fieldName));
             chunk.setParentChunkId(parentChunkId);
 
+            List<String> allVarNames = extractor.getAllFieldNames(field);
+            if (allVarNames.size() > 1) {
+                Map<String, List<String>> rels = chunk.getRelationships() != null
+                        ? new HashMap<>(chunk.getRelationships()) : new HashMap<>();
+                rels.put("declaresVariables", allVarNames);
+                chunk.setRelationships(rels);
+            }
+
             String fullDecl = extractor.getFieldDeclaration(field);
             int origLength = fullDecl.length();
             int maxFieldBudget = budgetEstimator.getMaxFieldBudget();
+            String combinedText = header + fullDecl;
 
             // If a single field declaration (e.g. giant generated array) exceeds budget, summarize it safely
-            if (origLength > maxFieldBudget) {
+            if (combinedText.length() > maxFieldBudget) {
                 log.info("Field '{}' in '{}' exceeds budget ({} chars > {}), generating summarized field chunk",
-                        fieldName, declaration.getNameAsString(), origLength, maxFieldBudget);
-                
+                        fieldName, declaration.getNameAsString(), combinedText.length(), maxFieldBudget);
+
                 String summarizedDecl = buildSummarizedFieldDeclaration(field, fullDecl, maxFieldBudget);
-                chunk.setContent(summarizedDecl);
+                chunk.setContent(header + summarizedDecl);
                 chunk.setSummarized(true);
             } else {
-                chunk.setContent(fullDecl);
+                chunk.setContent(combinedText);
                 chunk.setSummarized(false);
             }
 
@@ -159,7 +192,7 @@ public class ChunkGenerator {
         sb.append(field.getElementType().asString()).append(" ");
         sb.append(field.getVariables().stream().map(VariableDeclarator::getNameAsString).reduce((a, b) -> a + ", " + b).orElse(""));
         sb.append(" = ");
-        
+
         // Show first 200 chars of initializer then summarize
         if (fullDecl.length() > 200) {
             sb.append(fullDecl.substring(0, 200).replace("\n", " "));
@@ -175,21 +208,47 @@ public class ChunkGenerator {
                                             String parentChunkId,
                                             List<CodeChunk> chunks) {
 
+        String header = buildCallableContextHeader(declaration, cu);
         for (ConstructorDeclaration constructor : declaration.getConstructors()) {
             String bodyText = constructor.toString();
             int origLength = bodyText.length();
+            String combinedText = header + bodyText;
 
-            if (budgetEstimator.exceedsMethodBudget(bodyText)) {
-                log.info("Constructor '{}' exceeds budget ({} units), fragmenting", constructor.getNameAsString(), origLength);
+            if (budgetEstimator.exceedsMethodBudget(combinedText)) {
+                log.info("Constructor '{}' exceeds budget ({} units), fragmenting", constructor.getNameAsString(), combinedText.length());
                 chunks.addAll(methodFragmenter.fragment(constructor, cu, parentChunkId));
             } else {
                 CodeChunk chunk = new CodeChunk();
                 chunk.setType(ChunkType.CONSTRUCTOR.name());
                 extractor.populateCommonMetadata(chunk, constructor, cu);
 
-                chunk.setId(buildMemberChunkId(parentChunkId, ChunkType.CONSTRUCTOR, constructor.getNameAsString()));
+                String identityKey = extractor.getConstructorIdentityKey(constructor);
+                String memberKey = (identityKey != null && !identityKey.isBlank()) ? identityKey : constructor.getNameAsString();
+                chunk.setId(buildMemberChunkId(parentChunkId, ChunkType.CONSTRUCTOR, memberKey));
                 chunk.setParentChunkId(parentChunkId);
-                chunk.setContent(bodyText);
+                chunk.setContent(combinedText);
+                chunk.setOriginalElementLength(origLength);
+                chunk.setSummarized(false);
+                chunk.setFragmented(false);
+
+                chunks.add(chunk);
+            }
+        }
+
+        if (declaration instanceof RecordDeclaration recordDecl) {
+            for (CompactConstructorDeclaration compactCtor : recordDecl.getCompactConstructors()) {
+                String bodyText = compactCtor.toString();
+                int origLength = bodyText.length();
+
+                CodeChunk chunk = new CodeChunk();
+                chunk.setType(ChunkType.CONSTRUCTOR.name());
+                extractor.populateCommonMetadata(chunk, compactCtor, cu);
+
+                String identityKey = extractor.getCompactConstructorIdentityKey(compactCtor);
+                String memberKey = (identityKey != null && !identityKey.isBlank()) ? identityKey : compactCtor.getNameAsString();
+                chunk.setId(buildMemberChunkId(parentChunkId, ChunkType.CONSTRUCTOR, memberKey));
+                chunk.setParentChunkId(parentChunkId);
+                chunk.setContent(header + bodyText);
                 chunk.setOriginalElementLength(origLength);
                 chunk.setSummarized(false);
                 chunk.setFragmented(false);
@@ -204,21 +263,25 @@ public class ChunkGenerator {
                                        String parentChunkId,
                                        List<CodeChunk> chunks) {
 
+        String header = buildCallableContextHeader(declaration, cu);
         for (MethodDeclaration method : declaration.getMethods()) {
             String bodyText = method.toString();
             int origLength = bodyText.length();
+            String combinedText = header + bodyText;
 
-            if (budgetEstimator.exceedsMethodBudget(bodyText)) {
-                log.info("Method '{}' exceeds budget ({} units), fragmenting", method.getNameAsString(), origLength);
+            if (budgetEstimator.exceedsMethodBudget(combinedText)) {
+                log.info("Method '{}' exceeds budget ({} units), fragmenting", method.getNameAsString(), combinedText.length());
                 chunks.addAll(methodFragmenter.fragment(method, cu, parentChunkId));
             } else {
                 CodeChunk chunk = new CodeChunk();
                 chunk.setType(ChunkType.METHOD.name());
                 extractor.populateCommonMetadata(chunk, method, cu);
 
-                chunk.setId(buildMemberChunkId(parentChunkId, ChunkType.METHOD, method.getNameAsString()));
+                String identityKey = extractor.getMethodIdentityKey(method);
+                String memberKey = (identityKey != null && !identityKey.isBlank()) ? identityKey : method.getNameAsString();
+                chunk.setId(buildMemberChunkId(parentChunkId, ChunkType.METHOD, memberKey));
                 chunk.setParentChunkId(parentChunkId);
-                chunk.setContent(bodyText);
+                chunk.setContent(combinedText);
                 chunk.setOriginalElementLength(origLength);
                 chunk.setSummarized(false);
                 chunk.setFragmented(false);
@@ -228,7 +291,7 @@ public class ChunkGenerator {
         }
     }
 
-    private void generateNestedTypeChunks(ClassOrInterfaceDeclaration declaration,
+    private void generateNestedTypeChunks(TypeDeclaration<?> declaration,
                                            CompilationUnit cu,
                                            String parentChunkId,
                                            int nestingDepth,
@@ -245,9 +308,57 @@ public class ChunkGenerator {
                 chunks.add(enumChunk);
 
                 generateFieldChunks(innerEnum, cu, enumChunkId, chunks);
+                generateConstructorChunks(innerEnum, cu, enumChunkId, chunks);
                 generateMethodChunks(innerEnum, cu, enumChunkId, chunks);
+                generateNestedTypeChunks(innerEnum, cu, enumChunkId, nestingDepth + 1, chunks);
+            } else if (member instanceof RecordDeclaration innerRecord) {
+                String recordSummary = summaryBuilder.buildRecordSummary(innerRecord, cu);
+                String recordChunkId = buildChunkId(innerRecord, cu, ChunkType.RECORD);
+
+                CodeChunk recordChunk = buildTypeChunk(innerRecord, cu, ChunkType.RECORD, recordSummary, recordChunkId, parentChunkId, nestingDepth, declaration.getNameAsString());
+                chunks.add(recordChunk);
+
+                generateFieldChunks(innerRecord, cu, recordChunkId, chunks);
+                generateConstructorChunks(innerRecord, cu, recordChunkId, chunks);
+                generateMethodChunks(innerRecord, cu, recordChunkId, chunks);
+                generateNestedTypeChunks(innerRecord, cu, recordChunkId, nestingDepth + 1, chunks);
             }
         }
+    }
+
+    private String buildCallableContextHeader(TypeDeclaration<?> declaration, CompilationUnit cu) {
+        StringBuilder sb = new StringBuilder();
+        String pkg = extractor.getPackageName(cu);
+        if (!pkg.isBlank()) {
+            sb.append("// Package: ").append(pkg).append("\n");
+        }
+        sb.append("// Enclosing: ").append(declaration.getNameAsString());
+        if (declaration instanceof ClassOrInterfaceDeclaration cid) {
+            String superClass = extractor.getSuperClass(cid);
+            if (!superClass.isBlank()) {
+                sb.append(" extends ").append(superClass);
+            }
+            List<String> ifaces = extractor.getImplementedInterfaces(cid);
+            if (!ifaces.isEmpty()) {
+                sb.append(" implements ").append(String.join(", ", ifaces));
+            }
+        } else if (declaration instanceof RecordDeclaration rec) {
+            if (!rec.getImplementedTypes().isEmpty()) {
+                sb.append(" implements ").append(rec.getImplementedTypes().stream()
+                        .map(com.github.javaparser.ast.type.ClassOrInterfaceType::getNameAsString)
+                        .reduce((a, b) -> a + ", " + b).orElse(""));
+            }
+        }
+        sb.append("\n");
+
+        String classJavadoc = extractor.getJavadoc(declaration);
+        if (classJavadoc != null && !classJavadoc.isBlank()) {
+            String purpose = extractor.extractClassPurpose(classJavadoc);
+            if (!purpose.isBlank()) {
+                sb.append("// Class Purpose: ").append(purpose).append("\n");
+            }
+        }
+        return sb.toString();
     }
 
     // ── Type Chunk Builder & Relationship Populator ───────────
@@ -303,16 +414,24 @@ public class ChunkGenerator {
         String packageName = extractor.getPackageName(cu);
         String className = declaration.getNameAsString();
 
-        String outerName = declaration.findAncestor(TypeDeclaration.class)
-                .filter(t -> t != declaration)
-                .map(TypeDeclaration::getNameAsString)
-                .orElse(null);
+        List<String> enclosingTypeNames = new ArrayList<>();
+        Node current = declaration.getParentNode().orElse(null);
+        while (current != null) {
+            if (current instanceof TypeDeclaration<?> parentType) {
+                enclosingTypeNames.add(0, parentType.getNameAsString());
+            }
+            current = current.getParentNode().orElse(null);
+        }
 
-        String qualifiedName = outerName != null
-                ? packageName + "." + outerName + "." + className
-                : packageName + "." + className;
+        String fullOwner;
+        if (!enclosingTypeNames.isEmpty()) {
+            String outerChain = String.join(".", enclosingTypeNames);
+            fullOwner = packageName.isBlank() ? outerChain + "." + className : packageName + "." + outerChain + "." + className;
+        } else {
+            fullOwner = packageName.isBlank() ? className : packageName + "." + className;
+        }
 
-        return qualifiedName + "::" + chunkType.name();
+        return fullOwner + "::" + chunkType.name();
     }
 
     private String buildMemberChunkId(String parentChunkId, ChunkType chunkType, String elementName) {

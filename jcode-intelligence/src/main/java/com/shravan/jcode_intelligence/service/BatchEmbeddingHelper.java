@@ -7,7 +7,9 @@ import org.springframework.ai.document.Document;
 import org.springframework.ai.embedding.EmbeddingModel;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 
@@ -59,6 +61,44 @@ public class BatchEmbeddingHelper {
      * @throws IllegalStateException if provider returns mismatched or empty embeddings
      * @throws RuntimeException      if thread is interrupted while awaiting queue staging capacity
      */
+    /**
+     * Generates embeddings and stages documents to the queue, tagging each record's metadata
+     * with the active generation ID and revision to preserve snapshot coherence and filter stale data.
+     *
+     * @param repositoryId repository identifier
+     * @param jobId        job identifier
+     * @param batch        list of documents to embed and stage
+     * @param generationId active sparse index generation ID (optional, nullable)
+     * @param revision     source revision or commit hash (optional, nullable)
+     * @return the list of embedded records staged to the queue
+     */
+    public List<EmbeddedRecord> embedAndStage(String repositoryId, String jobId, List<Document> batch,
+                                              String generationId, String revision) {
+        if (batch == null || batch.isEmpty()) {
+            return List.of();
+        }
+        if ((generationId == null || generationId.isBlank()) && (revision == null || revision.isBlank())) {
+            return embedAndStage(repositoryId, jobId, batch);
+        }
+
+        List<Document> enrichedBatch = new ArrayList<>(batch.size());
+        for (Document doc : batch) {
+            Map<String, Object> meta = new LinkedHashMap<>();
+            if (doc.getMetadata() != null) {
+                meta.putAll(doc.getMetadata());
+            }
+            if (generationId != null && !generationId.isBlank()) {
+                meta.put(RetrievalConstants.METADATA_GENERATION_ID, generationId);
+            }
+            if (revision != null && !revision.isBlank()) {
+                meta.put(RetrievalConstants.METADATA_REVISION, revision);
+            }
+            enrichedBatch.add(doc.mutate().metadata(meta).build());
+        }
+
+        return embedAndStage(repositoryId, jobId, enrichedBatch);
+    }
+
     public List<EmbeddedRecord> embedAndStage(String repositoryId, String jobId, List<Document> batch) {
         if (batch == null || batch.isEmpty()) {
             return List.of();

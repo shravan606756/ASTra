@@ -25,6 +25,11 @@ public class SymbolExtractor {
     private static final Pattern QUALIFIED_SYMBOL_PATTERN =
             Pattern.compile("\\b([A-Z][a-zA-Z0-9]+)\\.([a-zA-Z0-9]+)(?:\\(\\))?\\b");
 
+    // Source-file suffixes that represent file extensions rather than qualified method invocations
+    private static final Set<String> SOURCE_FILE_SUFFIXES = Set.of(
+            "java", "class", "kt", "groovy", "scala"
+    );
+
     // Matches PascalCase identifiers: PromptRouter, ChatServiceImpl, CodeChunk, MethodFragmenter, etc.
     private static final Pattern CLASS_NAME_PATTERN =
             Pattern.compile("\\b([A-Z][a-zA-Z0-9]{2,})\\b");
@@ -97,20 +102,25 @@ public class SymbolExtractor {
         Set<String> seen = new LinkedHashSet<>();
         List<String> methodSymbols = new ArrayList<>();
         List<String> classSymbols = new ArrayList<>();
-        Optional<String> primaryMethodWithParens = Optional.empty();
+        Optional<String> primaryMethod = Optional.empty();
 
-        // 1. Qualified calls: JavaParser.parse() or Node.remove
+        // 1. Qualified calls or source-file references: JavaParser.parse(), Node.remove, MethodFragmenter.java
         Matcher qualMatcher = QUALIFIED_SYMBOL_PATTERN.matcher(query);
         while (qualMatcher.find()) {
             String className = qualMatcher.group(1);
-            String methodName = qualMatcher.group(2);
+            String memberOrSuffix = qualMatcher.group(2);
             if (!isCommonWord(className) && seen.add(className)) {
                 classSymbols.add(className);
             }
-            if (!isCommonWord(methodName) && seen.add(methodName)) {
-                methodSymbols.add(methodName);
-                if (primaryMethodWithParens.isEmpty()) {
-                    primaryMethodWithParens = Optional.of(methodName);
+            if (isSourceFileSuffix(memberOrSuffix)) {
+                // Suffix is a source-file extension (e.g. .java, .class), not a method call.
+                // Retain className as class symbol; do not treat suffix as a method or primary symbol.
+                continue;
+            }
+            if (!isCommonWord(memberOrSuffix) && seen.add(memberOrSuffix)) {
+                methodSymbols.add(memberOrSuffix);
+                if (primaryMethod.isEmpty()) {
+                    primaryMethod = Optional.of(memberOrSuffix);
                 }
             }
         }
@@ -123,8 +133,8 @@ public class SymbolExtractor {
                 if (seen.add(method)) {
                     methodSymbols.add(method);
                 }
-                if (primaryMethodWithParens.isEmpty()) {
-                    primaryMethodWithParens = Optional.of(method);
+                if (primaryMethod.isEmpty()) {
+                    primaryMethod = Optional.of(method);
                 }
             }
         }
@@ -148,10 +158,10 @@ public class SymbolExtractor {
         }
 
         // Determine primary symbol in priority order:
-        // method with parens > first class name > first camelCase method
+        // primary method (qualified or with parens) > first class name > first camelCase method
         Optional<String> primarySymbol;
-        if (primaryMethodWithParens.isPresent()) {
-            primarySymbol = primaryMethodWithParens;
+        if (primaryMethod.isPresent()) {
+            primarySymbol = primaryMethod;
         } else if (!classSymbols.isEmpty()) {
             primarySymbol = Optional.of(classSymbols.get(0));
         } else if (!methodSymbols.isEmpty()) {
@@ -165,6 +175,13 @@ public class SymbolExtractor {
     }
 
     /**
+     * Returns true if the candidate suffix represents a known source-file extension.
+     */
+    private boolean isSourceFileSuffix(String suffix) {
+        return suffix != null && SOURCE_FILE_SUFFIXES.contains(suffix.toLowerCase(Locale.ROOT));
+    }
+
+    /**
      * Returns true if the candidate is a common English word that should not
      * be treated as a Java symbol.
      */
@@ -175,7 +192,7 @@ public class SymbolExtractor {
                  "The", "This", "That", "Are", "Was", "Were",
                  "Has", "Have", "Had", "Will", "Did",
                  "Explain", "Describe", "Show", "List", "Find", "Give", "Trace",
-                 "Java", "Spring", "Class", "Method", "Type",
+                 "Java", "java", "Spring", "Class", "Method", "Type",
                  "File", "Line", "Code", "Project", "Repository" -> true;
             default -> false;
         };

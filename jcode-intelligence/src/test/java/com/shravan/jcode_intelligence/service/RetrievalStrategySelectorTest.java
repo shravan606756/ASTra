@@ -709,6 +709,37 @@ class RetrievalStrategySelectorTest {
     }
 
     @Test
+    @DisplayName("CLASS intent retrieval with MethodFragmenter.java query looks up class symbol and not 'java'")
+    void testClassRetrievalWithMethodFragmenterJavaQuery() {
+        Map<String, Object> metaClass = new HashMap<>();
+        metaClass.put("type", "CLASS");
+        metaClass.put("chunkId", "C_METHOD_FRAGMENTER");
+        metaClass.put("className", "MethodFragmenter");
+        metaClass.put("packageName", "com.shravan");
+        metaClass.put("filePath", "src/MethodFragmenter.java");
+        metaClass.put("startLine", 1);
+        metaClass.put("endLine", 100);
+        Document classDoc = new Document("class MethodFragmenter", metaClass);
+
+        testJdbcTemplate.defaultClassResponse = List.of(classDoc);
+
+        List<Document> docs = selector.retrieve("MethodFragmenter.java", QueryIntent.CLASS, "test-repo");
+
+        assertNotNull(docs);
+        assertFalse(docs.isEmpty(), "Must retrieve documents for class MethodFragmenter");
+        assertEquals("C_METHOD_FRAGMENTER", docs.get(0).getMetadata().get("chunkId"));
+
+        // Verify the exact symbol passed to the SQL lookup
+        boolean searchedForMethodFragmenter = testJdbcTemplate.executedArgs.stream()
+                .anyMatch(args -> Arrays.asList(args).contains("MethodFragmenter"));
+        boolean searchedForJava = testJdbcTemplate.executedArgs.stream()
+                .anyMatch(args -> Arrays.asList(args).contains("java"));
+
+        assertTrue(searchedForMethodFragmenter, "Class lookup must query for 'MethodFragmenter'");
+        assertFalse(searchedForJava, "Class lookup must NOT query for 'java'");
+    }
+
+    @Test
     @DisplayName("Strategy selection routes to DENSE, SPARSE, or HYBRID candidate retrieval")
     void testStrategySelection_Dense_Sparse_Hybrid() {
         Document vectorDoc = new Document("v1", "vector content", Map.of("chunkId", "V1", "filePath", "src/V1.java", "type", "CLASS"));

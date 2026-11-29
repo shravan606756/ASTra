@@ -183,4 +183,40 @@ class SymbolExtractorTest {
         assertEquals(List.of("Node", "remove"), detailedNoParens.allSymbols());
         assertEquals(Optional.of("remove"), extractor.extract("Explain Node.remove method"));
     }
+
+    @Test
+    @DisplayName("Distinguishes source-file suffix .java from qualified methods, retaining class symbol for MethodFragmenter.java")
+    void testSourceFileSuffixDistinguishedFromQualifiedMethod() {
+        // Query naming only MethodFragmenter.java
+        Optional<String> symbolExact = extractor.extract("MethodFragmenter.java");
+        assertTrue(symbolExact.isPresent());
+        assertEquals("MethodFragmenter", symbolExact.get(),
+                "Must extract capitalized class name 'MethodFragmenter' rather than suffix 'java'");
+
+        // Query with natural language referencing MethodFragmenter.java
+        Optional<String> symbolNL = extractor.extract("How does MethodFragmenter.java work?");
+        assertTrue(symbolNL.isPresent());
+        assertEquals("MethodFragmenter", symbolNL.get());
+
+        // Detailed extraction for MethodFragmenter.java
+        SymbolExtractor.ExtractedSymbols detailed = extractor.extractDetailed("How does MethodFragmenter.java work?");
+        assertEquals(Optional.of("MethodFragmenter"), detailed.primarySymbol());
+        assertEquals(List.of("MethodFragmenter"), detailed.classSymbols());
+        assertTrue(detailed.methodSymbols().isEmpty(), "Source-file suffix 'java' must not be recorded as a method symbol");
+        assertEquals(List.of("MethodFragmenter"), detailed.allSymbols());
+
+        // Detailed extraction when query references both a source file and an explicit method call
+        SymbolExtractor.ExtractedSymbols detailedWithMethod =
+                extractor.extractDetailed("In MethodFragmenter.java, explain doFragment() implementation");
+        assertTrue(detailedWithMethod.hasMultiple());
+        assertEquals(Optional.of("doFragment"), detailedWithMethod.primarySymbol(),
+                "Explicit method call doFragment() must take priority over file's class name");
+        assertTrue(detailedWithMethod.classSymbols().contains("MethodFragmenter"));
+        assertTrue(detailedWithMethod.methodSymbols().contains("doFragment"));
+        assertFalse(detailedWithMethod.methodSymbols().contains("java"), "Suffix 'java' must never be in methodSymbols");
+
+        // Other source-file suffixes (.class, .kt)
+        assertEquals(Optional.of("AstObserver"), extractor.extract("AstObserver.class"));
+        assertEquals(Optional.of("KotlinService"), extractor.extract("KotlinService.kt"));
+    }
 }

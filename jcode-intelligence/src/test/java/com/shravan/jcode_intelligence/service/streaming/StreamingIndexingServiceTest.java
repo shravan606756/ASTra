@@ -685,4 +685,65 @@ class StreamingIndexingServiceTest {
             drainer.interrupt();
         }
     }
+
+    @Test
+    @DisplayName("Sparse and dense documents both receive generationId and revision metadata")
+    @SuppressWarnings("unchecked")
+    void testSparseAndDenseDocumentsReceiveGenerationMetadata() throws Exception {
+        Path file = tempDir.resolve("ServiceGen.java");
+        Files.writeString(file, """
+                package com.example.service;
+                public class ServiceGen {
+                    public void execute() {}
+                }
+                """);
+
+        EmbeddingQueue queue = new EmbeddingQueue(new EmbeddingQueueConfig(100, 5, 2, 50, 1, 2, 10));
+        List<EmbeddedRecord> stagedRecords = Collections.synchronizedList(new ArrayList<>());
+        Thread drainer = startSimulatedDrainer(queue, null, stagedRecords);
+
+        com.shravan.jcode_intelligence.sparse.store.LuceneGenerationStore mockLuceneStore =
+                mock(com.shravan.jcode_intelligence.sparse.store.LuceneGenerationStore.class);
+        com.shravan.jcode_intelligence.sparse.store.LuceneGenerationStore.StagingSession mockSession =
+                mock(com.shravan.jcode_intelligence.sparse.store.LuceneGenerationStore.StagingSession.class);
+
+        when(mockSession.getGenerationName()).thenReturn("gen-test-123");
+        when(mockSession.getRevision()).thenReturn("rev-abc");
+        when(mockLuceneStore.stageGeneration(anyString())).thenReturn(mockSession);
+        when(mockLuceneStore.stageGeneration(anyString(), any())).thenReturn(mockSession);
+
+        try {
+            StreamingIndexingService service = new StreamingIndexingService(
+                    realParser, realConverter, realBudgetValidator, realSummaryGenerator,
+                    new LargeRepoIndexingConfig(5), customChunkingConfig(5, 2), queue, mockModelProvider,
+                    mockRepoMgmtService, null, null, mockLuceneStore
+            );
+
+            service.index("repo-gen", List.of(file));
+
+            // Verify sparseSession received documents tagged with generationId and revision
+            org.mockito.ArgumentCaptor<List<Document>> captor = org.mockito.ArgumentCaptor.forClass(List.class);
+            verify(mockSession, atLeastOnce()).writeDocuments(captor.capture());
+
+            List<List<Document>> allBatches = captor.getAllValues();
+            assertFalse(allBatches.isEmpty());
+            for (List<Document> batch : allBatches) {
+                for (Document doc : batch) {
+                    assertEquals("gen-test-123", doc.getMetadata().get(com.shravan.jcode_intelligence.service.RetrievalConstants.METADATA_GENERATION_ID));
+                    assertEquals("rev-abc", doc.getMetadata().get(com.shravan.jcode_intelligence.service.RetrievalConstants.METADATA_REVISION));
+                }
+            }
+
+            // Verify dense embedded records also received the same generationId and revision
+            assertFalse(stagedRecords.isEmpty());
+            for (EmbeddedRecord r : stagedRecords) {
+                assertEquals("gen-test-123", r.metadata().get(com.shravan.jcode_intelligence.service.RetrievalConstants.METADATA_GENERATION_ID));
+                assertEquals("rev-abc", r.metadata().get(com.shravan.jcode_intelligence.service.RetrievalConstants.METADATA_REVISION));
+            }
+
+            verify(mockLuceneStore).publishGeneration(mockSession);
+        } finally {
+            drainer.interrupt();
+        }
+    }
 }

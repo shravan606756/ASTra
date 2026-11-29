@@ -163,17 +163,18 @@ public class ChunkGenerator {
             String fullDecl = extractor.getFieldDeclaration(field);
             int origLength = fullDecl.length();
             int maxFieldBudget = budgetEstimator.getMaxFieldBudget();
+            String combinedText = header + fullDecl;
 
             // If a single field declaration (e.g. giant generated array) exceeds budget, summarize it safely
-            if (origLength > maxFieldBudget) {
+            if (combinedText.length() > maxFieldBudget) {
                 log.info("Field '{}' in '{}' exceeds budget ({} chars > {}), generating summarized field chunk",
-                        fieldName, declaration.getNameAsString(), origLength, maxFieldBudget);
+                        fieldName, declaration.getNameAsString(), combinedText.length(), maxFieldBudget);
 
                 String summarizedDecl = buildSummarizedFieldDeclaration(field, fullDecl, maxFieldBudget);
                 chunk.setContent(header + summarizedDecl);
                 chunk.setSummarized(true);
             } else {
-                chunk.setContent(header + fullDecl);
+                chunk.setContent(combinedText);
                 chunk.setSummarized(false);
             }
 
@@ -211,9 +212,10 @@ public class ChunkGenerator {
         for (ConstructorDeclaration constructor : declaration.getConstructors()) {
             String bodyText = constructor.toString();
             int origLength = bodyText.length();
+            String combinedText = header + bodyText;
 
-            if (budgetEstimator.exceedsMethodBudget(bodyText)) {
-                log.info("Constructor '{}' exceeds budget ({} units), fragmenting", constructor.getNameAsString(), origLength);
+            if (budgetEstimator.exceedsMethodBudget(combinedText)) {
+                log.info("Constructor '{}' exceeds budget ({} units), fragmenting", constructor.getNameAsString(), combinedText.length());
                 chunks.addAll(methodFragmenter.fragment(constructor, cu, parentChunkId));
             } else {
                 CodeChunk chunk = new CodeChunk();
@@ -224,7 +226,7 @@ public class ChunkGenerator {
                 String memberKey = (identityKey != null && !identityKey.isBlank()) ? identityKey : constructor.getNameAsString();
                 chunk.setId(buildMemberChunkId(parentChunkId, ChunkType.CONSTRUCTOR, memberKey));
                 chunk.setParentChunkId(parentChunkId);
-                chunk.setContent(header + bodyText);
+                chunk.setContent(combinedText);
                 chunk.setOriginalElementLength(origLength);
                 chunk.setSummarized(false);
                 chunk.setFragmented(false);
@@ -265,9 +267,10 @@ public class ChunkGenerator {
         for (MethodDeclaration method : declaration.getMethods()) {
             String bodyText = method.toString();
             int origLength = bodyText.length();
+            String combinedText = header + bodyText;
 
-            if (budgetEstimator.exceedsMethodBudget(bodyText)) {
-                log.info("Method '{}' exceeds budget ({} units), fragmenting", method.getNameAsString(), origLength);
+            if (budgetEstimator.exceedsMethodBudget(combinedText)) {
+                log.info("Method '{}' exceeds budget ({} units), fragmenting", method.getNameAsString(), combinedText.length());
                 chunks.addAll(methodFragmenter.fragment(method, cu, parentChunkId));
             } else {
                 CodeChunk chunk = new CodeChunk();
@@ -278,7 +281,7 @@ public class ChunkGenerator {
                 String memberKey = (identityKey != null && !identityKey.isBlank()) ? identityKey : method.getNameAsString();
                 chunk.setId(buildMemberChunkId(parentChunkId, ChunkType.METHOD, memberKey));
                 chunk.setParentChunkId(parentChunkId);
-                chunk.setContent(header + bodyText);
+                chunk.setContent(combinedText);
                 chunk.setOriginalElementLength(origLength);
                 chunk.setSummarized(false);
                 chunk.setFragmented(false);

@@ -1184,6 +1184,35 @@ public class HierarchicalChunkingTest {
     }
 
     // ═══════════════════════════════════════════════════════════
+    // Test 17: Method exceeding budget only when combined with context header is fragmented
+    // ═══════════════════════════════════════════════════════════
+
+    @Test
+    void testMethodExceedingBudgetOnlyWhenCombinedWithContextHeaderIsFragmented() {
+        ChunkingConfig tinyConfig = createConfig(80, 50);
+        ChunkBudgetEstimator tinyEstimator = new CharBasedBudgetEstimator(tinyConfig);
+        MetadataExtractor extractor = new MetadataExtractor();
+        ClassSummaryBuilder summaryBuilder = new ClassSummaryBuilder();
+        MethodFragmenter fragmenter = new MethodFragmenter(extractor, tinyEstimator);
+        ChunkGenerator gen = new ChunkGenerator(extractor, summaryBuilder, fragmenter, tinyEstimator);
+        AstVisitor visitor = new AstVisitor(gen);
+
+        String code = """
+                package com.example.service;
+
+                public class OrderService extends BaseService implements OrderProcessor {
+                    public void smallMethod() {
+                        System.out.println("hello");
+                    }
+                }
+                """;
+
+        List<CodeChunk> chunks = parseFromVisitor(code, visitor);
+        boolean hasFragments = chunks.stream().anyMatch(c -> "METHOD_FRAGMENT".equals(c.getType()));
+        assertTrue(hasFragments, "Method exceeding budget when combined with context header must be fragmented");
+    }
+
+    // ═══════════════════════════════════════════════════════════
     // Utility methods
     // ═══════════════════════════════════════════════════════════
 

@@ -600,6 +600,23 @@ public class StreamingIndexingService {
         List<Document> docs = converter.convert(slice);
         budgetValidator.validateAndAudit(docs, slice);
 
+        String genId = (sparseSession != null) ? sparseSession.getGenerationName() : null;
+        String rev = (sparseSession != null) ? sparseSession.getRevision() : null;
+        if (genId != null || rev != null) {
+            List<Document> taggedDocs = new ArrayList<>(docs.size());
+            for (Document d : docs) {
+                Map<String, Object> meta = new LinkedHashMap<>(d.getMetadata() != null ? d.getMetadata() : Map.of());
+                if (genId != null && !genId.isBlank()) {
+                    meta.put(RetrievalConstants.METADATA_GENERATION_ID, genId);
+                }
+                if (rev != null && !rev.isBlank()) {
+                    meta.put(RetrievalConstants.METADATA_REVISION, rev);
+                }
+                taggedDocs.add(d.mutate().metadata(meta).build());
+            }
+            docs = taggedDocs;
+        }
+
         // Stage validated converted documents into sparse index before dispatch
         if (sparseSession != null) {
             try {
@@ -635,23 +652,7 @@ public class StreamingIndexingService {
 
             CompletableFuture<Void> taskFuture = new CompletableFuture<>();
             inFlightFutures.add(taskFuture);
-            String genId = (sparseSession != null) ? sparseSession.getGenerationName() : null;
-            String rev = (sparseSession != null) ? sparseSession.getRevision() : null;
-            List<Document> stagedBatch = copiedSubBatch;
-            if (genId != null || rev != null) {
-                stagedBatch = new ArrayList<>(copiedSubBatch.size());
-                for (Document d : copiedSubBatch) {
-                    Map<String, Object> meta = new LinkedHashMap<>(d.getMetadata() != null ? d.getMetadata() : Map.of());
-                    if (genId != null && !genId.isBlank()) {
-                        meta.put(RetrievalConstants.METADATA_GENERATION_ID, genId);
-                    }
-                    if (rev != null && !rev.isBlank()) {
-                        meta.put(RetrievalConstants.METADATA_REVISION, rev);
-                    }
-                    stagedBatch.add(d.mutate().metadata(meta).build());
-                }
-            }
-            final List<Document> finalStagedBatch = stagedBatch;
+            final List<Document> finalStagedBatch = copiedSubBatch;
             try {
                 CompletableFuture.runAsync(() -> {
                     try {

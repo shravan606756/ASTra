@@ -364,18 +364,29 @@ public class RetrievalStrategySelector {
         }
         long rrfLatency = System.currentTimeMillis() - rrfStart;
 
+        Set<String> denseIds = new HashSet<>();
+        for (Document d : denseCandidates) {
+            denseIds.add(getDeduplicationKey(d));
+        }
+
+        Set<String> sparseIds = new HashSet<>();
+        for (Document d : sparseCandidates) {
+            sparseIds.add(getDeduplicationKey(d));
+        }
+
         int intersectionCount = 0;
         int denseOnlyCount = 0;
         int sparseOnlyCount = 0;
-        for (Document d : rrfCandidates) {
-            String prov = d.getMetadata() != null
-                    ? String.valueOf(d.getMetadata().get(RetrievalConstants.METADATA_FUSION_PROVENANCE))
-                    : "";
-            if (RetrievalConstants.PROVENANCE_DENSE_AND_SPARSE.equals(prov)) {
+
+        for (String id : denseIds) {
+            if (sparseIds.contains(id)) {
                 intersectionCount++;
-            } else if (RetrievalConstants.PROVENANCE_DENSE_ONLY.equals(prov)) {
+            } else {
                 denseOnlyCount++;
-            } else if (RetrievalConstants.PROVENANCE_SPARSE_ONLY.equals(prov)) {
+            }
+        }
+        for (String id : sparseIds) {
+            if (!denseIds.contains(id)) {
                 sparseOnlyCount++;
             }
         }

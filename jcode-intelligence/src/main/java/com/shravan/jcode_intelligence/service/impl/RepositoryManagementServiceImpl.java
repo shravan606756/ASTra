@@ -1,5 +1,6 @@
 package com.shravan.jcode_intelligence.service.impl;
 
+import com.shravan.jcode_intelligence.config.EmbeddingQueueConfig;
 import com.shravan.jcode_intelligence.service.RepositoryConcurrencyManager;
 import com.shravan.jcode_intelligence.service.RepositoryManagementService;
 import com.shravan.jcode_intelligence.sparse.store.LuceneGenerationStore;
@@ -29,23 +30,34 @@ public class RepositoryManagementServiceImpl implements RepositoryManagementServ
     private final JdbcTemplate jdbcTemplate;
     private final RepositoryConcurrencyManager concurrencyManager;
     private final LuceneGenerationStore luceneGenerationStore;
+    private final EmbeddingQueueConfig config;
+    private final String targetTableName;
 
     public RepositoryManagementServiceImpl(JdbcTemplate jdbcTemplate) {
-        this(jdbcTemplate, new RepositoryConcurrencyManager(), null);
+        this(jdbcTemplate, new RepositoryConcurrencyManager(), null, null);
     }
 
     public RepositoryManagementServiceImpl(JdbcTemplate jdbcTemplate,
             RepositoryConcurrencyManager concurrencyManager) {
-        this(jdbcTemplate, concurrencyManager, null);
+        this(jdbcTemplate, concurrencyManager, null, null);
+    }
+
+    public RepositoryManagementServiceImpl(JdbcTemplate jdbcTemplate,
+            RepositoryConcurrencyManager concurrencyManager,
+            LuceneGenerationStore luceneGenerationStore) {
+        this(jdbcTemplate, concurrencyManager, luceneGenerationStore, null);
     }
 
     @Autowired
     public RepositoryManagementServiceImpl(JdbcTemplate jdbcTemplate,
             @Autowired(required = false) RepositoryConcurrencyManager concurrencyManager,
-            @Autowired(required = false) LuceneGenerationStore luceneGenerationStore) {
+            @Autowired(required = false) LuceneGenerationStore luceneGenerationStore,
+            @Autowired(required = false) EmbeddingQueueConfig config) {
         this.jdbcTemplate = jdbcTemplate;
         this.concurrencyManager = concurrencyManager != null ? concurrencyManager : new RepositoryConcurrencyManager();
         this.luceneGenerationStore = luceneGenerationStore;
+        this.config = config != null ? config : new EmbeddingQueueConfig();
+        this.targetTableName = this.config.getQualifiedTableName();
     }
 
     @jakarta.annotation.PostConstruct
@@ -313,7 +325,7 @@ public class RepositoryManagementServiceImpl implements RepositoryManagementServ
         try {
             int totalUpdated = 0;
             if (generationId != null && !generationId.isBlank()) {
-                String sql = "UPDATE vector_store SET metadata = jsonb_set(metadata, '{generationId}', to_jsonb(?::text)) WHERE id = ?::uuid";
+                String sql = "UPDATE " + targetTableName + " SET metadata = jsonb_set(metadata, '{generationId}', to_jsonb(?::text)) WHERE id = ?::uuid";
                 int[][] batchResults = jdbcTemplate.batchUpdate(sql, validIds, 500, (ps, id) -> {
                     ps.setString(1, generationId);
                     ps.setString(2, id);
@@ -324,7 +336,7 @@ public class RepositoryManagementServiceImpl implements RepositoryManagementServ
                     }
                 }
             } else {
-                String sql = "UPDATE vector_store SET metadata = metadata - 'generationId' WHERE id = ?::uuid";
+                String sql = "UPDATE " + targetTableName + " SET metadata = metadata - 'generationId' WHERE id = ?::uuid";
                 int[][] batchResults = jdbcTemplate.batchUpdate(sql, validIds, 500, (ps, id) -> ps.setString(1, id));
                 for (int[] batch : batchResults) {
                     for (int count : batch) {

@@ -356,7 +356,21 @@ public class LuceneGenerationStore implements AutoCloseable {
             } catch (IOException e) {
                 log.warn("Failed to append to GENERATION_HISTORY for {}: {}", session.getGenerationName(), e.getMessage());
             }
-            List<String> history = publishedHistory.computeIfAbsent(safeRepoId, k -> new CopyOnWriteArrayList<>());
+            List<String> history = publishedHistory.computeIfAbsent(safeRepoId, k -> {
+                Path hFile = repoDir.resolve("GENERATION_HISTORY");
+                if (Files.exists(hFile)) {
+                    try {
+                        List<String> lines = Files.readAllLines(hFile, StandardCharsets.UTF_8).stream()
+                                .map(String::trim)
+                                .filter(l -> !l.isBlank())
+                                .distinct()
+                                .toList();
+                        return new CopyOnWriteArrayList<>(lines);
+                    } catch (IOException ignored) {
+                    }
+                }
+                return new CopyOnWriteArrayList<>();
+            });
             if (!history.contains(session.getGenerationName())) {
                 history.add(session.getGenerationName());
             }
@@ -772,31 +786,37 @@ public class LuceneGenerationStore implements AutoCloseable {
         if (cached != null && !cached.isEmpty()) {
             return new ArrayList<>(cached);
         }
-        try {
-            Path repoDir = resolveRepoDir(repositoryId);
-            Path historyFile = repoDir.resolve("GENERATION_HISTORY");
-            if (Files.exists(historyFile)) {
-                List<String> lines = Files.readAllLines(historyFile, StandardCharsets.UTF_8).stream()
-                        .map(String::trim)
-                        .filter(l -> !l.isBlank())
-                        .distinct()
-                        .toList();
-                if (!lines.isEmpty()) {
-                    publishedHistory.put(safeRepoId, new CopyOnWriteArrayList<>(lines));
-                    return lines;
+        synchronized (getRepoLock(safeRepoId)) {
+            cached = publishedHistory.get(safeRepoId);
+            if (cached != null && !cached.isEmpty()) {
+                return new ArrayList<>(cached);
+            }
+            try {
+                Path repoDir = resolveRepoDir(repositoryId);
+                Path historyFile = repoDir.resolve("GENERATION_HISTORY");
+                if (Files.exists(historyFile)) {
+                    List<String> lines = Files.readAllLines(historyFile, StandardCharsets.UTF_8).stream()
+                            .map(String::trim)
+                            .filter(l -> !l.isBlank())
+                            .distinct()
+                            .toList();
+                    if (!lines.isEmpty()) {
+                        publishedHistory.put(safeRepoId, new CopyOnWriteArrayList<>(lines));
+                        return lines;
+                    }
                 }
+                // Fallback: check CURRENT if GENERATION_HISTORY file does not exist yet
+                java.util.Optional<String> current = getCurrentGeneration(repositoryId);
+                if (current.isPresent()) {
+                    List<String> fallback = List.of(current.get());
+                    publishedHistory.put(safeRepoId, new CopyOnWriteArrayList<>(fallback));
+                    return fallback;
+                }
+                return Collections.emptyList();
+            } catch (Exception e) {
+                log.debug("Failed to read published generation history for {}: {}", repositoryId, e.getMessage());
+                return Collections.emptyList();
             }
-            // Fallback: check CURRENT if GENERATION_HISTORY file does not exist yet
-            java.util.Optional<String> current = getCurrentGeneration(repositoryId);
-            if (current.isPresent()) {
-                List<String> fallback = List.of(current.get());
-                publishedHistory.put(safeRepoId, new CopyOnWriteArrayList<>(fallback));
-                return fallback;
-            }
-            return Collections.emptyList();
-        } catch (Exception e) {
-            log.debug("Failed to read published generation history for {}: {}", repositoryId, e.getMessage());
-            return Collections.emptyList();
         }
     }
 

@@ -312,4 +312,50 @@ class RepositoryManagementServiceTransactionTest {
         );
         assertTrue(ex.getMessage().contains("Database deadlock"));
     }
+
+    @Test
+    @DisplayName("retagVectorGeneration targets qualified table name from EmbeddingQueueConfig")
+    void testRetagVectorGenerationTargetsQualifiedTableName() {
+        JdbcTemplate jdbcTemplate = mock(JdbcTemplate.class);
+        LuceneGenerationStore store = mock(LuceneGenerationStore.class);
+        RepositoryConcurrencyManager concurrencyManager = mock(RepositoryConcurrencyManager.class);
+        com.shravan.jcode_intelligence.config.EmbeddingQueueConfig config = new com.shravan.jcode_intelligence.config.EmbeddingQueueConfig();
+        config.setSchemaName("custom_schema");
+        config.setTableName("custom_vectors");
+
+        RepositoryManagementServiceImpl service =
+                new RepositoryManagementServiceImpl(jdbcTemplate, concurrencyManager, store, config);
+
+        when(jdbcTemplate.batchUpdate(anyString(), any(java.util.Collection.class), eq(500), any()))
+                .thenReturn(new int[][]{{1, 1}});
+
+        int updated = service.retagVectorGeneration(java.util.List.of("id-1", "id-2"), "gen-42");
+        assertEquals(2, updated);
+
+        String expectedSql = "UPDATE custom_schema.custom_vectors SET metadata = jsonb_set(metadata, '{generationId}', to_jsonb(?::text)) WHERE id = ?::uuid";
+        verify(jdbcTemplate).batchUpdate(eq(expectedSql), eq(java.util.List.of("id-1", "id-2")), eq(500), any());
+    }
+
+    @Test
+    @DisplayName("retagVectorGeneration removes generationId using qualified table name when generationId is null")
+    void testRetagVectorGenerationRemovesGenerationIdWhenNull() {
+        JdbcTemplate jdbcTemplate = mock(JdbcTemplate.class);
+        LuceneGenerationStore store = mock(LuceneGenerationStore.class);
+        RepositoryConcurrencyManager concurrencyManager = mock(RepositoryConcurrencyManager.class);
+        com.shravan.jcode_intelligence.config.EmbeddingQueueConfig config = new com.shravan.jcode_intelligence.config.EmbeddingQueueConfig();
+        config.setSchemaName("custom_schema");
+        config.setTableName("custom_vectors");
+
+        RepositoryManagementServiceImpl service =
+                new RepositoryManagementServiceImpl(jdbcTemplate, concurrencyManager, store, config);
+
+        when(jdbcTemplate.batchUpdate(anyString(), any(java.util.Collection.class), eq(500), any()))
+                .thenReturn(new int[][]{{1}});
+
+        int updated = service.retagVectorGeneration(java.util.List.of("id-1"), null);
+        assertEquals(1, updated);
+
+        String expectedSql = "UPDATE custom_schema.custom_vectors SET metadata = metadata - 'generationId' WHERE id = ?::uuid";
+        verify(jdbcTemplate).batchUpdate(eq(expectedSql), eq(java.util.List.of("id-1")), eq(500), any());
+    }
 }

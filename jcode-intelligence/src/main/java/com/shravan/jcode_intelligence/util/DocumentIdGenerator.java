@@ -14,40 +14,66 @@ import java.util.UUID;
  */
 public final class DocumentIdGenerator {
 
-    private static final java.util.regex.Pattern TEMP_ROOT_PATTERN = java.util.regex.Pattern.compile(
-            "(?i)^(?:.*?[/\\\\])?(?:appdata[/\\\\]local[/\\\\]temp|tmp|temp|var[/\\\\]folders[/\\\\][^/\\\\]+[/\\\\][^/\\\\]+[/\\\\]t|target[/\\\\]checkout)(?:[/\\\\](?:astra-repo-[^/\\\\]+|junit-?[^/\\\\]+|repo-[^/\\\\]+|[^/\\\\]+))?[/\\\\](.*)$"
+    private static final java.util.regex.Pattern KNOWN_CHECKOUT_ROOT_PATTERN = java.util.regex.Pattern.compile(
+            "(?i)^(?:(?:[a-zA-Z]:)?/(?:Users/[^/]+/AppData/Local/Temp|tmp|temp|var/tmp|(?:private/)?(?:tmp|var/folders/[^/]+/[^/]+/t))|AppData/Local/Temp)/(?:astra-repo-[^/]+|checkout-[^/]+|junit-?[a-zA-Z0-9_-]+)/(.*)$"
     );
-    private static final java.util.regex.Pattern REPO_TEMP_PREFIX_PATTERN = java.util.regex.Pattern.compile(
-            "(?i)^(?:astra-repo-[^/\\\\]+|junit-?[^/\\\\]+|temp-[^/\\\\]+|repo-[^/\\\\]+)[/\\\\](.*)$"
+    private static final java.util.regex.Pattern TARGET_CHECKOUT_PATTERN = java.util.regex.Pattern.compile(
+            "(?i)^(?:.*?[/\\\\])?target/checkout/(.*)$"
     );
 
     private DocumentIdGenerator() {}
 
     /**
      * Normalizes a file path for deterministic seed construction, replacing backslashes with
-     * forward slashes, stripping checkout and temporary root prefixes, and removing leading slashes.
+     * forward slashes, stripping known temporary checkout root prefixes, and removing leading slashes.
      *
      * @param path file path
      * @return normalized path, or empty string if null/blank
      */
     public static String normalizeFilePath(String path) {
+        return normalizeFilePath(path, null);
+    }
+
+    /**
+     * Normalizes a file path against an optional known repository checkout root, relativizing if the file
+     * resides within the checkout root, or stripping anchored absolute temporary checkout root prefixes.
+     *
+     * @param path         file path
+     * @param checkoutRoot known repository checkout root (optional, nullable)
+     * @return normalized repository-relative path, or empty string if null/blank
+     */
+    public static String normalizeFilePath(String path, java.nio.file.Path checkoutRoot) {
         if (path == null || path.isBlank()) {
             return "";
         }
+        if (checkoutRoot != null) {
+            try {
+                java.nio.file.Path cp = java.nio.file.Path.of(path);
+                java.nio.file.Path root = checkoutRoot.toAbsolutePath().normalize();
+                java.nio.file.Path abs = cp.isAbsolute() ? cp.normalize() : root.resolve(cp).normalize();
+                if (abs.startsWith(root)) {
+                    java.nio.file.Path rel = root.relativize(abs);
+                    String relStr = rel.toString().replace('\\', '/').trim();
+                    while (relStr.startsWith("/")) {
+                        relStr = relStr.substring(1);
+                    }
+                    return relStr;
+                }
+            } catch (Exception ignored) {
+            }
+        }
         String normalized = path.replace('\\', '/').trim();
+        java.util.regex.Matcher m = KNOWN_CHECKOUT_ROOT_PATTERN.matcher(normalized);
+        if (m.matches() && m.group(1) != null && !m.group(1).isBlank()) {
+            normalized = m.group(1);
+        } else {
+            java.util.regex.Matcher tm = TARGET_CHECKOUT_PATTERN.matcher(normalized);
+            if (tm.matches() && tm.group(1) != null && !tm.group(1).isBlank()) {
+                normalized = tm.group(1);
+            }
+        }
         if (normalized.length() >= 3 && Character.isLetter(normalized.charAt(0)) && normalized.charAt(1) == ':' && normalized.charAt(2) == '/') {
             normalized = normalized.substring(3);
-        }
-        while (normalized.startsWith("/")) {
-            normalized = normalized.substring(1);
-        }
-        java.util.regex.Matcher tm = TEMP_ROOT_PATTERN.matcher(normalized);
-        if (tm.matches() && tm.group(1) != null && !tm.group(1).isBlank()) {
-            normalized = tm.group(1);
-        }
-        java.util.regex.Matcher rm = REPO_TEMP_PREFIX_PATTERN.matcher(normalized);
-        if (rm.matches() && rm.group(1) != null && !rm.group(1).isBlank()) {
-            normalized = rm.group(1);
         }
         while (normalized.startsWith("/")) {
             normalized = normalized.substring(1);

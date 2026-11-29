@@ -195,7 +195,7 @@ public class StreamingIndexingService {
      * @throws IOException if source parsing or streaming fails
      */
     public int index(String safeRepoId, List<Path> eligibleFiles) throws IOException {
-        return index(safeRepoId, eligibleFiles, null);
+        return index(safeRepoId, (Path) null, eligibleFiles, (String) null);
     }
 
     /**
@@ -208,6 +208,33 @@ public class StreamingIndexingService {
      * @throws IOException if source parsing or streaming fails
      */
     public int index(String safeRepoId, List<Path> eligibleFiles, String revision) throws IOException {
+        return index(safeRepoId, (Path) null, eligibleFiles, revision);
+    }
+
+    /**
+     * Indexes a large repository by streaming AST parsing across eligible files relativized against projectRoot.
+     *
+     * @param safeRepoId    repository identifier
+     * @param projectRoot   known repository checkout root (optional, nullable)
+     * @param eligibleFiles ordered list of eligible Java source files
+     * @return total count of submitted documents
+     * @throws IOException if source parsing or streaming fails
+     */
+    public int index(String safeRepoId, Path projectRoot, List<Path> eligibleFiles) throws IOException {
+        return index(safeRepoId, projectRoot, eligibleFiles, (String) null);
+    }
+
+    /**
+     * Indexes a large repository by streaming AST parsing across eligible files with revision tracking and checkout root relativization.
+     *
+     * @param safeRepoId    repository identifier
+     * @param projectRoot   known repository checkout root (optional, nullable)
+     * @param eligibleFiles ordered list of eligible Java source files
+     * @param revision      source repository revision or commit hash (optional, nullable)
+     * @return total count of submitted documents
+     * @throws IOException if source parsing or streaming fails
+     */
+    public int index(String safeRepoId, Path projectRoot, List<Path> eligibleFiles, String revision) throws IOException {
         long startTime = System.currentTimeMillis();
         String repoId = (safeRepoId != null && !safeRepoId.isBlank()) ? safeRepoId : "default";
 
@@ -289,7 +316,9 @@ public class StreamingIndexingService {
                 for (Path file : eligibleFiles) {
                     checkFailure(firstFailureRef);
 
-                    List<CodeChunk> fileChunks = parser.parse(List.of(file));
+                    List<CodeChunk> fileChunks = (projectRoot != null)
+                            ? parser.parse(projectRoot, List.of(file))
+                            : parser.parse(List.of(file));
                     processedFiles++;
                     if (fileChunks != null && !fileChunks.isEmpty()) {
                         packageAccumulator.accumulate(fileChunks);

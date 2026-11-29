@@ -300,7 +300,7 @@ public class IndexingServiceImpl implements IndexingService {
                     log.info(
                             "[LARGE REPO - STREAMING] Dispatching repository '{}' to STREAMING pipeline with {} eligible file(s)",
                             safeRepoId, classificationResult.eligibleFileCount());
-                    return streamingIndexingService.index(safeRepoId, classificationResult.eligibleFiles());
+                    return streamingIndexingService.index(safeRepoId, rootPath, classificationResult.eligibleFiles());
                 } else {
                     log.warn(
                             "STREAMING pipeline selected for repository '{}', but streaming components are unavailable (service={}, queue={}, model={}); falling back to existing pipeline with discovered files",
@@ -343,7 +343,7 @@ public class IndexingServiceImpl implements IndexingService {
         if (eligibleFiles != null) {
             log.info("[STEP 1] Parsing {} eligible source file(s) for repository '{}' using EXISTING pipeline",
                     eligibleFiles.size(), safeRepoId);
-            elementChunks = parser.parse(eligibleFiles);
+            elementChunks = parser.parse(rootPath, eligibleFiles);
         } else {
             log.info("[STEP 1] Parsing repository source files at path: {}", rootPath);
             elementChunks = parser.parse(rootPath);

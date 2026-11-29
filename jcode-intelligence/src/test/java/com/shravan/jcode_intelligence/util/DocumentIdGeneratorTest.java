@@ -305,4 +305,66 @@ class DocumentIdGeneratorTest {
         assertNotEquals(idMain, idTest, "main and test source sets must produce distinct UUIDs");
         assertNotEquals(idModA, idModB, "Different modules must produce distinct UUIDs");
     }
+
+    @Test
+    @DisplayName("Legitimate repository directories 'temp', nested 'temp', and 'repo-*' modules are preserved during normalization")
+    void testLegitimateRepositoryDirectoriesPreserved() {
+        assertEquals("temp/src/main/java/A.java", DocumentIdGenerator.normalizeFilePath("temp/src/main/java/A.java"));
+        assertEquals("src/main/java/A.java", DocumentIdGenerator.normalizeFilePath("src/main/java/A.java"));
+        assertEquals("src/main/java/com/x/temp/A.java", DocumentIdGenerator.normalizeFilePath("src/main/java/com/x/temp/A.java"));
+        assertEquals("repo-core/src/main/java/A.java", DocumentIdGenerator.normalizeFilePath("repo-core/src/main/java/A.java"));
+
+        // Windows path variants
+        assertEquals("temp/src/main/java/A.java", DocumentIdGenerator.normalizeFilePath("temp\\src\\main\\java\\A.java"));
+        assertEquals("src/main/java/com/x/temp/A.java", DocumentIdGenerator.normalizeFilePath("src\\main\\java\\com\\x\\temp\\A.java"));
+        assertEquals("repo-core/src/main/java/A.java", DocumentIdGenerator.normalizeFilePath("repo-core\\src\\main\\java\\A.java"));
+    }
+
+    @Test
+    @DisplayName("Distinct deterministic IDs for legitimate repository directories 'temp', nested 'temp', and 'repo-*' modules")
+    void testDistinctDeterministicIdsForLegitimateDirectories() {
+        String repo = "my-repo";
+        String chunkId = "com.example.A::METHOD::run";
+        String signature = "public void run()";
+        int startLine = 10;
+        int endLine = 20;
+        String content = "public void run() { System.out.println(\"hello\"); }";
+
+        String idSrc = DocumentIdGenerator.generateDeterministicId(
+                repo, "src/main/java/A.java", chunkId, signature, startLine, endLine, null, content
+        );
+        String idTemp = DocumentIdGenerator.generateDeterministicId(
+                repo, "temp/src/main/java/A.java", chunkId, signature, startLine, endLine, null, content
+        );
+        String idNestedTemp = DocumentIdGenerator.generateDeterministicId(
+                repo, "src/main/java/com/x/temp/A.java", chunkId, signature, startLine, endLine, null, content
+        );
+        String idRepoCore = DocumentIdGenerator.generateDeterministicId(
+                repo, "repo-core/src/main/java/A.java", chunkId, signature, startLine, endLine, null, content
+        );
+
+        assertNotEquals(idTemp, idSrc, "temp/src/main/java/A.java and src/main/java/A.java must produce distinct storage IDs");
+        assertNotEquals(idRepoCore, idSrc, "repo-core/src/main/java/A.java and src/main/java/A.java must produce distinct storage IDs");
+        assertNotEquals(idNestedTemp, idSrc, "src/main/java/com/x/temp/A.java and src/main/java/A.java must produce distinct storage IDs");
+        assertNotEquals(idTemp, idRepoCore, "temp/ and repo-core/ must produce distinct storage IDs");
+        assertNotEquals(idTemp, idNestedTemp, "temp/ and nested temp/ must produce distinct storage IDs");
+    }
+
+    @Test
+    @DisplayName("Path normalization with explicit repository checkout root preserves repository structure")
+    void testNormalizeFilePathWithExplicitCheckoutRoot() {
+        java.nio.file.Path checkoutRoot = java.nio.file.Path.of("/tmp/astra-repo-checkout-12345");
+
+        String p1 = DocumentIdGenerator.normalizeFilePath("/tmp/astra-repo-checkout-12345/temp/src/main/java/A.java", checkoutRoot);
+        assertEquals("temp/src/main/java/A.java", p1);
+
+        String p2 = DocumentIdGenerator.normalizeFilePath("/tmp/astra-repo-checkout-12345/src/main/java/A.java", checkoutRoot);
+        assertEquals("src/main/java/A.java", p2);
+
+        String p3 = DocumentIdGenerator.normalizeFilePath("/tmp/astra-repo-checkout-12345/src/main/java/com/x/temp/A.java", checkoutRoot);
+        assertEquals("src/main/java/com/x/temp/A.java", p3);
+
+        String p4 = DocumentIdGenerator.normalizeFilePath("/tmp/astra-repo-checkout-12345/repo-core/src/main/java/A.java", checkoutRoot);
+        assertEquals("repo-core/src/main/java/A.java", p4);
+    }
 }

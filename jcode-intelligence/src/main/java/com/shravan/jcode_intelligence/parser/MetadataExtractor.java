@@ -22,6 +22,9 @@ import java.util.List;
 @Component
 public class MetadataExtractor {
 
+    public static final com.github.javaparser.ast.DataKey<String> RELATIVE_FILE_PATH_KEY =
+            new com.github.javaparser.ast.DataKey<>() {};
+
     // ── CompilationUnit-level extraction ──────────────────────
 
     public String getPackageName(CompilationUnit cu) {
@@ -38,9 +41,20 @@ public class MetadataExtractor {
     }
 
     public String getFilePath(CompilationUnit cu) {
-        return cu.getStorage()
-                .map(storage -> com.shravan.jcode_intelligence.util.DocumentIdGenerator.normalizeFilePath(storage.getPath().toString()))
-                .orElse("");
+        return getFilePath(cu, null);
+    }
+
+    public String getFilePath(CompilationUnit cu, java.nio.file.Path checkoutRoot) {
+        if (cu != null && cu.containsData(RELATIVE_FILE_PATH_KEY)) {
+            String rel = cu.getData(RELATIVE_FILE_PATH_KEY);
+            if (rel != null && !rel.isBlank()) {
+                return com.shravan.jcode_intelligence.util.DocumentIdGenerator.normalizeFilePath(rel, checkoutRoot);
+            }
+        }
+        return cu != null && cu.getStorage().isPresent()
+                ? cu.getStorage().map(storage -> com.shravan.jcode_intelligence.util.DocumentIdGenerator.normalizeFilePath(storage.getPath().toString(), checkoutRoot))
+                        .orElse("")
+                : "";
     }
 
     // ── Type-level extraction ─────────────────────────────────
@@ -226,10 +240,19 @@ public class MetadataExtractor {
     public void populateCommonMetadata(CodeChunk chunk,
                                        Node node,
                                        CompilationUnit cu) {
+        populateCommonMetadata(chunk, node, cu, null);
+    }
+
+    public void populateCommonMetadata(CodeChunk chunk,
+                                       Node node,
+                                       CompilationUnit cu,
+                                       java.nio.file.Path checkoutRoot) {
 
         chunk.setPackageName(getPackageName(cu));
         chunk.setImports(getImports(cu));
-        chunk.setFilePath(getFilePath(cu));
+        if (chunk.getFilePath() == null || chunk.getFilePath().isBlank()) {
+            chunk.setFilePath(getFilePath(cu, checkoutRoot));
+        }
 
         if (node instanceof TypeDeclaration<?> type) {
 

@@ -45,22 +45,6 @@ curl -X POST http://localhost:8080/api/v1/index \
   -d '{ "gitUrl": "https://github.com/javaparser/javaparser", "repositoryId": "javaparser" }'
 ```
 
----
-
-## Tech Stack
-
-| Layer | Technology |
-|---|---|
-| Language / Runtime | Java 21 |
-| Application Framework | Spring Boot (WebMVC), Spring AI |
-| CLI Environment | Windows Terminal / Console (Native `astra.bat` REPL) |
-| AST Code Parsing | JavaParser (AST-level compilation units) |
-| Vector Database | PostgreSQL with `pgvector` extension |
-| Lexical Search | Embedded Apache Lucene 10 (BM25) |
-| LLM & Embeddings | OpenAI, Groq, Ollama (`nomic-embed-text`) |
-
----
-
 ## Getting Started
 
 ### Prerequisites

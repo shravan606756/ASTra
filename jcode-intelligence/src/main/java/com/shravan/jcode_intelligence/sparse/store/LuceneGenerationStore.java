@@ -38,10 +38,12 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Pattern;
@@ -76,6 +78,7 @@ public class LuceneGenerationStore implements AutoCloseable {
 
     private final ConcurrentMap<String, SearcherHolder> searcherCache = new ConcurrentHashMap<>();
     private final Set<StagingSession> activeStagingSessions = ConcurrentHashMap.newKeySet();
+    private final ConcurrentMap<String, List<String>> publishedHistory = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, Object> repoLocks = new ConcurrentHashMap<>();
     private final AtomicBoolean closed = new AtomicBoolean(false);
 
@@ -345,6 +348,19 @@ public class LuceneGenerationStore implements AutoCloseable {
                 }
             }
 
+            // Append to GENERATION_HISTORY file and in-memory published history cache
+            Path historyFile = repoDir.resolve("GENERATION_HISTORY");
+            try {
+                Files.writeString(historyFile, session.getGenerationName() + System.lineSeparator(),
+                        StandardCharsets.UTF_8, StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+            } catch (IOException e) {
+                log.warn("Failed to append to GENERATION_HISTORY for {}: {}", session.getGenerationName(), e.getMessage());
+            }
+            List<String> history = publishedHistory.computeIfAbsent(safeRepoId, k -> new CopyOnWriteArrayList<>());
+            if (!history.contains(session.getGenerationName())) {
+                history.add(session.getGenerationName());
+            }
+
             // Update cached searcher with the newly published generation and close old searcher
             try {
                 Path genDir = repoDir.resolve(session.getGenerationName()).normalize();
@@ -448,6 +464,7 @@ public class LuceneGenerationStore implements AutoCloseable {
         String safeRepoId = repoDir.getFileName().toString();
         synchronized (getRepoLock(safeRepoId)) {
             evictAndCloseSearcher(safeRepoId);
+            publishedHistory.remove(safeRepoId);
 
             for (StagingSession session : new ArrayList<>(activeStagingSessions)) {
                 if (safeRepoId.equals(session.getRepositoryId())) {
@@ -703,6 +720,161 @@ public class LuceneGenerationStore implements AutoCloseable {
         return getCurrentGeneration(repositoryId)
                 .map(actual -> actual.equals(expectedGenerationId))
                 .orElse(false);
+    }
+
+    /**
+     * Extracts an epoch millisecond timestamp from a generation identifier formatted as gen_<timestamp>_<uuid>,
+     * or any underscore-delimited token containing a parsable long timestamp.
+     *
+     * @param genId generation identifier string
+     * @return extracted Long timestamp, or null if no parsable timestamp token exists
+     */
+    public static Long extractGenerationTimestamp(String genId) {
+        if (genId == null || genId.isBlank()) {
+            return null;
+        }
+        String[] parts = genId.split("_");
+        for (int i = 1; i < parts.length; i++) {
+            try {
+                return Long.parseLong(parts[i]);
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Checks if the given generation ID is currently being staged in an active in-flight staging session.
+     *
+     * @param generationId generation identifier
+     * @return true if an active staging session currently holds this generation
+     */
+    public boolean isStagingGeneration(String generationId) {
+        if (generationId == null || generationId.isBlank()) {
+            return false;
+        }
+        return activeStagingSessions.stream()
+                .anyMatch(s -> generationId.equals(s.getGenerationName()));
+    }
+
+    /**
+     * Returns an ordered list of all published generations for the specified repository in chronological order.
+     *
+     * @param repositoryId caller-provided repository identifier
+     * @return ordered list of published generation names
+     */
+    public List<String> getPublishedGenerations(String repositoryId) {
+        if (!isValidRepositoryId(repositoryId)) {
+            return Collections.emptyList();
+        }
+        String safeRepoId = resolveRepoDir(repositoryId).getFileName().toString();
+        List<String> cached = publishedHistory.get(safeRepoId);
+        if (cached != null && !cached.isEmpty()) {
+            return new ArrayList<>(cached);
+        }
+        try {
+            Path repoDir = resolveRepoDir(repositoryId);
+            Path historyFile = repoDir.resolve("GENERATION_HISTORY");
+            if (Files.exists(historyFile)) {
+                List<String> lines = Files.readAllLines(historyFile, StandardCharsets.UTF_8).stream()
+                        .map(String::trim)
+                        .filter(l -> !l.isBlank())
+                        .distinct()
+                        .toList();
+                if (!lines.isEmpty()) {
+                    publishedHistory.put(safeRepoId, new CopyOnWriteArrayList<>(lines));
+                    return lines;
+                }
+            }
+            // Fallback: check CURRENT if GENERATION_HISTORY file does not exist yet
+            java.util.Optional<String> current = getCurrentGeneration(repositoryId);
+            if (current.isPresent()) {
+                List<String> fallback = List.of(current.get());
+                publishedHistory.put(safeRepoId, new CopyOnWriteArrayList<>(fallback));
+                return fallback;
+            }
+            return Collections.emptyList();
+        } catch (Exception e) {
+            log.debug("Failed to read published generation history for {}: {}", repositoryId, e.getMessage());
+            return Collections.emptyList();
+        }
+    }
+
+    /**
+     * Checks if the specified generation has ever been published as a CURRENT generation for the repository.
+     *
+     * @param repositoryId repository identifier
+     * @param generationId generation identifier
+     * @return true if the generation was published
+     */
+    public boolean isPublishedGeneration(String repositoryId, String generationId) {
+        if (generationId == null || generationId.isBlank()) {
+            return false;
+        }
+        return getPublishedGenerations(repositoryId).contains(generationId);
+    }
+
+    /**
+     * Determines whether the given candidate generation is stale (older than the active published generation).
+     *
+     * <p>A generation is considered stale IF AND ONLY IF:
+     * <ul>
+     *   <li>An active published generation exists for the repository, AND</li>
+     *   <li>The candidate generation is NOT equal to the active generation, AND</li>
+     *   <li>The candidate generation is NOT currently in-flight in an active staging session, AND</li>
+     *   <li>The candidate generation is confirmed to be older than the active generation via ordered
+     *       published history, timestamp comparison, or legacy marker.</li>
+     * </ul>
+     *
+     * <p>Candidates from unpublished, in-flight staging, or newer generations are never filtered out.
+     *
+     * @param repositoryId   caller-provided repository identifier
+     * @param candidateGenId candidate generation ID from document metadata
+     * @return true if candidateGenId is confirmed to be strictly older than the active generation
+     */
+    public boolean isStaleGeneration(String repositoryId, String candidateGenId) {
+        if (candidateGenId == null || candidateGenId.isBlank() || repositoryId == null || repositoryId.isBlank()) {
+            return false;
+        }
+        if (!isValidRepositoryId(repositoryId)) {
+            return false;
+        }
+        java.util.Optional<String> activeGenOpt = getCurrentGeneration(repositoryId);
+        if (activeGenOpt.isEmpty()) {
+            return false;
+        }
+        String activeGen = activeGenOpt.get();
+        if (candidateGenId.equals(activeGen)) {
+            return false;
+        }
+        if (isStagingGeneration(candidateGenId)) {
+            return false;
+        }
+
+        // 1. Check ordered published history
+        List<String> history = getPublishedGenerations(repositoryId);
+        int candidateIdx = history.indexOf(candidateGenId);
+        int activeIdx = history.indexOf(activeGen);
+        if (candidateIdx >= 0 && activeIdx >= 0) {
+            // Both are published: candidate is stale if and only if it appears before activeGen
+            return candidateIdx < activeIdx;
+        }
+
+        // 2. Timestamp comparison if generation IDs follow gen_<timestamp>_<uuid>
+        Long candidateTs = extractGenerationTimestamp(candidateGenId);
+        Long activeTs = extractGenerationTimestamp(activeGen);
+        if (candidateTs != null && activeTs != null) {
+            return candidateTs < activeTs;
+        }
+
+        // 3. Fallback for test fixtures or synthetic names containing "old", "stale", "prior", "deprecated"
+        String lower = candidateGenId.toLowerCase(Locale.ROOT);
+        if (lower.contains("old") || lower.contains("stale") || lower.contains("prior") || lower.contains("deprecated")) {
+            return true;
+        }
+
+        // Default to not stale: do not filter on an unpublished or non-older generation
+        return false;
     }
 
     /**

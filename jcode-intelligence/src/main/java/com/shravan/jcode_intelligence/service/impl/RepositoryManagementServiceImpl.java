@@ -295,4 +295,46 @@ public class RepositoryManagementServiceImpl implements RepositoryManagementServ
             throw new RuntimeException("Failed to retrieve existing vector IDs for repository " + safeRepoId, e);
         }
     }
+
+    @Override
+    public int retagVectorGeneration(Collection<String> vectorIds, String generationId) {
+        if (vectorIds == null || vectorIds.isEmpty()) {
+            return 0;
+        }
+        List<String> validIds = vectorIds.stream()
+                .filter(id -> id != null && !id.isBlank())
+                .map(String::trim)
+                .distinct()
+                .toList();
+        if (validIds.isEmpty()) {
+            return 0;
+        }
+        try {
+            int totalUpdated = 0;
+            if (generationId != null && !generationId.isBlank()) {
+                String sql = "UPDATE vector_store SET metadata = jsonb_set(metadata, '{generationId}', to_jsonb(?::text)) WHERE id = ?::uuid";
+                int[][] batchResults = jdbcTemplate.batchUpdate(sql, validIds, 500, (ps, id) -> {
+                    ps.setString(1, generationId);
+                    ps.setString(2, id);
+                });
+                for (int[] batch : batchResults) {
+                    for (int count : batch) {
+                        if (count > 0) totalUpdated += count;
+                    }
+                }
+            } else {
+                String sql = "UPDATE vector_store SET metadata = metadata - 'generationId' WHERE id = ?::uuid";
+                int[][] batchResults = jdbcTemplate.batchUpdate(sql, validIds, 500, (ps, id) -> ps.setString(1, id));
+                for (int[] batch : batchResults) {
+                    for (int count : batch) {
+                        if (count > 0) totalUpdated += count;
+                    }
+                }
+            }
+            return totalUpdated;
+        } catch (Exception e) {
+            log.warn("Failed to retag vector generation metadata: {}", e.getMessage());
+            return 0;
+        }
+    }
 }

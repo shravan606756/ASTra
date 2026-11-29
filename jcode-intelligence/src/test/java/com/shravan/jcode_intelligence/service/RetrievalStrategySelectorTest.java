@@ -396,6 +396,61 @@ class RetrievalStrategySelectorTest {
     }
 
     @Test
+    @DisplayName("Dense retrieval returns pre-existing vectors overwritten by a failed reindex with unpublished staging generation")
+    void testFailedReindexOverwrittenVectorsReturnedInDenseRetrieval() throws Exception {
+        RetrievalConfig retConfig = new RetrievalConfig();
+        retConfig.setSparseEnabled(true);
+        retConfig.setIndexDir(tempDir.resolve("sparse-store-failed-reindex").toString());
+        LuceneGenerationStore realLucene = new LuceneGenerationStore(retConfig, new LuceneDocumentMapper(), new LuceneQueryBuilder(retConfig));
+
+        String repoId = "failed-reindex-repo";
+
+        // Step 1: Active generation 1 is published
+        long now = System.currentTimeMillis();
+        var session1 = realLucene.stageGeneration(repoId);
+        String activeGenId = session1.getGenerationName();
+        session1.writeDocuments(List.of(new Document("doc-active", "void active() {}", Map.of("repositoryId", repoId, "generationId", activeGenId))));
+        realLucene.publishGeneration(session1);
+
+        // Step 2: A reindex starts, creating staging generation 2 with newer timestamp
+        var session2 = realLucene.stageGeneration(repoId);
+        String stagingGenId = session2.getGenerationName();
+        // The reindex overwrites existing vector doc-overwritten with stagingGenId, but the reindex fails mid-way
+        realLucene.discardGeneration(session2);
+
+        // Verify active generation in Lucene store is still activeGenId, NOT stagingGenId
+        assertEquals(Optional.of(activeGenId), realLucene.getCurrentGeneration(repoId));
+        assertFalse(realLucene.isPublishedGeneration(repoId, stagingGenId));
+
+        // Step 3: Vector store returns:
+        // - doc-overwritten: existed before, overwritten with unpublished staging generation ID
+        // - doc-active: tagged with the current active generation
+        // - doc-ancient: tagged with an old superseded generation
+        String ancientGenId = "gen_" + (now - 100_000L) + "_ancientuuid";
+        testVectorStore.defaultSearchResults = List.of(
+                new Document("doc-overwritten", "void overwritten() {}", Map.of("repositoryId", repoId, "generationId", stagingGenId)),
+                new Document("doc-active", "void active() {}", Map.of("repositoryId", repoId, "generationId", activeGenId)),
+                new Document("doc-ancient", "void ancient() {}", Map.of("repositoryId", repoId, "generationId", ancientGenId))
+        );
+
+        RetrievalStrategySelector filteringSelector = new RetrievalStrategySelector(
+                testVectorStore, testJdbcTemplate, symbolExtractor, config, archBuilder,
+                new ObjectMapper(), null, realLucene, null, retConfig, null, null);
+
+        // Step 4: Perform dense retrieval
+        List<Document> candidates = filteringSelector.fetchCandidates("query", 10, repoId, RetrievalStrategy.DENSE, QueryIntent.METHOD);
+
+        // Step 5: Assert that dense retrieval still returns doc-overwritten and doc-active, but filters out doc-ancient
+        List<String> returnedIds = candidates.stream().map(Document::getId).toList();
+        assertTrue(returnedIds.contains("doc-overwritten"), "Dense retrieval must NOT filter out vectors tagged with unpublished staging generation");
+        assertTrue(returnedIds.contains("doc-active"), "Dense retrieval must return vectors tagged with active generation");
+        assertFalse(returnedIds.contains("doc-ancient"), "Dense retrieval must filter out candidates from strictly older generations");
+        assertEquals(2, candidates.size());
+
+        realLucene.close();
+    }
+
+    @Test
     @DisplayName("Deduplication keeps distinct package summaries separate")
     void testDeduplicateSeparatesDistinctPackageSummaries() throws Exception {
         Map<String, Object> meta1 = new HashMap<>();

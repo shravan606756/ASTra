@@ -877,4 +877,61 @@ class LuceneGenerationStoreTest {
         assertEquals(1, searchResults.size());
         assertEquals("doc-v1", searchResults.get(0).getId());
     }
+
+    @Test
+    @DisplayName("isStaleGeneration distinguishes active, in-flight staging, unpublished, and older generations")
+    void testIsStaleGenerationLifecycleAndPublishedHistory() throws IOException {
+        String repoId = "stale-gen-test-repo";
+
+        // Step 1: Initial state before any generation exists
+        assertFalse(store.isStaleGeneration(repoId, "gen_1_uuid"));
+        assertFalse(store.isStaleGeneration(repoId, null));
+
+        // Step 2: Publish Generation 1
+        LuceneGenerationStore.StagingSession gen1 = store.stageGeneration(repoId, "rev-1");
+        gen1.writeDocuments(List.of(new Document("doc-1", "class GenOne {}", Map.of("repositoryId", repoId))));
+        store.publishGeneration(gen1);
+        String gen1Name = gen1.getGenerationName();
+
+        // gen1 is CURRENT -> not stale
+        assertFalse(store.isStaleGeneration(repoId, gen1Name));
+        assertTrue(store.isPublishedGeneration(repoId, gen1Name));
+
+        // Step 3: Active in-flight staging session gen2
+        LuceneGenerationStore.StagingSession gen2 = store.stageGeneration(repoId, "rev-2");
+        String gen2Name = gen2.getGenerationName();
+        assertTrue(store.isStagingGeneration(gen2Name));
+        // In-flight staging generation must NOT be considered stale
+        assertFalse(store.isStaleGeneration(repoId, gen2Name));
+
+        // Step 4: Discard gen2 (simulating failed reindex)
+        store.discardGeneration(gen2);
+        assertFalse(store.isStagingGeneration(gen2Name));
+        // Unpublished generation with timestamp >= activeGen must NOT be considered stale
+        assertFalse(store.isStaleGeneration(repoId, gen2Name));
+        assertFalse(store.isPublishedGeneration(repoId, gen2Name));
+
+        // Step 5: Strictly older generation (older timestamp or in history) must be considered stale
+        Long activeTs = LuceneGenerationStore.extractGenerationTimestamp(gen1Name);
+        assertNotNull(activeTs);
+        String olderGenName = "gen_" + (activeTs - 10_000L) + "_older";
+        assertTrue(store.isStaleGeneration(repoId, olderGenName));
+        assertTrue(store.isStaleGeneration(repoId, "gen_old_9999"));
+
+        // Step 6: Publish Generation 3 (superseding Generation 1)
+        LuceneGenerationStore.StagingSession gen3 = store.stageGeneration(repoId, "rev-3");
+        gen3.writeDocuments(List.of(new Document("doc-3", "class GenThree {}", Map.of("repositoryId", repoId))));
+        store.publishGeneration(gen3);
+        String gen3Name = gen3.getGenerationName();
+
+        // gen3 is now CURRENT -> not stale
+        assertFalse(store.isStaleGeneration(repoId, gen3Name));
+        // gen1 was published before gen3 -> now stale!
+        assertTrue(store.isStaleGeneration(repoId, gen1Name));
+
+        List<String> published = store.getPublishedGenerations(repoId);
+        assertTrue(published.contains(gen1Name));
+        assertTrue(published.contains(gen3Name));
+        assertFalse(published.contains(gen2Name));
+    }
 }

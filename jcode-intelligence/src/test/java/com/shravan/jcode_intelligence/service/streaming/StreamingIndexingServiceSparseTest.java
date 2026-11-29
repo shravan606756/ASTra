@@ -617,4 +617,48 @@ class StreamingIndexingServiceSparseTest {
         // Verify uncommitted sparse session was discarded
         verify(failingStore).discardGeneration(mockSession);
     }
+
+    @Test
+    @DisplayName("Failed streaming reindex retags overwritten pre-existing vectors back to prior active generation")
+    void testFailedStreamingReindexRetagsOverwrittenVectors() throws Exception {
+        String repoId = "reindex-fail-retag-repo";
+        Path file1 = tempDir.resolve("FailRetagFile.java");
+
+        CodeChunk c1 = new CodeChunk();
+        c1.setId("c-retag-1");
+        c1.setContent("public class FailRetagTest {}");
+
+        when(parser.parse(List.of(file1))).thenReturn(List.of(c1));
+
+        String priorActiveGen = "gen_100000_prioractive";
+        LuceneGenerationStore spyStore = spy(store);
+        doReturn(java.util.Optional.of(priorActiveGen)).when(spyStore).getCurrentGeneration(eq(repoId));
+
+        // Repository had 1 pre-existing vector: "retained-vec-id"
+        when(repoMgmtService.getRepositoryVectorIds(eq(repoId))).thenReturn(Set.of("retained-vec-id"));
+
+        // During failed job, both "retained-vec-id" (overwritten) and "new-vec-id" were persisted
+        when(embeddingQueue.getPersistedRecordIds(anyString())).thenReturn(Set.of("retained-vec-id", "new-vec-id"));
+
+        // Simulate failure during worker execution
+        doThrow(new RuntimeException("Worker failure during batch execution"))
+                .when(helper).embedAndStage(eq(repoId), anyString(), anyList());
+
+        StreamingIndexingService service = new StreamingIndexingService(
+                parser, converter, budgetValidator, summaryGenerator,
+                largeRepoConfig, chunkingConfig, embeddingQueue, modelProvider,
+                repoMgmtService, helper, null, spyStore
+        );
+
+        assertThrows(RuntimeException.class, () -> service.index(repoId, List.of(file1)));
+
+        // Newly added vector must be rolled back
+        verify(repoMgmtService).deleteVectorsByIds(eq(Set.of("new-vec-id")));
+        // Retained vector must NOT be deleted
+        verify(repoMgmtService, never()).deleteVectorsByIds(argThat(set -> set.contains("retained-vec-id")));
+        // Retag overwritten vector back to priorActiveGen must be invoked
+        verify(repoMgmtService).retagVectorGeneration(eq(Set.of("retained-vec-id")), eq(priorActiveGen));
+        // Repository marked inconsistent
+        verify(repoMgmtService).markRepositoryInconsistent(eq(repoId), anyString());
+    }
 }

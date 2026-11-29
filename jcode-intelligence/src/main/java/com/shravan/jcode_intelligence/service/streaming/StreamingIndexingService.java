@@ -229,6 +229,10 @@ public class StreamingIndexingService {
 
         String jobId = "job-streaming-" + repoId + "-" + System.currentTimeMillis();
 
+        String previousActiveGen = (luceneGenerationStore != null && LuceneGenerationStore.isValidRepositoryId(repoId))
+                ? luceneGenerationStore.getCurrentGeneration(repoId).orElse(null)
+                : null;
+
         LuceneGenerationStore.StagingSession sparseSession = null;
         if (luceneGenerationStore != null) {
             try {
@@ -474,6 +478,19 @@ public class StreamingIndexingService {
                     } else {
                         log.info("Preserving all pre-existing dense vectors for previously-indexed repository '{}' on streaming job failure",
                                 repoId);
+                    }
+
+                    // Restore generationId for pre-existing vectors that were overwritten by this failed job
+                    Set<String> overwrittenPreExistingIds = new HashSet<>(embeddingQueue.getPersistedRecordIds(jobId));
+                    overwrittenPreExistingIds.retainAll(preExistingVectorIds);
+                    if (!overwrittenPreExistingIds.isEmpty()) {
+                        try {
+                            int retagged = repositoryManagementService.retagVectorGeneration(overwrittenPreExistingIds, previousActiveGen);
+                            log.info("Retagged {} overwritten pre-existing dense vector(s) back to active generation '{}' for failed streaming job '{}' in repository '{}'",
+                                    retagged, previousActiveGen, jobId, repoId);
+                        } catch (Exception retagEx) {
+                            log.warn("Failed to retag overwritten pre-existing vectors for '{}' on failure: {}", repoId, retagEx.getMessage());
+                        }
                     }
                 }
                 if (lookupSucceeded) {

@@ -617,7 +617,7 @@ public class RetrievalStrategySelector {
             if (d == null) continue;
             Object genObj = d.getMetadata() != null ? d.getMetadata().get(RetrievalConstants.METADATA_GENERATION_ID) : null;
             if (genObj instanceof String genStr && !genStr.isBlank()) {
-                if (!genStr.equals(activeGen)) {
+                if (luceneStore.isStaleGeneration(repositoryId, genStr)) {
                     log.debug("Filtering stale candidate {} from prior generation {} (active generation: {})",
                             d.getId(), genStr, activeGen);
                     continue;

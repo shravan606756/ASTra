@@ -46,6 +46,7 @@ public class CodeChunk {
     // ── Source & Signature ────────────────────────────────────
 
     private String signature;
+    private String identityKey;
     private String content;
     private String language;
 
@@ -213,6 +214,14 @@ public class CodeChunk {
 
     public void setSignature(String signature) {
         this.signature = signature;
+    }
+
+    public String getIdentityKey() {
+        return identityKey;
+    }
+
+    public void setIdentityKey(String identityKey) {
+        this.identityKey = identityKey;
     }
 
     public String getContent() {

@@ -59,6 +59,11 @@ public class CrossEncoderReranker implements RerankingStrategy, AutoCloseable {
             int rerankedPrefix
     ) {}
 
+    public record RerankOutcome(
+            List<Document> documents,
+            CrossEncoderReport report
+    ) {}
+
     private final RetrievalReranker heuristicReranker;
     private final boolean enabled;
     private final String modelPath;
@@ -69,7 +74,6 @@ public class CrossEncoderReranker implements RerankingStrategy, AutoCloseable {
     private volatile boolean initialized = false;
     private volatile boolean initFailed = false;
     private volatile String initFailureReason = null;
-    private volatile CrossEncoderReport lastReport;
     private OrtEnvironment env;
     private OrtSession session;
     private HuggingFaceTokenizer tokenizer;
@@ -133,11 +137,19 @@ public class CrossEncoderReranker implements RerankingStrategy, AutoCloseable {
         return rerank(documents, query, intent, targetSymbol, symbols, finalTopK);
     }
 
-    @Override
-    public List<Document> rerank(List<Document> documents, String query, QueryIntent intent,
-                                 String targetSymbol, List<String> targetSymbols, int finalTopK) {
+    public RerankOutcome rerankWithReport(List<Document> documents, String query, QueryIntent intent, int finalTopK) {
+        return rerankWithReport(documents, query, intent, null, List.of(), finalTopK);
+    }
+
+    public RerankOutcome rerankWithReport(List<Document> documents, String query, QueryIntent intent, String targetSymbol, int finalTopK) {
+        List<String> symbols = (targetSymbol != null && !targetSymbol.isBlank()) ? List.of(targetSymbol) : List.of();
+        return rerankWithReport(documents, query, intent, targetSymbol, symbols, finalTopK);
+    }
+
+    public RerankOutcome rerankWithReport(List<Document> documents, String query, QueryIntent intent,
+                                          String targetSymbol, List<String> targetSymbols, int finalTopK) {
         if (documents == null || documents.isEmpty()) {
-            return List.of();
+            return new RerankOutcome(List.of(), null);
         }
 
         // Phase 1: Always execute intent-aware heuristic scoring first
@@ -153,27 +165,27 @@ public class CrossEncoderReranker implements RerankingStrategy, AutoCloseable {
         }
 
         if (!enabled) {
-            this.lastReport = new CrossEncoderReport("heuristic", true, "Cross-encoder disabled (astra.reranker.cross-encoder.enabled=false)", sequenceLength, maxCandidates);
-            return truncate(tagDocuments(heuristicRanked, lastReport), finalTopK);
+            CrossEncoderReport report = new CrossEncoderReport("heuristic", true, "Cross-encoder disabled (astra.reranker.cross-encoder.enabled=false)", sequenceLength, maxCandidates);
+            return new RerankOutcome(truncate(tagDocuments(heuristicRanked, report), finalTopK), report);
         }
 
         if (query == null || query.isBlank()) {
             log.debug("Query is empty; falling back to heuristic reranking");
-            this.lastReport = new CrossEncoderReport("heuristic", true, "Query is empty or blank", sequenceLength, maxCandidates);
-            return truncate(tagDocuments(heuristicRanked, lastReport), finalTopK);
+            CrossEncoderReport report = new CrossEncoderReport("heuristic", true, "Query is empty or blank", sequenceLength, maxCandidates);
+            return new RerankOutcome(truncate(tagDocuments(heuristicRanked, report), finalTopK), report);
         }
 
         // Phase 2: Ensure lazy ONNX session initialization
         if (!ensureInitialized()) {
-            this.lastReport = new CrossEncoderReport("heuristic", true, initFailureReason != null ? initFailureReason : "ONNX session initialization failed", sequenceLength, maxCandidates);
-            return truncate(tagDocuments(heuristicRanked, lastReport), finalTopK);
+            CrossEncoderReport report = new CrossEncoderReport("heuristic", true, initFailureReason != null ? initFailureReason : "ONNX session initialization failed", sequenceLength, maxCandidates);
+            return new RerankOutcome(truncate(tagDocuments(heuristicRanked, report), finalTopK), report);
         }
 
         try {
             int candidateLimit = Math.min(heuristicRanked.size(), maxCandidates);
             if (candidateLimit == 0) {
-                this.lastReport = new CrossEncoderReport("heuristic", true, "No candidates available for cross-encoding", sequenceLength, maxCandidates);
-                return truncate(tagDocuments(heuristicRanked, lastReport), finalTopK);
+                CrossEncoderReport report = new CrossEncoderReport("heuristic", true, "No candidates available for cross-encoding", sequenceLength, maxCandidates);
+                return new RerankOutcome(truncate(tagDocuments(heuristicRanked, report), finalTopK), report);
             }
 
             List<Document> prefixToScore = new ArrayList<>(heuristicRanked.subList(0, candidateLimit));
@@ -199,13 +211,19 @@ public class CrossEncoderReranker implements RerankingStrategy, AutoCloseable {
             }
             result.addAll(remainder);
 
-            this.lastReport = new CrossEncoderReport("cross-encoder", false, null, sequenceLength, candidateLimit);
-            return truncate(tagDocuments(result, lastReport), finalTopK);
+            CrossEncoderReport report = new CrossEncoderReport("cross-encoder", false, null, sequenceLength, candidateLimit);
+            return new RerankOutcome(truncate(tagDocuments(result, report), finalTopK), report);
         } catch (Exception e) {
             log.error("Cross-encoder inference failed: {}. Falling back to heuristic reranking.", e.getMessage(), e);
-            this.lastReport = new CrossEncoderReport("heuristic", true, "Cross-encoder inference error: " + e.getMessage(), sequenceLength, maxCandidates);
-            return truncate(tagDocuments(heuristicRanked, lastReport), finalTopK);
+            CrossEncoderReport report = new CrossEncoderReport("heuristic", true, "Cross-encoder inference error: " + e.getMessage(), sequenceLength, maxCandidates);
+            return new RerankOutcome(truncate(tagDocuments(heuristicRanked, report), finalTopK), report);
         }
+    }
+
+    @Override
+    public List<Document> rerank(List<Document> documents, String query, QueryIntent intent,
+                                 String targetSymbol, List<String> targetSymbols, int finalTopK) {
+        return rerankWithReport(documents, query, intent, targetSymbol, targetSymbols, finalTopK).documents();
     }
 
     /**
@@ -390,14 +408,6 @@ public class CrossEncoderReranker implements RerankingStrategy, AutoCloseable {
             tagged.add(d.mutate().metadata(meta).build());
         }
         return tagged;
-    }
-
-    public CrossEncoderReport getLastReport() {
-        return lastReport;
-    }
-
-    public String getLastFallbackReason() {
-        return lastReport != null ? lastReport.fallbackReason() : null;
     }
 
     private List<Document> truncate(List<Document> docs, int topK) {

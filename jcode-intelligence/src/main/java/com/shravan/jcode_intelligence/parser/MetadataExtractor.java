@@ -11,6 +11,7 @@ import com.shravan.jcode_intelligence.model.CodeChunk;
 import org.springframework.stereotype.Component;
 
 import java.util.List;
+import java.util.stream.Collectors;
 
 /**
  * Extracts AST metadata from JavaParser nodes and populates CodeChunk fields.
@@ -227,6 +228,35 @@ public class MetadataExtractor {
         return constructor.getDeclarationAsString(true, true, true);
     }
 
+    // ── Identity key extraction ───────────────────────────────
+
+    public String getMethodIdentityKey(MethodDeclaration method) {
+        if (method == null) {
+            return "";
+        }
+        String paramTypes = method.getParameters().stream()
+                .map(p -> p.getType().asString())
+                .collect(Collectors.joining(","));
+        return method.getNameAsString() + "(" + paramTypes + ")";
+    }
+
+    public String getConstructorIdentityKey(ConstructorDeclaration constructor) {
+        if (constructor == null) {
+            return "";
+        }
+        String paramTypes = constructor.getParameters().stream()
+                .map(p -> p.getType().asString())
+                .collect(Collectors.joining(","));
+        return constructor.getNameAsString() + "(" + paramTypes + ")";
+    }
+
+    public String getCompactConstructorIdentityKey(CompactConstructorDeclaration compactCtor) {
+        if (compactCtor == null) {
+            return "";
+        }
+        return compactCtor.getNameAsString() + "()";
+    }
+
     // ── Chunk population ──────────────────────────────────────
 
     /**
@@ -267,11 +297,19 @@ public class MetadataExtractor {
 
                 chunk.setElementName(method.getNameAsString());
                 chunk.setSignature(getMethodSignature(method));
+                chunk.setIdentityKey(getMethodIdentityKey(method));
 
             } else if (node instanceof ConstructorDeclaration constructor) {
 
                 chunk.setElementName(constructor.getNameAsString());
                 chunk.setSignature(getConstructorSignature(constructor));
+                chunk.setIdentityKey(getConstructorIdentityKey(constructor));
+
+            } else if (node instanceof CompactConstructorDeclaration compactCtor) {
+
+                chunk.setElementName(compactCtor.getNameAsString());
+                chunk.setSignature(compactCtor.getNameAsString() + "()");
+                chunk.setIdentityKey(getCompactConstructorIdentityKey(compactCtor));
 
             } else if (node instanceof FieldDeclaration field) {
 

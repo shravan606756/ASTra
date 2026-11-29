@@ -367,4 +367,31 @@ class DocumentIdGeneratorTest {
         String p4 = DocumentIdGenerator.normalizeFilePath("/tmp/astra-repo-checkout-12345/repo-core/src/main/java/A.java", checkoutRoot);
         assertEquals("repo-core/src/main/java/A.java", p4);
     }
+
+    @Test
+    @DisplayName("Callable ID seed and deterministic UUID remain invariant across harmless signature edits")
+    void testCallableIdentityKeyInvariantToHarmlessSignatureEdits() {
+        String repo = "repo-sig-invariance";
+        String path = "src/main/java/com/example/Service.java";
+        String chunkId = "com.example.Service::METHOD::calculate(int,String)";
+
+        String sigFull1 = "public synchronized void calculate(int a, String b) throws java.io.IOException";
+        String sigFull2 = "void calculate(int count, String filter)";
+        String identityKey = "calculate(int,String)";
+
+        String id1 = DocumentIdGenerator.generateDeterministicId(repo, path, chunkId, sigFull1, 10, 20, null, "body");
+        String id2 = DocumentIdGenerator.generateDeterministicId(repo, path, chunkId, sigFull2, 10, 20, null, "body");
+        String idKey = DocumentIdGenerator.generateDeterministicId(repo, path, chunkId, identityKey, 10, 20, null, "body");
+
+        assertEquals(id1, id2, "ID seed must be invariant to parameter names, modifiers, and throws clause");
+        assertEquals(idKey, id1, "ID seed with full declaration must match seed using identity key");
+
+        // Verify extractIdentityKeyFromSignature
+        assertEquals("calculate(int,String)", DocumentIdGenerator.extractIdentityKeyFromSignature(sigFull1));
+        assertEquals("calculate(int,String)", DocumentIdGenerator.extractIdentityKeyFromSignature(sigFull2));
+        assertEquals("calculate(int,String)", DocumentIdGenerator.extractIdentityKeyFromSignature(identityKey));
+        assertEquals("execute()", DocumentIdGenerator.extractIdentityKeyFromSignature("public void execute()"));
+        assertEquals("execute()", DocumentIdGenerator.extractIdentityKeyFromSignature("execute()"));
+        assertEquals("execute()", DocumentIdGenerator.extractIdentityKeyFromSignature("public synchronized void execute() throws Exception"));
+    }
 }

@@ -201,8 +201,8 @@ public class ChunkGenerator {
                 chunk.setType(ChunkType.CONSTRUCTOR.name());
                 extractor.populateCommonMetadata(chunk, constructor, cu);
 
-                String sig = extractor.getConstructorSignature(constructor);
-                String memberKey = (sig != null && !sig.isBlank()) ? sig : constructor.getNameAsString();
+                String identityKey = extractor.getConstructorIdentityKey(constructor);
+                String memberKey = (identityKey != null && !identityKey.isBlank()) ? identityKey : constructor.getNameAsString();
                 chunk.setId(buildMemberChunkId(parentChunkId, ChunkType.CONSTRUCTOR, memberKey));
                 chunk.setParentChunkId(parentChunkId);
                 chunk.setContent(header + bodyText);
@@ -223,8 +223,9 @@ public class ChunkGenerator {
                 chunk.setType(ChunkType.CONSTRUCTOR.name());
                 extractor.populateCommonMetadata(chunk, compactCtor, cu);
 
-                String sig = compactCtor.getNameAsString();
-                chunk.setId(buildMemberChunkId(parentChunkId, ChunkType.CONSTRUCTOR, sig));
+                String identityKey = extractor.getCompactConstructorIdentityKey(compactCtor);
+                String memberKey = (identityKey != null && !identityKey.isBlank()) ? identityKey : compactCtor.getNameAsString();
+                chunk.setId(buildMemberChunkId(parentChunkId, ChunkType.CONSTRUCTOR, memberKey));
                 chunk.setParentChunkId(parentChunkId);
                 chunk.setContent(header + bodyText);
                 chunk.setOriginalElementLength(origLength);
@@ -254,8 +255,8 @@ public class ChunkGenerator {
                 chunk.setType(ChunkType.METHOD.name());
                 extractor.populateCommonMetadata(chunk, method, cu);
 
-                String sig = extractor.getMethodSignature(method);
-                String memberKey = (sig != null && !sig.isBlank()) ? sig : method.getNameAsString();
+                String identityKey = extractor.getMethodIdentityKey(method);
+                String memberKey = (identityKey != null && !identityKey.isBlank()) ? identityKey : method.getNameAsString();
                 chunk.setId(buildMemberChunkId(parentChunkId, ChunkType.METHOD, memberKey));
                 chunk.setParentChunkId(parentChunkId);
                 chunk.setContent(header + bodyText);

@@ -359,8 +359,8 @@ public class HierarchicalChunkingTest {
 
             assertNotEquals(strFrag.getId(), intFrag.getId(),
                     "Fragment chunk IDs must differ between overloaded methods for fragment index " + i);
-            assertTrue(strFrag.getId().contains("String data"), "Chunk ID should incorporate String overload signature");
-            assertTrue(intFrag.getId().contains("int count"), "Chunk ID should incorporate int overload signature");
+            assertTrue(strFrag.getId().contains("process(String)"), "Chunk ID should incorporate String overload signature");
+            assertTrue(intFrag.getId().contains("process(int)"), "Chunk ID should incorporate int overload signature");
 
             String strDocId = DocumentIdGenerator.generateDeterministicId(strFrag);
             String intDocId = DocumentIdGenerator.generateDeterministicId(intFrag);
@@ -408,8 +408,74 @@ public class HierarchicalChunkingTest {
         CodeChunk ctor2 = constructors.stream().filter(c -> c.getSignature().contains("precision")).findFirst().orElseThrow();
 
         assertNotEquals(ctor1.getId(), ctor2.getId(), "Overloaded constructors must have distinct chunk IDs");
-        assertTrue(ctor1.getId().contains("String mode"));
-        assertTrue(ctor2.getId().contains("precision"));
+        assertTrue(ctor1.getId().contains("Calculator(String)"));
+        assertTrue(ctor2.getId().contains("Calculator(String,int)"));
+    }
+
+    @Test
+    void testCallableChunkIdAndUuidInvariantToHarmlessEdits() {
+        String codeBefore = """
+                package com.example.service;
+
+                import java.io.IOException;
+
+                public class OrderService {
+                    public OrderService(String name, int retries) throws IOException {
+                        // init
+                    }
+
+                    public synchronized final void processOrder(int orderId, String customerTag) throws IOException {
+                        System.out.println(orderId);
+                    }
+                }
+                """;
+
+        String codeAfter = """
+                package com.example.service;
+
+                public class OrderService {
+                    // Removed throws and public modifier, renamed parameters
+                    OrderService(String orderServiceName, int retryCount) {
+                        // init
+                    }
+
+                    // Removed public, synchronized, final, and throws, renamed parameters
+                    void processOrder(int id, String tag) {
+                        System.out.println(id);
+                    }
+                }
+                """;
+
+        List<CodeChunk> chunksBefore = parseAndChunk(codeBefore);
+        List<CodeChunk> chunksAfter = parseAndChunk(codeAfter);
+
+        CodeChunk methodBefore = chunksBefore.stream().filter(c -> "METHOD".equals(c.getType())).findFirst().orElseThrow();
+        CodeChunk methodAfter = chunksAfter.stream().filter(c -> "METHOD".equals(c.getType())).findFirst().orElseThrow();
+
+        // Chunk IDs must match exactly
+        assertEquals(methodBefore.getId(), methodAfter.getId(),
+                "Method chunk ID must be invariant to harmless edits in modifiers, throws clause, and parameter names");
+        assertEquals("com.example.service.OrderService::CLASS::METHOD::processOrder(int,String)", methodBefore.getId());
+
+        // Document UUIDs must match exactly
+        assertEquals(DocumentIdGenerator.generateDeterministicId(methodBefore),
+                DocumentIdGenerator.generateDeterministicId(methodAfter),
+                "Method document UUID must remain invariant to harmless edits in callable signature");
+
+        // Constructor chunk IDs and UUIDs must match exactly
+        CodeChunk ctorBefore = chunksBefore.stream().filter(c -> "CONSTRUCTOR".equals(c.getType())).findFirst().orElseThrow();
+        CodeChunk ctorAfter = chunksAfter.stream().filter(c -> "CONSTRUCTOR".equals(c.getType())).findFirst().orElseThrow();
+
+        assertEquals(ctorBefore.getId(), ctorAfter.getId(),
+                "Constructor chunk ID must be invariant to harmless edits");
+        assertEquals("com.example.service.OrderService::CLASS::CONSTRUCTOR::OrderService(String,int)", ctorBefore.getId());
+        assertEquals(DocumentIdGenerator.generateDeterministicId(ctorBefore),
+                DocumentIdGenerator.generateDeterministicId(ctorAfter),
+                "Constructor document UUID must remain invariant to harmless edits");
+
+        // Display signatures retain full declaration details
+        assertNotEquals(methodBefore.getSignature(), methodAfter.getSignature(),
+                "Full declaration string is retained in signature for display/search metadata");
     }
 
     @Test

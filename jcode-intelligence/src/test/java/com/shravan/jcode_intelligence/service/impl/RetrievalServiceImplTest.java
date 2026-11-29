@@ -254,6 +254,9 @@ class RetrievalServiceImplTest {
 
         when(strategySelector.retrieve(any(), any(), any(), any()))
                 .thenReturn(List.of(new Document("d1", "content", Map.of("type", "METHOD"))));
+        when(ce.rerankWithReport(anyList(), anyString(), nullable(QueryIntent.class), anyString(), anyList(), anyInt()))
+                .thenReturn(new com.shravan.jcode_intelligence.service.reranking.CrossEncoderReranker.RerankOutcome(
+                        List.of(new Document("d1", "content", Map.of("type", "METHOD"))), null));
         when(ce.rerank(anyList(), anyString(), nullable(QueryIntent.class), anyString(), anyList(), anyInt()))
                 .thenReturn(List.of(new Document("d1", "content", Map.of("type", "METHOD"))));
 
@@ -261,13 +264,13 @@ class RetrievalServiceImplTest {
                 "Explain Node.remove() method", 5, "repo-1", ChatMode.AUTO, RetrievalStrategy.HYBRID, "cross-encoder");
 
         assertNotNull(diag);
-        // Verify that ce.rerank was called with targetSymbol = "remove" (primary-symbol priority)
+        // Verify that ce.rerankWithReport was called with targetSymbol = "remove" (primary-symbol priority)
         // and targetSymbols containing both "Node" and "remove"
         org.mockito.ArgumentCaptor<String> primaryCaptor = org.mockito.ArgumentCaptor.forClass(String.class);
         @SuppressWarnings("unchecked")
         org.mockito.ArgumentCaptor<List<String>> allSymbolsCaptor = org.mockito.ArgumentCaptor.forClass(List.class);
 
-        verify(ce).rerank(anyList(), anyString(), nullable(QueryIntent.class), primaryCaptor.capture(), allSymbolsCaptor.capture(), anyInt());
+        verify(ce).rerankWithReport(anyList(), anyString(), nullable(QueryIntent.class), primaryCaptor.capture(), allSymbolsCaptor.capture(), anyInt());
 
         assertEquals("remove", primaryCaptor.getValue(), "Primary symbol must be 'remove' rather than discovery-order 'Node'");
         assertEquals(List.of("Node", "remove"), allSymbolsCaptor.getValue(), "All extracted symbols must be passed to cross-encoder");

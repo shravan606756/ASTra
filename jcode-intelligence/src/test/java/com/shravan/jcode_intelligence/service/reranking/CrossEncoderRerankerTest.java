@@ -8,6 +8,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.ai.document.Document;
 
 import java.util.*;
+import java.util.concurrent.*;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -162,9 +163,10 @@ class CrossEncoderRerankerTest {
                 Document.builder().id("2").text("doc 2").metadata(Map.of("type", "METHOD")).build()
         );
 
-        List<Document> result = reranker.rerank(docs, "test query", QueryIntent.METHOD, 2);
+        CrossEncoderReranker.RerankOutcome outcome = reranker.rerankWithReport(docs, "test query", QueryIntent.METHOD, 2);
+        List<Document> result = outcome.documents();
 
-        CrossEncoderReranker.CrossEncoderReport report = reranker.getLastReport();
+        CrossEncoderReranker.CrossEncoderReport report = outcome.report();
         assertNotNull(report);
         assertEquals("heuristic", report.actualReranker());
         assertTrue(report.fallbackTriggered());
@@ -198,8 +200,8 @@ class CrossEncoderRerankerTest {
                 Document.builder().id("1").text("doc 1").metadata(Map.of("type", "CLASS")).build()
         );
 
-        reranker.rerank(docs, "query", QueryIntent.CLASS, 1);
-        CrossEncoderReranker.CrossEncoderReport report = reranker.getLastReport();
+        CrossEncoderReranker.RerankOutcome outcome = reranker.rerankWithReport(docs, "query", QueryIntent.CLASS, 1);
+        CrossEncoderReranker.CrossEncoderReport report = outcome.report();
         assertNotNull(report);
         assertEquals("heuristic", report.actualReranker());
         assertTrue(report.fallbackTriggered());
@@ -303,6 +305,61 @@ class CrossEncoderRerankerTest {
         assertEquals("doc-primary", result.get(1).getId(), "Document matching primary target must be selected in prefix ahead of secondary-only match");
         assertFalse(result.stream().anyMatch(d -> "doc-secondary-only".equals(d.getId())),
                 "Secondary-only match must not displace the primary target from the prefix");
+
+        reranker.close();
+    }
+
+    @Test
+    @DisplayName("Concurrent requests receive distinct isolated CrossEncoderReports with different fallback outcomes without shared state contamination")
+    void testConcurrentRequestsProduceDistinctIsolatedReports() throws Exception {
+        CrossEncoderReranker reranker = new CrossEncoderReranker(
+                heuristicReranker,
+                true,
+                "nonexistent-models/missing-model.onnx",
+                "nonexistent-models/tokenizer.json",
+                512,
+                10
+        );
+
+        List<Document> docs = List.of(
+                Document.builder().id("1").text("doc 1").metadata(Map.of("type", "CLASS")).build(),
+                Document.builder().id("2").text("doc 2").metadata(Map.of("type", "METHOD")).build()
+        );
+
+        int threads = 20;
+        ExecutorService executor = Executors.newFixedThreadPool(threads);
+        CountDownLatch startGate = new CountDownLatch(1);
+        List<Future<CrossEncoderReranker.RerankOutcome>> futures = new ArrayList<>();
+
+        for (int i = 0; i < threads; i++) {
+            final boolean emptyQuery = (i % 2 == 0);
+            futures.add(executor.submit(() -> {
+                startGate.await();
+                String query = emptyQuery ? "" : "valid query for search";
+                return reranker.rerankWithReport(docs, query, QueryIntent.METHOD, 2);
+            }));
+        }
+
+        startGate.countDown();
+        executor.shutdown();
+        assertTrue(executor.awaitTermination(10, TimeUnit.SECONDS));
+
+        for (int i = 0; i < threads; i++) {
+            CrossEncoderReranker.RerankOutcome outcome = futures.get(i).get();
+            assertNotNull(outcome);
+            assertNotNull(outcome.report());
+            boolean emptyQuery = (i % 2 == 0);
+            if (emptyQuery) {
+                assertEquals("Query is empty or blank", outcome.report().fallbackReason(),
+                        "Empty query thread must receive 'Query is empty or blank' fallback");
+                assertEquals("Query is empty or blank", outcome.documents().get(0).getMetadata().get("reranker_fallback_reason"));
+            } else {
+                assertTrue(outcome.report().fallbackReason().contains("nonexistent-models") || outcome.report().fallbackReason().contains("not found"),
+                        "Non-empty query thread must receive missing model initialization failure reason");
+                assertTrue(outcome.documents().get(0).getMetadata().get("reranker_fallback_reason").toString().contains("nonexistent-models")
+                        || outcome.documents().get(0).getMetadata().get("reranker_fallback_reason").toString().contains("not found"));
+            }
+        }
 
         reranker.close();
     }

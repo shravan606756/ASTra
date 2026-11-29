@@ -3,6 +3,8 @@ package com.shravan.jcode_intelligence.util;
 import com.shravan.jcode_intelligence.model.CodeChunk;
 
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.UUID;
 
 /**
@@ -107,7 +109,7 @@ public final class DocumentIdGenerator {
         String repo = (repositoryId != null && !repositoryId.isBlank()) ? repositoryId.trim() : "default";
         String normPath = normalizeFilePath(filePath);
         String safeChunkId = (chunkId != null && !chunkId.isBlank()) ? chunkId.trim() : "";
-        String safeSig = (signature != null && !signature.isBlank()) ? signature.trim() : "";
+        String safeSig = (signature != null && !signature.isBlank()) ? extractIdentityKeyFromSignature(signature.trim()) : "";
         String lineRange = (startLine > 0 || endLine > 0) ? (startLine + "-" + endLine) : "";
         String frag = (fragmentIndex != null) ? String.valueOf(fragmentIndex) : "";
 
@@ -149,19 +151,117 @@ public final class DocumentIdGenerator {
                 ? "default" : chunk.getRepositoryId();
         String chunkId = chunk.getId();
         if ((chunkId == null || chunkId.isBlank()) && chunk.getParentChunkId() != null && !chunk.getParentChunkId().isBlank()) {
-            String elem = chunk.getElementName() != null ? chunk.getElementName() : "";
+            String elem = (chunk.getIdentityKey() != null && !chunk.getIdentityKey().isBlank())
+                    ? chunk.getIdentityKey()
+                    : (chunk.getElementName() != null ? chunk.getElementName() : "");
             chunkId = chunk.getParentChunkId() + "::" + (chunk.getType() != null ? chunk.getType() : "CHUNK") + "::" + elem;
         }
+        String sigOrKey = (chunk.getIdentityKey() != null && !chunk.getIdentityKey().isBlank())
+                ? chunk.getIdentityKey()
+                : chunk.getSignature();
         return generateDeterministicId(
                 repoId,
                 chunk.getFilePath(),
                 chunkId,
-                chunk.getSignature(),
+                sigOrKey,
                 chunk.getStartLine(),
                 chunk.getEndLine(),
                 chunk.getFragmentIndex(),
                 chunk.getContent()
         );
+    }
+
+    /**
+     * Extracts a stable callable identity key {@code name(paramType1,paramType2,...)} from a
+     * signature or full declaration string, omitting modifiers, throws clause, and parameter names.
+     *
+     * @param signature raw declaration string or identity key
+     * @return stable identity key
+     */
+    public static String extractIdentityKeyFromSignature(String signature) {
+        if (signature == null || signature.isBlank()) {
+            return "";
+        }
+        String trimmed = signature.trim();
+        int openParen = trimmed.indexOf('(');
+        int closeParen = trimmed.lastIndexOf(')');
+        if (openParen < 0 || closeParen < openParen) {
+            // Not a callable signature (e.g. field declaration or type identifier)
+            return trimmed;
+        }
+
+        // 1. Extract callable name (the token immediately preceding '(')
+        String prefix = trimmed.substring(0, openParen).trim();
+        int lastSpace = prefix.lastIndexOf(' ');
+        int lastTab = prefix.lastIndexOf('\t');
+        int splitIdx = Math.max(lastSpace, lastTab);
+        String name = (splitIdx >= 0) ? prefix.substring(splitIdx + 1).trim() : prefix;
+        if (name.contains(">")) {
+            name = name.substring(name.lastIndexOf('>') + 1).trim();
+        }
+
+        // 2. Extract and sanitize parameter types
+        String paramsInside = trimmed.substring(openParen + 1, closeParen).trim();
+        if (paramsInside.isEmpty()) {
+            return name + "()";
+        }
+
+        // Split parameters by comma respecting angle brackets (generics)
+        List<String> rawParams = new ArrayList<>();
+        int depth = 0;
+        int start = 0;
+        for (int i = 0; i < paramsInside.length(); i++) {
+            char c = paramsInside.charAt(i);
+            if (c == '<') depth++;
+            else if (c == '>') depth--;
+            else if (c == ',' && depth == 0) {
+                rawParams.add(paramsInside.substring(start, i).trim());
+                start = i + 1;
+            }
+        }
+        if (start < paramsInside.length()) {
+            rawParams.add(paramsInside.substring(start).trim());
+        }
+
+        List<String> paramTypes = new ArrayList<>(rawParams.size());
+        for (String param : rawParams) {
+            String cleanParam = param.replaceAll("@[A-Za-z0-9_$.]+(?:\\([^)]*\\))?\\s*", "").trim();
+            cleanParam = cleanParam.replaceAll("^(?:final|volatile)\\s+", "").trim();
+
+            int pDepth = 0;
+            int lastSpaceOutsideGenerics = -1;
+            for (int i = 0; i < cleanParam.length(); i++) {
+                char c = cleanParam.charAt(i);
+                if (c == '<') pDepth++;
+                else if (c == '>') pDepth--;
+                else if (Character.isWhitespace(c) && pDepth == 0) {
+                    lastSpaceOutsideGenerics = i;
+                }
+            }
+
+            if (lastSpaceOutsideGenerics > 0) {
+                String typePart = cleanParam.substring(0, lastSpaceOutsideGenerics).trim();
+                String namePart = cleanParam.substring(lastSpaceOutsideGenerics + 1).trim();
+                if (isValidJavaIdentifier(namePart)) {
+                    paramTypes.add(typePart);
+                } else {
+                    paramTypes.add(cleanParam);
+                }
+            } else {
+                paramTypes.add(cleanParam);
+            }
+        }
+
+        return name + "(" + String.join(",", paramTypes) + ")";
+    }
+
+    private static boolean isValidJavaIdentifier(String s) {
+        if (s == null || s.isEmpty()) return false;
+        if (!Character.isJavaIdentifierStart(s.charAt(0))) return false;
+        for (int i = 1; i < s.length(); i++) {
+            if (!Character.isJavaIdentifierPart(s.charAt(i))) return false;
+        }
+        return true;
     }
 
     /**

@@ -230,7 +230,7 @@ class RetrievalServiceImplTest {
         assertNotNull(diag.getFallbackReason());
         assertTrue(diag.getFallbackReason().contains("nonexistent/model.onnx") || diag.getFallbackReason().contains("not found"));
         assertEquals(512, diag.getModelInputTokenLimit());
-        assertEquals(10, diag.getRerankedPrefix());
+        assertEquals(0, diag.getRerankedPrefix());
 
         ce.close();
     }

@@ -66,6 +66,15 @@ public class RetrievalReranker implements RerankingStrategy {
         return rerankWithSymbols(documents, intent, symbols, finalTopK);
     }
 
+    @Override
+    public List<Document> rerank(List<Document> documents, String query, QueryIntent intent,
+                                 String targetSymbol, List<String> targetSymbols, int finalTopK) {
+        if (targetSymbols != null && !targetSymbols.isEmpty()) {
+            return rerankWithSymbols(documents, intent, targetSymbols, finalTopK);
+        }
+        return rerank(documents, intent, targetSymbol, finalTopK);
+    }
+
     /**
      * Reranks the given documents with multi-symbol role matching and parent slot policies.
      *

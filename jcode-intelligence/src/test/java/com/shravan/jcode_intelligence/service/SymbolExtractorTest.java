@@ -159,4 +159,28 @@ class SymbolExtractorTest {
         assertTrue(detailed.classSymbols().contains("MethodFragmenter"));
         assertTrue(detailed.methodSymbols().contains("doFragment"));
     }
+
+    @Test
+    @DisplayName("Qualified call Node.remove() extracts 'remove' as primarySymbol and retains both in allSymbols")
+    void testQualifiedCallNodeRemove() {
+        SymbolExtractor.ExtractedSymbols detailedWithParens =
+                extractor.extractDetailed("Explain Node.remove() method");
+
+        assertTrue(detailedWithParens.hasMultiple());
+        assertEquals(Optional.of("remove"), detailedWithParens.primarySymbol(),
+                "Primary symbol must be 'remove' (method callable) rather than 'Node' (container class)");
+        assertEquals(List.of("Node", "remove"), detailedWithParens.allSymbols());
+        assertEquals(List.of("Node"), detailedWithParens.classSymbols());
+        assertEquals(List.of("remove"), detailedWithParens.methodSymbols());
+        assertEquals(Optional.of("remove"), extractor.extract("Explain Node.remove() method"));
+
+        // Without parens: "Explain Node.remove method"
+        SymbolExtractor.ExtractedSymbols detailedNoParens =
+                extractor.extractDetailed("Explain Node.remove method");
+
+        assertTrue(detailedNoParens.hasMultiple());
+        assertEquals(Optional.of("remove"), detailedNoParens.primarySymbol());
+        assertEquals(List.of("Node", "remove"), detailedNoParens.allSymbols());
+        assertEquals(Optional.of("remove"), extractor.extract("Explain Node.remove method"));
+    }
 }

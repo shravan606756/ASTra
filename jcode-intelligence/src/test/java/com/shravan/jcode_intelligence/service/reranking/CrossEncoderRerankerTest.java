@@ -209,4 +209,52 @@ class CrossEncoderRerankerTest {
 
         reranker.close();
     }
+
+    @Test
+    @DisplayName("Qualified call Node.remove() prioritizes method in container class via multi-symbol heuristic pre-ranking")
+    void testQualifiedCallHeuristicPreRankingNodeRemove() {
+        CrossEncoderReranker reranker = new CrossEncoderReranker(
+                heuristicReranker,
+                false, // heuristic fallback mode to observe pre-ranking directly
+                "models/model.onnx",
+                "models/tokenizer.json",
+                512,
+                10
+        );
+
+        Document nodeRemoveDoc = Document.builder()
+                .id("node-remove")
+                .text("public boolean remove() { return false; }")
+                .metadata(Map.of("className", "Node", "elementName", "remove", "type", "METHOD"))
+                .build();
+        Document nodeReplaceDoc = Document.builder()
+                .id("node-replace")
+                .text("public boolean replace() { return false; }")
+                .metadata(Map.of("className", "Node", "elementName", "replace", "type", "METHOD"))
+                .build();
+        Document otherRemoveDoc = Document.builder()
+                .id("other-remove")
+                .text("public boolean remove() { return false; }")
+                .metadata(Map.of("className", "OtherList", "elementName", "remove", "type", "METHOD"))
+                .build();
+        Document nodeClassDoc = Document.builder()
+                .id("node-class")
+                .text("public abstract class Node {}")
+                .metadata(Map.of("className", "Node", "elementName", "Node", "type", "CLASS"))
+                .build();
+
+        List<Document> docs = List.of(otherRemoveDoc, nodeClassDoc, nodeReplaceDoc, nodeRemoveDoc);
+
+        // When passing targetSymbol = "remove" (primary) and targetSymbols = ["Node", "remove"]
+        List<Document> ranked = reranker.rerank(
+                docs, "Explain Node.remove() method", QueryIntent.METHOD, "remove", List.of("Node", "remove"), 4
+        );
+
+        assertNotNull(ranked);
+        assertEquals(4, ranked.size());
+        assertEquals("node-remove", ranked.get(0).getId(),
+                "Node.remove() matching both container class 'Node' and callable 'remove' must rank #1");
+
+        reranker.close();
+    }
 }

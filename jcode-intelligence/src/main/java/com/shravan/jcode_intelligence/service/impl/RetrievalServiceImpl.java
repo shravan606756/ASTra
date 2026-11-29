@@ -148,8 +148,11 @@ public class RetrievalServiceImpl implements RetrievalService {
         Map<String, Integer> routeCounts = computeRouteCounts(rawDocuments);
 
         // Step 3: Rerank with intent-aware weights using selected reranking strategy
-        List<String> targetSymbols = (symbolExtractor != null) ? symbolExtractor.extractAll(query) : List.of();
-        String targetSymbol = !targetSymbols.isEmpty() ? targetSymbols.get(0) : null;
+        SymbolExtractor.ExtractedSymbols detailedSymbols = (symbolExtractor != null)
+                ? symbolExtractor.extractDetailed(query)
+                : new SymbolExtractor.ExtractedSymbols(Optional.empty(), List.of(), List.of(), List.of());
+        String targetSymbol = detailedSymbols.primarySymbol().orElse(null);
+        List<String> targetSymbols = detailedSymbols.allSymbols();
         int finalTopK = resolveFinalTopK(intent, topK);
         long rerankStartTime = System.currentTimeMillis();
         List<Document> ranked;
@@ -159,7 +162,7 @@ public class RetrievalServiceImpl implements RetrievalService {
         int rerankedPrefix = rawDocuments.size();
 
         if (selectedReranker instanceof CrossEncoderReranker ce) {
-            ranked = ce.rerank(rawDocuments, query, intent, targetSymbol, finalTopK);
+            ranked = ce.rerank(rawDocuments, query, intent, targetSymbol, targetSymbols, finalTopK);
             CrossEncoderReranker.CrossEncoderReport rep = ce.getLastReport();
             if (rep != null) {
                 actualRerankerName = rep.actualReranker();

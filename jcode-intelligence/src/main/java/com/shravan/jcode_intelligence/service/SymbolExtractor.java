@@ -68,39 +68,7 @@ public class SymbolExtractor {
         if (query == null || query.isBlank()) {
             return Optional.empty();
         }
-
-        // 1. Try to extract a method with parens first (e.g., "remove()", "replace()", "clone()")
-        // Explicit parentheses denote an unambiguous method invocation that takes precedence over container classes.
-        Matcher methodParensMatcher = METHOD_WITH_PARENS_PATTERN.matcher(query);
-        if (methodParensMatcher.find()) {
-            String method = methodParensMatcher.group(1);
-            if (!isCommonWord(method)) {
-                log.debug("Extracted method symbol with parens '{}' from query: '{}'", method, query);
-                return Optional.of(method);
-            }
-        }
-
-        // 2. Try to extract a PascalCase class/interface/enum name
-        Matcher classMatcher = CLASS_NAME_PATTERN.matcher(query);
-        while (classMatcher.find()) {
-            String candidate = classMatcher.group(1);
-            if (!isCommonWord(candidate)) {
-                log.debug("Extracted class symbol '{}' from query: '{}'", candidate, query);
-                return Optional.of(candidate);
-            }
-        }
-
-        // 3. Try to extract a standalone camelCase method name (e.g., "doFragment", "indexProject")
-        Matcher camelCaseMatcher = CAMEL_CASE_METHOD_PATTERN.matcher(query);
-        while (camelCaseMatcher.find()) {
-            String method = camelCaseMatcher.group(1);
-            if (!isCommonWord(method)) {
-                log.debug("Extracted camelCase method symbol '{}' from query: '{}'", method, query);
-                return Optional.of(method);
-            }
-        }
-
-        return Optional.empty();
+        return extractDetailed(query).primarySymbol();
     }
 
     /**

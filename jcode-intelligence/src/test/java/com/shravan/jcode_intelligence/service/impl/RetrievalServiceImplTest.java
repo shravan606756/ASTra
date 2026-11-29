@@ -230,4 +230,42 @@ class RetrievalServiceImplTest {
 
         ce.close();
     }
+
+    @Test
+    @DisplayName("Retrieval with qualified call Node.remove() passes primary symbol and all extracted symbols to cross-encoder")
+    void testRetrievalWithQualifiedCallPassesPrimaryAndAllSymbolsToCrossEncoder() {
+        com.shravan.jcode_intelligence.service.reranking.CrossEncoderReranker ce =
+                mock(com.shravan.jcode_intelligence.service.reranking.CrossEncoderReranker.class);
+        when(ce.name()).thenReturn("cross-encoder");
+
+        RetrievalServiceImpl serviceWithCe = new RetrievalServiceImpl(
+                intentClassifier,
+                strategySelector,
+                reranker,
+                new SymbolExtractor(),
+                intentConfig,
+                retrievalConfig,
+                List.of(ce)
+        );
+
+        when(strategySelector.retrieve(any(), any(), any(), any()))
+                .thenReturn(List.of(new Document("d1", "content", Map.of("type", "METHOD"))));
+        when(ce.rerank(anyList(), anyString(), nullable(QueryIntent.class), anyString(), anyList(), anyInt()))
+                .thenReturn(List.of(new Document("d1", "content", Map.of("type", "METHOD"))));
+
+        RetrievalService.RetrievalDiagnostics diag = serviceWithCe.retrieveWithDiagnostics(
+                "Explain Node.remove() method", 5, "repo-1", ChatMode.AUTO, RetrievalStrategy.HYBRID, "cross-encoder");
+
+        assertNotNull(diag);
+        // Verify that ce.rerank was called with targetSymbol = "remove" (primary-symbol priority)
+        // and targetSymbols containing both "Node" and "remove"
+        org.mockito.ArgumentCaptor<String> primaryCaptor = org.mockito.ArgumentCaptor.forClass(String.class);
+        @SuppressWarnings("unchecked")
+        org.mockito.ArgumentCaptor<List<String>> allSymbolsCaptor = org.mockito.ArgumentCaptor.forClass(List.class);
+
+        verify(ce).rerank(anyList(), anyString(), nullable(QueryIntent.class), primaryCaptor.capture(), allSymbolsCaptor.capture(), anyInt());
+
+        assertEquals("remove", primaryCaptor.getValue(), "Primary symbol must be 'remove' rather than discovery-order 'Node'");
+        assertEquals(List.of("Node", "remove"), allSymbolsCaptor.getValue(), "All extracted symbols must be passed to cross-encoder");
+    }
 }

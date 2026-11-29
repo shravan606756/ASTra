@@ -127,14 +127,30 @@ public class CrossEncoderReranker implements RerankingStrategy, AutoCloseable {
 
     @Override
     public List<Document> rerank(List<Document> documents, String query, QueryIntent intent, String targetSymbol, int finalTopK) {
+        List<String> symbols = (targetSymbol != null && !targetSymbol.isBlank())
+                ? List.of(targetSymbol)
+                : List.of();
+        return rerank(documents, query, intent, targetSymbol, symbols, finalTopK);
+    }
+
+    @Override
+    public List<Document> rerank(List<Document> documents, String query, QueryIntent intent,
+                                 String targetSymbol, List<String> targetSymbols, int finalTopK) {
         if (documents == null || documents.isEmpty()) {
             return List.of();
         }
 
         // Phase 1: Always execute intent-aware heuristic scoring first
-        List<Document> heuristicRanked = (heuristicReranker != null)
-                ? heuristicReranker.rerank(documents, intent, targetSymbol, documents.size())
-                : new ArrayList<>(documents);
+        List<Document> heuristicRanked;
+        if (heuristicReranker != null) {
+            if (targetSymbols != null && !targetSymbols.isEmpty()) {
+                heuristicRanked = heuristicReranker.rerankWithSymbols(documents, intent, targetSymbols, documents.size());
+            } else {
+                heuristicRanked = heuristicReranker.rerank(documents, intent, targetSymbol, documents.size());
+            }
+        } else {
+            heuristicRanked = new ArrayList<>(documents);
+        }
 
         if (!enabled) {
             this.lastReport = new CrossEncoderReport("heuristic", true, "Cross-encoder disabled (astra.reranker.cross-encoder.enabled=false)", sequenceLength, maxCandidates);

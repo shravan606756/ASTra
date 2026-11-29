@@ -537,7 +537,7 @@ public class RetrievalStrategySelector {
             case HYBRID -> {
                 boolean sparseReady = isSparseGenerationReady(repositoryId);
                 CompletableFuture<List<Document>> denseFuture = CompletableFuture.supplyAsync(
-                        () -> performVectorSearch(query, rawTopK, repositoryId),
+                        () -> filterStaleRevisions(performVectorSearch(query, rawTopK, repositoryId), repositoryId),
                         retrievalExecutor
                 ).exceptionally(ex -> {
                     log.warn("Dense branch failed in hybrid search: {}", ex.getMessage());
@@ -546,7 +546,7 @@ public class RetrievalStrategySelector {
 
                 CompletableFuture<List<Document>> sparseFuture = sparseReady
                         ? CompletableFuture.supplyAsync(
-                                () -> performSparseSearch(query, rawTopK, repositoryId),
+                                () -> filterStaleRevisions(performSparseSearch(query, rawTopK, repositoryId), repositoryId),
                                 retrievalExecutor
                         ).exceptionally(ex -> {
                             log.warn("Sparse branch failed in hybrid search: {}", ex.getMessage());
@@ -555,38 +555,40 @@ public class RetrievalStrategySelector {
                         : CompletableFuture.completedFuture(List.of());
 
                 yield denseFuture.thenCombine(sparseFuture, (denseDocs, sparseDocs) -> {
-                    boolean denseAvailable = denseDocs != null && !denseDocs.isEmpty();
-                    boolean sparseAvailable = sparseDocs != null && !sparseDocs.isEmpty();
+                    List<Document> filteredDense = filterStaleRevisions(denseDocs, repositoryId);
+                    List<Document> filteredSparse = filterStaleRevisions(sparseDocs, repositoryId);
+                    boolean denseAvailable = filteredDense != null && !filteredDense.isEmpty();
+                    boolean sparseAvailable = filteredSparse != null && !filteredSparse.isEmpty();
 
                     if (!sparseReady || (!sparseAvailable && denseAvailable && luceneStore != null && retrievalConfig.isSparseEnabled())) {
                         log.warn("Sparse index unready or empty for repository '{}'; reporting degraded dense-only retrieval", repositoryId);
-                        List<Document> degraded = new ArrayList<>(denseDocs.size());
-                        for (Document d : denseDocs) {
+                        List<Document> degraded = new ArrayList<>(filteredDense.size());
+                        for (Document d : filteredDense) {
                             Map<String, Object> meta = new LinkedHashMap<>(d.getMetadata() != null ? d.getMetadata() : Map.of());
                             meta.put(RetrievalConstants.METADATA_RETRIEVAL_STATUS, RetrievalConstants.STATUS_DEGRADED_SPARSE_UNAVAILABLE);
                             meta.put(RetrievalConstants.METADATA_DEGRADED_REASON, "Sparse index generation is unavailable or unready for repository " + repositoryId);
                             degraded.add(d.mutate().metadata(meta).build());
                         }
-                        return filterStaleRevisions(degraded, repositoryId);
+                        return degraded;
                     } else if (!denseAvailable && sparseAvailable) {
                         log.warn("Dense search failed or empty for repository '{}'; reporting degraded sparse-only retrieval", repositoryId);
-                        List<Document> degraded = new ArrayList<>(sparseDocs.size());
-                        for (Document d : sparseDocs) {
+                        List<Document> degraded = new ArrayList<>(filteredSparse.size());
+                        for (Document d : filteredSparse) {
                             Map<String, Object> meta = new LinkedHashMap<>(d.getMetadata() != null ? d.getMetadata() : Map.of());
                             meta.put(RetrievalConstants.METADATA_RETRIEVAL_STATUS, RetrievalConstants.STATUS_DEGRADED_DENSE_FAILED);
                             meta.put(RetrievalConstants.METADATA_DEGRADED_REASON, "Dense vector branch failed or returned no results for repository " + repositoryId);
                             degraded.add(d.mutate().metadata(meta).build());
                         }
-                        return filterStaleRevisions(degraded, repositoryId);
+                        return degraded;
                     } else {
-                        List<Document> fused = rrf.fuse(denseDocs, sparseDocs, intent, rawTopK);
+                        List<Document> fused = rrf.fuse(filteredDense, filteredSparse, intent, rawTopK);
                         List<Document> tagged = new ArrayList<>(fused.size());
                         for (Document d : fused) {
                             Map<String, Object> meta = new LinkedHashMap<>(d.getMetadata() != null ? d.getMetadata() : Map.of());
                             meta.putIfAbsent(RetrievalConstants.METADATA_RETRIEVAL_STATUS, RetrievalConstants.STATUS_COHERENT);
                             tagged.add(d.mutate().metadata(meta).build());
                         }
-                        return filterStaleRevisions(tagged, repositoryId);
+                        return tagged;
                     }
                 });
             }

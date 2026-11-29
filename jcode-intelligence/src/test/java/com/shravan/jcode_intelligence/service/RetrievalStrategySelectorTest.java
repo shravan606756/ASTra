@@ -451,6 +451,85 @@ class RetrievalStrategySelectorTest {
     }
 
     @Test
+    @DisplayName("Hybrid fusion filters stale revisions before RRF so stale candidates do not take slots or shorten final list")
+    void testHybridFusionFiltersStaleRevisionsBeforeRrfAndDoesNotComeUpShort() throws Exception {
+        RetrievalConfig retConfig = new RetrievalConfig();
+        retConfig.setSparseEnabled(true);
+        retConfig.setIndexDir(tempDir.resolve("sparse-store-hybrid-stale").toString());
+        LuceneGenerationStore realLucene = new LuceneGenerationStore(retConfig, new LuceneDocumentMapper(), new LuceneQueryBuilder(retConfig));
+
+        String repoId = "hybrid-stale-repo";
+        var session = realLucene.stageGeneration(repoId);
+        String activeGenId = session.getGenerationName();
+        session.writeDocuments(List.of(
+                new Document("doc-fresh-sparse", "void freshSparse() {}", Map.of("repositoryId", repoId, "generationId", activeGenId))
+        ));
+        realLucene.publishGeneration(session);
+
+        String oldGenId = "gen_old_1000";
+
+        // Dense returns 1 stale doc and 1 fresh doc
+        testVectorStore.defaultSearchResults = List.of(
+                new Document("doc-stale-dense", "void staleDense() {}", Map.of("repositoryId", repoId, "generationId", oldGenId)),
+                new Document("doc-fresh-dense", "void freshDense() {}", Map.of("repositoryId", repoId, "generationId", activeGenId))
+        );
+
+        RetrievalStrategySelector filteringSelector = new RetrievalStrategySelector(
+                testVectorStore, testJdbcTemplate, symbolExtractor, config, archBuilder,
+                new ObjectMapper(), null, realLucene, new ReciprocalRankFusion(retConfig), retConfig, null, null);
+
+        // Request rawTopK = 2
+        List<Document> candidates = filteringSelector.fetchCandidates("fresh", 2, repoId, RetrievalStrategy.HYBRID, QueryIntent.METHOD);
+
+        // Assert final list has 2 candidates and does NOT come up short with 1
+        assertEquals(2, candidates.size(), "Final fused list must contain full rawTopK=2 valid candidates");
+        assertTrue(candidates.stream().noneMatch(d -> oldGenId.equals(d.getMetadata().get("generationId"))),
+                "No stale generation candidates should be present in final fused list");
+        assertTrue(candidates.stream().allMatch(d -> activeGenId.equals(d.getMetadata().get("generationId"))),
+                "All candidates in final fused list must belong to the active generation");
+
+        realLucene.close();
+    }
+
+    @Test
+    @DisplayName("Hybrid retrieval switches to degraded sparse-only when all dense candidates are stale")
+    void testHybridRetrievalDegradesToSparseWhenAllDenseCandidatesStale() throws Exception {
+        RetrievalConfig retConfig = new RetrievalConfig();
+        retConfig.setSparseEnabled(true);
+        retConfig.setIndexDir(tempDir.resolve("sparse-store-hybrid-degraded").toString());
+        LuceneGenerationStore realLucene = new LuceneGenerationStore(retConfig, new LuceneDocumentMapper(), new LuceneQueryBuilder(retConfig));
+
+        String repoId = "hybrid-degraded-repo";
+        var session = realLucene.stageGeneration(repoId);
+        String activeGenId = session.getGenerationName();
+        session.writeDocuments(List.of(
+                new Document("doc-fresh-sparse", "void searchMethod() {}", Map.of("repositoryId", repoId, "generationId", activeGenId))
+        ));
+        realLucene.publishGeneration(session);
+
+        String oldGenId = "gen_old_999";
+
+        // Dense returns ONLY stale docs
+        testVectorStore.defaultSearchResults = List.of(
+                new Document("doc-stale-dense", "void searchMethod() {}", Map.of("repositoryId", repoId, "generationId", oldGenId))
+        );
+
+        RetrievalStrategySelector filteringSelector = new RetrievalStrategySelector(
+                testVectorStore, testJdbcTemplate, symbolExtractor, config, archBuilder,
+                new ObjectMapper(), null, realLucene, new ReciprocalRankFusion(retConfig), retConfig, null, null);
+
+        List<Document> candidates = filteringSelector.fetchCandidates("searchMethod", 2, repoId, RetrievalStrategy.HYBRID, QueryIntent.METHOD);
+
+        assertEquals(1, candidates.size());
+        assertEquals("doc-fresh-sparse", candidates.get(0).getId());
+        assertEquals(RetrievalConstants.STATUS_DEGRADED_DENSE_FAILED,
+                candidates.get(0).getMetadata().get(RetrievalConstants.METADATA_RETRIEVAL_STATUS),
+                "Should report degraded sparse-only retrieval when all dense candidates are stale");
+
+        realLucene.close();
+    }
+
+    @Test
     @DisplayName("Deduplication keeps distinct package summaries separate")
     void testDeduplicateSeparatesDistinctPackageSummaries() throws Exception {
         Map<String, Object> meta1 = new HashMap<>();

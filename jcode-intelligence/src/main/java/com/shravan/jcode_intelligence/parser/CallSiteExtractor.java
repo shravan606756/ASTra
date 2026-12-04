@@ -199,9 +199,12 @@ public class CallSiteExtractor {
             log.warn("Call-site extraction failed reading {}: {}", file, e.getMessage());
             throw e;
         } catch (StackOverflowError e) {
-            log.warn("StackOverflowError during call-site symbol resolution in {}; returning {} record(s) collected so far",
+            log.warn("StackOverflowError during call-site symbol resolution in {} after collecting {} record(s)",
                     file, records.size());
-            return records;
+            throw new IllegalStateException(
+                    "Call-site extraction failed due to stack overflow for " + file
+                            + " after collecting " + records.size() + " record(s)",
+                    e);
         } catch (Exception e) {
             log.warn("Call-site extraction failed for {}: {}", file, e.getMessage());
             throw new IllegalStateException("Call-site extraction failed for " + file + ": " + e.getMessage(), e);

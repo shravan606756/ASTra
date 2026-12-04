@@ -1,7 +1,6 @@
 package com.shravan.jcode_intelligence.dto.request;
 
-import jakarta.validation.constraints.AssertTrue;
-
+@ValidChatRequestTarget
 public class ChatRequest {
 
     private String query;
@@ -31,15 +30,6 @@ public class ChatRequest {
         request.setCallTarget(callTarget);
         request.setIncludeExplanation(Boolean.TRUE);
         return request;
-    }
-
-    @AssertTrue(message = "Query must not be blank")
-    public boolean isQueryOrCallTargetValid() {
-        if (mode == ChatMode.CALLS) {
-            return (callTarget != null && !callTarget.isBlank())
-                    || (query != null && !query.isBlank());
-        }
-        return query != null && !query.isBlank();
     }
 
     public String getQuery() {

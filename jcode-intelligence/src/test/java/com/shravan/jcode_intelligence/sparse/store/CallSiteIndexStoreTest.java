@@ -231,6 +231,37 @@ class CallSiteIndexStoreTest {
         assertTrue(capped.truncated());
     }
 
+    @Test
+    @DisplayName("Linked manifest treats missing/null live sparse generation as GENERATION_MISMATCH while unlinked manifest remains READY")
+    void testLinkedMissingSparseGenerationRejectedAndUnlinkedStaysReady() throws Exception {
+        LuceneGenerationStore mockSparse = org.mockito.Mockito.mock(LuceneGenerationStore.class);
+        CallSiteIndexStore linkedStore = new CallSiteIndexStore(tempDir.resolve("linked-cs"), mockSparse);
+        try {
+            // 1. Linked manifest (sparseGenerationId = "sparse-gen-1") with missing/null live sparse generation -> GENERATION_MISMATCH
+            org.mockito.Mockito.when(mockSparse.getCurrentGeneration("linked-repo"))
+                    .thenReturn(java.util.Optional.empty());
+            org.mockito.Mockito.when(mockSparse.hasIndex("linked-repo")).thenReturn(false);
+            org.mockito.Mockito.when(mockSparse.isGenerationReady("linked-repo")).thenReturn(false);
+
+            var linkedSession = linkedStore.stageGeneration("linked-repo", "cs-1", "sparse-gen-1", "rev1");
+            linkedStore.publishGeneration(linkedSession);
+
+            CallSiteIndexStore.IndexInspection linkedInspection = linkedStore.inspectRepository("linked-repo");
+            assertEquals(CallSiteIndexStore.IndexStatus.GENERATION_MISMATCH, linkedInspection.status());
+
+            // 2. Deliberately unlinked manifest (sparseGenerationId = null) -> remains READY
+            org.mockito.Mockito.when(mockSparse.getCurrentGeneration("unlinked-repo"))
+                    .thenReturn(java.util.Optional.empty());
+            var unlinkedSession = linkedStore.stageGeneration("unlinked-repo", "cs-2", null, "rev1");
+            linkedStore.publishGeneration(unlinkedSession);
+
+            CallSiteIndexStore.IndexInspection unlinkedInspection = linkedStore.inspectRepository("unlinked-repo");
+            assertEquals(CallSiteIndexStore.IndexStatus.READY, unlinkedInspection.status());
+        } finally {
+            linkedStore.close();
+        }
+    }
+
     private static CallSiteRecord callRecord(CallKind kind,
                                              String repoId,
                                              String filePath,

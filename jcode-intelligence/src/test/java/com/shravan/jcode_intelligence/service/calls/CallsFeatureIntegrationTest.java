@@ -72,6 +72,7 @@ import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.PrintStream;
+import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -588,6 +589,70 @@ class CallsFeatureIntegrationTest {
         String rendered = out.toString(StandardCharsets.UTF_8);
         assertTrue(rendered.contains("BackupAsyncWorker"));
         assertTrue(rendered.contains("Supporting Sources"));
+    }
+
+    @Test
+    @DisplayName("CallSiteExtractor propagates unreadable file failures while preserving valid empty scans")
+    void testUnreadableFileFailureDistinguishableFromEmptyScan() throws IOException {
+        Path project = tempDir.resolve("repo-empty-and-missing");
+        Path emptyClass = project.resolve("com/example/Marker.java");
+        writeJava(project, "com/example/Marker.java", """
+                package com.example;
+                public class Marker {
+                }
+                """);
+
+        // Valid class with no calls succeeds with empty list
+        List<com.shravan.jcode_intelligence.model.calls.CallSiteRecord> validEmpty =
+                callSiteExtractor.extractAll(project, List.of(emptyClass), "repo-empty", "g1", null);
+        assertTrue(validEmpty.isEmpty());
+
+        // Missing / unreadable file must throw rather than silently returning List.of()
+        Path missingFile = project.resolve("com/example/MissingSource.java");
+        assertThrows(UncheckedIOException.class, () ->
+                callSiteExtractor.extractAll(project, List.of(missingFile), "repo-empty", "g1", null));
+    }
+
+    @Test
+    @DisplayName("Coordinated publish failure restores prior call-site generation and rolls back un-live dense vectors")
+    void testCoordinatedPublishFailureRollsBackCallSiteToPriorGeneration() throws IOException {
+        String repoId = "repo-coord-rollback";
+        Path fixture = createResilientStyleFixture(tempDir.resolve("repo-coord-proj"));
+
+        // Seed initial indexing generation cleanly
+        LuceneGenerationStore spySparse = spy(sparseStore);
+        IndexingServiceImpl initialIndexer = new IndexingServiceImpl(
+                parser, converter, vectorStore, mock(GitService.class), jdbcTemplate,
+                packageSummaryGenerator, statisticsCalculator, budgetValidator, chunkingConfig,
+                mock(RepositoryManagementService.class), new RepositoryConcurrencyManager(),
+                null, null, null, null, null, spySparse, callSiteExtractor, callSiteStore
+        );
+        initialIndexer.indexProject(fixture.toString(), repoId);
+        String gen1CallSiteDir = callSiteStore.getCurrentGeneration(repoId).orElseThrow();
+        String gen1SparseDir = spySparse.getCurrentGeneration(repoId).orElseThrow();
+
+        // Simulate sparse publish failure AFTER callSite publish succeeds on reindex
+        doThrow(new RuntimeException("Disk full on sparse publish"))
+                .when(spySparse).publishGeneration(any(LuceneGenerationStore.StagingSession.class));
+        JdbcTemplate trackingJdbc = mock(JdbcTemplate.class);
+        RepositoryManagementService mockRepoMgmt = mock(RepositoryManagementService.class);
+        IndexingServiceImpl failingReindexer = new IndexingServiceImpl(
+                parser, converter, vectorStore, mock(GitService.class), trackingJdbc,
+                packageSummaryGenerator, statisticsCalculator, budgetValidator, chunkingConfig,
+                mockRepoMgmt, new RepositoryConcurrencyManager(),
+                null, null, null, null, null, spySparse, callSiteExtractor, callSiteStore
+        );
+
+        assertThrows(RuntimeException.class, () -> failingReindexer.indexProject(fixture.toString(), repoId));
+
+        // Call-site store and sparse store remain aligned at gen1
+        assertEquals(gen1CallSiteDir, callSiteStore.getCurrentGeneration(repoId).orElse(null));
+        assertEquals(gen1SparseDir, spySparse.getCurrentGeneration(repoId).orElse(null));
+        assertEquals(CallSiteIndexStore.IndexStatus.READY, callSiteStore.inspectRepository(repoId).status());
+
+        // Dense vectors were deleted both pre-write and on publish rollback (un-live generation cleaned up)
+        verify(trackingJdbc, atLeast(2)).update(contains("DELETE FROM vector_store"), eq(repoId));
+        verify(mockRepoMgmt).markRepositoryInconsistent(eq(repoId), anyString());
     }
 
     private Path createResilientStyleFixture(Path root) throws IOException {

@@ -46,4 +46,12 @@ public class RepositoryController {
         }
         return ResponseEntity.ok(repositoryManagementService.getRepositoryStats(repositoryId.trim()));
     }
+
+    @GetMapping("/{id}/usable")
+    public ResponseEntity<Boolean> isRepositoryUsable(@PathVariable("id") String repositoryId) {
+        if (repositoryId == null || repositoryId.isBlank()) {
+            throw new IllegalArgumentException("repositoryId must not be null or blank");
+        }
+        return ResponseEntity.ok(repositoryManagementService.hasUsableIndex(repositoryId.trim()));
+    }
 }

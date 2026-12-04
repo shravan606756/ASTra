@@ -358,4 +358,51 @@ class RepositoryManagementServiceTransactionTest {
         String expectedSql = "UPDATE custom_schema.custom_vectors SET metadata = metadata - 'generationId' WHERE id = ?::uuid";
         verify(jdbcTemplate).batchUpdate(eq(expectedSql), eq(java.util.List.of("id-1")), eq(500), any());
     }
+
+    @Test
+    @DisplayName("hasUsableIndex rejects inconsistent statistics rows, accepts dense or sparse-only indexes, and rejects missing indexes")
+    void testHasUsableIndexSemantics() {
+        JdbcTemplate jdbcTemplate = mock(JdbcTemplate.class);
+        LuceneGenerationStore store = mock(LuceneGenerationStore.class);
+        RepositoryManagementServiceImpl service =
+                new RepositoryManagementServiceImpl(jdbcTemplate, new RepositoryConcurrencyManager(), store);
+
+        // 1. Repository retained solely as an INCONSISTENT statistics row -> must be rejected
+        when(jdbcTemplate.queryForList(eq("SELECT status FROM repository_statistics WHERE repository_id = ?"),
+                eq(String.class), eq("failed-repo")))
+                .thenReturn(java.util.List.of("INCONSISTENT"));
+        assertFalse(service.hasUsableIndex("failed-repo"));
+
+        // 2. Repository represented in vector_store and not marked INCONSISTENT -> usable
+        when(jdbcTemplate.queryForList(eq("SELECT status FROM repository_statistics WHERE repository_id = ?"),
+                eq(String.class), eq("dense-repo")))
+                .thenReturn(java.util.List.of("CONSISTENT"));
+        when(jdbcTemplate.queryForObject(
+                eq("SELECT EXISTS(SELECT 1 FROM public.vector_store WHERE metadata->>'repositoryId' = ?)"),
+                eq(Boolean.class), eq("dense-repo")))
+                .thenReturn(Boolean.TRUE);
+        assertTrue(service.hasUsableIndex("dense-repo"));
+
+        // 3. Repository represented ONLY in the sparse store -> usable
+        when(jdbcTemplate.queryForList(eq("SELECT status FROM repository_statistics WHERE repository_id = ?"),
+                eq(String.class), eq("sparse-only")))
+                .thenReturn(java.util.List.of());
+        when(jdbcTemplate.queryForObject(
+                eq("SELECT EXISTS(SELECT 1 FROM public.vector_store WHERE metadata->>'repositoryId' = ?)"),
+                eq(Boolean.class), eq("sparse-only")))
+                .thenReturn(Boolean.FALSE);
+        when(store.isGenerationReady("sparse-only")).thenReturn(true);
+        assertTrue(service.hasUsableIndex("sparse-only"));
+
+        // 4. Repository with only empty/unready backing stores -> rejected
+        when(jdbcTemplate.queryForList(eq("SELECT status FROM repository_statistics WHERE repository_id = ?"),
+                eq(String.class), eq("empty-repo")))
+                .thenReturn(java.util.List.of("CONSISTENT"));
+        when(jdbcTemplate.queryForObject(
+                eq("SELECT EXISTS(SELECT 1 FROM public.vector_store WHERE metadata->>'repositoryId' = ?)"),
+                eq(Boolean.class), eq("empty-repo")))
+                .thenReturn(Boolean.FALSE);
+        when(store.isGenerationReady("empty-repo")).thenReturn(false);
+        assertFalse(service.hasUsableIndex("empty-repo"));
+    }
 }

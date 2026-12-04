@@ -49,9 +49,9 @@ public class AstraCli {
         // -- Local commands (no API client needed) --------------------------
         ExitCommand exitCmd = new ExitCommand(consoleUI);
         ClearCommand clearCmd = new ClearCommand(consoleUI);
-        UseCommand useCmd = new UseCommand(context, consoleUI);
 
         // -- API-backed commands --------------------------------------------
+        UseCommand useCmd = new UseCommand(apiClient, context, consoleUI);
         DoctorCommand doctorCmd = new DoctorCommand(apiClient, consoleUI);
         ReposCommand reposCmd = new ReposCommand(apiClient, consoleUI);
         RemoveCommand removeCmd = new RemoveCommand(apiClient, context, consoleUI);

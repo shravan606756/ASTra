@@ -889,7 +889,7 @@ class CallsFeatureIntegrationTest {
     }
 
     @Test
-    @DisplayName("CallSiteExtractor catches StackOverflowError cleanly while propagating OutOfMemoryError")
+    @DisplayName("CallSiteExtractor propagates StackOverflowError as failure while keeping OutOfMemoryError unmasked")
     void testStackOverflowCaughtWhileOutOfMemoryPropagates() throws Exception {
         Path project = tempDir.resolve("repo-errors");
         Path file = project.resolve("com/example/Simple.java");
@@ -909,15 +909,188 @@ class CallsFeatureIntegrationTest {
         ctor.setAccessible(true);
         CallSiteExtractor.ExtractionContext soCtx = (CallSiteExtractor.ExtractionContext) ctor.newInstance(
                 project, mockStackOverflowParser, null, "repo-errors", "g1", null);
-        List<com.shravan.jcode_intelligence.model.calls.CallSiteRecord> soResult =
-                assertDoesNotThrow(() -> callSiteExtractor.extractFromFile(soCtx, file));
-        assertTrue(soResult.isEmpty());
+        IllegalStateException soEx = assertThrows(IllegalStateException.class,
+                () -> callSiteExtractor.extractFromFile(soCtx, file));
+        assertInstanceOf(StackOverflowError.class, soEx.getCause());
 
         JavaParser mockOomParser = mock(JavaParser.class);
         when(mockOomParser.parse(any(Path.class))).thenThrow(new OutOfMemoryError("Simulated OOM"));
         CallSiteExtractor.ExtractionContext oomCtx = (CallSiteExtractor.ExtractionContext) ctor.newInstance(
                 project, mockOomParser, null, "repo-errors", "g1", null);
         assertThrows(OutOfMemoryError.class, () -> callSiteExtractor.extractFromFile(oomCtx, file));
+    }
+
+    @Test
+    @DisplayName("StackOverflowError after partial call collection fails extraction and discards staging generation")
+    void testStackOverflowAfterCollectingCallRecordDiscardsStagingGeneration() throws Exception {
+        Path project = tempDir.resolve("repo-partial-soe");
+        Path file = project.resolve("com/example/PartialCaller.java");
+        writeJava(project, "com/example/PartialCaller.java", """
+                package com.example;
+                public class PartialCaller {
+                    public void firstTarget() {}
+                    public void secondTarget() {}
+                    public void execute() {
+                        firstTarget();
+                    }
+                }
+                """);
+
+        var realParse = new JavaParserConfig().javaParser().parse(file);
+        var spyCu = spy(realParse.getResult().orElseThrow());
+        doThrow(new StackOverflowError("Overflow after collecting call record"))
+                .when(spyCu).findAll(com.github.javaparser.ast.expr.ObjectCreationExpr.class);
+
+        JavaParser stubParser = mock(JavaParser.class);
+        when(stubParser.parse(file)).thenReturn(new com.github.javaparser.ParseResult<>(spyCu, List.of(), null));
+
+        var ctor = CallSiteExtractor.ExtractionContext.class.getDeclaredConstructors()[0];
+        ctor.setAccessible(true);
+        CallSiteExtractor.ExtractionContext ctx = (CallSiteExtractor.ExtractionContext) ctor.newInstance(
+                project, stubParser, null, "repo-partial-soe", "g1", null);
+
+        IllegalStateException directEx = assertThrows(IllegalStateException.class,
+                () -> callSiteExtractor.extractFromFile(ctx, file));
+        assertInstanceOf(StackOverflowError.class, directEx.getCause());
+        assertTrue(directEx.getMessage().contains("1 record(s)") || directEx.getMessage().contains("record(s)"),
+                "Expected failure message after partial collection, got: " + directEx.getMessage());
+
+        // End-to-end through IndexingServiceImpl: staging generation must be discarded, not published as READY
+        CallSiteExtractor spyExtractor = spy(callSiteExtractor);
+        when(spyExtractor.extractAll(any(), anyList(), eq("repo-partial-soe"), any(), any()))
+                .thenThrow(directEx);
+
+        IndexingServiceImpl partialIndexer = new IndexingServiceImpl(
+                parser, converter, vectorStore, mock(GitService.class), jdbcTemplate,
+                packageSummaryGenerator, statisticsCalculator, budgetValidator, chunkingConfig,
+                mock(RepositoryManagementService.class), new RepositoryConcurrencyManager(),
+                null, null, null, null, null, sparseStore, spyExtractor, callSiteStore
+        );
+        assertThrows(RuntimeException.class,
+                () -> partialIndexer.indexProject(project.toString(), "repo-partial-soe"));
+
+        assertTrue(callSiteStore.getCurrentGeneration("repo-partial-soe").isEmpty(),
+                "Partial call-site generation must not be published on extraction failure");
+        CallsService service = new CallsService(callSiteStore, sparseStore, null, null);
+        CallLookupResponse lookup = service.lookup(ChatRequest.forCalls("PartialCaller.secondTarget", "repo-partial-soe"))
+                .getCallLookup();
+        assertNotEquals("NO_CALLERS", lookup.getStatus(),
+                "Incomplete extraction must not yield a false NO_CALLERS response");
+    }
+
+    @Test
+    @DisplayName("Supporting lookup paginates past Lucene fragment cap and falls back to DB when line coverage is missing")
+    void testSupportingLookupPastFragmentCapAndIncompleteCoverageFallback() throws IOException {
+        // Part 1: Real Lucene store with >55 METHOD_FRAGMENT chunks where call is in trailing fragment beyond single-page cap (50)
+        Path project = tempDir.resolve("repo-many-fragments");
+        StringBuilder statements = new StringBuilder();
+        for (int i = 0; i < 180; i++) {
+            statements.append("        int varStep").append(i).append(" = ").append(i).append(" * 2;\n");
+        }
+        statements.append("        lateFragmentTarget();\n");
+        writeJava(project, "com/example/HugeCaller.java", """
+                package com.example;
+                public class HugeCaller {
+                    public void lateFragmentTarget() {}
+                    public int runManyLines() {
+                """ + statements + """
+                        return 1;
+                    }
+                }
+                """);
+
+        ChunkingConfig tinyFragmentConfig = new ChunkingConfig() {
+            @Override
+            public int getMaxMethodChars() {
+                return 160;
+            }
+
+            @Override
+            public int getMaxFragmentChars() {
+                return 90;
+            }
+        };
+        JavaParser jp = new JavaParserConfig().javaParser();
+        MetadataExtractor meta = new MetadataExtractor();
+        var tinyEstimator = new CharBasedBudgetEstimator(tinyFragmentConfig);
+        ChunkGenerator tinyGen = new ChunkGenerator(
+                meta, new ClassSummaryBuilder(),
+                new MethodFragmenter(meta, tinyEstimator), tinyEstimator);
+        JavaProjectParser tinyFragParser = new JavaProjectParser(jp, new AstVisitor(tinyGen));
+
+        IndexingServiceImpl fragIndexer = new IndexingServiceImpl(
+                tinyFragParser, converter, vectorStore, mock(GitService.class), jdbcTemplate,
+                packageSummaryGenerator, statisticsCalculator, budgetValidator, tinyFragmentConfig,
+                mock(RepositoryManagementService.class), new RepositoryConcurrencyManager(),
+                null, null, null, null, null, sparseStore, callSiteExtractor, callSiteStore
+        );
+        fragIndexer.indexProject(project.toString(), "repo-many-fragments");
+
+        CallsService sparseOnlyService = new CallsService(callSiteStore, sparseStore, null, null);
+        ChatResponse sparseResp = sparseOnlyService.lookup(
+                ChatRequest.forCalls("lateFragmentTarget", "repo-many-fragments"));
+        assertEquals("FOUND", sparseResp.getCallLookup().getStatus());
+        String parentCallableId = sparseResp.getCallLookup().getConfirmedCalls().get(0).getCallerChunkId();
+        List<Document> allFragments = sparseStore.lookupByChunkIds("repo-many-fragments", List.of(parentCallableId));
+        assertTrue(allFragments.size() > 50,
+                "Fixture should produce >50 fragments to exceed single-page cap, got " + allFragments.size());
+        assertTrue(sparseResp.getSources().stream()
+                .anyMatch(src -> src.getContent() != null && src.getContent().contains("lateFragmentTarget()")),
+                "Trailing fragment beyond Lucene single-page cap must be returned in supportingSources");
+
+        // Part 2: If sparse returns only an earlier fragment that does not cover callLine, CallsService must fall back to DB
+        int callLine = sparseResp.getCallLookup().getConfirmedCalls().get(0).getLine();
+        Document earlyOnlyFrag = new Document(
+                "early-doc",
+                "int early = 0;",
+                java.util.Map.of(
+                        "type", "METHOD_FRAGMENT",
+                        "repositoryId", "repo-many-fragments",
+                        "className", "HugeCaller",
+                        "elementName", "runManyLines",
+                        "chunkId", parentCallableId + "#fragment1",
+                        "parentCallableId", parentCallableId,
+                        "startLine", 1,
+                        "endLine", 5
+                ));
+        Document coveringDbFrag = new Document(
+                "db-covering-doc",
+                "lateFragmentTarget();",
+                java.util.Map.of(
+                        "type", "METHOD_FRAGMENT",
+                        "repositoryId", "repo-many-fragments",
+                        "className", "HugeCaller",
+                        "elementName", "runManyLines",
+                        "chunkId", parentCallableId + "#fragmentLast",
+                        "parentCallableId", parentCallableId,
+                        "startLine", Math.max(6, callLine - 1),
+                        "endLine", callLine + 1
+                ));
+
+        LuceneGenerationStore partialSparse = mock(LuceneGenerationStore.class);
+        when(partialSparse.getCurrentGeneration("repo-many-fragments"))
+                .thenReturn(sparseStore.getCurrentGeneration("repo-many-fragments"));
+        when(partialSparse.hasIndex("repo-many-fragments")).thenReturn(true);
+        when(partialSparse.isGenerationReady("repo-many-fragments")).thenReturn(true);
+        when(partialSparse.lookupByChunkIds(eq("repo-many-fragments"), anyList()))
+                .thenReturn(List.of(earlyOnlyFrag));
+
+        JdbcTemplate mockDb = mock(JdbcTemplate.class);
+        when(mockDb.queryForObject(anyString(), eq(Boolean.class), eq("repo-many-fragments")))
+                .thenReturn(Boolean.TRUE);
+        when(mockDb.query(anyString(), any(org.springframework.jdbc.core.PreparedStatementSetter.class),
+                any(org.springframework.jdbc.core.RowMapper.class)))
+                .thenReturn(List.of(coveringDbFrag));
+
+        CallsService fallbackService = new CallsService(callSiteStore, partialSparse, mockDb, null);
+        ChatResponse fallbackResp = fallbackService.lookup(
+                ChatRequest.forCalls("lateFragmentTarget", "repo-many-fragments"));
+
+        verify(mockDb).query(anyString(), any(org.springframework.jdbc.core.PreparedStatementSetter.class),
+                any(org.springframework.jdbc.core.RowMapper.class));
+        assertTrue(fallbackResp.getSources().stream()
+                .anyMatch(src -> src.getContent() != null && src.getContent().contains("lateFragmentTarget()")),
+                "DB fallback must run when sparse fragments miss the call line");
     }
 
     private Path createResilientStyleFixture(Path root) throws IOException {

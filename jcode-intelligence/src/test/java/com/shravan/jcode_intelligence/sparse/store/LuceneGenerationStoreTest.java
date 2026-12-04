@@ -934,4 +934,34 @@ class LuceneGenerationStoreTest {
         assertTrue(published.contains(gen3Name));
         assertFalse(published.contains(gen2Name));
     }
+
+    @Test
+    @DisplayName("lookupByChunkIds paginates beyond the single-page result cap for multi-fragment callables")
+    void testLookupByChunkIdsPaginatesBeyondSinglePageCap() throws Exception {
+        String repoId = "repo-frag-paginate";
+        String parentId = "com.example.BigService::METHOD::process()";
+        LuceneGenerationStore.StagingSession session = store.stageGeneration(repoId, "rev-frag");
+        List<Document> docs = new ArrayList<>();
+        for (int i = 1; i <= 75; i++) {
+            docs.add(new Document(
+                    "frag-" + i,
+                    "fragment body " + i,
+                    Map.of(
+                            "repositoryId", repoId,
+                            "chunkId", "com.example.BigService::METHOD_FRAGMENT::METHOD::process()#fragment" + i,
+                            "parentCallableId", parentId,
+                            "type", "METHOD_FRAGMENT",
+                            "startLine", i * 10,
+                            "endLine", i * 10 + 9
+                    )));
+        }
+        session.writeDocuments(docs);
+        store.publishGeneration(session);
+
+        List<Document> found = store.lookupByChunkIds(repoId, List.of(parentId));
+        assertEquals(75, found.size(), "All 75 fragments must be returned beyond the 50-doc page cap");
+        assertTrue(found.stream().anyMatch(d ->
+                ("com.example.BigService::METHOD_FRAGMENT::METHOD::process()#fragment75")
+                        .equals(d.getMetadata().get("chunkId"))));
+    }
 }

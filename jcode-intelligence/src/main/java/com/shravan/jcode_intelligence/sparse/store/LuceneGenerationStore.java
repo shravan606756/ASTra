@@ -186,6 +186,7 @@ public class LuceneGenerationStore implements AutoCloseable {
         private final String revision;
         private final AtomicBoolean isClosed = new AtomicBoolean(false);
         private final AtomicInteger stagedDocsCount = new AtomicInteger(0);
+        private final AtomicBoolean currentPointerCommitted = new AtomicBoolean(false);
 
         public StagingSession(String repositoryId, String generationName, Path stagingDir,
                               Directory directory, IndexWriter indexWriter, LuceneDocumentMapper mapper) {
@@ -226,6 +227,14 @@ public class LuceneGenerationStore implements AutoCloseable {
 
         public IndexWriter getIndexWriter() {
             return indexWriter;
+        }
+
+        public boolean isCurrentPointerCommitted() {
+            return currentPointerCommitted.get();
+        }
+
+        void markCurrentPointerCommitted() {
+            currentPointerCommitted.set(true);
         }
 
         public void writeDocuments(List<Document> documents) throws IOException {
@@ -346,6 +355,7 @@ public class LuceneGenerationStore implements AutoCloseable {
                         StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE);
 
                 atomicMoveWithRetry(currentTmp, currentFile);
+                session.markCurrentPointerCommitted();
             } finally {
                 try {
                     Files.deleteIfExists(currentTmp);
@@ -735,6 +745,17 @@ public class LuceneGenerationStore implements AutoCloseable {
         } catch (Exception e) {
             log.debug("Failed to read current generation for repo {}: {}", repositoryId, e.getMessage());
             return java.util.Optional.empty();
+        }
+    }
+
+    public boolean hasCurrentPointerFile(String repositoryId) {
+        if (!isValidRepositoryId(repositoryId)) {
+            return false;
+        }
+        try {
+            return Files.exists(resolveRepoDir(repositoryId).resolve("CURRENT"));
+        } catch (Exception e) {
+            return true;
         }
     }
 

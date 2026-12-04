@@ -428,13 +428,12 @@ public class IndexingServiceImpl implements IndexingService {
             }
         }
 
-        String priorCallSiteGenDir = (callSiteIndexStore != null)
-                ? callSiteIndexStore.getCurrentGeneration(safeRepoId).orElse(null)
-                : null;
+        String priorCallSiteGenDir = null;
         String newCallSiteGenId = null;
         CallSiteIndexStore.StagingSession callSiteSession = null;
         if (callSiteIndexStore != null) {
             try {
+                priorCallSiteGenDir = callSiteIndexStore.readPriorGenerationOrThrow(safeRepoId).orElse(null);
                 String sparseGenId = (sparseSession != null) ? sparseSession.getGenerationName() : null;
                 callSiteSession = callSiteIndexStore.stageGeneration(safeRepoId, sparseGenId, sparseGenId, null);
                 newCallSiteGenId = callSiteSession.getGenerationId();
@@ -462,6 +461,7 @@ public class IndexingServiceImpl implements IndexingService {
             }
         }
 
+        final LuceneGenerationStore.StagingSession stagedSparseSession = sparseSession;
         boolean callSitePublished = false;
         boolean sparsePublished = false;
         boolean denseRollbackHandled = false;
@@ -687,7 +687,9 @@ public class IndexingServiceImpl implements IndexingService {
                                 sparseCount, documents.size(), safeRepoId);
                     }
                 } catch (Exception e) {
-                    if (isSparseGenerationLive(safeRepoId, stagedSparseGenName, sparsePublished)) {
+                    SparseLiveState sparseState = assessSparseLiveState(
+                            safeRepoId, stagedSparseGenName, sparsePublished, stagedSparseSession);
+                    if (sparseState == SparseLiveState.LIVE) {
                         sparsePublished = true;
                         sparseSession = null;
                         log.warn(
@@ -697,6 +699,24 @@ public class IndexingServiceImpl implements IndexingService {
                                 "Post-publish check failed after sparse generation became live for repository "
                                         + safeRepoId,
                                 e);
+                    }
+                    if (sparseState == SparseLiveState.UNKNOWN) {
+                        sparseSession = null;
+                        denseRollbackHandled = true;
+                        log.error(
+                                "[INDEX INCONSISTENCY] Unable to determine whether sparse generation '{}' became live for repository '{}'; preserving staged sparse and dense rows without rolling back call sites: {}",
+                                stagedSparseGenName, safeRepoId, e.getMessage(), e);
+                        if (repositoryManagementService != null) {
+                            try {
+                                repositoryManagementService.markRepositoryInconsistent(safeRepoId,
+                                        "Sparse publication status is unknown: " + e.getMessage());
+                            } catch (Exception markEx) {
+                                log.error("Failed to mark repository '{}' inconsistent: {}", safeRepoId,
+                                        markEx.getMessage());
+                            }
+                        }
+                        throw new RuntimeException(
+                                "Sparse publication status unknown for repository " + safeRepoId, e);
                     }
                     log.error(
                             "[INDEX INCONSISTENCY] Failed to publish sparse generation for repository '{}' after dense data was indexed; rolling back coordinated stores: {}",
@@ -711,7 +731,7 @@ public class IndexingServiceImpl implements IndexingService {
                                 safeRepoId, priorCallSiteGenDir, newCallSiteGenId);
                         callSitePublished = false;
                     }
-                    // Remove newly written dense rows only because the new sparse generation never went live
+                    // Remove newly written dense rows only because the new sparse generation was confirmed not live
                     try {
                         deleteExistingRepositoryVectors(safeRepoId);
                         denseRollbackHandled = true;
@@ -739,9 +759,24 @@ public class IndexingServiceImpl implements IndexingService {
                 }
             }
         } catch (Throwable t) {
-            boolean sparseLive = isSparseGenerationLive(safeRepoId, stagedSparseGenName, sparsePublished);
-            boolean newGenerationLive = sparseLive || (luceneGenerationStore == null && callSitePublished);
-            if (!newGenerationLive) {
+            SparseLiveState sparseState = assessSparseLiveState(
+                    safeRepoId, stagedSparseGenName, sparsePublished, stagedSparseSession);
+            boolean newGenerationLive = (sparseState == SparseLiveState.LIVE)
+                    || (luceneGenerationStore == null && callSitePublished);
+            if (sparseState == SparseLiveState.UNKNOWN) {
+                log.error(
+                        "[INDEX INCONSISTENCY] Indexing run failed for repository '{}' with unknown sparse publication status; skipping destructive rollback: {}",
+                        safeRepoId, t.getMessage());
+                if (!denseRollbackHandled && repositoryManagementService != null) {
+                    try {
+                        repositoryManagementService.markRepositoryInconsistent(safeRepoId,
+                                "Sparse publication status unknown after indexing failure: " + t.getMessage());
+                    } catch (Exception statusEx) {
+                        log.error("Failed to persist inconsistent repository status for '{}': {}", safeRepoId,
+                                statusEx.getMessage());
+                    }
+                }
+            } else if (!newGenerationLive) {
                 log.error(
                         "[INDEX INCONSISTENCY] Indexing run failed for repository '{}' before new generation became live: {}",
                         safeRepoId, t.getMessage());
@@ -814,23 +849,37 @@ public class IndexingServiceImpl implements IndexingService {
         return documents.size();
     }
 
-    private boolean isSparseGenerationLive(String safeRepoId,
-                                           String stagedSparseGenName,
-                                           boolean sparsePublished) {
-        if (sparsePublished) {
-            return true;
+    private enum SparseLiveState {
+        LIVE,
+        NOT_LIVE,
+        UNKNOWN
+    }
+
+    private SparseLiveState assessSparseLiveState(String safeRepoId,
+                                                  String stagedSparseGenName,
+                                                  boolean sparsePublished,
+                                                  LuceneGenerationStore.StagingSession stagedSparseSession) {
+        if (sparsePublished || (stagedSparseSession != null && stagedSparseSession.isCurrentPointerCommitted())) {
+            return SparseLiveState.LIVE;
         }
         if (luceneGenerationStore == null || stagedSparseGenName == null || stagedSparseGenName.isBlank()) {
-            return false;
+            return SparseLiveState.NOT_LIVE;
         }
         try {
-            return luceneGenerationStore.getCurrentGeneration(safeRepoId)
-                    .map(stagedSparseGenName::equals)
-                    .orElse(false);
+            java.util.Optional<String> current = luceneGenerationStore.getCurrentGeneration(safeRepoId);
+            if (current.isPresent()) {
+                return stagedSparseGenName.equals(current.get())
+                        ? SparseLiveState.LIVE
+                        : SparseLiveState.NOT_LIVE;
+            }
+            if (luceneGenerationStore.hasCurrentPointerFile(safeRepoId)) {
+                return SparseLiveState.UNKNOWN;
+            }
+            return SparseLiveState.NOT_LIVE;
         } catch (Exception checkEx) {
             log.warn("Failed to verify live sparse generation for repository '{}': {}",
                     safeRepoId, checkEx.getMessage());
-            return false;
+            return SparseLiveState.UNKNOWN;
         }
     }
 

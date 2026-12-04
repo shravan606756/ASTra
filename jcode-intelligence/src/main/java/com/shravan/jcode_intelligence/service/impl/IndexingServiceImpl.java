@@ -407,11 +407,13 @@ public class IndexingServiceImpl implements IndexingService {
 
         // Stage validated converted documents into sparse index before dense deletion
         LuceneGenerationStore.StagingSession sparseSession = null;
+        String stagedSparseGenName = null;
         if (luceneGenerationStore != null) {
             try {
                 log.info("[SPARSE STAGING] Staging {} validated document(s) for repository '{}'...", documents.size(),
                         safeRepoId);
                 sparseSession = luceneGenerationStore.stageGeneration(safeRepoId);
+                stagedSparseGenName = sparseSession.getGenerationName();
                 sparseSession.writeDocuments(documents);
                 log.info("[SPARSE STAGING COMPLETE] Successfully staged {} document(s) in generation '{}'",
                         documents.size(), sparseSession.getGenerationName());
@@ -673,8 +675,10 @@ public class IndexingServiceImpl implements IndexingService {
             if (sparseSession != null && luceneGenerationStore != null) {
                 try {
                     luceneGenerationStore.publishGeneration(sparseSession);
+                    sparsePublished = true;
+                    sparseSession = null;
                     log.info("[SPARSE PUBLISH COMPLETE] Published sparse generation '{}' for repository '{}'",
-                            sparseSession.getGenerationName(), safeRepoId);
+                            stagedSparseGenName, safeRepoId);
 
                     int sparseCount = luceneGenerationStore.getDocumentCount(safeRepoId);
                     if (sparseCount != documents.size()) {
@@ -682,14 +686,25 @@ public class IndexingServiceImpl implements IndexingService {
                                 "[SPARSE COUNT MISMATCH] Published sparse index document count ({}) does not match input document count ({}) for repository '{}'",
                                 sparseCount, documents.size(), safeRepoId);
                     }
-                    sparsePublished = true;
-                    sparseSession = null;
                 } catch (Exception e) {
+                    if (isSparseGenerationLive(safeRepoId, stagedSparseGenName, sparsePublished)) {
+                        sparsePublished = true;
+                        sparseSession = null;
+                        log.warn(
+                                "[SPARSE POST-PUBLISH WARNING] Failure after sparse generation '{}' became live for repository '{}'; retaining live stores: {}",
+                                stagedSparseGenName, safeRepoId, e.getMessage(), e);
+                        throw new RuntimeException(
+                                "Post-publish check failed after sparse generation became live for repository "
+                                        + safeRepoId,
+                                e);
+                    }
                     log.error(
                             "[INDEX INCONSISTENCY] Failed to publish sparse generation for repository '{}' after dense data was indexed; rolling back coordinated stores: {}",
                             safeRepoId, e.getMessage(), e);
-                    luceneGenerationStore.discardGeneration(sparseSession);
-                    sparseSession = null;
+                    if (sparseSession != null) {
+                        luceneGenerationStore.discardGeneration(sparseSession);
+                        sparseSession = null;
+                    }
                     boolean callSiteRollbackFailed = false;
                     if (callSitePublished && callSiteIndexStore != null) {
                         callSiteRollbackFailed = !rollbackCallSiteGeneration(
@@ -724,7 +739,8 @@ public class IndexingServiceImpl implements IndexingService {
                 }
             }
         } catch (Throwable t) {
-            boolean newGenerationLive = sparsePublished || (luceneGenerationStore == null && callSitePublished);
+            boolean sparseLive = isSparseGenerationLive(safeRepoId, stagedSparseGenName, sparsePublished);
+            boolean newGenerationLive = sparseLive || (luceneGenerationStore == null && callSitePublished);
             if (!newGenerationLive) {
                 log.error(
                         "[INDEX INCONSISTENCY] Indexing run failed for repository '{}' before new generation became live: {}",
@@ -796,6 +812,26 @@ public class IndexingServiceImpl implements IndexingService {
         }
 
         return documents.size();
+    }
+
+    private boolean isSparseGenerationLive(String safeRepoId,
+                                           String stagedSparseGenName,
+                                           boolean sparsePublished) {
+        if (sparsePublished) {
+            return true;
+        }
+        if (luceneGenerationStore == null || stagedSparseGenName == null || stagedSparseGenName.isBlank()) {
+            return false;
+        }
+        try {
+            return luceneGenerationStore.getCurrentGeneration(safeRepoId)
+                    .map(stagedSparseGenName::equals)
+                    .orElse(false);
+        } catch (Exception checkEx) {
+            log.warn("Failed to verify live sparse generation for repository '{}': {}",
+                    safeRepoId, checkEx.getMessage());
+            return false;
+        }
     }
 
     private boolean rollbackCallSiteGeneration(String safeRepoId,

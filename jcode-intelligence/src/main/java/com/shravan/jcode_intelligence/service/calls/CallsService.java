@@ -295,7 +295,7 @@ public class CallsService {
         if (jdbcTemplate != null) {
             List<String> missing = new ArrayList<>();
             for (String id : boundedIds) {
-                if (!byExactChunkId.containsKey(id) && !byParentCallableId.containsKey(id)) {
+                if (needsDatabaseFallback(id, byExactChunkId, byParentCallableId, callLinesByChunkId)) {
                     missing.add(id);
                 }
             }
@@ -319,14 +319,7 @@ public class CallsService {
             List<Document> fragments = byParentCallableId.get(id);
             if (fragments != null && !fragments.isEmpty()) {
                 List<Integer> callLines = callLinesByChunkId.getOrDefault(id, List.of());
-                List<Document> lineMatched = new ArrayList<>();
-                for (Document frag : fragments) {
-                    int start = metaInt(frag.getMetadata(), "startLine");
-                    int end = metaInt(frag.getMetadata(), "endLine");
-                    if (start > 0 && end >= start && callLines.stream().anyMatch(l -> l >= start && l <= end)) {
-                        lineMatched.add(frag);
-                    }
-                }
+                List<Document> lineMatched = collectLineMatchedFragments(fragments, callLines);
                 List<Document> selectedFragments = lineMatched.isEmpty() ? fragments : lineMatched;
                 for (Document frag : selectedFragments) {
                     if (addedDocIds.add(docKey(frag))) {
@@ -345,6 +338,49 @@ public class CallsService {
         return chunks;
     }
 
+    private boolean needsDatabaseFallback(String chunkId,
+                                          Map<String, Document> byExactChunkId,
+                                          Map<String, List<Document>> byParentCallableId,
+                                          Map<String, List<Integer>> callLinesByChunkId) {
+        if (byExactChunkId.containsKey(chunkId)) {
+            return false;
+        }
+        List<Document> fragments = byParentCallableId.get(chunkId);
+        if (fragments == null || fragments.isEmpty()) {
+            return true;
+        }
+        List<Integer> callLines = callLinesByChunkId.getOrDefault(chunkId, List.of());
+        if (callLines.isEmpty()) {
+            return false;
+        }
+        return !areAllCallLinesCovered(fragments, callLines);
+    }
+
+    private boolean areAllCallLinesCovered(List<Document> fragments, List<Integer> callLines) {
+        for (int line : callLines) {
+            if (fragments.stream().noneMatch(frag -> fragmentCoversLine(frag, line))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private List<Document> collectLineMatchedFragments(List<Document> fragments, List<Integer> callLines) {
+        List<Document> lineMatched = new ArrayList<>();
+        for (Document frag : fragments) {
+            if (callLines.stream().anyMatch(line -> fragmentCoversLine(frag, line))) {
+                lineMatched.add(frag);
+            }
+        }
+        return lineMatched;
+    }
+
+    private boolean fragmentCoversLine(Document frag, int line) {
+        int start = metaInt(frag.getMetadata(), "startLine");
+        int end = metaInt(frag.getMetadata(), "endLine");
+        return start > 0 && end >= start && line >= start && line <= end;
+    }
+
     private void indexRetrievedSupportingDoc(Document doc,
                                              String expectedRevision,
                                              Map<String, Document> byExactChunkId,
@@ -361,7 +397,11 @@ public class CallsService {
             parentCallableId = cid.replace("::METHOD_FRAGMENT::", "::").replaceAll("#fragment\\d+$", "");
         }
         if (parentCallableId != null && !parentCallableId.isBlank()) {
-            byParentCallableId.computeIfAbsent(parentCallableId, k -> new ArrayList<>()).add(doc);
+            List<Document> list = byParentCallableId.computeIfAbsent(parentCallableId, k -> new ArrayList<>());
+            String key = docKey(doc);
+            if (list.stream().noneMatch(existing -> Objects.equals(docKey(existing), key))) {
+                list.add(doc);
+            }
         }
     }
 

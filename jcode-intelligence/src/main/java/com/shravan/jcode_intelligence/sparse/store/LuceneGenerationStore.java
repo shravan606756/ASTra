@@ -571,11 +571,24 @@ public class LuceneGenerationStore implements AutoCloseable {
                     .add(new TermQuery(new Term("repositoryId", safeRepoId)), BooleanClause.Occur.MUST)
                     .add(chunkFilter.build(), BooleanClause.Occur.MUST)
                     .build();
-            TopDocs topDocs = holder.searcher.search(query, Math.max(added * 10, 50));
-            List<Document> results = new ArrayList<>(topDocs.scoreDocs.length);
-            for (ScoreDoc sd : topDocs.scoreDocs) {
-                org.apache.lucene.document.Document luceneDoc = holder.searcher.storedFields().document(sd.doc);
-                results.add(mapper.toSpringAiDocument(luceneDoc, sd.score));
+            int pageSize = Math.max(added * 10, 50);
+            List<Document> results = new ArrayList<>();
+            ScoreDoc after = null;
+            while (true) {
+                TopDocs topDocs = (after == null)
+                        ? holder.searcher.search(query, pageSize)
+                        : holder.searcher.searchAfter(after, query, pageSize);
+                if (topDocs.scoreDocs.length == 0) {
+                    break;
+                }
+                for (ScoreDoc sd : topDocs.scoreDocs) {
+                    org.apache.lucene.document.Document luceneDoc = holder.searcher.storedFields().document(sd.doc);
+                    results.add(mapper.toSpringAiDocument(luceneDoc, sd.score));
+                }
+                if (topDocs.scoreDocs.length < pageSize) {
+                    break;
+                }
+                after = topDocs.scoreDocs[topDocs.scoreDocs.length - 1];
             }
             return results;
         } catch (IOException e) {

@@ -499,7 +499,7 @@ public class CallSiteExtractor {
                     List.of(),
                     List.of()
             ));
-        } catch (Exception | StackOverflowError ignored) {
+        } catch (Exception ignored) {
             // Unresolved this()/super() is only emitted if a constructor name is meaningful; omit noisy super() errors
         }
     }
@@ -798,15 +798,17 @@ public class CallSiteExtractor {
 
     private record DisambiguationResult(ResolvedMethodDeclaration selected, String note) {}
 
+    private record SamTarget(ResolvedReferenceType declaringType, ResolvedMethodDeclaration method) {}
+
     private DisambiguationResult disambiguateOverloadedMethodRef(MethodReferenceExpr ref,
                                                                  List<ResolvedMethodDeclaration> overloads) {
-        ResolvedMethodDeclaration sam = resolveFunctionalInterfaceSam(ref);
+        SamTarget sam = resolveFunctionalInterfaceSam(ref);
         if (sam == null) {
             return new DisambiguationResult(null,
                     "Ambiguous overloaded method reference (" + overloads.size()
                             + " overloads): functional-interface target unavailable");
         }
-        int samParamCount = sam.getNumberOfParams();
+        int samParamCount = sam.method().getNumberOfParams();
         boolean isTypeScope = ref.getScope() instanceof TypeExpr;
 
         List<ResolvedMethodDeclaration> candidates = new ArrayList<>();
@@ -821,12 +823,9 @@ public class CallSiteExtractor {
             int samOffset = expectsUnboundReceiver ? 1 : 0;
             boolean compatible = true;
             for (int i = 0; i < candidate.getNumberOfParams(); i++) {
-                String candParamSimple = simplifyTypeName(safeDescribeType(candidate.getParam(i).getType()));
-                String samParamSimple = simplifyTypeName(safeDescribeType(sam.getParam(i + samOffset).getType()));
-                if (candParamSimple != null && samParamSimple != null
-                        && !candParamSimple.equals(samParamSimple)
-                        && !"Object".equals(samParamSimple)
-                        && !"Object".equals(candParamSimple)) {
+                ResolvedType candParamType = candidate.getParam(i).getType();
+                ResolvedType samParamType = resolveSubstitutedSamParamType(sam, i + samOffset);
+                if (!isMethodRefParamCompatible(candParamType, samParamType)) {
                     compatible = false;
                     break;
                 }
@@ -843,7 +842,46 @@ public class CallSiteExtractor {
                         + " overloads matched " + candidates.size() + " candidate(s) for functional interface)");
     }
 
-    private ResolvedMethodDeclaration resolveFunctionalInterfaceSam(MethodReferenceExpr ref) {
+    private ResolvedType resolveSubstitutedSamParamType(SamTarget sam, int paramIndex) {
+        ResolvedType rawType = sam.method().getParam(paramIndex).getType();
+        if (sam.declaringType() == null || rawType == null) {
+            return rawType;
+        }
+        try {
+            return sam.declaringType().typeParametersMap().replaceAll(rawType);
+        } catch (Exception | StackOverflowError ignored) {
+            return rawType;
+        }
+    }
+
+    private boolean isMethodRefParamCompatible(ResolvedType candidateParamType, ResolvedType samParamType) {
+        if (candidateParamType == null || samParamType == null) {
+            return true;
+        }
+        try {
+            if (candidateParamType.isAssignableBy(samParamType)) {
+                return true;
+            }
+            // Keep Object exemption strictly for java.lang.Object receiving any non-void value (e.g. primitive boxing)
+            return isJavaLangObject(candidateParamType) && !samParamType.isVoid();
+        } catch (Exception | StackOverflowError ignored) {
+            String candFqn = safeDescribeType(candidateParamType);
+            String samFqn = safeDescribeType(samParamType);
+            if ("java.lang.Object".equals(candFqn) && !"void".equals(samFqn)) {
+                return true;
+            }
+            String candSimple = simplifyTypeName(candFqn);
+            String samSimple = simplifyTypeName(samFqn);
+            return candSimple != null && candSimple.equals(samSimple);
+        }
+    }
+
+    private static boolean isJavaLangObject(ResolvedType type) {
+        return type.isReferenceType()
+                && "java.lang.Object".equals(type.asReferenceType().getQualifiedName());
+    }
+
+    private SamTarget resolveFunctionalInterfaceSam(MethodReferenceExpr ref) {
         try {
             ResolvedType targetType = ref.calculateResolvedType();
             if (!targetType.isReferenceType()) {
@@ -863,10 +901,32 @@ public class CallSiteExtractor {
                     }
                 }
             }
-            return abstractMethods.size() == 1 ? abstractMethods.get(0) : null;
+            if (abstractMethods.size() != 1) {
+                return null;
+            }
+            ResolvedMethodDeclaration samMethod = abstractMethods.get(0);
+            ResolvedReferenceType declaringRef = findDeclaringInterfaceType(refType, samMethod);
+            return new SamTarget(declaringRef, samMethod);
         } catch (Exception | StackOverflowError ignored) {
             return null;
         }
+    }
+
+    private ResolvedReferenceType findDeclaringInterfaceType(ResolvedReferenceType refType,
+                                                             ResolvedMethodDeclaration samMethod) {
+        String samDeclQName = safeQualifiedTypeName(samMethod.declaringType());
+        if (samDeclQName != null && samDeclQName.equals(refType.getQualifiedName())) {
+            return refType;
+        }
+        try {
+            for (ResolvedReferenceType ancestor : refType.getAllInterfacesAncestors()) {
+                if (samDeclQName != null && samDeclQName.equals(ancestor.getQualifiedName())) {
+                    return ancestor;
+                }
+            }
+        } catch (Exception | StackOverflowError ignored) {
+        }
+        return refType;
     }
 
     // ── Type Hierarchy & Spring Usage Extraction ──────────────
@@ -1297,6 +1357,8 @@ public class CallSiteExtractor {
 
     private boolean isLocalOrAnonymous(TypeDeclaration<?> type) {
         return type.findAncestor(CallableDeclaration.class).isPresent()
+                || type.findAncestor(CompactConstructorDeclaration.class).isPresent()
+                || type.findAncestor(InitializerDeclaration.class).isPresent()
                 || type.findAncestor(ObjectCreationExpr.class).isPresent();
     }
 

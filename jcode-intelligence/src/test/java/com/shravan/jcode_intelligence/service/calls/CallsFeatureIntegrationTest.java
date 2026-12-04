@@ -1040,7 +1040,7 @@ class CallsFeatureIntegrationTest {
         IllegalStateException directEx = assertThrows(IllegalStateException.class,
                 () -> callSiteExtractor.extractFromFile(ctx, file));
         assertInstanceOf(StackOverflowError.class, directEx.getCause());
-        assertTrue(directEx.getMessage().contains("1 record(s)") || directEx.getMessage().contains("record(s)"),
+        assertTrue(directEx.getMessage().contains("1 record(s)"),
                 "Expected failure message after partial collection, got: " + directEx.getMessage());
 
         // End-to-end through IndexingServiceImpl: staging generation must be discarded, not published as READY
@@ -1060,10 +1060,207 @@ class CallsFeatureIntegrationTest {
         assertTrue(callSiteStore.getCurrentGeneration("repo-partial-soe").isEmpty(),
                 "Partial call-site generation must not be published on extraction failure");
         CallsService service = new CallsService(callSiteStore, sparseStore, null, null);
-        CallLookupResponse lookup = service.lookup(ChatRequest.forCalls("PartialCaller.secondTarget", "repo-partial-soe"))
+        CallLookupResponse lookup = service.lookup(ChatRequest.forCalls("PartialCaller.firstTarget", "repo-partial-soe"))
                 .getCallLookup();
         assertNotEquals("NO_CALLERS", lookup.getStatus(),
                 "Incomplete extraction must not yield a false NO_CALLERS response");
+    }
+
+    @Test
+    @DisplayName("Unknown sparse CURRENT pointer status avoids destructive rollback of dense or call-site state")
+    void testUnknownSparseLiveStateSkipsDestructiveRollback() throws IOException {
+        String repoId = "repo-unknown-sparse-state";
+        Path fixture = createResilientStyleFixture(tempDir.resolve("repo-unknown-sparse-proj"));
+
+        IndexingServiceImpl initialIndexer = new IndexingServiceImpl(
+                parser, converter, vectorStore, mock(GitService.class), jdbcTemplate,
+                packageSummaryGenerator, statisticsCalculator, budgetValidator, chunkingConfig,
+                mock(RepositoryManagementService.class), new RepositoryConcurrencyManager(),
+                null, null, null, null, null, sparseStore, callSiteExtractor, callSiteStore
+        );
+        initialIndexer.indexProject(fixture.toString(), repoId);
+
+        LuceneGenerationStore spySparse = spy(sparseStore);
+        doThrow(new RuntimeException("Simulated publish error"))
+                .when(spySparse).publishGeneration(any(LuceneGenerationStore.StagingSession.class));
+        doThrow(new RuntimeException("CURRENT check I/O failure"))
+                .when(spySparse).getCurrentGeneration(repoId);
+
+        JdbcTemplate trackingJdbc = mock(JdbcTemplate.class);
+        RepositoryManagementService mockRepoMgmt = mock(RepositoryManagementService.class);
+        IndexingServiceImpl reindexer = new IndexingServiceImpl(
+                parser, converter, vectorStore, mock(GitService.class), trackingJdbc,
+                packageSummaryGenerator, statisticsCalculator, budgetValidator, chunkingConfig,
+                mockRepoMgmt, new RepositoryConcurrencyManager(),
+                null, null, null, null, null, spySparse, callSiteExtractor, callSiteStore
+        );
+
+        RuntimeException ex = assertThrows(RuntimeException.class,
+                () -> reindexer.indexProject(fixture.toString(), repoId));
+        assertTrue(ex.getMessage().contains("unknown"), ex.getMessage());
+
+        verify(spySparse, never()).discardGeneration(any());
+        verify(trackingJdbc, times(1)).update(contains("DELETE FROM vector_store"), eq(repoId));
+        verify(mockRepoMgmt).markRepositoryInconsistent(eq(repoId), contains("unknown"));
+    }
+
+    @Test
+    @DisplayName("Overloaded method ref assignability matches Integer->Number and rejects unrelated Object candidates")
+    void testOverloadedMethodRefAssignabilityAndObjectHandling() throws Exception {
+        Path project = tempDir.resolve("repo-overload-assignable");
+        Path file = project.resolve("com/example/Converters.java");
+        writeJava(project, "com/example/Converters.java", """
+                package com.example;
+                import java.util.function.Function;
+                public class Converters {
+                    public static String render(Number n) { return String.valueOf(n); }
+                    public static String render(String s) { return s; }
+                    public static String strict(String s) { return s; }
+                    public static String strict(Integer i) { return String.valueOf(i); }
+                    public void use() {
+                        Function<Integer, String> intToStr = Converters::render;
+                        Function<Object, String> objToStr = Converters::strict;
+                    }
+                }
+                """);
+
+        var combined = new com.github.javaparser.symbolsolver.resolution.typesolvers.CombinedTypeSolver(
+                new com.github.javaparser.symbolsolver.resolution.typesolvers.JavaParserTypeSolver(project),
+                new com.github.javaparser.symbolsolver.resolution.typesolvers.ReflectionTypeSolver(false));
+        var delegateResolver = new com.github.javaparser.symbolsolver.JavaSymbolSolver(combined);
+        com.github.javaparser.resolution.SymbolResolver fallbackTriggerResolver = new com.github.javaparser.resolution.SymbolResolver() {
+            @Override
+            public <T> T resolveDeclaration(com.github.javaparser.ast.Node node, Class<T> resultClass) {
+                if (node instanceof com.github.javaparser.ast.expr.MethodReferenceExpr) {
+                    throw new RuntimeException("Force method reference fallback");
+                }
+                return delegateResolver.resolveDeclaration(node, resultClass);
+            }
+
+            @Override
+            public <T> T toResolvedType(com.github.javaparser.ast.type.Type javaparserType, Class<T> resultClass) {
+                return delegateResolver.toResolvedType(javaparserType, resultClass);
+            }
+
+            @Override
+            public com.github.javaparser.resolution.types.ResolvedType calculateType(com.github.javaparser.ast.expr.Expression expression) {
+                return delegateResolver.calculateType(expression);
+            }
+
+            @Override
+            public com.github.javaparser.resolution.declarations.ResolvedReferenceTypeDeclaration toTypeDeclaration(com.github.javaparser.ast.Node node) {
+                return delegateResolver.toTypeDeclaration(node);
+            }
+        };
+        var cfg = new com.github.javaparser.ParserConfiguration()
+                .setLanguageLevel(com.github.javaparser.ParserConfiguration.LanguageLevel.JAVA_21)
+                .setSymbolResolver(fallbackTriggerResolver);
+        JavaParser customParser = new JavaParser(cfg);
+
+        var ctor = CallSiteExtractor.ExtractionContext.class.getDeclaredConstructors()[0];
+        ctor.setAccessible(true);
+        CallSiteExtractor.ExtractionContext ctx = (CallSiteExtractor.ExtractionContext) ctor.newInstance(
+                project, customParser, combined, "repo-assign", "g1", null);
+
+        List<com.shravan.jcode_intelligence.model.calls.CallSiteRecord> collected =
+                callSiteExtractor.extractFromFile(ctx, file);
+        var methodRefs = collected.stream()
+                .filter(r -> "render".equals(r.calleeName()) || "strict".equals(r.calleeName()))
+                .toList();
+
+        var renderRec = methodRefs.stream().filter(r -> "render".equals(r.calleeName())).findFirst().orElseThrow();
+        assertTrue(renderRec.resolved(), "Integer -> Number should disambiguate render(Number)");
+        assertEquals(List.of("Number"), renderRec.calleeParamTypesSimple());
+
+        var strictRec = methodRefs.stream().filter(r -> "strict".equals(r.calleeName())).findFirst().orElseThrow();
+        assertFalse(strictRec.resolved(),
+                "Function<Object, String> must not falsely resolve strict(String)/strict(Integer)");
+    }
+
+    @Test
+    @DisplayName("Initializer-local classes link callerChunkId to indexed enclosing type chunk while keeping local identity")
+    void testInitializerLocalClassLinksToEnclosingTypeChunk() throws IOException {
+        Path project = tempDir.resolve("repo-init-local");
+        writeJava(project, "com/example/InitOwner.java", """
+                package com.example;
+                public class InitOwner {
+                    public static void initTarget() {}
+                    static {
+                        class InitHelper {
+                            void runInit() {
+                                initTarget();
+                            }
+                        }
+                        new InitHelper().runInit();
+                    }
+                }
+                """);
+
+        indexingService.indexProject(project.toString(), "repo-init-local");
+        CallsService service = new CallsService(callSiteStore, sparseStore, null, null);
+        ChatResponse chatResp = service.lookup(ChatRequest.forCalls("InitOwner.initTarget", "repo-init-local"));
+        CallLookupResponse lookup = chatResp.getCallLookup();
+
+        assertEquals("FOUND", lookup.getStatus());
+        assertEquals(1, lookup.getConfirmedCalls().size());
+        assertEquals("InitHelper", lookup.getConfirmedCalls().get(0).getCallerClass());
+        assertEquals("runInit", lookup.getConfirmedCalls().get(0).getCallerMethod());
+        assertEquals("com.example.InitOwner::CLASS", lookup.getConfirmedCalls().get(0).getCallerChunkId());
+        assertFalse(chatResp.getSources().isEmpty(),
+                "Enclosing InitOwner::CLASS supporting chunk must be retrieved");
+    }
+
+    @Test
+    @DisplayName("StackOverflowError in explicit constructor super() propagates instead of being silently dropped")
+    void testStackOverflowInExplicitConstructorInvocationPropagates() throws Exception {
+        Path project = tempDir.resolve("repo-super-soe");
+        Path file = project.resolve("com/example/Child.java");
+        writeJava(project, "com/example/Child.java", """
+                package com.example;
+                public class Child extends Base {
+                    public Child(String arg) {
+                        super(arg);
+                    }
+                }
+                """);
+
+        com.github.javaparser.resolution.SymbolResolver soResolver = new com.github.javaparser.resolution.SymbolResolver() {
+            @Override
+            public <T> T resolveDeclaration(com.github.javaparser.ast.Node node, Class<T> resultClass) {
+                if (node instanceof com.github.javaparser.ast.stmt.ExplicitConstructorInvocationStmt) {
+                    throw new StackOverflowError("Simulated super() SOE");
+                }
+                return null;
+            }
+
+            @Override
+            public <T> T toResolvedType(com.github.javaparser.ast.type.Type javaparserType, Class<T> resultClass) {
+                return null;
+            }
+
+            @Override
+            public com.github.javaparser.resolution.types.ResolvedType calculateType(com.github.javaparser.ast.expr.Expression expression) {
+                return null;
+            }
+
+            @Override
+            public com.github.javaparser.resolution.declarations.ResolvedReferenceTypeDeclaration toTypeDeclaration(com.github.javaparser.ast.Node node) {
+                return null;
+            }
+        };
+        var cfg = new com.github.javaparser.ParserConfiguration()
+                .setLanguageLevel(com.github.javaparser.ParserConfiguration.LanguageLevel.JAVA_21)
+                .setSymbolResolver(soResolver);
+        JavaParser customParser = new JavaParser(cfg);
+
+        var ctor = CallSiteExtractor.ExtractionContext.class.getDeclaredConstructors()[0];
+        ctor.setAccessible(true);
+        CallSiteExtractor.ExtractionContext ctx = (CallSiteExtractor.ExtractionContext) ctor.newInstance(
+                project, customParser, null, "repo-super-soe", "g1", null);
+
+        IllegalStateException ex = assertThrows(IllegalStateException.class,
+                () -> callSiteExtractor.extractFromFile(ctx, file));
+        assertInstanceOf(StackOverflowError.class, ex.getCause());
     }
 
     @Test

@@ -296,6 +296,131 @@ class CallSiteIndexStoreTest {
         }
     }
 
+    @Test
+    @DisplayName("Qualified supertype dispatch expansion matches exact FQN ancestors and excludes unrelated simple-name types")
+    void testQualifiedSupertypeDispatchIgnoresUnrelatedSameSimpleName() throws Exception {
+        String repoId = "repo-supertype-fqn-isolation";
+        var session = store.stageGeneration(repoId, "g1", null, "rev1");
+        store.addRecords(session, List.of(
+                new CallSiteRecord(
+                        CallSiteRecord.ENTRY_TYPE_HIERARCHY,
+                        CallKind.TYPE_HIERARCHY,
+                        repoId, "g1", "rev1",
+                        "src/MongoStrategy.java", 5, 5, 20,
+                        "com.example", "MongoStrategy", "MongoStrategy", "MongoStrategy",
+                        "com.example.MongoStrategy::CLASS", false, false,
+                        "MongoStrategy -> Strategy", "MongoStrategy", "com.example.MongoStrategy", "MongoStrategy",
+                        null, List.of(), List.of(), 0, false, true, null,
+                        null, null, null, null, null, false,
+                        List.of("Strategy"), List.of("com.example.Strategy")
+                ),
+                callRecord(
+                        CallKind.INTERFACE_CALL, repoId, "src/ExpectedCaller.java", 30,
+                        "ExpectedCaller", "runExpected", "strategy.execute()",
+                        "execute", "com.example.Strategy", "Strategy",
+                        List.of(), List.of(), true, true
+                ),
+                callRecord(
+                        CallKind.INTERFACE_CALL, repoId, "src/UnrelatedCaller.java", 40,
+                        "UnrelatedCaller", "runOther", "otherStrategy.execute()",
+                        "execute", "com.other.Strategy", "Strategy",
+                        List.of(), List.of(), true, true
+                )
+        ));
+        store.publishGeneration(session);
+
+        CallTarget mongoTarget = CallTargetParser.parse("com.example.MongoStrategy.execute");
+        CallSiteIndexStore.SearchResult result = store.search(repoId, mongoTarget, 20);
+        assertEquals(1, result.interfaceDispatchCandidates().size());
+        assertEquals("com.example.Strategy", result.interfaceDispatchCandidates().get(0).calleeOwnerFqn());
+    }
+
+    @Test
+    @DisplayName("readPriorGenerationOrThrow propagates unreadable CURRENT pointer I/O error instead of masquerading as empty")
+    void testUnreadableCurrentPointerPropagatesException() throws Exception {
+        String repoId = "repo-unreadable-current";
+        var g1 = store.stageGeneration(repoId, "g1", null, "rev1");
+        store.publishGeneration(g1);
+
+        Path repoDir = tempDir.resolve("call-sites").resolve(repoId);
+        Path currentFile = repoDir.resolve("CURRENT");
+        // Replace CURRENT regular file with a directory to deterministically force IOException on Files.readString
+        java.nio.file.Files.delete(currentFile);
+        java.nio.file.Files.createDirectory(currentFile);
+
+        assertThrows(java.io.IOException.class, () -> store.readPriorGenerationOrThrow(repoId));
+        var g2 = store.stageGeneration(repoId, "g2", null, "rev2");
+        assertThrows(java.io.IOException.class, () -> store.publishGeneration(g2));
+        store.discardGeneration(g2);
+        assertTrue(java.nio.file.Files.isDirectory(repoDir.resolve("gen-g1")),
+                "Failed CURRENT read must abort publish before deleting prior generation");
+    }
+
+    @Test
+    @DisplayName("rollbackToGeneration returns true when CURRENT is restored even if failed generation cleanup hits an error")
+    void testRollbackRestoresCurrentEvenWhenFailedGenerationCleanupBlocked() throws Exception {
+        String repoId = "repo-rollback-cleanup-warn";
+        var g1 = store.stageGeneration(repoId, "g1", null, "rev1");
+        store.publishGeneration(g1);
+        var g2 = store.stageGeneration(repoId, "g2", null, "rev2");
+        store.publishGeneration(g2);
+
+        Path g2Dir = tempDir.resolve("call-sites").resolve(repoId).resolve("gen-g2");
+        // Make g2 directory non-writable/non-removable on POSIX only if supported, skip cleanly if running as root
+        boolean readOnlyApplied = g2Dir.toFile().setWritable(false);
+        try {
+            boolean restored = store.rollbackToGeneration(repoId, "gen-g1", "g2");
+            assertTrue(restored, "Restoring CURRENT to gen-g1 must still report true");
+            assertEquals("gen-g1", store.getCurrentGeneration(repoId).orElse(null));
+        } finally {
+            if (readOnlyApplied) {
+                g2Dir.toFile().setWritable(true);
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("Concurrent search leases the inspected reader generation safely across concurrent publish invalidations")
+    void testConcurrentSearchAndPublishReaderLeaseSafety() throws Exception {
+        String repoId = "repo-concurrent-lease";
+        var g1 = store.stageGeneration(repoId, "g1", null, "rev1");
+        store.addRecords(g1, List.of(callRecord(
+                CallKind.METHOD_CALL, repoId, "src/A.java", 10, "A", "run",
+                "b.ping()", "ping", "com.example.B", "B", List.of(), List.of(), false, true)));
+        store.publishGeneration(g1);
+
+        CallTarget target = CallTargetParser.parse("com.example.B.ping");
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(4);
+        java.util.concurrent.atomic.AtomicBoolean running = new java.util.concurrent.atomic.AtomicBoolean(true);
+        java.util.List<java.util.concurrent.Future<?>> readerFutures = new ArrayList<>();
+        try {
+            for (int t = 0; t < 3; t++) {
+                readerFutures.add(pool.submit(() -> {
+                    while (running.get()) {
+                        CallSiteIndexStore.SearchResult sr = store.search(repoId, target, 10);
+                        assertEquals(CallSiteIndexStore.IndexStatus.READY, sr.inspection().status());
+                        assertFalse(sr.confirmedCalls().isEmpty());
+                    }
+                    return null;
+                }));
+            }
+            for (int gen = 2; gen <= 10; gen++) {
+                var next = store.stageGeneration(repoId, "g" + gen, null, "rev" + gen);
+                store.addRecords(next, List.of(callRecord(
+                        CallKind.METHOD_CALL, repoId, "src/A.java", gen * 10, "A", "run",
+                        "b.ping()", "ping", "com.example.B", "B", List.of(), List.of(), false, true)));
+                store.publishGeneration(next);
+            }
+            running.set(false);
+            for (var f : readerFutures) {
+                f.get(10, java.util.concurrent.TimeUnit.SECONDS);
+            }
+        } finally {
+            running.set(false);
+            pool.shutdownNow();
+        }
+    }
+
     private static CallSiteRecord callRecord(CallKind kind,
                                              String repoId,
                                              String filePath,

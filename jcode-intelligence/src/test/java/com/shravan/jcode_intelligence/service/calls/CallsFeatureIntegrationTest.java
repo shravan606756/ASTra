@@ -758,6 +758,94 @@ class CallsFeatureIntegrationTest {
     }
 
     @Test
+    @DisplayName("Exception after sparse publish succeeds (during count check) does not roll back call sites or delete live dense vectors")
+    void testPostPublishExceptionAfterSparsePublishKeepsCoordinatedStoresLive() throws IOException {
+        String repoId = "repo-post-publish-err";
+        Path fixture = createResilientStyleFixture(tempDir.resolve("repo-post-publish-proj"));
+
+        IndexingServiceImpl initialIndexer = new IndexingServiceImpl(
+                parser, converter, vectorStore, mock(GitService.class), jdbcTemplate,
+                packageSummaryGenerator, statisticsCalculator, budgetValidator, chunkingConfig,
+                mock(RepositoryManagementService.class), new RepositoryConcurrencyManager(),
+                null, null, null, null, null, sparseStore, callSiteExtractor, callSiteStore
+        );
+        initialIndexer.indexProject(fixture.toString(), repoId);
+        String gen1CallSiteDir = callSiteStore.getCurrentGeneration(repoId).orElseThrow();
+        String gen1SparseDir = sparseStore.getCurrentGeneration(repoId).orElseThrow();
+
+        LuceneGenerationStore spySparse = spy(sparseStore);
+        doThrow(new RuntimeException("Simulated getDocumentCount I/O blip"))
+                .when(spySparse).getDocumentCount(repoId);
+
+        JdbcTemplate trackingJdbc = mock(JdbcTemplate.class);
+        RepositoryManagementService mockRepoMgmt = mock(RepositoryManagementService.class);
+        IndexingServiceImpl reindexer = new IndexingServiceImpl(
+                parser, converter, vectorStore, mock(GitService.class), trackingJdbc,
+                packageSummaryGenerator, statisticsCalculator, budgetValidator, chunkingConfig,
+                mockRepoMgmt, new RepositoryConcurrencyManager(),
+                null, null, null, null, null, spySparse, callSiteExtractor, callSiteStore
+        );
+
+        assertThrows(RuntimeException.class, () -> reindexer.indexProject(fixture.toString(), repoId));
+
+        String gen2SparseDir = spySparse.getCurrentGeneration(repoId).orElse(null);
+        String gen2CallSiteDir = callSiteStore.getCurrentGeneration(repoId).orElse(null);
+        assertNotEquals(gen1SparseDir, gen2SparseDir);
+        assertNotEquals(gen1CallSiteDir, gen2CallSiteDir);
+        assertEquals(gen2SparseDir,
+                callSiteStore.inspectRepository(repoId).sparseGenerationId(),
+                "Call-site and sparse generations must remain aligned on newly published generation");
+        assertEquals(CallSiteIndexStore.IndexStatus.READY, callSiteStore.inspectRepository(repoId).status());
+        // Only the pre-write delete should occur; live dense vectors must not be deleted post-publish
+        verify(trackingJdbc, times(1)).update(contains("DELETE FROM vector_store"), eq(repoId));
+        verify(mockRepoMgmt, never()).markRepositoryInconsistent(eq(repoId), anyString());
+    }
+
+    @Test
+    @DisplayName("Partial sparse publish failure after CURRENT update checks live pointer and avoids desynchronizing rollback")
+    void testPartialSparsePublishAfterCurrentUpdateKeepsCoordinatedStoresLive() throws IOException {
+        String repoId = "repo-partial-publish-err";
+        Path fixture = createResilientStyleFixture(tempDir.resolve("repo-partial-publish-proj"));
+
+        IndexingServiceImpl initialIndexer = new IndexingServiceImpl(
+                parser, converter, vectorStore, mock(GitService.class), jdbcTemplate,
+                packageSummaryGenerator, statisticsCalculator, budgetValidator, chunkingConfig,
+                mock(RepositoryManagementService.class), new RepositoryConcurrencyManager(),
+                null, null, null, null, null, sparseStore, callSiteExtractor, callSiteStore
+        );
+        initialIndexer.indexProject(fixture.toString(), repoId);
+        String gen1CallSiteDir = callSiteStore.getCurrentGeneration(repoId).orElseThrow();
+        String gen1SparseDir = sparseStore.getCurrentGeneration(repoId).orElseThrow();
+
+        LuceneGenerationStore spySparse = spy(sparseStore);
+        doAnswer(invocation -> {
+            invocation.callRealMethod(); // Updates sparse CURRENT to staged generation
+            throw new IOException("Post-CURRENT cleanup/cache error");
+        }).when(spySparse).publishGeneration(any(LuceneGenerationStore.StagingSession.class));
+
+        JdbcTemplate trackingJdbc = mock(JdbcTemplate.class);
+        RepositoryManagementService mockRepoMgmt = mock(RepositoryManagementService.class);
+        IndexingServiceImpl reindexer = new IndexingServiceImpl(
+                parser, converter, vectorStore, mock(GitService.class), trackingJdbc,
+                packageSummaryGenerator, statisticsCalculator, budgetValidator, chunkingConfig,
+                mockRepoMgmt, new RepositoryConcurrencyManager(),
+                null, null, null, null, null, spySparse, callSiteExtractor, callSiteStore
+        );
+
+        assertThrows(RuntimeException.class, () -> reindexer.indexProject(fixture.toString(), repoId));
+
+        String gen2SparseDir = spySparse.getCurrentGeneration(repoId).orElse(null);
+        String gen2CallSiteDir = callSiteStore.getCurrentGeneration(repoId).orElse(null);
+        assertNotEquals(gen1SparseDir, gen2SparseDir);
+        assertNotEquals(gen1CallSiteDir, gen2CallSiteDir);
+        assertEquals(CallSiteIndexStore.IndexStatus.READY, callSiteStore.inspectRepository(repoId).status());
+        verify(spySparse, never()).discardGeneration(any());
+        // Only the pre-write delete should occur; live dense vectors must not be deleted
+        verify(trackingJdbc, times(1)).update(contains("DELETE FROM vector_store"), eq(repoId));
+        verify(mockRepoMgmt, never()).markRepositoryInconsistent(eq(repoId), anyString());
+    }
+
+    @Test
     @DisplayName("Overloaded method references without disambiguating functional target are recorded as unresolved instead of resolved=true")
     void testOverloadedMethodReferenceFallbackStaysUnresolved() throws IOException {
         Path project = tempDir.resolve("repo-overload-ref");

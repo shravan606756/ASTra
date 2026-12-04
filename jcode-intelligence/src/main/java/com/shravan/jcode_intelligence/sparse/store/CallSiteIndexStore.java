@@ -16,6 +16,7 @@ import org.apache.lucene.index.Term;
 import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.IndexSearcher;
+import org.apache.lucene.search.PrefixQuery;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.ScoreDoc;
 import org.apache.lucene.search.TermQuery;
@@ -58,6 +59,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Predicate;
 
 /**
  * Versioned, generation-locked Lucene store for indexed Java call sites, method references,
@@ -485,129 +487,71 @@ public class CallSiteIndexStore implements AutoCloseable {
                                        IndexInspection inspection,
                                        CallTarget target,
                                        int bound) throws IOException {
-        int rawLimit = Math.max(bound * 4, 200);
-        List<CallSiteRecord> rawCallCandidates = new ArrayList<>();
+        List<CallSiteRecord> confirmedCalls = new ArrayList<>();
         List<CallSiteRecord> interfaceCandidates = new ArrayList<>();
         List<CallSiteRecord> methodReferences = new ArrayList<>();
         List<CallSiteRecord> unresolvedCandidates = new ArrayList<>();
-        List<CallSiteRecord> springUsages = new ArrayList<>();
-        Set<String> seenKeys = new HashSet<>();
+        List<CallSiteRecord> matchedSpring = new ArrayList<>();
+        boolean truncated = false;
 
         switch (target.kind()) {
-            case METHOD -> searchMethodTarget(searcher, target, rawLimit, rawCallCandidates, springUsages);
-            case QUALIFIED_METHOD -> searchQualifiedMethodTarget(
-                    searcher, target, rawLimit, rawCallCandidates, interfaceCandidates, springUsages);
-            case METHOD_REFERENCE -> searchMethodRefTarget(searcher, target, rawLimit, rawCallCandidates);
-            case TYPE -> searchTypeTarget(searcher, target, rawLimit, rawCallCandidates, springUsages);
-        }
-
-        List<CallSiteRecord> confirmedCalls = new ArrayList<>();
-        for (CallSiteRecord rec : rawCallCandidates) {
-            if (!matchesCallTarget(rec, target, false)) {
-                continue;
+            case METHOD -> {
+                truncated |= searchMethodTarget(searcher, target, bound,
+                        confirmedCalls, interfaceCandidates, methodReferences, unresolvedCandidates, matchedSpring);
             }
-            if (!seenKeys.add(dedupKey(rec))) {
-                continue;
+            case QUALIFIED_METHOD -> {
+                truncated |= searchQualifiedMethodTarget(searcher, target, bound,
+                        confirmedCalls, interfaceCandidates, methodReferences, unresolvedCandidates, matchedSpring);
             }
-            categorizeCallRecord(rec, target, confirmedCalls, interfaceCandidates, methodReferences, unresolvedCandidates);
-        }
-
-        // Also match declared Spring usages for unqualified/type/qualified targets
-        List<CallSiteRecord> matchedSpring = new ArrayList<>();
-        Set<String> springSeen = new HashSet<>();
-        for (CallSiteRecord rec : springUsages) {
-            if (!matchesSpringTarget(rec, target)) {
-                continue;
+            case METHOD_REFERENCE -> {
+                truncated |= searchMethodRefTarget(searcher, target, bound, methodReferences, unresolvedCandidates);
             }
-            if (springSeen.add(dedupKey(rec))) {
-                matchedSpring.add(rec);
-            }
-        }
-
-        // For lowercase bean identifiers (e.g. backupTaskExecutor), also surface calls on that injected bean receiver
-        if (target.kind() == CallTarget.TargetKind.METHOD && !target.hasExplicitSignature() && !matchedSpring.isEmpty()) {
-            Query beanReceiverCalls = new BooleanQuery.Builder()
-                    .add(new TermQuery(new Term(F_ENTRY_TYPE, CallSiteRecord.ENTRY_CALL_SITE)), BooleanClause.Occur.MUST)
-                    .add(new TermQuery(new Term(F_RECEIVER_EXPR_LOWER, target.methodName().toLowerCase(Locale.ROOT))), BooleanClause.Occur.MUST)
-                    .build();
-            for (CallSiteRecord rec : runQuery(searcher, beanReceiverCalls, rawLimit)) {
-                if (springSeen.add(dedupKey(rec))) {
-                    matchedSpring.add(withResolutionNote(rec,
-                            "Call on bean/receiver expression '" + target.methodName() + "' (static inference)"));
-                }
-            }
-        }
-
-        // Deduplicate interface dispatch candidates separately (e.g. supertype queries)
-        List<CallSiteRecord> finalInterface = new ArrayList<>();
-        Set<String> ifaceSeen = new HashSet<>(seenKeys);
-        for (CallSiteRecord rec : interfaceCandidates) {
-            if (!ifaceSeen.add(dedupKey(rec))) {
-                // Allow records already partitioned directly from rawCallCandidates if added to interfaceCandidates
-                if (!confirmedCalls.contains(rec) && !methodReferences.contains(rec) && !unresolvedCandidates.contains(rec)) {
-                    finalInterface.add(rec);
-                }
-            } else {
-                finalInterface.add(rec);
+            case TYPE -> {
+                truncated |= searchTypeTarget(searcher, target, bound,
+                        confirmedCalls, interfaceCandidates, methodReferences, unresolvedCandidates, matchedSpring);
             }
         }
 
         sortRecords(confirmedCalls);
-        sortRecords(finalInterface);
+        sortRecords(interfaceCandidates);
         sortRecords(methodReferences);
         sortRecords(unresolvedCandidates);
         sortRecords(matchedSpring);
 
-        int totalBeforeTruncation = confirmedCalls.size() + finalInterface.size()
+        int totalMatches = confirmedCalls.size() + interfaceCandidates.size()
                 + methodReferences.size() + unresolvedCandidates.size() + matchedSpring.size();
-
-        boolean truncated = false;
-        if (confirmedCalls.size() > bound) {
-            confirmedCalls = new ArrayList<>(confirmedCalls.subList(0, bound));
-            truncated = true;
-        }
-        if (finalInterface.size() > bound) {
-            finalInterface = new ArrayList<>(finalInterface.subList(0, bound));
-            truncated = true;
-        }
-        if (methodReferences.size() > bound) {
-            methodReferences = new ArrayList<>(methodReferences.subList(0, bound));
-            truncated = true;
-        }
-        if (unresolvedCandidates.size() > bound) {
-            unresolvedCandidates = new ArrayList<>(unresolvedCandidates.subList(0, bound));
-            truncated = true;
-        }
-        if (matchedSpring.size() > bound) {
-            matchedSpring = new ArrayList<>(matchedSpring.subList(0, bound));
-            truncated = true;
-        }
 
         return new SearchResult(
                 inspection,
                 target,
                 List.copyOf(confirmedCalls),
-                List.copyOf(finalInterface),
+                List.copyOf(interfaceCandidates),
                 List.copyOf(methodReferences),
                 List.copyOf(unresolvedCandidates),
                 List.copyOf(matchedSpring),
-                totalBeforeTruncation,
+                totalMatches,
                 truncated
         );
     }
 
-    private void searchMethodTarget(IndexSearcher searcher,
-                                    CallTarget target,
-                                    int rawLimit,
-                                    List<CallSiteRecord> rawCallCandidates,
-                                    List<CallSiteRecord> springUsages) throws IOException {
-        String methodLower = target.methodName().toLowerCase(Locale.ROOT);
-        Query callQuery = new BooleanQuery.Builder()
+    private boolean searchMethodTarget(IndexSearcher searcher,
+                                       CallTarget target,
+                                       int bound,
+                                       List<CallSiteRecord> confirmedCalls,
+                                       List<CallSiteRecord> interfaceCandidates,
+                                       List<CallSiteRecord> methodReferences,
+                                       List<CallSiteRecord> unresolvedCandidates,
+                                       List<CallSiteRecord> matchedSpring) throws IOException {
+        Query baseCallFilter = new BooleanQuery.Builder()
                 .add(new TermQuery(new Term(F_ENTRY_TYPE, CallSiteRecord.ENTRY_CALL_SITE)), BooleanClause.Occur.MUST)
-                .add(new TermQuery(new Term(F_CALLEE_NAME_LOWER, methodLower)), BooleanClause.Occur.MUST)
+                .add(new TermQuery(new Term(F_CALLEE_NAME, target.methodName())), BooleanClause.Occur.MUST)
                 .build();
-        rawCallCandidates.addAll(runQuery(searcher, callQuery, rawLimit));
 
+        boolean truncated = collectPartitionedCalls(
+                searcher, baseCallFilter, target, bound, true, true,
+                confirmedCalls, interfaceCandidates, methodReferences, unresolvedCandidates);
+
+        String methodLower = target.methodName().toLowerCase(Locale.ROOT);
         Query springQuery = new BooleanQuery.Builder()
                 .add(new TermQuery(new Term(F_ENTRY_TYPE, CallSiteRecord.ENTRY_SPRING_USAGE)), BooleanClause.Occur.MUST)
                 .add(new BooleanQuery.Builder()
@@ -615,87 +559,156 @@ public class CallSiteIndexStore implements AutoCloseable {
                         .add(new TermQuery(new Term(F_CALLEE_NAME_LOWER, methodLower)), BooleanClause.Occur.SHOULD)
                         .build(), BooleanClause.Occur.MUST)
                 .build();
-        springUsages.addAll(runQuery(searcher, springQuery, rawLimit));
+
+        Set<String> springSeen = new HashSet<>();
+        PaginatedResult springPage = paginateQuery(
+                searcher, springQuery, rec -> matchesSpringTarget(rec, target), springSeen, bound);
+        matchedSpring.addAll(springPage.records());
+        truncated |= springPage.truncated();
+
+        // For lowercase bean identifiers (e.g. backupTaskExecutor), also surface calls on that injected bean receiver
+        if (!target.hasExplicitSignature() && !matchedSpring.isEmpty()) {
+            int remaining = Math.max(0, bound - matchedSpring.size());
+            Query beanReceiverCalls = new BooleanQuery.Builder()
+                    .add(new TermQuery(new Term(F_ENTRY_TYPE, CallSiteRecord.ENTRY_CALL_SITE)), BooleanClause.Occur.MUST)
+                    .add(new TermQuery(new Term(F_RECEIVER_EXPR_LOWER, methodLower)), BooleanClause.Occur.MUST)
+                    .build();
+            PaginatedResult receiverPage = paginateQuery(searcher, beanReceiverCalls, rec -> true, springSeen, remaining);
+            for (CallSiteRecord rec : receiverPage.records()) {
+                matchedSpring.add(withResolutionNote(rec,
+                        "Call on bean/receiver expression '" + target.methodName() + "' (static inference)"));
+            }
+            truncated |= receiverPage.truncated();
+        }
+
+        return truncated;
     }
 
-    private void searchQualifiedMethodTarget(IndexSearcher searcher,
-                                             CallTarget target,
-                                             int rawLimit,
-                                             List<CallSiteRecord> rawCallCandidates,
-                                             List<CallSiteRecord> interfaceCandidates,
-                                             List<CallSiteRecord> springUsages) throws IOException {
-        String methodLower = target.methodName().toLowerCase(Locale.ROOT);
+    private boolean searchQualifiedMethodTarget(IndexSearcher searcher,
+                                                CallTarget target,
+                                                int bound,
+                                                List<CallSiteRecord> confirmedCalls,
+                                                List<CallSiteRecord> interfaceCandidates,
+                                                List<CallSiteRecord> methodReferences,
+                                                List<CallSiteRecord> unresolvedCandidates,
+                                                List<CallSiteRecord> matchedSpring) throws IOException {
+        Query directCallFilter = new BooleanQuery.Builder()
+                .add(new TermQuery(new Term(F_ENTRY_TYPE, CallSiteRecord.ENTRY_CALL_SITE)), BooleanClause.Occur.MUST)
+                .add(new TermQuery(new Term(F_CALLEE_NAME, target.methodName())), BooleanClause.Occur.MUST)
+                .add(buildOwnerFilterQuery(target.ownerType(), true), BooleanClause.Occur.MUST)
+                .build();
+
+        boolean truncated = collectPartitionedCalls(
+                searcher, directCallFilter, target, bound, true, true,
+                confirmedCalls, interfaceCandidates, methodReferences, unresolvedCandidates);
+
+        // Hierarchy expansion: if searching ConcreteImpl.method, also find calls via supertype/interface (Interface.method)
         String ownerLower = target.ownerType().toLowerCase(Locale.ROOT);
         String ownerSimpleLower = simpleTypeLower(ownerLower);
         boolean exactFqnRequested = target.ownerType().contains(".");
-
-        // Direct calls matching method name (resolved and unresolved)
-        Query callQuery = new BooleanQuery.Builder()
-                .add(new TermQuery(new Term(F_ENTRY_TYPE, CallSiteRecord.ENTRY_CALL_SITE)), BooleanClause.Occur.MUST)
-                .add(new TermQuery(new Term(F_CALLEE_NAME_LOWER, methodLower)), BooleanClause.Occur.MUST)
-                .build();
-        rawCallCandidates.addAll(runQuery(searcher, callQuery, rawLimit));
-
-        // Hierarchy expansion: if searching ConcreteImpl.method, find calls via supertype/interface (Interface.method)
         Set<String> superTypes = findSupertypesFor(searcher, ownerLower, ownerSimpleLower, exactFqnRequested);
         if (!superTypes.isEmpty()) {
-            for (CallSiteRecord rec : rawCallCandidates) {
-                if (!rec.resolved() || !rec.interfaceTarget()) {
-                    continue;
-                }
-                String recOwnerFqn = lower(rec.calleeOwnerFqn());
-                String recOwnerSimple = lower(rec.calleeOwnerSimple());
-                if ((superTypes.contains(recOwnerFqn) || superTypes.contains(recOwnerSimple))
-                        && matchesSignature(rec, target)) {
-                    interfaceCandidates.add(withResolutionNote(rec,
-                            "Polymorphic/interface dispatch candidate via supertype " + rec.calleeOwnerSimple()
-                                    + "." + rec.calleeName()));
-                }
+            BooleanQuery.Builder superOwnerClause = new BooleanQuery.Builder();
+            for (String s : superTypes) {
+                superOwnerClause.add(new TermQuery(new Term(F_CALLEE_OWNER_FQN_LOWER, s)), BooleanClause.Occur.SHOULD);
+                superOwnerClause.add(new TermQuery(new Term(F_CALLEE_OWNER_SIMPLE_LOWER, s)), BooleanClause.Occur.SHOULD);
             }
+            Query supertypeInterfaceQuery = new BooleanQuery.Builder()
+                    .add(new TermQuery(new Term(F_ENTRY_TYPE, CallSiteRecord.ENTRY_CALL_SITE)), BooleanClause.Occur.MUST)
+                    .add(new TermQuery(new Term(F_CALLEE_NAME, target.methodName())), BooleanClause.Occur.MUST)
+                    .add(new TermQuery(new Term(F_KIND, CallKind.INTERFACE_CALL.name())), BooleanClause.Occur.MUST)
+                    .add(superOwnerClause.build(), BooleanClause.Occur.MUST)
+                    .build();
+
+            Set<String> ifaceSeen = new HashSet<>();
+            for (CallSiteRecord existing : interfaceCandidates) {
+                ifaceSeen.add(dedupKey(existing));
+            }
+            int remaining = Math.max(0, bound - interfaceCandidates.size());
+            PaginatedResult superPage = paginateQuery(
+                    searcher,
+                    supertypeInterfaceQuery,
+                    rec -> rec.resolved() && rec.interfaceTarget() && matchesSignature(rec, target),
+                    ifaceSeen,
+                    remaining
+            );
+            for (CallSiteRecord rec : superPage.records()) {
+                interfaceCandidates.add(withResolutionNote(rec,
+                        "Polymorphic/interface dispatch candidate via supertype " + rec.calleeOwnerSimple()
+                                + "." + rec.calleeName()));
+            }
+            truncated |= superPage.truncated();
         }
 
-        // Also check subtype expansion when target is an interface/supertype and calls target a concrete subtype or vice versa
         Query springQuery = new BooleanQuery.Builder()
                 .add(new TermQuery(new Term(F_ENTRY_TYPE, CallSiteRecord.ENTRY_SPRING_USAGE)), BooleanClause.Occur.MUST)
-                .add(new TermQuery(new Term(F_CALLEE_NAME_LOWER, methodLower)), BooleanClause.Occur.MUST)
+                .add(new TermQuery(new Term(F_CALLEE_NAME, target.methodName())), BooleanClause.Occur.MUST)
+                .add(buildOwnerFilterQuery(target.ownerType(), false), BooleanClause.Occur.MUST)
                 .build();
-        springUsages.addAll(runQuery(searcher, springQuery, rawLimit));
+        PaginatedResult springPage = paginateQuery(
+                searcher, springQuery, rec -> matchesSpringTarget(rec, target), new HashSet<>(), bound);
+        matchedSpring.addAll(springPage.records());
+        truncated |= springPage.truncated();
+
+        return truncated;
     }
 
-    private void searchMethodRefTarget(IndexSearcher searcher,
-                                       CallTarget target,
-                                       int rawLimit,
-                                       List<CallSiteRecord> rawCallCandidates) throws IOException {
-        String methodLower = target.methodName().toLowerCase(Locale.ROOT);
-        Query refQuery = new BooleanQuery.Builder()
+    private boolean searchMethodRefTarget(IndexSearcher searcher,
+                                          CallTarget target,
+                                          int bound,
+                                          List<CallSiteRecord> methodReferences,
+                                          List<CallSiteRecord> unresolvedCandidates) throws IOException {
+        BooleanQuery.Builder baseBuilder = new BooleanQuery.Builder()
                 .add(new TermQuery(new Term(F_ENTRY_TYPE, CallSiteRecord.ENTRY_CALL_SITE)), BooleanClause.Occur.MUST)
-                .add(new TermQuery(new Term(F_CALLEE_NAME_LOWER, methodLower)), BooleanClause.Occur.MUST)
-                .add(new BooleanQuery.Builder()
-                        .add(new TermQuery(new Term(F_KIND, CallKind.METHOD_REFERENCE.name())), BooleanClause.Occur.SHOULD)
-                        .add(new TermQuery(new Term(F_KIND, CallKind.UNRESOLVED_METHOD_REFERENCE.name())), BooleanClause.Occur.SHOULD)
-                        .build(), BooleanClause.Occur.MUST)
+                .add(new TermQuery(new Term(F_CALLEE_NAME, target.methodName())), BooleanClause.Occur.MUST);
+        if (target.isOwnerQualified()) {
+            baseBuilder.add(buildOwnerFilterQuery(target.ownerType(), true), BooleanClause.Occur.MUST);
+        }
+        Query baseFilter = baseBuilder.build();
+
+        Query resolvedRefQuery = new BooleanQuery.Builder()
+                .add(baseFilter, BooleanClause.Occur.MUST)
+                .add(new TermQuery(new Term(F_KIND, CallKind.METHOD_REFERENCE.name())), BooleanClause.Occur.MUST)
                 .build();
-        rawCallCandidates.addAll(runQuery(searcher, refQuery, rawLimit));
+        PaginatedResult resolvedPage = paginateQuery(
+                searcher, resolvedRefQuery, rec -> matchesCallTarget(rec, target, false), new HashSet<>(), bound);
+        methodReferences.addAll(resolvedPage.records());
+
+        Query unresolvedRefQuery = new BooleanQuery.Builder()
+                .add(baseFilter, BooleanClause.Occur.MUST)
+                .add(new TermQuery(new Term(F_KIND, CallKind.UNRESOLVED_METHOD_REFERENCE.name())), BooleanClause.Occur.MUST)
+                .build();
+        PaginatedResult unresolvedPage = paginateQuery(
+                searcher, unresolvedRefQuery, rec -> matchesCallTarget(rec, target, false), new HashSet<>(), bound);
+        unresolvedCandidates.addAll(unresolvedPage.records());
+
+        return resolvedPage.truncated() || unresolvedPage.truncated();
     }
 
-    private void searchTypeTarget(IndexSearcher searcher,
-                                  CallTarget target,
-                                  int rawLimit,
-                                  List<CallSiteRecord> rawCallCandidates,
-                                  List<CallSiteRecord> springUsages) throws IOException {
+    private boolean searchTypeTarget(IndexSearcher searcher,
+                                     CallTarget target,
+                                     int bound,
+                                     List<CallSiteRecord> confirmedCalls,
+                                     List<CallSiteRecord> interfaceCandidates,
+                                     List<CallSiteRecord> methodReferences,
+                                     List<CallSiteRecord> unresolvedCandidates,
+                                     List<CallSiteRecord> matchedSpring) throws IOException {
         String ownerLower = target.ownerType().toLowerCase(Locale.ROOT);
         boolean exactFqn = target.ownerType().contains(".");
         String ownerField = exactFqn ? F_CALLEE_OWNER_FQN_LOWER : F_CALLEE_OWNER_SIMPLE_LOWER;
         String receiverField = exactFqn ? F_RECEIVER_TYPE_FQN_LOWER : F_RECEIVER_TYPE_SIMPLE_LOWER;
 
-        Query callQuery = new BooleanQuery.Builder()
+        Query callBase = new BooleanQuery.Builder()
                 .add(new TermQuery(new Term(F_ENTRY_TYPE, CallSiteRecord.ENTRY_CALL_SITE)), BooleanClause.Occur.MUST)
                 .add(new BooleanQuery.Builder()
                         .add(new TermQuery(new Term(ownerField, ownerLower)), BooleanClause.Occur.SHOULD)
                         .add(new TermQuery(new Term(receiverField, ownerLower)), BooleanClause.Occur.SHOULD)
                         .build(), BooleanClause.Occur.MUST)
                 .build();
-        rawCallCandidates.addAll(runQuery(searcher, callQuery, rawLimit));
+
+        boolean truncated = collectPartitionedCalls(
+                searcher, callBase, target, bound, true, true,
+                confirmedCalls, interfaceCandidates, methodReferences, unresolvedCandidates);
 
         Query springQuery = new BooleanQuery.Builder()
                 .add(new TermQuery(new Term(F_ENTRY_TYPE, CallSiteRecord.ENTRY_SPRING_USAGE)), BooleanClause.Occur.MUST)
@@ -705,7 +718,103 @@ public class CallSiteIndexStore implements AutoCloseable {
                         .add(new TermQuery(new Term(F_SPRING_BEAN_LOWER, ownerLower)), BooleanClause.Occur.SHOULD)
                         .build(), BooleanClause.Occur.MUST)
                 .build();
-        springUsages.addAll(runQuery(searcher, springQuery, rawLimit));
+        PaginatedResult springPage = paginateQuery(
+                searcher, springQuery, rec -> matchesSpringTarget(rec, target), new HashSet<>(), bound);
+        matchedSpring.addAll(springPage.records());
+        truncated |= springPage.truncated();
+
+        return truncated;
+    }
+
+    private boolean collectPartitionedCalls(IndexSearcher searcher,
+                                            Query baseCallFilter,
+                                            CallTarget target,
+                                            int bound,
+                                            boolean includeMethodRefs,
+                                            boolean includeUnresolved,
+                                            List<CallSiteRecord> confirmedCalls,
+                                            List<CallSiteRecord> interfaceCandidates,
+                                            List<CallSiteRecord> methodReferences,
+                                            List<CallSiteRecord> unresolvedCandidates) throws IOException {
+        boolean truncated = false;
+        Predicate<CallSiteRecord> matcher = rec -> matchesCallTarget(rec, target, false);
+
+        // 1. Confirmed direct calls (METHOD_CALL, CONSTRUCTOR_CALL)
+        Query confirmedQuery = new BooleanQuery.Builder()
+                .add(baseCallFilter, BooleanClause.Occur.MUST)
+                .add(new BooleanQuery.Builder()
+                        .add(new TermQuery(new Term(F_KIND, CallKind.METHOD_CALL.name())), BooleanClause.Occur.SHOULD)
+                        .add(new TermQuery(new Term(F_KIND, CallKind.CONSTRUCTOR_CALL.name())), BooleanClause.Occur.SHOULD)
+                        .build(), BooleanClause.Occur.MUST)
+                .build();
+        PaginatedResult confirmedPage = paginateQuery(searcher, confirmedQuery, matcher, new HashSet<>(), bound);
+        confirmedCalls.addAll(confirmedPage.records());
+        truncated |= confirmedPage.truncated();
+
+        // 2. Interface / polymorphic dispatch calls
+        Query interfaceQuery = new BooleanQuery.Builder()
+                .add(baseCallFilter, BooleanClause.Occur.MUST)
+                .add(new TermQuery(new Term(F_KIND, CallKind.INTERFACE_CALL.name())), BooleanClause.Occur.MUST)
+                .build();
+        PaginatedResult ifacePage = paginateQuery(searcher, interfaceQuery, matcher, new HashSet<>(), bound);
+        for (CallSiteRecord rec : ifacePage.records()) {
+            interfaceCandidates.add(withResolutionNote(rec,
+                    rec.resolutionNote() != null && !rec.resolutionNote().isBlank()
+                            ? rec.resolutionNote()
+                            : "Interface/polymorphic dispatch on " + formatOwnerMethod(rec)));
+        }
+        truncated |= ifacePage.truncated();
+
+        // 3. Resolved method references
+        if (includeMethodRefs) {
+            Query refQuery = new BooleanQuery.Builder()
+                    .add(baseCallFilter, BooleanClause.Occur.MUST)
+                    .add(new TermQuery(new Term(F_KIND, CallKind.METHOD_REFERENCE.name())), BooleanClause.Occur.MUST)
+                    .build();
+            PaginatedResult refPage = paginateQuery(searcher, refQuery, matcher, new HashSet<>(), bound);
+            methodReferences.addAll(refPage.records());
+            truncated |= refPage.truncated();
+        }
+
+        // 4. Unresolved calls / method references
+        if (includeUnresolved) {
+            Query unresolvedQuery = new BooleanQuery.Builder()
+                    .add(baseCallFilter, BooleanClause.Occur.MUST)
+                    .add(new BooleanQuery.Builder()
+                            .add(new TermQuery(new Term(F_KIND, CallKind.UNRESOLVED_CALL.name())), BooleanClause.Occur.SHOULD)
+                            .add(new TermQuery(new Term(F_KIND, CallKind.UNRESOLVED_METHOD_REFERENCE.name())), BooleanClause.Occur.SHOULD)
+                            .build(), BooleanClause.Occur.MUST)
+                    .build();
+            PaginatedResult unresolvedPage = paginateQuery(searcher, unresolvedQuery, matcher, new HashSet<>(), bound);
+            unresolvedCandidates.addAll(unresolvedPage.records());
+            truncated |= unresolvedPage.truncated();
+        }
+
+        return truncated;
+    }
+
+    private Query buildOwnerFilterQuery(String requestedOwner, boolean includeUnresolvedReceiverHints) {
+        String simpleOwner = simpleTypeName(requestedOwner);
+        boolean fqnRequested = requestedOwner.contains(".");
+        BooleanQuery.Builder ownerFilter = new BooleanQuery.Builder();
+        if (fqnRequested) {
+            ownerFilter.add(new TermQuery(new Term(F_CALLEE_OWNER_FQN, requestedOwner)), BooleanClause.Occur.SHOULD);
+            ownerFilter.add(new TermQuery(new Term(F_RECEIVER_TYPE_FQN, requestedOwner)), BooleanClause.Occur.SHOULD);
+        }
+        // Always include simple-name terms so unresolved records lacking FQN remain candidate hits;
+        // matchesCallTarget() enforces exact package equality when FQN was requested on resolved records.
+        ownerFilter.add(new TermQuery(new Term(F_CALLEE_OWNER_SIMPLE, simpleOwner)), BooleanClause.Occur.SHOULD);
+        ownerFilter.add(new TermQuery(new Term(F_RECEIVER_TYPE_SIMPLE, simpleOwner)), BooleanClause.Occur.SHOULD);
+
+        if (includeUnresolvedReceiverHints) {
+            ownerFilter.add(new TermQuery(new Term(F_RECEIVER_EXPR, simpleOwner)), BooleanClause.Occur.SHOULD);
+            ownerFilter.add(new PrefixQuery(new Term(F_RECEIVER_EXPR, simpleOwner + ".")), BooleanClause.Occur.SHOULD);
+            if (fqnRequested) {
+                ownerFilter.add(new TermQuery(new Term(F_RECEIVER_EXPR, requestedOwner)), BooleanClause.Occur.SHOULD);
+                ownerFilter.add(new PrefixQuery(new Term(F_RECEIVER_EXPR, requestedOwner + ".")), BooleanClause.Occur.SHOULD);
+            }
+        }
+        return ownerFilter.build();
     }
 
     private Set<String> findSupertypesFor(IndexSearcher searcher,
@@ -719,7 +828,8 @@ public class CallSiteIndexStore implements AutoCloseable {
                 .add(new TermQuery(new Term(lookupField, lookupVal)), BooleanClause.Occur.MUST)
                 .build();
         Set<String> supers = new LinkedHashSet<>();
-        for (CallSiteRecord rec : runQuery(searcher, q, 50)) {
+        PaginatedResult hierarchy = paginateQuery(searcher, q, rec -> true, new HashSet<>(), 200);
+        for (CallSiteRecord rec : hierarchy.records()) {
             for (String s : rec.superTypesSimple()) {
                 if (s != null && !s.isBlank()) {
                     supers.add(s.toLowerCase(Locale.ROOT));
@@ -732,33 +842,6 @@ public class CallSiteIndexStore implements AutoCloseable {
             }
         }
         return supers;
-    }
-
-    private void categorizeCallRecord(CallSiteRecord rec,
-                                      CallTarget target,
-                                      List<CallSiteRecord> confirmedCalls,
-                                      List<CallSiteRecord> interfaceCandidates,
-                                      List<CallSiteRecord> methodReferences,
-                                      List<CallSiteRecord> unresolvedCandidates) {
-        switch (rec.kind()) {
-            case METHOD_CALL, CONSTRUCTOR_CALL -> confirmedCalls.add(rec);
-            case INTERFACE_CALL -> interfaceCandidates.add(withResolutionNote(rec,
-                    rec.resolutionNote() != null && !rec.resolutionNote().isBlank()
-                            ? rec.resolutionNote()
-                            : "Interface/polymorphic dispatch on " + formatOwnerMethod(rec)));
-            case METHOD_REFERENCE -> {
-                if (target.kind() == CallTarget.TargetKind.METHOD_REFERENCE
-                        || target.kind() == CallTarget.TargetKind.METHOD
-                        || target.kind() == CallTarget.TargetKind.QUALIFIED_METHOD
-                        || target.kind() == CallTarget.TargetKind.TYPE) {
-                    methodReferences.add(rec);
-                }
-            }
-            case UNRESOLVED_CALL, UNRESOLVED_METHOD_REFERENCE -> unresolvedCandidates.add(rec);
-            default -> {
-                // SPRING_USAGE and TYPE_HIERARCHY are handled separately
-            }
-        }
     }
 
     private boolean matchesCallTarget(CallSiteRecord rec, CallTarget target, boolean viaSupertype) {
@@ -977,14 +1060,45 @@ public class CallSiteIndexStore implements AutoCloseable {
         );
     }
 
-    private List<CallSiteRecord> runQuery(IndexSearcher searcher, Query query, int limit) throws IOException {
-        TopDocs topDocs = searcher.search(query, Math.max(1, limit));
-        List<CallSiteRecord> results = new ArrayList<>(topDocs.scoreDocs.length);
-        for (ScoreDoc sd : topDocs.scoreDocs) {
-            Document doc = searcher.storedFields().document(sd.doc);
-            results.add(fromDocument(doc));
+    private PaginatedResult paginateQuery(IndexSearcher searcher,
+                                          Query query,
+                                          Predicate<CallSiteRecord> filter,
+                                          Set<String> seenKeys,
+                                          int maxMatches) throws IOException {
+        List<CallSiteRecord> matched = new ArrayList<>();
+        int pageSize = maxMatches > 0 ? Math.max(64, Math.min(maxMatches * 2, 256)) : 64;
+        ScoreDoc after = null;
+
+        while (true) {
+            TopDocs page = (after == null)
+                    ? searcher.search(query, pageSize)
+                    : searcher.searchAfter(after, query, pageSize);
+            if (page.scoreDocs.length == 0) {
+                return new PaginatedResult(matched, false);
+            }
+            for (ScoreDoc sd : page.scoreDocs) {
+                Document doc = searcher.storedFields().document(sd.doc);
+                CallSiteRecord rec = fromDocument(doc);
+                after = sd;
+                if (filter != null && !filter.test(rec)) {
+                    continue;
+                }
+                if (seenKeys != null && !seenKeys.add(dedupKey(rec))) {
+                    continue;
+                }
+                if (matched.size() < maxMatches) {
+                    matched.add(rec);
+                } else {
+                    return new PaginatedResult(matched, true);
+                }
+            }
+            if (page.scoreDocs.length < pageSize) {
+                return new PaginatedResult(matched, false);
+            }
         }
-        return results;
+    }
+
+    private record PaginatedResult(List<CallSiteRecord> records, boolean truncated) {
     }
 
     // ── Helpers & Lifecycle Utilities ─────────────────────────
@@ -1218,9 +1332,13 @@ public class CallSiteIndexStore implements AutoCloseable {
         return s == null ? "" : s.toLowerCase(Locale.ROOT);
     }
 
-    private static String simpleTypeLower(String name) {
+    private static String simpleTypeName(String name) {
         int idx = name.lastIndexOf('.');
         return idx >= 0 ? name.substring(idx + 1) : name;
+    }
+
+    private static String simpleTypeLower(String name) {
+        return simpleTypeName(name);
     }
 
     private static String dedupKey(CallSiteRecord r) {

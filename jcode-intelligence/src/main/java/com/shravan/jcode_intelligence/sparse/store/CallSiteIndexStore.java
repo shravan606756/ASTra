@@ -314,7 +314,27 @@ public class CallSiteIndexStore implements AutoCloseable {
             return java.util.Optional.empty();
         }
         String safeRepo = LuceneGenerationStore.validateRepositoryId(repositoryId);
-        return java.util.Optional.ofNullable(readCurrentDirNameLocked(baseDir.resolve(safeRepo)));
+        try {
+            return java.util.Optional.ofNullable(readCurrentDirNameLocked(baseDir.resolve(safeRepo)));
+        } catch (IOException e) {
+            log.debug("Failed to read CURRENT generation for '{}': {}", safeRepo, e.getMessage());
+            return java.util.Optional.empty();
+        }
+    }
+
+    /**
+     * Reads the current active generation directory for pre-publication rollback tracking,
+     * propagating I/O read errors rather than masquerading as an absent prior index.
+     */
+    public java.util.Optional<String> readPriorGenerationOrThrow(String repositoryId) throws IOException {
+        if (!LuceneGenerationStore.isValidRepositoryId(repositoryId)) {
+            return java.util.Optional.empty();
+        }
+        String safeRepo = LuceneGenerationStore.validateRepositoryId(repositoryId);
+        Object lock = lockForRepo(safeRepo);
+        synchronized (lock) {
+            return java.util.Optional.ofNullable(readCurrentDirNameLocked(baseDir.resolve(safeRepo)));
+        }
     }
 
     /**
@@ -336,28 +356,37 @@ public class CallSiteIndexStore implements AutoCloseable {
                         priorGenDirName, safeRepo);
                 return false;
             }
+            String failedDirName = null;
             try {
                 writeCurrentPointer(repoDir, priorGenDirName);
                 invalidateSearcher(safeRepo);
                 if (failedGenerationId != null && !failedGenerationId.isBlank()) {
-                    String failedDirName = failedGenerationId.startsWith("gen-")
+                    String candidateFailedDir = failedGenerationId.startsWith("gen-")
                             ? failedGenerationId
                             : "gen-" + failedGenerationId;
-                    if (!failedDirName.equals(priorGenDirName)) {
+                    if (!candidateFailedDir.equals(priorGenDirName)) {
+                        failedDirName = candidateFailedDir;
                         List<String> history = publishedHistory.get(safeRepo);
                         if (history != null) {
                             history.remove(failedDirName);
                         }
-                        deleteDirectoryRecursively(repoDir.resolve(failedDirName));
                     }
                 }
                 log.info("Rolled back call-site generation for repo='{}' to '{}'", safeRepo, priorGenDirName);
-                return true;
             } catch (IOException e) {
                 log.warn("Failed to roll back call-site generation for '{}' to '{}': {}",
                         safeRepo, priorGenDirName, e.getMessage());
                 return false;
             }
+            if (failedDirName != null) {
+                try {
+                    deleteDirectoryRecursively(repoDir.resolve(failedDirName));
+                } catch (IOException cleanupEx) {
+                    log.warn("Restored call-site generation '{}' for '{}', but failed to clean up abandoned generation '{}': {}",
+                            priorGenDirName, safeRepo, failedDirName, cleanupEx.getMessage());
+                }
+            }
+            return true;
         }
     }
 
@@ -368,26 +397,40 @@ public class CallSiteIndexStore implements AutoCloseable {
     }
 
     public IndexInspection inspectRepository(String repositoryId, Boolean knownInVectorStore) {
+        InspectedSearcher inspected = inspectAndLeaseSearcher(repositoryId, knownInVectorStore, false);
+        if (inspected.holder() != null) {
+            inspected.holder().release();
+        }
+        return inspected.inspection();
+    }
+
+    private InspectedSearcher inspectAndLeaseSearcher(String repositoryId,
+                                                      Boolean knownInVectorStore,
+                                                      boolean leaseSearcher) {
         if (closed.get()) {
-            return new IndexInspection(IndexStatus.LOOKUP_FAILED, repositoryId, null, null, 0, null, 0,
-                    "Call-site store is closed.");
+            return new InspectedSearcher(new IndexInspection(IndexStatus.LOOKUP_FAILED, repositoryId, null, null, 0, null, 0,
+                    "Call-site store is closed."), null);
         }
         String safeRepo;
         try {
             safeRepo = LuceneGenerationStore.validateRepositoryId(repositoryId);
         } catch (IllegalArgumentException e) {
-            return new IndexInspection(IndexStatus.NOT_INDEXED, repositoryId, null, null, 0, null, 0, e.getMessage());
+            return new InspectedSearcher(
+                    new IndexInspection(IndexStatus.NOT_INDEXED, repositoryId, null, null, 0, null, 0, e.getMessage()),
+                    null);
         }
 
         Path repoDir = baseDir.resolve(safeRepo);
         Path currentFile = repoDir.resolve(CURRENT_FILE);
-        String liveSparseGen = safeGetSparseGeneration(safeRepo);
-        boolean sparseExists = safeHasSparseIndex(safeRepo);
-        boolean legacyHint = Boolean.TRUE.equals(knownInVectorStore) || sparseExists;
+        final int maxLeaseAttempts = 3;
+        for (int attempt = 0; attempt < maxLeaseAttempts; attempt++) {
+            String liveSparseGen = safeGetSparseGeneration(safeRepo);
+            boolean sparseExists = safeHasSparseIndex(safeRepo);
+            boolean legacyHint = Boolean.TRUE.equals(knownInVectorStore) || sparseExists;
 
-        if (!Files.exists(currentFile)) {
-            if (legacyHint) {
-                return new IndexInspection(
+            if (!Files.exists(currentFile)) {
+                IndexInspection absent = legacyHint
+                        ? new IndexInspection(
                         IndexStatus.LEGACY_INDEX,
                         safeRepo,
                         null,
@@ -395,111 +438,127 @@ public class CallSiteIndexStore implements AutoCloseable {
                         0,
                         null,
                         0,
-                        "Repository '" + safeRepo + "' was indexed with a legacy schema before call-site indexing was added. Reindex the repository to build schema v" + SCHEMA_VERSION + " call sites."
-                );
+                        "Repository '" + safeRepo + "' was indexed with a legacy schema before call-site indexing was added. Reindex the repository to build schema v" + SCHEMA_VERSION + " call sites.")
+                        : new IndexInspection(
+                        IndexStatus.NOT_INDEXED,
+                        safeRepo,
+                        null,
+                        liveSparseGen,
+                        0,
+                        null,
+                        0,
+                        "Repository '" + safeRepo + "' is not indexed.");
+                return new InspectedSearcher(absent, null);
             }
-            return new IndexInspection(
-                    IndexStatus.NOT_INDEXED,
-                    safeRepo,
-                    null,
-                    liveSparseGen,
-                    0,
-                    null,
-                    0,
-                    "Repository '" + safeRepo + "' is not indexed."
-            );
-        }
 
-        try {
-            String currentGenDirName = Files.readString(currentFile, StandardCharsets.UTF_8).trim();
-            if (currentGenDirName.isEmpty()) {
-                return legacyHint
-                        ? new IndexInspection(IndexStatus.LEGACY_INDEX, safeRepo, null, liveSparseGen, 0, null, 0,
-                        "Call-site index pointer is empty for '" + safeRepo + "'. Reindex the repository.")
-                        : new IndexInspection(IndexStatus.NOT_INDEXED, safeRepo, null, liveSparseGen, 0, null, 0,
-                        "Repository '" + safeRepo + "' has no active call-site generation.");
-            }
-            Path genDir = repoDir.resolve(currentGenDirName);
-            Path manifestFile = genDir.resolve(MANIFEST_FILE);
-            if (!Files.isDirectory(genDir) || !Files.exists(manifestFile)) {
-                return new IndexInspection(
+            try {
+                String currentGenDirName = Files.readString(currentFile, StandardCharsets.UTF_8).trim();
+                if (currentGenDirName.isEmpty()) {
+                    IndexInspection emptyPtr = legacyHint
+                            ? new IndexInspection(IndexStatus.LEGACY_INDEX, safeRepo, null, liveSparseGen, 0, null, 0,
+                            "Call-site index pointer is empty for '" + safeRepo + "'. Reindex the repository.")
+                            : new IndexInspection(IndexStatus.NOT_INDEXED, safeRepo, null, liveSparseGen, 0, null, 0,
+                            "Repository '" + safeRepo + "' has no active call-site generation.");
+                    return new InspectedSearcher(emptyPtr, null);
+                }
+                Path genDir = repoDir.resolve(currentGenDirName);
+                Path manifestFile = genDir.resolve(MANIFEST_FILE);
+                if (!Files.isDirectory(genDir) || !Files.exists(manifestFile)) {
+                    return new InspectedSearcher(new IndexInspection(
+                            IndexStatus.LOOKUP_FAILED,
+                            safeRepo,
+                            currentGenDirName,
+                            liveSparseGen,
+                            0,
+                            null,
+                            0,
+                            "Call-site index generation directory or manifest is missing for '" + safeRepo + "'."
+                    ), null);
+                }
+
+                Properties props = new Properties();
+                try (InputStream in = Files.newInputStream(manifestFile)) {
+                    props.load(in);
+                }
+                int schemaVersion = Integer.parseInt(props.getProperty("schemaVersion", "0"));
+                String generationId = props.getProperty("generationId", "");
+                String manifestSparseGen = props.getProperty("sparseGenerationId", "");
+                String revision = props.getProperty("revision", "");
+                int recordCount = Integer.parseInt(props.getProperty("recordCount", "0"));
+
+                if (schemaVersion != SCHEMA_VERSION) {
+                    return new InspectedSearcher(new IndexInspection(
+                            IndexStatus.LEGACY_INDEX,
+                            safeRepo,
+                            generationId,
+                            manifestSparseGen,
+                            schemaVersion,
+                            revision,
+                            recordCount,
+                            "Call-site index schema v" + schemaVersion + " for '" + safeRepo + "' does not match required schema v"
+                                    + SCHEMA_VERSION + ". Reindex the repository."
+                    ), null);
+                }
+
+                if (luceneGenerationStore != null
+                        && !manifestSparseGen.isBlank()
+                        && (liveSparseGen == null || !liveSparseGen.equals(manifestSparseGen))) {
+                    return new InspectedSearcher(new IndexInspection(
+                            IndexStatus.GENERATION_MISMATCH,
+                            safeRepo,
+                            generationId,
+                            manifestSparseGen,
+                            schemaVersion,
+                            revision,
+                            recordCount,
+                            "Call-site index generation (" + manifestSparseGen + ") is out of sync with sparse index generation ("
+                                    + (liveSparseGen != null ? liveSparseGen : "missing") + ") for '" + safeRepo + "'. Reindex the repository."
+                    ), null);
+                }
+
+                SearcherHolder holder = acquireSearcherForGeneration(safeRepo, currentGenDirName, genDir);
+                if (holder == null) {
+                    continue;
+                }
+                IndexInspection ready = new IndexInspection(
+                        IndexStatus.READY,
+                        safeRepo,
+                        generationId,
+                        manifestSparseGen.isBlank() ? null : manifestSparseGen,
+                        schemaVersion,
+                        revision.isBlank() ? null : revision,
+                        recordCount,
+                        "Call-site index ready (schema v" + schemaVersion + ", generation " + generationId + ")."
+                );
+                if (!leaseSearcher) {
+                    holder.release();
+                    return new InspectedSearcher(ready, null);
+                }
+                return new InspectedSearcher(ready, holder);
+            } catch (Exception e) {
+                log.warn("Call-site index inspection failed for '{}': {}", safeRepo, e.getMessage());
+                return new InspectedSearcher(new IndexInspection(
                         IndexStatus.LOOKUP_FAILED,
                         safeRepo,
-                        currentGenDirName,
+                        null,
                         liveSparseGen,
                         0,
                         null,
                         0,
-                        "Call-site index generation directory or manifest is missing for '" + safeRepo + "'."
-                );
+                        "Call-site index lookup failed for '" + safeRepo + "': " + e.getMessage()
+                ), null);
             }
-
-            Properties props = new Properties();
-            try (InputStream in = Files.newInputStream(manifestFile)) {
-                props.load(in);
-            }
-            int schemaVersion = Integer.parseInt(props.getProperty("schemaVersion", "0"));
-            String generationId = props.getProperty("generationId", "");
-            String manifestSparseGen = props.getProperty("sparseGenerationId", "");
-            String revision = props.getProperty("revision", "");
-            int recordCount = Integer.parseInt(props.getProperty("recordCount", "0"));
-
-            if (schemaVersion != SCHEMA_VERSION) {
-                return new IndexInspection(
-                        IndexStatus.LEGACY_INDEX,
-                        safeRepo,
-                        generationId,
-                        manifestSparseGen,
-                        schemaVersion,
-                        revision,
-                        recordCount,
-                        "Call-site index schema v" + schemaVersion + " for '" + safeRepo + "' does not match required schema v"
-                                + SCHEMA_VERSION + ". Reindex the repository."
-                );
-            }
-
-            if (luceneGenerationStore != null
-                    && !manifestSparseGen.isBlank()
-                    && (liveSparseGen == null || !liveSparseGen.equals(manifestSparseGen))) {
-                return new IndexInspection(
-                        IndexStatus.GENERATION_MISMATCH,
-                        safeRepo,
-                        generationId,
-                        manifestSparseGen,
-                        schemaVersion,
-                        revision,
-                        recordCount,
-                        "Call-site index generation (" + manifestSparseGen + ") is out of sync with sparse index generation ("
-                                + (liveSparseGen != null ? liveSparseGen : "missing") + ") for '" + safeRepo + "'. Reindex the repository."
-                );
-            }
-
-            // Verify searcher opens cleanly
-            getOrOpenSearcher(safeRepo, currentGenDirName, genDir);
-
-            return new IndexInspection(
-                    IndexStatus.READY,
-                    safeRepo,
-                    generationId,
-                    manifestSparseGen.isBlank() ? null : manifestSparseGen,
-                    schemaVersion,
-                    revision.isBlank() ? null : revision,
-                    recordCount,
-                    "Call-site index ready (schema v" + schemaVersion + ", generation " + generationId + ")."
-            );
-        } catch (Exception e) {
-            log.warn("Call-site index inspection failed for '{}': {}", safeRepo, e.getMessage());
-            return new IndexInspection(
-                    IndexStatus.LOOKUP_FAILED,
-                    safeRepo,
-                    null,
-                    liveSparseGen,
-                    0,
-                    null,
-                    0,
-                    "Call-site index lookup failed for '" + safeRepo + "': " + e.getMessage()
-            );
         }
+        return new InspectedSearcher(new IndexInspection(
+                IndexStatus.LOOKUP_FAILED,
+                safeRepo,
+                null,
+                safeGetSparseGeneration(safeRepo),
+                0,
+                null,
+                0,
+                "Call-site index generation changed concurrently during inspection for '" + safeRepo + "'."
+        ), null);
     }
 
     // ── Bounded Structured Lookup ─────────────────────────────
@@ -511,22 +570,18 @@ public class CallSiteIndexStore implements AutoCloseable {
     public SearchResult search(String repositoryId, CallTarget target, int maxResults, Boolean knownInVectorStore) {
         Objects.requireNonNull(target, "target must not be null");
         int bound = maxResults > 0 ? Math.min(maxResults, 500) : DEFAULT_MAX_RESULTS;
-        IndexInspection inspection = inspectRepository(repositoryId, knownInVectorStore);
-        if (inspection.status() != IndexStatus.READY) {
+        InspectedSearcher inspected = inspectAndLeaseSearcher(repositoryId, knownInVectorStore, true);
+        IndexInspection inspection = inspected.inspection();
+        SearcherHolder holder = inspected.holder();
+        if (inspection.status() != IndexStatus.READY || holder == null) {
+            if (holder != null) {
+                holder.release();
+            }
             return SearchResult.unavailable(target, inspection);
         }
 
         try {
-            String safeRepo = inspection.repositoryId();
-            Path repoDir = baseDir.resolve(safeRepo);
-            String currentGenDirName = Files.readString(repoDir.resolve(CURRENT_FILE), StandardCharsets.UTF_8).trim();
-            SearcherHolder holder = getOrOpenSearcher(safeRepo, currentGenDirName, repoDir.resolve(currentGenDirName));
-            holder.acquire();
-            try {
-                return executeSearch(holder.searcher, inspection, target, bound);
-            } finally {
-                holder.release();
-            }
+            return executeSearch(holder.searcher, inspection, target, bound);
         } catch (Exception e) {
             log.warn("Call-site search failed for repo='{}', target='{}': {}", repositoryId, target.displayTarget(), e.getMessage());
             IndexInspection failed = new IndexInspection(
@@ -540,6 +595,8 @@ public class CallSiteIndexStore implements AutoCloseable {
                     "Call-site lookup error: " + e.getMessage()
             );
             return SearchResult.unavailable(target, failed);
+        } finally {
+            holder.release();
         }
     }
 
@@ -666,12 +723,14 @@ public class CallSiteIndexStore implements AutoCloseable {
         String ownerLower = target.ownerType().toLowerCase(Locale.ROOT);
         String ownerSimpleLower = simpleTypeLower(ownerLower);
         boolean exactFqnRequested = target.ownerType().contains(".");
-        Set<String> superTypes = findSupertypesFor(searcher, ownerLower, ownerSimpleLower, exactFqnRequested);
+        SupertypeHints superTypes = findSupertypesFor(searcher, ownerLower, ownerSimpleLower, exactFqnRequested);
         if (!superTypes.isEmpty()) {
             BooleanQuery.Builder superOwnerClause = new BooleanQuery.Builder();
-            for (String s : superTypes) {
-                superOwnerClause.add(new TermQuery(new Term(F_CALLEE_OWNER_FQN_LOWER, s)), BooleanClause.Occur.SHOULD);
-                superOwnerClause.add(new TermQuery(new Term(F_CALLEE_OWNER_SIMPLE_LOWER, s)), BooleanClause.Occur.SHOULD);
+            for (String fqn : superTypes.fqns()) {
+                superOwnerClause.add(new TermQuery(new Term(F_CALLEE_OWNER_FQN_LOWER, fqn)), BooleanClause.Occur.SHOULD);
+            }
+            for (String simpleHint : superTypes.simpleHints()) {
+                superOwnerClause.add(new TermQuery(new Term(F_CALLEE_OWNER_SIMPLE_LOWER, simpleHint)), BooleanClause.Occur.SHOULD);
             }
             Query supertypeInterfaceQuery = new BooleanQuery.Builder()
                     .add(new TermQuery(new Term(F_ENTRY_TYPE, CallSiteRecord.ENTRY_CALL_SITE)), BooleanClause.Occur.MUST)
@@ -688,7 +747,8 @@ public class CallSiteIndexStore implements AutoCloseable {
             PaginatedResult superPage = paginateQuery(
                     searcher,
                     supertypeInterfaceQuery,
-                    rec -> rec.resolved() && rec.interfaceTarget() && matchesSignature(rec, target),
+                    rec -> rec.resolved() && rec.interfaceTarget() && matchesSignature(rec, target)
+                            && matchesExpandedSupertypeOwner(rec, superTypes),
                     ifaceSeen,
                     remaining
             );
@@ -877,31 +937,49 @@ public class CallSiteIndexStore implements AutoCloseable {
         return ownerFilter.build();
     }
 
-    private Set<String> findSupertypesFor(IndexSearcher searcher,
-                                          String ownerLower,
-                                          String ownerSimpleLower,
-                                          boolean exactFqn) throws IOException {
+    private SupertypeHints findSupertypesFor(IndexSearcher searcher,
+                                             String ownerLower,
+                                             String ownerSimpleLower,
+                                             boolean exactFqn) throws IOException {
         String lookupField = exactFqn ? F_CALLEE_OWNER_FQN_LOWER : F_CALLEE_OWNER_SIMPLE_LOWER;
         String lookupVal = exactFqn ? ownerLower : ownerSimpleLower;
         Query q = new BooleanQuery.Builder()
                 .add(new TermQuery(new Term(F_ENTRY_TYPE, CallSiteRecord.ENTRY_TYPE_HIERARCHY)), BooleanClause.Occur.MUST)
                 .add(new TermQuery(new Term(lookupField, lookupVal)), BooleanClause.Occur.MUST)
                 .build();
-        Set<String> supers = new LinkedHashSet<>();
+        Set<String> fqns = new LinkedHashSet<>();
+        Set<String> simpleHints = new LinkedHashSet<>();
         PaginatedResult hierarchy = paginateQuery(searcher, q, rec -> true, new HashSet<>(), 200);
         for (CallSiteRecord rec : hierarchy.records()) {
-            for (String s : rec.superTypesSimple()) {
-                if (s != null && !s.isBlank()) {
-                    supers.add(s.toLowerCase(Locale.ROOT));
-                }
-            }
+            Set<String> resolvedSimples = new HashSet<>();
             for (String f : rec.superTypesFqn()) {
                 if (f != null && !f.isBlank()) {
-                    supers.add(f.toLowerCase(Locale.ROOT));
+                    String fLower = f.toLowerCase(Locale.ROOT);
+                    fqns.add(fLower);
+                    resolvedSimples.add(simpleTypeLower(fLower));
+                }
+            }
+            for (String s : rec.superTypesSimple()) {
+                if (s != null && !s.isBlank()) {
+                    String sLower = s.toLowerCase(Locale.ROOT);
+                    if (!resolvedSimples.contains(sLower)) {
+                        simpleHints.add(sLower);
+                    }
                 }
             }
         }
-        return supers;
+        return new SupertypeHints(fqns, simpleHints);
+    }
+
+    private boolean matchesExpandedSupertypeOwner(CallSiteRecord rec, SupertypeHints superTypes) {
+        String calleeFqn = rec.calleeOwnerFqn();
+        if (calleeFqn != null && !calleeFqn.isBlank()
+                && superTypes.fqns().contains(calleeFqn.toLowerCase(Locale.ROOT))) {
+            return true;
+        }
+        String calleeSimple = rec.calleeOwnerSimple();
+        return calleeSimple != null && !calleeSimple.isBlank()
+                && superTypes.simpleHints().contains(calleeSimple.toLowerCase(Locale.ROOT));
     }
 
     private boolean matchesCallTarget(CallSiteRecord rec, CallTarget target, boolean viaSupertype) {
@@ -1197,20 +1275,16 @@ public class CallSiteIndexStore implements AutoCloseable {
         }
     }
 
-    private String readCurrentDirNameLocked(Path repoDir) {
+    private String readCurrentDirNameLocked(Path repoDir) throws IOException {
         Path currentFile = repoDir.resolve(CURRENT_FILE);
         if (!Files.exists(currentFile)) {
             return null;
         }
-        try {
-            String dirName = Files.readString(currentFile, StandardCharsets.UTF_8).trim();
-            if (dirName.isEmpty() || !Files.isDirectory(repoDir.resolve(dirName))) {
-                return null;
-            }
-            return dirName;
-        } catch (IOException e) {
+        String dirName = Files.readString(currentFile, StandardCharsets.UTF_8).trim();
+        if (dirName.isEmpty() || !Files.isDirectory(repoDir.resolve(dirName))) {
             return null;
         }
+        return dirName;
     }
 
     private void cleanupOldGenerations(Path repoDir,
@@ -1260,26 +1334,43 @@ public class CallSiteIndexStore implements AutoCloseable {
         }
     }
 
-    private SearcherHolder getOrOpenSearcher(String repoId, String genDirName, Path genDir) throws IOException {
+    private SearcherHolder acquireSearcherForGeneration(String repoId, String expectedGenDirName, Path genDir)
+            throws IOException {
         SearcherHolder existing = searcherCache.get(repoId);
-        if (existing != null && existing.generationDirName.equals(genDirName) && !existing.retired.get()) {
+        if (existing != null && existing.generationDirName.equals(expectedGenDirName) && existing.tryAcquire()) {
             return existing;
         }
         Object lock = lockForRepo(repoId);
         synchronized (lock) {
+            String currentOnDisk = readCurrentDirNameLocked(baseDir.resolve(repoId));
+            if (!expectedGenDirName.equals(currentOnDisk)) {
+                return null;
+            }
             existing = searcherCache.get(repoId);
-            if (existing != null && existing.generationDirName.equals(genDirName) && !existing.retired.get()) {
+            if (existing != null && existing.generationDirName.equals(expectedGenDirName) && existing.tryAcquire()) {
                 return existing;
             }
             Directory dir = FSDirectory.open(genDir);
-            DirectoryReader reader = DirectoryReader.open(dir);
-            IndexSearcher searcher = new IndexSearcher(reader);
-            SearcherHolder next = new SearcherHolder(genDirName, dir, reader, searcher);
-            searcherCache.put(repoId, next);
-            if (existing != null) {
-                existing.retire();
+            try {
+                DirectoryReader reader = DirectoryReader.open(dir);
+                IndexSearcher searcher = new IndexSearcher(reader);
+                SearcherHolder next = new SearcherHolder(expectedGenDirName, dir, reader, searcher);
+                if (!next.tryAcquire()) {
+                    next.retire();
+                    return null;
+                }
+                searcherCache.put(repoId, next);
+                if (existing != null) {
+                    existing.retire();
+                }
+                return next;
+            } catch (IOException | RuntimeException openEx) {
+                try {
+                    dir.close();
+                } catch (IOException ignored) {
+                }
+                throw openEx;
             }
-            return next;
         }
     }
 
@@ -1551,14 +1642,22 @@ public class CallSiteIndexStore implements AutoCloseable {
         }
     }
 
+    private record SupertypeHints(Set<String> fqns, Set<String> simpleHints) {
+        boolean isEmpty() {
+            return fqns.isEmpty() && simpleHints.isEmpty();
+        }
+    }
+
+    private record InspectedSearcher(IndexInspection inspection, SearcherHolder holder) {}
+
     private static final class SearcherHolder {
         private final String generationDirName;
         private final Directory directory;
         private final DirectoryReader reader;
         private final IndexSearcher searcher;
-        private final AtomicInteger activeQueries = new AtomicInteger(0);
-        private final AtomicBoolean retired = new AtomicBoolean(false);
-        private final AtomicBoolean resourcesClosed = new AtomicBoolean(false);
+        private int activeQueries = 0;
+        private boolean retired = false;
+        private boolean resourcesClosed = false;
 
         private SearcherHolder(String generationDirName,
                                Directory directory,
@@ -1570,28 +1669,31 @@ public class CallSiteIndexStore implements AutoCloseable {
             this.searcher = searcher;
         }
 
-        private void acquire() {
-            if (retired.get()) {
-                throw new IllegalStateException("Searcher retired");
+        private synchronized boolean tryAcquire() {
+            if (retired) {
+                return false;
             }
-            activeQueries.incrementAndGet();
+            activeQueries++;
+            return true;
         }
 
-        private void release() {
-            if (activeQueries.decrementAndGet() == 0 && retired.get()) {
-                closeResources();
-            }
-        }
-
-        private void retire() {
-            retired.set(true);
-            if (activeQueries.get() == 0) {
-                closeResources();
+        private synchronized void release() {
+            activeQueries--;
+            if (activeQueries == 0 && retired) {
+                closeResourcesLocked();
             }
         }
 
-        private void closeResources() {
-            if (resourcesClosed.compareAndSet(false, true)) {
+        private synchronized void retire() {
+            retired = true;
+            if (activeQueries == 0) {
+                closeResourcesLocked();
+            }
+        }
+
+        private void closeResourcesLocked() {
+            if (!resourcesClosed) {
+                resourcesClosed = true;
                 try {
                     reader.close();
                 } catch (IOException ignored) {

@@ -1,0 +1,286 @@
+package com.shravan.jcode_intelligence.sparse.store;
+
+import com.shravan.jcode_intelligence.model.calls.CallKind;
+import com.shravan.jcode_intelligence.model.calls.CallSiteRecord;
+import com.shravan.jcode_intelligence.model.calls.CallTarget;
+import com.shravan.jcode_intelligence.service.calls.CallTargetParser;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class CallSiteIndexStoreTest {
+
+    @TempDir
+    Path tempDir;
+
+    private CallSiteIndexStore store;
+
+    @BeforeEach
+    void setUp() {
+        store = new CallSiteIndexStore(tempDir.resolve("call-sites"));
+    }
+
+    @AfterEach
+    void tearDown() {
+        store.close();
+    }
+
+    @Test
+    @DisplayName("Qualified and signature-filtered searches find callers hidden behind 300+ non-matching candidates and avoid false truncation")
+    void testQualifiedAndSignaturePaginationAcrossNoise() throws Exception {
+        String repoId = "repo-paginated";
+        var session = store.stageGeneration(repoId, "g1", null, "rev1");
+        List<CallSiteRecord> records = new ArrayList<>();
+
+        // Populate 320 calls to NoiseType.execute(int) before any target callers
+        for (int i = 0; i < 320; i++) {
+            records.add(callRecord(
+                    CallKind.METHOD_CALL,
+                    repoId,
+                    "src/Noise" + i + ".java",
+                    i + 10,
+                    "NoiseCaller" + i,
+                    "run",
+                    "noise.execute(" + i + ")",
+                    "execute",
+                    "com.noise.NoiseType",
+                    "NoiseType",
+                    List.of("int"),
+                    List.of("int"),
+                    false,
+                    true
+            ));
+        }
+
+        // Populate 20 wrong-overload calls on TargetOwner.execute(int) before valid TargetOwner.execute(String)
+        for (int i = 0; i < 20; i++) {
+            records.add(callRecord(
+                    CallKind.METHOD_CALL,
+                    repoId,
+                    "src/WrongSig" + i + ".java",
+                    i + 10,
+                    "WrongSigCaller" + i,
+                    "runInt",
+                    "target.execute(" + i + ")",
+                    "execute",
+                    "com.example.TargetOwner",
+                    "TargetOwner",
+                    List.of("int"),
+                    List.of("int"),
+                    false,
+                    true
+            ));
+        }
+
+        // Add 3 target callers appearing at the very end of the index
+        for (int i = 0; i < 3; i++) {
+            records.add(callRecord(
+                    CallKind.METHOD_CALL,
+                    repoId,
+                    "src/ValidCaller" + i + ".java",
+                    50 + i,
+                    "ValidCaller" + i,
+                    "handle",
+                    "target.execute(\"ok\")",
+                    "execute",
+                    "com.example.TargetOwner",
+                    "TargetOwner",
+                    List.of("String"),
+                    List.of("java.lang.String"),
+                    false,
+                    true
+            ));
+        }
+
+        // Same simple name in a different package (should be excluded by FQN query com.example.TargetOwner.execute)
+        records.add(callRecord(
+                CallKind.METHOD_CALL,
+                repoId,
+                "src/OtherPkgCaller.java",
+                88,
+                "OtherPkgCaller",
+                "handle",
+                "other.execute(\"x\")",
+                "execute",
+                "com.other.TargetOwner",
+                "TargetOwner",
+                List.of("String"),
+                List.of("java.lang.String"),
+                false,
+                true
+        ));
+
+        store.addRecords(session, records);
+        store.publishGeneration(session);
+
+        // With maxResults=5, all 3 valid TargetOwner.execute(String) callers must be returned despite 340+ earlier hits
+        CallTarget sigTarget = CallTargetParser.parse("com.example.TargetOwner.execute(String)");
+        CallSiteIndexStore.SearchResult result = store.search(repoId, sigTarget, 5);
+        assertEquals(3, result.confirmedCalls().size());
+        assertFalse(result.truncated(), "Exact 3 matches <= bound 5 must not be marked truncated");
+        assertTrue(result.confirmedCalls().stream().allMatch(r -> "com.example.TargetOwner".equals(r.calleeOwnerFqn())));
+
+        // When fewer than available exact matches are requested (bound=2 for 3 matches), truncated must be true
+        CallSiteIndexStore.SearchResult limited = store.search(repoId, sigTarget, 2);
+        assertEquals(2, limited.confirmedCalls().size());
+        assertTrue(limited.truncated(), "When additional exact matches exist beyond bound, truncated must be true");
+    }
+
+    @Test
+    @DisplayName("Concrete subclass qualified search paginates supertype interface dispatch across 250+ noise hits and reports truncation accurately")
+    void testSupertypeInterfaceDispatchPaginationAndTruncation() throws Exception {
+        String repoId = "repo-supertype";
+        var session = store.stageGeneration(repoId, "g1", null, "rev1");
+        List<CallSiteRecord> records = new ArrayList<>();
+
+        records.add(new CallSiteRecord(
+                CallSiteRecord.ENTRY_TYPE_HIERARCHY,
+                CallKind.TYPE_HIERARCHY,
+                repoId,
+                "g1",
+                "rev1",
+                "src/MongoStrategy.java",
+                5, 5, 20,
+                "com.example",
+                "MongoStrategy",
+                "MongoStrategy",
+                "MongoStrategy",
+                "com.example.MongoStrategy::CLASS",
+                false,
+                false,
+                "MongoStrategy -> Strategy",
+                "MongoStrategy",
+                "com.example.MongoStrategy",
+                "MongoStrategy",
+                null,
+                List.of(),
+                List.of(),
+                0,
+                false,
+                true,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                false,
+                List.of("Strategy"),
+                List.of("com.example.Strategy")
+        ));
+
+        // 260 unrelated execute calls before supertype interface dispatch callers
+        for (int i = 0; i < 260; i++) {
+            records.add(callRecord(
+                    CallKind.METHOD_CALL,
+                    repoId,
+                    "src/Noise" + i + ".java",
+                    10,
+                    "Noise" + i,
+                    "run",
+                    "noise.execute()",
+                    "execute",
+                    "com.noise.Unrelated",
+                    "Unrelated",
+                    List.of(),
+                    List.of(),
+                    false,
+                    true
+            ));
+        }
+
+        // 4 interface calls via Strategy.execute()
+        for (int i = 0; i < 4; i++) {
+            records.add(callRecord(
+                    CallKind.INTERFACE_CALL,
+                    repoId,
+                    "src/Worker" + i + ".java",
+                    30 + i,
+                    "Worker" + i,
+                    "dispatch",
+                    "strategy.execute()",
+                    "execute",
+                    "com.example.Strategy",
+                    "Strategy",
+                    List.of(),
+                    List.of(),
+                    true,
+                    true
+            ));
+        }
+
+        store.addRecords(session, records);
+        store.publishGeneration(session);
+
+        CallTarget mongoTarget = CallTargetParser.parse("com.example.MongoStrategy.execute");
+
+        CallSiteIndexStore.SearchResult full = store.search(repoId, mongoTarget, 10);
+        assertEquals(4, full.interfaceDispatchCandidates().size());
+        assertFalse(full.truncated());
+
+        CallSiteIndexStore.SearchResult capped = store.search(repoId, mongoTarget, 3);
+        assertEquals(3, capped.interfaceDispatchCandidates().size());
+        assertTrue(capped.truncated());
+    }
+
+    private static CallSiteRecord callRecord(CallKind kind,
+                                             String repoId,
+                                             String filePath,
+                                             int line,
+                                             String callerClass,
+                                             String callerMethod,
+                                             String snippet,
+                                             String calleeName,
+                                             String calleeOwnerFqn,
+                                             String calleeOwnerSimple,
+                                             List<String> paramSimple,
+                                             List<String> paramFqn,
+                                             boolean interfaceTarget,
+                                             boolean resolved) {
+        return new CallSiteRecord(
+                CallSiteRecord.ENTRY_CALL_SITE,
+                kind,
+                repoId,
+                "g1",
+                "rev1",
+                filePath,
+                line,
+                line - 2,
+                line + 2,
+                "com.example",
+                callerClass,
+                callerMethod,
+                callerMethod + "()",
+                "com.example." + callerClass + "::METHOD::" + callerMethod + "()",
+                false,
+                false,
+                snippet,
+                calleeName,
+                calleeOwnerFqn,
+                calleeOwnerSimple,
+                calleeName + "(" + String.join(", ", paramSimple) + ")",
+                paramSimple,
+                paramFqn,
+                paramSimple.size(),
+                interfaceTarget,
+                resolved,
+                null,
+                "target",
+                calleeOwnerSimple,
+                calleeOwnerFqn,
+                null,
+                null,
+                false,
+                List.of(),
+                List.of()
+        );
+    }
+}

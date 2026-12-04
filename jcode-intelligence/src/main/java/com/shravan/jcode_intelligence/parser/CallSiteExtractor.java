@@ -148,6 +148,7 @@ public class CallSiteExtractor {
         if (ctx == null || file == null) {
             return List.of();
         }
+        List<CallSiteRecord> records = new ArrayList<>();
         try {
             if (!Files.isRegularFile(file) || !Files.isReadable(file)) {
                 throw new UncheckedIOException(
@@ -168,7 +169,6 @@ public class CallSiteExtractor {
             CompilationUnit cu = result.getResult().get();
             String relPath = relativizePath(file, ctx.projectRoot, cu);
             String packageName = metadataExtractor.getPackageName(cu);
-            List<CallSiteRecord> records = new ArrayList<>();
 
             for (TypeDeclaration<?> type : cu.findAll(TypeDeclaration.class)) {
                 if (isLocalOrAnonymous(type)) {
@@ -198,6 +198,10 @@ public class CallSiteExtractor {
         } catch (UncheckedIOException e) {
             log.warn("Call-site extraction failed reading {}: {}", file, e.getMessage());
             throw e;
+        } catch (StackOverflowError e) {
+            log.warn("StackOverflowError during call-site symbol resolution in {}; returning {} record(s) collected so far",
+                    file, records.size());
+            return records;
         } catch (Exception e) {
             log.warn("Call-site extraction failed for {}: {}", file, e.getMessage());
             throw new IllegalStateException("Call-site extraction failed for " + file + ": " + e.getMessage(), e);
@@ -281,7 +285,7 @@ public class CallSiteExtractor {
                     List.of(),
                     List.of()
             ));
-        } catch (Exception ex) {
+        } catch (Exception | StackOverflowError ex) {
             String note = "Unresolved invocation: " + sanitizeError(ex.getMessage());
             out.add(new CallSiteRecord(
                     CallSiteRecord.ENTRY_CALL_SITE,
@@ -389,7 +393,7 @@ public class CallSiteExtractor {
                     List.of(),
                     List.of()
             ));
-        } catch (Exception ex) {
+        } catch (Exception | StackOverflowError ex) {
             TypeInfo typeFallback = resolveTypeNode(creation.getType());
             String ownerSimple = typeFallback.simple != null ? typeFallback.simple : declaredSimple;
             out.add(new CallSiteRecord(
@@ -492,7 +496,7 @@ public class CallSiteExtractor {
                     List.of(),
                     List.of()
             ));
-        } catch (Exception ignored) {
+        } catch (Exception | StackOverflowError ignored) {
             // Unresolved this()/super() is only emitted if a constructor name is meaningful; omit noisy super() errors
         }
     }
@@ -607,9 +611,9 @@ public class CallSiteExtractor {
                     List.of(),
                     List.of()
             ));
-        } catch (Exception ex) {
+        } catch (Exception | StackOverflowError ex) {
             CallSiteRecord fallbackResolved = tryFallbackResolveMethodReference(
-                    ctx, caller, filePath, line, packageName, inLambda, snippet, rawMember, scopeExpr, scopeType);
+                    ctx, ref, caller, filePath, line, packageName, inLambda, snippet, rawMember, scopeExpr, scopeType);
             if (fallbackResolved != null) {
                 out.add(fallbackResolved);
                 return;
@@ -655,6 +659,7 @@ public class CallSiteExtractor {
     }
 
     private CallSiteRecord tryFallbackResolveMethodReference(ExtractionContext ctx,
+                                                             MethodReferenceExpr ref,
                                                              EnclosingCaller caller,
                                                              String filePath,
                                                              int line,
@@ -679,18 +684,72 @@ public class CallSiteExtractor {
             if (matches.isEmpty()) {
                 return null;
             }
-            ResolvedMethodDeclaration chosen = matches.get(0);
             String ownerFqn = safeQualifiedTypeName(ownerDecl);
             String ownerSimple = simpleTypeName(ownerFqn);
             boolean isInterface = ownerDecl.isInterface();
+
+            ResolvedMethodDeclaration selected = null;
+            String ambiguityNote = null;
+            if (matches.size() == 1) {
+                selected = matches.get(0);
+            } else {
+                DisambiguationResult disambiguated = disambiguateOverloadedMethodRef(ref, matches);
+                if (disambiguated.selected != null) {
+                    selected = disambiguated.selected;
+                } else {
+                    ambiguityNote = disambiguated.note != null
+                            ? disambiguated.note
+                            : "Ambiguous overloaded method reference (" + matches.size() + " overloads for "
+                            + ownerSimple + "::" + rawMember + ")";
+                }
+            }
+
+            if (selected == null) {
+                return new CallSiteRecord(
+                        CallSiteRecord.ENTRY_CALL_SITE,
+                        CallKind.UNRESOLVED_METHOD_REFERENCE,
+                        ctx.repositoryId,
+                        ctx.generationId,
+                        ctx.revision,
+                        filePath,
+                        line,
+                        caller.startLine,
+                        caller.endLine,
+                        packageName,
+                        caller.className,
+                        caller.methodName,
+                        caller.signature,
+                        caller.chunkId,
+                        inLambda,
+                        false,
+                        snippet,
+                        rawMember,
+                        ownerFqn,
+                        ownerSimple,
+                        ownerSimple + "::" + rawMember,
+                        List.of(),
+                        List.of(),
+                        -1,
+                        isInterface,
+                        false,
+                        ambiguityNote,
+                        scopeExpr,
+                        ownerSimple,
+                        ownerFqn,
+                        null,
+                        null,
+                        false,
+                        List.of(),
+                        List.of()
+                );
+            }
+
             List<String> paramSimple = new ArrayList<>();
             List<String> paramFqn = new ArrayList<>();
-            if (matches.size() == 1) {
-                for (int i = 0; i < chosen.getNumberOfParams(); i++) {
-                    String pFqn = safeDescribeType(chosen.getParam(i).getType());
-                    paramFqn.add(pFqn);
-                    paramSimple.add(simplifyTypeName(pFqn));
-                }
+            for (int i = 0; i < selected.getNumberOfParams(); i++) {
+                String pFqn = safeDescribeType(selected.getParam(i).getType());
+                paramFqn.add(pFqn);
+                paramSimple.add(simplifyTypeName(pFqn));
             }
             return new CallSiteRecord(
                     CallSiteRecord.ENTRY_CALL_SITE,
@@ -713,15 +772,13 @@ public class CallSiteExtractor {
                     rawMember,
                     ownerFqn,
                     ownerSimple,
-                    matches.size() == 1
-                            ? rawMember + "(" + String.join(", ", paramSimple) + ")"
-                            : ownerSimple + "::" + rawMember,
+                    rawMember + "(" + String.join(", ", paramSimple) + ")",
                     List.copyOf(paramSimple),
                     List.copyOf(paramFqn),
-                    matches.size() == 1 ? paramSimple.size() : -1,
+                    paramSimple.size(),
                     isInterface,
                     true,
-                    matches.size() == 1 ? "Method reference (type-resolved)" : "Method reference (overloaded member on type)",
+                    "Method reference (type-resolved)",
                     scopeExpr,
                     ownerSimple,
                     ownerFqn,
@@ -731,7 +788,80 @@ public class CallSiteExtractor {
                     List.of(),
                     List.of()
             );
-        } catch (Exception ignored) {
+        } catch (Exception | StackOverflowError ignored) {
+            return null;
+        }
+    }
+
+    private record DisambiguationResult(ResolvedMethodDeclaration selected, String note) {}
+
+    private DisambiguationResult disambiguateOverloadedMethodRef(MethodReferenceExpr ref,
+                                                                 List<ResolvedMethodDeclaration> overloads) {
+        ResolvedMethodDeclaration sam = resolveFunctionalInterfaceSam(ref);
+        if (sam == null) {
+            return new DisambiguationResult(null,
+                    "Ambiguous overloaded method reference (" + overloads.size()
+                            + " overloads): functional-interface target unavailable");
+        }
+        int samParamCount = sam.getNumberOfParams();
+        boolean isTypeScope = ref.getScope() instanceof TypeExpr;
+
+        List<ResolvedMethodDeclaration> candidates = new ArrayList<>();
+        for (ResolvedMethodDeclaration candidate : overloads) {
+            boolean expectsUnboundReceiver = isTypeScope && !candidate.isStatic();
+            int expectedSamParams = expectsUnboundReceiver
+                    ? candidate.getNumberOfParams() + 1
+                    : candidate.getNumberOfParams();
+            if (expectedSamParams != samParamCount) {
+                continue;
+            }
+            int samOffset = expectsUnboundReceiver ? 1 : 0;
+            boolean compatible = true;
+            for (int i = 0; i < candidate.getNumberOfParams(); i++) {
+                String candParamSimple = simplifyTypeName(safeDescribeType(candidate.getParam(i).getType()));
+                String samParamSimple = simplifyTypeName(safeDescribeType(sam.getParam(i + samOffset).getType()));
+                if (candParamSimple != null && samParamSimple != null
+                        && !candParamSimple.equals(samParamSimple)
+                        && !"Object".equals(samParamSimple)
+                        && !"Object".equals(candParamSimple)) {
+                    compatible = false;
+                    break;
+                }
+            }
+            if (compatible) {
+                candidates.add(candidate);
+            }
+        }
+        if (candidates.size() == 1) {
+            return new DisambiguationResult(candidates.get(0), null);
+        }
+        return new DisambiguationResult(null,
+                "Ambiguous overloaded method reference (" + overloads.size()
+                        + " overloads matched " + candidates.size() + " candidate(s) for functional interface)");
+    }
+
+    private ResolvedMethodDeclaration resolveFunctionalInterfaceSam(MethodReferenceExpr ref) {
+        try {
+            ResolvedType targetType = ref.calculateResolvedType();
+            if (!targetType.isReferenceType()) {
+                return null;
+            }
+            ResolvedReferenceType refType = targetType.asReferenceType();
+            ResolvedReferenceTypeDeclaration decl = refType.getTypeDeclaration().orElse(null);
+            if (decl == null || !decl.isInterface()) {
+                return null;
+            }
+            List<ResolvedMethodDeclaration> abstractMethods = new ArrayList<>();
+            for (ResolvedMethodDeclaration md : refType.getAllMethods()) {
+                if (md.isAbstract() && !md.isStatic()) {
+                    String qName = safeQualifiedTypeName(md.declaringType());
+                    if (!"java.lang.Object".equals(qName)) {
+                        abstractMethods.add(md);
+                    }
+                }
+            }
+            return abstractMethods.size() == 1 ? abstractMethods.get(0) : null;
+        } catch (Exception | StackOverflowError ignored) {
             return null;
         }
     }
@@ -758,7 +888,7 @@ public class CallSiteExtractor {
                     superSimple.add(simpleTypeName(qName));
                 }
             }
-        } catch (Exception ignored) {
+        } catch (Exception | StackOverflowError ignored) {
             if (type instanceof ClassOrInterfaceDeclaration cid) {
                 for (ClassOrInterfaceType ext : cid.getExtendedTypes()) {
                     TypeInfo ti = resolveTypeNode(ext);
@@ -1032,92 +1162,123 @@ public class CallSiteExtractor {
     private EnclosingCaller resolveEnclosingCaller(CompilationUnit cu, Node node, String filePath, String packageName) {
         Node current = node.getParentNode().orElse(null);
         while (current != null) {
-            if (current instanceof MethodDeclaration method) {
-                Optional<TypeDeclaration> ownerOpt = findNamedEnclosingType(method);
-                if (ownerOpt.isEmpty()) return null;
+            if (current instanceof MethodDeclaration
+                    || current instanceof ConstructorDeclaration
+                    || current instanceof CompactConstructorDeclaration
+                    || current instanceof FieldDeclaration
+                    || current instanceof InitializerDeclaration) {
+                Optional<TypeDeclaration> ownerOpt = findNamedEnclosingType(current);
+                if (ownerOpt.isEmpty()) {
+                    return null;
+                }
                 TypeDeclaration<?> owner = ownerOpt.get();
-                String ownerChunkId = buildTypeChunkId(owner, packageName);
-                String chunkId = ownerChunkId + "::" + ChunkType.METHOD.name() + "::"
-                        + metadataExtractor.getMethodIdentityKey(method);
-                return new EnclosingCaller(
-                        owner.getNameAsString(),
-                        buildTypeFqn(owner, packageName),
-                        method.getNameAsString(),
-                        metadataExtractor.getMethodSignature(method),
-                        chunkId,
-                        metadataExtractor.getStartLine(method),
-                        metadataExtractor.getEndLine(method)
-                );
-            }
-            if (current instanceof ConstructorDeclaration ctor) {
-                Optional<TypeDeclaration> ownerOpt = findNamedEnclosingType(ctor);
-                if (ownerOpt.isEmpty()) return null;
-                TypeDeclaration<?> owner = ownerOpt.get();
-                String ownerChunkId = buildTypeChunkId(owner, packageName);
-                String chunkId = ownerChunkId + "::" + ChunkType.CONSTRUCTOR.name() + "::"
-                        + metadataExtractor.getConstructorIdentityKey(ctor);
-                return new EnclosingCaller(
-                        owner.getNameAsString(),
-                        buildTypeFqn(owner, packageName),
-                        ctor.getNameAsString(),
-                        metadataExtractor.getConstructorSignature(ctor),
-                        chunkId,
-                        metadataExtractor.getStartLine(ctor),
-                        metadataExtractor.getEndLine(ctor)
-                );
-            }
-            if (current instanceof CompactConstructorDeclaration compactCtor) {
-                Optional<TypeDeclaration> ownerOpt = findNamedEnclosingType(compactCtor);
-                if (ownerOpt.isEmpty()) return null;
-                TypeDeclaration<?> owner = ownerOpt.get();
-                String ownerChunkId = buildTypeChunkId(owner, packageName);
-                String idKey = metadataExtractor.getCompactConstructorIdentityKey(compactCtor);
-                String chunkId = ownerChunkId + "::" + ChunkType.CONSTRUCTOR.name() + "::" + idKey;
-                return new EnclosingCaller(
-                        owner.getNameAsString(),
-                        buildTypeFqn(owner, packageName),
-                        compactCtor.getNameAsString(),
-                        idKey,
-                        chunkId,
-                        metadataExtractor.getStartLine(compactCtor),
-                        metadataExtractor.getEndLine(compactCtor)
-                );
-            }
-            if (current instanceof FieldDeclaration field) {
-                Optional<TypeDeclaration> ownerOpt = findNamedEnclosingType(field);
-                if (ownerOpt.isEmpty()) return null;
-                TypeDeclaration<?> owner = ownerOpt.get();
-                String ownerChunkId = buildTypeChunkId(owner, packageName);
-                String fieldName = metadataExtractor.getFieldName(field);
-                String chunkId = ownerChunkId + "::" + ChunkType.FIELD.name() + "::" + fieldName;
-                return new EnclosingCaller(
-                        owner.getNameAsString(),
-                        buildTypeFqn(owner, packageName),
-                        fieldName,
-                        metadataExtractor.getFieldDeclaration(field),
-                        chunkId,
-                        metadataExtractor.getStartLine(field),
-                        metadataExtractor.getEndLine(field)
-                );
-            }
-            if (current instanceof InitializerDeclaration init) {
-                Optional<TypeDeclaration> ownerOpt = findNamedEnclosingType(init);
-                if (ownerOpt.isEmpty()) return null;
-                TypeDeclaration<?> owner = ownerOpt.get();
-                String ownerChunkId = buildTypeChunkId(owner, packageName);
-                return new EnclosingCaller(
-                        owner.getNameAsString(),
-                        buildTypeFqn(owner, packageName),
-                        init.isStatic() ? "<clinit>" : "<init>",
-                        init.isStatic() ? "static {}" : "{}",
-                        ownerChunkId,
-                        metadataExtractor.getStartLine(init),
-                        metadataExtractor.getEndLine(init)
-                );
+                boolean localOrAnon = isLocalOrAnonymous(owner) || hasEnclosingObjectCreationBefore(current, owner);
+                String indexedChunkId = localOrAnon
+                        ? findIndexedEnclosingChunkId(current, packageName)
+                        : buildMemberChunkId(current, owner, packageName);
+                if (indexedChunkId == null || indexedChunkId.isBlank()) {
+                    indexedChunkId = buildMemberChunkId(current, owner, packageName);
+                }
+                return buildEnclosingCallerRecord(current, owner, packageName, indexedChunkId);
             }
             current = current.getParentNode().orElse(null);
         }
         return null;
+    }
+
+    private EnclosingCaller buildEnclosingCallerRecord(Node member,
+                                                       TypeDeclaration<?> owner,
+                                                       String packageName,
+                                                       String chunkId) {
+        String ownerSimple = owner.getNameAsString();
+        String ownerFqn = buildTypeFqn(owner, packageName);
+        if (member instanceof MethodDeclaration method) {
+            return new EnclosingCaller(
+                    ownerSimple, ownerFqn, method.getNameAsString(),
+                    metadataExtractor.getMethodSignature(method),
+                    chunkId, metadataExtractor.getStartLine(method), metadataExtractor.getEndLine(method));
+        }
+        if (member instanceof ConstructorDeclaration ctor) {
+            return new EnclosingCaller(
+                    ownerSimple, ownerFqn, ctor.getNameAsString(),
+                    metadataExtractor.getConstructorSignature(ctor),
+                    chunkId, metadataExtractor.getStartLine(ctor), metadataExtractor.getEndLine(ctor));
+        }
+        if (member instanceof CompactConstructorDeclaration compactCtor) {
+            String idKey = metadataExtractor.getCompactConstructorIdentityKey(compactCtor);
+            return new EnclosingCaller(
+                    ownerSimple, ownerFqn, compactCtor.getNameAsString(),
+                    idKey, chunkId, metadataExtractor.getStartLine(compactCtor), metadataExtractor.getEndLine(compactCtor));
+        }
+        if (member instanceof FieldDeclaration field) {
+            return new EnclosingCaller(
+                    ownerSimple, ownerFqn, metadataExtractor.getFieldName(field),
+                    metadataExtractor.getFieldDeclaration(field),
+                    chunkId, metadataExtractor.getStartLine(field), metadataExtractor.getEndLine(field));
+        }
+        if (member instanceof InitializerDeclaration init) {
+            return new EnclosingCaller(
+                    ownerSimple, ownerFqn, init.isStatic() ? "<clinit>" : "<init>",
+                    init.isStatic() ? "static {}" : "{}",
+                    chunkId, metadataExtractor.getStartLine(init), metadataExtractor.getEndLine(init));
+        }
+        return null;
+    }
+
+    private String findIndexedEnclosingChunkId(Node fromLocalMember, String packageName) {
+        Node cursor = fromLocalMember.getParentNode().orElse(null);
+        while (cursor != null) {
+            if (cursor instanceof MethodDeclaration
+                    || cursor instanceof ConstructorDeclaration
+                    || cursor instanceof CompactConstructorDeclaration
+                    || cursor instanceof FieldDeclaration
+                    || cursor instanceof InitializerDeclaration) {
+                Optional<TypeDeclaration> ownerOpt = findNamedEnclosingType(cursor);
+                if (ownerOpt.isPresent()) {
+                    TypeDeclaration<?> owner = ownerOpt.get();
+                    if (!isLocalOrAnonymous(owner) && !hasEnclosingObjectCreationBefore(cursor, owner)) {
+                        return buildMemberChunkId(cursor, owner, packageName);
+                    }
+                }
+            }
+            if (cursor instanceof TypeDeclaration<?> td && !isLocalOrAnonymous(td)) {
+                return buildTypeChunkId(td, packageName);
+            }
+            cursor = cursor.getParentNode().orElse(null);
+        }
+        return null;
+    }
+
+    private boolean hasEnclosingObjectCreationBefore(Node member, TypeDeclaration<?> owner) {
+        Node cursor = member.getParentNode().orElse(null);
+        while (cursor != null && cursor != owner) {
+            if (cursor instanceof ObjectCreationExpr) {
+                return true;
+            }
+            cursor = cursor.getParentNode().orElse(null);
+        }
+        return false;
+    }
+
+    private String buildMemberChunkId(Node member, TypeDeclaration<?> owner, String packageName) {
+        String ownerChunkId = buildTypeChunkId(owner, packageName);
+        if (member instanceof MethodDeclaration method) {
+            return ownerChunkId + "::" + ChunkType.METHOD.name() + "::"
+                    + metadataExtractor.getMethodIdentityKey(method);
+        }
+        if (member instanceof ConstructorDeclaration ctor) {
+            return ownerChunkId + "::" + ChunkType.CONSTRUCTOR.name() + "::"
+                    + metadataExtractor.getConstructorIdentityKey(ctor);
+        }
+        if (member instanceof CompactConstructorDeclaration compactCtor) {
+            return ownerChunkId + "::" + ChunkType.CONSTRUCTOR.name() + "::"
+                    + metadataExtractor.getCompactConstructorIdentityKey(compactCtor);
+        }
+        if (member instanceof FieldDeclaration field) {
+            return ownerChunkId + "::" + ChunkType.FIELD.name() + "::"
+                    + metadataExtractor.getFieldName(field);
+        }
+        return ownerChunkId;
     }
 
     private Optional<TypeDeclaration> findNamedEnclosingType(Node node) {
@@ -1190,7 +1351,7 @@ public class CallSiteExtractor {
             ResolvedType rt = scope.calculateResolvedType();
             String fqn = safeDescribeType(rt);
             return new TypeInfo(simplifyTypeName(fqn), fqn);
-        } catch (Exception ignored) {
+        } catch (Exception | StackOverflowError ignored) {
             return new TypeInfo(null, null);
         }
     }
@@ -1214,7 +1375,7 @@ public class CallSiteExtractor {
             ResolvedType rt = typeNode.resolve();
             String fqn = safeDescribeType(rt);
             return new TypeInfo(simplifyTypeName(fqn), fqn);
-        } catch (Exception ignored) {
+        } catch (Exception | StackOverflowError ignored) {
             return new TypeInfo(fallbackSimple, null);
         }
     }
@@ -1222,7 +1383,7 @@ public class CallSiteExtractor {
     private boolean isInterfaceOrAbstractOwner(ResolvedMethodDeclaration resolved) {
         try {
             return resolved.declaringType().isInterface();
-        } catch (Exception ignored) {
+        } catch (Exception | StackOverflowError ignored) {
             return false;
         }
     }
@@ -1230,7 +1391,7 @@ public class CallSiteExtractor {
     private String safeQualifiedTypeName(ResolvedReferenceTypeDeclaration decl) {
         try {
             return decl.getQualifiedName();
-        } catch (Exception e) {
+        } catch (Exception | StackOverflowError e) {
             return decl.getName();
         }
     }
@@ -1241,7 +1402,7 @@ public class CallSiteExtractor {
         }
         try {
             return type.describe();
-        } catch (Exception e) {
+        } catch (Exception | StackOverflowError e) {
             return type.toString();
         }
     }

@@ -674,6 +674,90 @@ class CallsFeatureIntegrationTest {
     }
 
     @Test
+    @DisplayName("Reopening call-site store before reindex retains prior generation when sparse publish fails")
+    void testCoordinatedPublishFailureRollsBackCallSiteToPriorGenerationAfterStoreReopen() throws IOException {
+        String repoId = "repo-coord-reopen";
+        Path fixture = createResilientStyleFixture(tempDir.resolve("repo-coord-reopen-proj"));
+
+        // Seed initial indexing generation cleanly with the original store instance
+        IndexingServiceImpl initialIndexer = new IndexingServiceImpl(
+                parser, converter, vectorStore, mock(GitService.class), jdbcTemplate,
+                packageSummaryGenerator, statisticsCalculator, budgetValidator, chunkingConfig,
+                mock(RepositoryManagementService.class), new RepositoryConcurrencyManager(),
+                null, null, null, null, null, sparseStore, callSiteExtractor, callSiteStore
+        );
+        initialIndexer.indexProject(fixture.toString(), repoId);
+        String gen1CallSiteDir = callSiteStore.getCurrentGeneration(repoId).orElseThrow();
+        String gen1SparseDir = sparseStore.getCurrentGeneration(repoId).orElseThrow();
+
+        // Simulate application restart by closing and reopening CallSiteIndexStore on the same directory
+        Path callSitesDir = callSiteStore.getBaseDir();
+        callSiteStore.close();
+
+        LuceneGenerationStore spySparse = spy(sparseStore);
+        doThrow(new RuntimeException("Disk full on sparse publish"))
+                .when(spySparse).publishGeneration(any(LuceneGenerationStore.StagingSession.class));
+
+        CallSiteIndexStore reopenedCallSiteStore = new CallSiteIndexStore(callSitesDir, spySparse);
+        try {
+            RepositoryManagementService mockRepoMgmt = mock(RepositoryManagementService.class);
+            IndexingServiceImpl failingReindexer = new IndexingServiceImpl(
+                    parser, converter, vectorStore, mock(GitService.class), mock(JdbcTemplate.class),
+                    packageSummaryGenerator, statisticsCalculator, budgetValidator, chunkingConfig,
+                    mockRepoMgmt, new RepositoryConcurrencyManager(),
+                    null, null, null, null, null, spySparse, callSiteExtractor, reopenedCallSiteStore
+            );
+
+            assertThrows(RuntimeException.class, () -> failingReindexer.indexProject(fixture.toString(), repoId));
+
+            // Prior call-site generation must remain intact after restart and be restored on sparse failure
+            assertEquals(gen1CallSiteDir, reopenedCallSiteStore.getCurrentGeneration(repoId).orElse(null));
+            assertEquals(gen1SparseDir, spySparse.getCurrentGeneration(repoId).orElse(null));
+            assertEquals(CallSiteIndexStore.IndexStatus.READY,
+                    reopenedCallSiteStore.inspectRepository(repoId).status());
+            verify(mockRepoMgmt).markRepositoryInconsistent(eq(repoId), anyString());
+        } finally {
+            reopenedCallSiteStore.close();
+        }
+    }
+
+    @Test
+    @DisplayName("Failed call-site rollback during sparse publish failure is checked and surfaced explicitly")
+    void testCoordinatedPublishHandlesExplicitRollbackFailure() throws IOException {
+        String repoId = "repo-coord-rollback-fail";
+        Path fixture = createResilientStyleFixture(tempDir.resolve("repo-coord-rollback-fail-proj"));
+
+        IndexingServiceImpl initialIndexer = new IndexingServiceImpl(
+                parser, converter, vectorStore, mock(GitService.class), jdbcTemplate,
+                packageSummaryGenerator, statisticsCalculator, budgetValidator, chunkingConfig,
+                mock(RepositoryManagementService.class), new RepositoryConcurrencyManager(),
+                null, null, null, null, null, sparseStore, callSiteExtractor, callSiteStore
+        );
+        initialIndexer.indexProject(fixture.toString(), repoId);
+
+        LuceneGenerationStore spySparse = spy(sparseStore);
+        doThrow(new RuntimeException("Disk full on sparse publish"))
+                .when(spySparse).publishGeneration(any(LuceneGenerationStore.StagingSession.class));
+
+        CallSiteIndexStore spyCallSite = spy(callSiteStore);
+        doReturn(false).when(spyCallSite).rollbackToGeneration(eq(repoId), any(), any());
+
+        RepositoryManagementService mockRepoMgmt = mock(RepositoryManagementService.class);
+        IndexingServiceImpl failingReindexer = new IndexingServiceImpl(
+                parser, converter, vectorStore, mock(GitService.class), mock(JdbcTemplate.class),
+                packageSummaryGenerator, statisticsCalculator, budgetValidator, chunkingConfig,
+                mockRepoMgmt, new RepositoryConcurrencyManager(),
+                null, null, null, null, null, spySparse, callSiteExtractor, spyCallSite
+        );
+
+        RuntimeException ex = assertThrows(RuntimeException.class,
+                () -> failingReindexer.indexProject(fixture.toString(), repoId));
+        assertTrue(ex.getMessage().contains("roll back call-site generation"),
+                "Expected rollback failure to be surfaced in exception message, got: " + ex.getMessage());
+        verify(mockRepoMgmt).markRepositoryInconsistent(eq(repoId), contains("call-site rollback"));
+    }
+
+    @Test
     @DisplayName("Overloaded method references without disambiguating functional target are recorded as unresolved instead of resolved=true")
     void testOverloadedMethodReferenceFallbackStaysUnresolved() throws IOException {
         Path project = tempDir.resolve("repo-overload-ref");

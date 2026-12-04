@@ -262,6 +262,40 @@ class CallSiteIndexStoreTest {
         }
     }
 
+    @Test
+    @DisplayName("Reopening store retains previously active generation across publish so rollback succeeds")
+    void testReopenedStoreRetainsPriorGenerationOnPublish() throws Exception {
+        String repoId = "repo-reopen-retain";
+        var g1 = store.stageGeneration(repoId, "g1", null, "rev1");
+        store.addRecords(g1, List.of(callRecord(
+                CallKind.METHOD_CALL, repoId, "src/A.java", 10, "A", "run",
+                "b.ping()", "ping", "com.example.B", "B", List.of(), List.of(), false, true)));
+        store.publishGeneration(g1);
+        assertEquals("gen-g1", store.getCurrentGeneration(repoId).orElse(null));
+
+        store.close();
+        CallSiteIndexStore reopened = new CallSiteIndexStore(tempDir.resolve("call-sites"));
+        try {
+            var g2 = reopened.stageGeneration(repoId, "g2", null, "rev2");
+            reopened.addRecords(g2, List.of(callRecord(
+                    CallKind.METHOD_CALL, repoId, "src/A.java", 20, "A", "run",
+                    "b.pong()", "pong", "com.example.B", "B", List.of(), List.of(), false, true)));
+            reopened.publishGeneration(g2);
+
+            Path repoDir = tempDir.resolve("call-sites").resolve(repoId);
+            assertTrue(java.nio.file.Files.isDirectory(repoDir.resolve("gen-g1")),
+                    "Previously active generation gen-g1 must be retained across restart");
+            assertTrue(java.nio.file.Files.isDirectory(repoDir.resolve("gen-g2")));
+            assertEquals("gen-g2", reopened.getCurrentGeneration(repoId).orElse(null));
+
+            assertTrue(reopened.rollbackToGeneration(repoId, "gen-g1", "g2"));
+            assertEquals("gen-g1", reopened.getCurrentGeneration(repoId).orElse(null));
+            assertFalse(java.nio.file.Files.exists(repoDir.resolve("gen-g2")));
+        } finally {
+            reopened.close();
+        }
+    }
+
     private static CallSiteRecord callRecord(CallKind kind,
                                              String repoId,
                                              String filePath,

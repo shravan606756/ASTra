@@ -34,7 +34,12 @@ No hallucinations. No superficial keyword matching. Just surgical, line-accurate
 ### Quick Indexing Examples
 
 ```bash
-# Index from a local directory
+# Index from a local directory (Linux)
+curl -X POST http://localhost:8080/api/v1/index \
+  -H "Content-Type: application/json" \
+  -d '{ "projectPath": "/path/to/my-java-app", "repositoryId": "my-java-app" }'
+
+# Index from a local directory (Windows)
 curl -X POST http://localhost:8080/api/v1/index \
   -H "Content-Type: application/json" \
   -d '{ "projectPath": "C:/projects/my-java-app", "repositoryId": "my-java-app" }'
@@ -48,16 +53,17 @@ curl -X POST http://localhost:8080/api/v1/index \
 ## Getting Started
 
 ### Prerequisites
-- **Java 21** SDK
+- **Java 21+** SDK
 - **Docker & Docker Compose** (for PostgreSQL + `pgvector`)
 - **Ollama** installed locally (for local text embeddings)
 - **Groq API Key** (or OpenAI key for LLM chat completion)
 
 ### 1. Start the Database
-Start PostgreSQL with `pgvector` using the provided Compose configuration:
+From the `jcode-intelligence` directory, start PostgreSQL with `pgvector`:
 
 ```bash
-docker compose up -d
+cd jcode-intelligence
+docker compose -f docker-compose.yaml up -d
 ```
 *Maps to port `5432` and configures database `jcode_db` with default credentials.*
 
@@ -69,24 +75,54 @@ ollama pull nomic-embed-text
 ```
 
 ### 3. Configure API Keys
-Set your LLM API key in `application.properties` (or export as an environment variable):
+Copy `jcode-intelligence/src/main/resources/application-example.properties` to `jcode-intelligence/src/main/resources/application.properties` and set your LLM API key (or export `SPRING_AI_OPENAI_API_KEY` as an environment variable):
 
 ```properties
 spring.ai.openai.api-key=your_groq_api_key_here
 ```
 
 ### 4. Build and Run
-Build the project and start the application:
+From the `jcode-intelligence` directory, build the project and start the backend server:
 
+**Linux:**
 ```bash
+./mvnw clean install
+./mvnw spring-boot:run
+```
+
+**Windows:**
+```cmd
 .\mvnw.cmd clean install
 .\mvnw.cmd spring-boot:run
 ```
 
-### 5. Launch the CLI Companion
-In a new terminal window, start the ASTra interactive shell:
+### 5. Launch or Install the CLI Companion
+In a new terminal window, start the ASTra interactive shell directly:
 
+**Linux** (from the repository root or `jcode-intelligence/`):
 ```bash
+./astra.sh
+```
+
+**Windows** (from the repository root or `jcode-intelligence/`):
+```cmd
 .\astra.bat
 ```
+
+#### Optional: Install Global `astra` Command
+To run `astra` from any directory, run the platform installer inside `jcode-intelligence/`:
+
+**Linux:**
+```bash
+cd jcode-intelligence
+./install.sh
+```
+*Symlinks `astra.sh` to `/usr/local/bin/astra` (or falls back to `~/.local/bin/astra`). Run `./uninstall.sh` to remove it.*
+
+**Windows:**
+```cmd
+cd jcode-intelligence
+install.bat
+```
+*Adds `jcode-intelligence` to your User `PATH` (restart your terminal afterward). Run `uninstall.bat` to remove it.*
 

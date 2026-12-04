@@ -9,9 +9,13 @@ import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.MultiReader;
+import org.apache.lucene.index.Term;
+import org.apache.lucene.search.BooleanClause;
+import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.ScoreDoc;
+import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.search.TopDocs;
 import org.apache.lucene.search.similarities.BM25Similarity;
 import org.apache.lucene.store.AlreadyClosedException;
@@ -521,6 +525,55 @@ public class LuceneGenerationStore implements AutoCloseable {
             return results;
         } catch (IOException e) {
             log.error("Error executing Lucene search for repo {}: {}", safeRepoId, e.getMessage(), e);
+            return Collections.emptyList();
+        } finally {
+            holder.releaseRef();
+        }
+    }
+
+    /**
+     * Exact lookup of stored documents by {@code chunkId} within a repository's active sparse generation.
+     */
+    public List<Document> lookupByChunkIds(String repositoryId, java.util.Collection<String> chunkIds) {
+        if (!config.isSparseEnabled() || closed.get()) {
+            return Collections.emptyList();
+        }
+        if (repositoryId == null || repositoryId.isBlank() || chunkIds == null || chunkIds.isEmpty()) {
+            return Collections.emptyList();
+        }
+
+        Path repoDir = resolveRepoDir(repositoryId);
+        String safeRepoId = repoDir.getFileName().toString();
+        SearcherHolder holder = acquireSearcher(safeRepoId);
+        if (holder == null) {
+            return Collections.emptyList();
+        }
+
+        try {
+            BooleanQuery.Builder chunkFilter = new BooleanQuery.Builder();
+            int added = 0;
+            for (String cid : chunkIds) {
+                if (cid != null && !cid.isBlank()) {
+                    chunkFilter.add(new TermQuery(new Term("chunkId", cid)), BooleanClause.Occur.SHOULD);
+                    added++;
+                }
+            }
+            if (added == 0) {
+                return Collections.emptyList();
+            }
+            BooleanQuery query = new BooleanQuery.Builder()
+                    .add(new TermQuery(new Term("repositoryId", safeRepoId)), BooleanClause.Occur.MUST)
+                    .add(chunkFilter.build(), BooleanClause.Occur.MUST)
+                    .build();
+            TopDocs topDocs = holder.searcher.search(query, Math.max(added * 2, 20));
+            List<Document> results = new ArrayList<>(topDocs.scoreDocs.length);
+            for (ScoreDoc sd : topDocs.scoreDocs) {
+                org.apache.lucene.document.Document luceneDoc = holder.searcher.storedFields().document(sd.doc);
+                results.add(mapper.toSpringAiDocument(luceneDoc, sd.score));
+            }
+            return results;
+        } catch (IOException e) {
+            log.debug("Lucene chunkId lookup failed for repo {}: {}", safeRepoId, e.getMessage());
             return Collections.emptyList();
         } finally {
             holder.releaseRef();

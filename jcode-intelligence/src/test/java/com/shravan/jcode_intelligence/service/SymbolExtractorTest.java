@@ -270,4 +270,21 @@ class SymbolExtractorTest {
                 "LanguageLevel must not be classified as a method symbol");
         assertEquals(Optional.of("ParserConfiguration"), detailedLangLevel.primarySymbol());
     }
+
+    @Test
+    @DisplayName("Interrogative words Who/Whom/Whose are excluded while signature params and method references are extracted")
+    void testWhoCallsAndMethodReferences() {
+        SymbolExtractor.ExtractedSymbols whoCalls = extractor.extractDetailed("Who calls execute()?");
+        assertFalse(whoCalls.allSymbols().contains("Who"));
+        assertEquals(Optional.of("execute"), whoCalls.primarySymbol());
+
+        SymbolExtractor.ExtractedSymbols withArgs = extractor.extractDetailed("Who calls execute(BackupJob, ProcessHolder)?");
+        assertFalse(withArgs.allSymbols().contains("Who"));
+        assertEquals(Optional.of("execute"), withArgs.primarySymbol());
+
+        SymbolExtractor.ExtractedSymbols methodRef = extractor.extractDetailed("Find BackupStrategy::execute usages");
+        assertTrue(methodRef.classSymbols().contains("BackupStrategy"));
+        assertTrue(methodRef.methodSymbols().contains("execute"));
+        assertEquals(Optional.of("execute"), methodRef.primarySymbol());
+    }
 }

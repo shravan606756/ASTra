@@ -126,3 +126,23 @@ install.bat
 ```
 *Adds `jcode-intelligence` to your User `PATH` (restart your terminal afterward). Run `uninstall.bat` to remove it.*
 
+---
+
+## Call-Site Lookup (`calls`) & Index Migration Notes
+
+ASTra indexes Java call sites, method references, type hierarchies, and static Spring/DI usages into a versioned, generation-locked store (`data/call-sites`, configurable via `astra.indexing.call-sites.dir`, schema v1) alongside `pgvector` and the Lucene sparse index (`data/sparse-index`).
+
+### Supported `calls` Targets
+
+- **Method name (all overloads):** `calls execute` or `calls execute()`
+- **Explicit signature (overload filter):** `calls execute(BackupJob, ProcessHolder)` or `calls execute(void)`
+- **Type-qualified method:** `calls BackupStrategy.execute` or `calls com.example.BackupStrategy.execute(BackupJob)`
+- **Method or constructor reference:** `calls BackupStrategy::execute` or `calls BackupJob::new`
+- **Class / interface / Spring bean type:** `calls ThreadPoolTaskExecutor`
+
+Results distinguish **confirmed direct calls**, **interface / polymorphic dispatch candidates**, **method references**, **unresolved candidates**, and **static Spring / DI usages** (`@Bean` factories, constructor/field injection, calls on injected beans, `@Async("...")`) from **supporting enclosing source chunks**. REST clients query `POST /api/v1/chat` with `mode: "CALLS"` (e.g. `{ "mode": "CALLS", "callTarget": "BackupStrategy.execute", "repositoryId": "my-java-app" }`), receiving structured evidence under `callLookup` alongside attributed `sources`.
+
+### Upgrading Existing / Legacy Repositories
+
+Repositories indexed before schema v1 (`LEGACY_INDEX`) or with out-of-sync sparse/call-site generations (`GENERATION_MISMATCH`) will report an explicit rebuild warning rather than silently claiming zero callers. Reindex those repositories via `index` (or `POST /api/v1/index`) to generate schema v1 call-site data while preserving clean generation isolation.
+

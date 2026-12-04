@@ -1,0 +1,753 @@
+package com.shravan.jcode_intelligence.service.calls;
+
+import com.github.javaparser.JavaParser;
+import com.google.gson.Gson;
+import com.shravan.jcode_intelligence.cli.client.ApiClient;
+import com.shravan.jcode_intelligence.cli.commands.CallsCommand;
+import com.shravan.jcode_intelligence.cli.shell.CommandResult;
+import com.shravan.jcode_intelligence.cli.shell.ShellContext;
+import com.shravan.jcode_intelligence.cli.ui.ConsoleUI;
+import com.shravan.jcode_intelligence.config.ChunkingConfig;
+import com.shravan.jcode_intelligence.config.IntentRetrievalConfig;
+import com.shravan.jcode_intelligence.config.JavaParserConfig;
+import com.shravan.jcode_intelligence.config.LargeRepoIndexingConfig;
+import com.shravan.jcode_intelligence.config.RetrievalConfig;
+import com.shravan.jcode_intelligence.controller.ChatController;
+import com.shravan.jcode_intelligence.converter.DocumentConverter;
+import com.shravan.jcode_intelligence.dto.request.ChatMode;
+import com.shravan.jcode_intelligence.dto.request.ChatRequest;
+import com.shravan.jcode_intelligence.dto.response.CallEvidenceItem;
+import com.shravan.jcode_intelligence.dto.response.CallLookupResponse;
+import com.shravan.jcode_intelligence.dto.response.ChatResponse;
+import com.shravan.jcode_intelligence.llm.LLMClient;
+import com.shravan.jcode_intelligence.llm.LLMResponse;
+import com.shravan.jcode_intelligence.llm.PromptBuilder;
+import com.shravan.jcode_intelligence.llm.ResponseFormatter;
+import com.shravan.jcode_intelligence.model.QueryIntent;
+import com.shravan.jcode_intelligence.model.RetrievalStrategy;
+import com.shravan.jcode_intelligence.parser.AstVisitor;
+import com.shravan.jcode_intelligence.parser.CallSiteExtractor;
+import com.shravan.jcode_intelligence.parser.CharBasedBudgetEstimator;
+import com.shravan.jcode_intelligence.parser.ChunkGenerator;
+import com.shravan.jcode_intelligence.parser.ClassSummaryBuilder;
+import com.shravan.jcode_intelligence.parser.EmbeddingBudgetValidator;
+import com.shravan.jcode_intelligence.parser.IndexingStatisticsCalculator;
+import com.shravan.jcode_intelligence.parser.JavaProjectParser;
+import com.shravan.jcode_intelligence.parser.MetadataExtractor;
+import com.shravan.jcode_intelligence.parser.MethodFragmenter;
+import com.shravan.jcode_intelligence.parser.PackageSummaryGenerator;
+import com.shravan.jcode_intelligence.service.ArchitectureContextBuilder;
+import com.shravan.jcode_intelligence.service.BatchEmbeddingHelper;
+import com.shravan.jcode_intelligence.service.EmbeddingQueue;
+import com.shravan.jcode_intelligence.service.GitService;
+import com.shravan.jcode_intelligence.service.RepositoryConcurrencyManager;
+import com.shravan.jcode_intelligence.service.RepositoryManagementService;
+import com.shravan.jcode_intelligence.service.RetrievalReranker;
+import com.shravan.jcode_intelligence.service.RetrievalStrategySelector;
+import com.shravan.jcode_intelligence.service.SymbolExtractor;
+import com.shravan.jcode_intelligence.service.impl.ChatServiceImpl;
+import com.shravan.jcode_intelligence.service.impl.IndexingServiceImpl;
+import com.shravan.jcode_intelligence.service.impl.RepositoryManagementServiceImpl;
+import com.shravan.jcode_intelligence.service.impl.RetrievalServiceImpl;
+import com.shravan.jcode_intelligence.service.streaming.StreamingIndexingService;
+import com.shravan.jcode_intelligence.sparse.mapper.LuceneDocumentMapper;
+import com.shravan.jcode_intelligence.sparse.query.LuceneQueryBuilder;
+import com.shravan.jcode_intelligence.sparse.store.CallSiteIndexStore;
+import com.shravan.jcode_intelligence.sparse.store.LuceneGenerationStore;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.springframework.ai.document.Document;
+import org.springframework.ai.embedding.EmbeddingModel;
+import org.springframework.ai.vectorstore.SearchRequest;
+import org.springframework.ai.vectorstore.VectorStore;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.http.MediaType;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.PrintStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.*;
+import static org.mockito.Mockito.*;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+
+class CallsFeatureIntegrationTest {
+
+    @TempDir
+    Path tempDir;
+
+    private LuceneGenerationStore sparseStore;
+    private CallSiteIndexStore callSiteStore;
+    private CallSiteExtractor callSiteExtractor;
+    private JavaProjectParser parser;
+    private DocumentConverter converter;
+    private ChunkingConfig chunkingConfig;
+    private PackageSummaryGenerator packageSummaryGenerator;
+    private IndexingStatisticsCalculator statisticsCalculator;
+    private EmbeddingBudgetValidator budgetValidator;
+    private JdbcTemplate jdbcTemplate;
+    private VectorStore vectorStore;
+    private IndexingServiceImpl indexingService;
+
+    @BeforeEach
+    void setUp() {
+        JavaParser javaParser = new JavaParserConfig().javaParser();
+        MetadataExtractor metadataExtractor = new MetadataExtractor();
+        chunkingConfig = new ChunkingConfig();
+        var budgetEstimator = new CharBasedBudgetEstimator(chunkingConfig);
+        ChunkGenerator chunkGenerator = new ChunkGenerator(
+                metadataExtractor, new ClassSummaryBuilder(),
+                new MethodFragmenter(metadataExtractor, budgetEstimator), budgetEstimator);
+        parser = new JavaProjectParser(javaParser, new AstVisitor(chunkGenerator));
+        converter = new DocumentConverter();
+        packageSummaryGenerator = new PackageSummaryGenerator();
+        statisticsCalculator = new IndexingStatisticsCalculator();
+        budgetValidator = mock(EmbeddingBudgetValidator.class);
+
+        RetrievalConfig retrievalConfig = new RetrievalConfig();
+        retrievalConfig.setIndexDir(tempDir.resolve("sparse-index").toString());
+        retrievalConfig.setSparseEnabled(true);
+        sparseStore = new LuceneGenerationStore(
+                retrievalConfig, new LuceneDocumentMapper(), new LuceneQueryBuilder(retrievalConfig));
+
+        callSiteStore = new CallSiteIndexStore(tempDir.resolve("call-sites"), sparseStore);
+        callSiteExtractor = new CallSiteExtractor();
+
+        jdbcTemplate = mock(JdbcTemplate.class);
+        when(jdbcTemplate.queryForObject(anyString(), eq(Boolean.class), anyString())).thenReturn(Boolean.FALSE);
+        vectorStore = mock(VectorStore.class);
+        when(vectorStore.similaritySearch(any(SearchRequest.class))).thenReturn(List.of());
+
+        indexingService = new IndexingServiceImpl(
+                parser,
+                converter,
+                vectorStore,
+                mock(GitService.class),
+                jdbcTemplate,
+                packageSummaryGenerator,
+                statisticsCalculator,
+                budgetValidator,
+                chunkingConfig,
+                mock(RepositoryManagementService.class),
+                new RepositoryConcurrencyManager(),
+                null,
+                null,
+                null,
+                null,
+                null,
+                sparseStore,
+                callSiteExtractor,
+                callSiteStore
+        );
+    }
+
+    @AfterEach
+    void tearDown() {
+        if (callSiteStore != null) {
+            callSiteStore.close();
+        }
+        if (sparseStore != null) {
+            sparseStore.close();
+        }
+    }
+
+    @Test
+    @DisplayName("execute and execute() find BackupAsyncWorker lambda call via ChatServiceImpl even with zero dense hits")
+    void testResilientDbExecuteAndLambdaCallerWithZeroDenseAndGroundedPrompt() throws IOException {
+        Path fixture = createResilientStyleFixture(tempDir.resolve("repo-resi-fixture"));
+
+        int indexedCount = indexingService.indexProject(fixture.toString(), "fixture-resi");
+        assertTrue(indexedCount > 0);
+
+        AtomicReference<String> capturedPrompt = new AtomicReference<>();
+        LLMClient stubLlm = mock(LLMClient.class);
+        when(stubLlm.generate(anyString())).thenAnswer(inv -> {
+            capturedPrompt.set(inv.getArgument(0));
+            return new LLMResponse(
+                    "BackupAsyncWorker.executeBackupWithTimeout invokes strategy.execute inside its lambda.",
+                    10, 10, 5L, "test-model");
+        });
+        CallsService callsService = new CallsService(callSiteStore, sparseStore, null, stubLlm);
+        ChatServiceImpl chatService = new ChatServiceImpl(
+                mock(RetrievalServiceImpl.class),
+                mock(PromptBuilder.class),
+                stubLlm,
+                new ResponseFormatter(),
+                new IntentRetrievalConfig(),
+                callsService
+        );
+
+        ChatResponse plainResp = chatService.answer(ChatRequest.forCalls("execute", "fixture-resi"));
+        ChatResponse parensResp = chatService.answer(ChatRequest.forCalls("execute()", "fixture-resi"));
+
+        CallLookupResponse plainLookup = plainResp.getCallLookup();
+        CallLookupResponse parensLookup = parensResp.getCallLookup();
+        assertNotNull(plainLookup);
+        assertEquals("FOUND", plainLookup.getStatus());
+        assertEquals(plainLookup.getConfirmedCalls().size(), parensLookup.getConfirmedCalls().size());
+        assertEquals(plainLookup.getInterfaceDispatchCandidates().size(), parensLookup.getInterfaceDispatchCandidates().size());
+
+        // Interface call strategy.execute(job, processHolder) inside BackupAsyncWorker lambda must be present and traceable
+        assertTrue(plainLookup.getInterfaceDispatchCandidates().stream().anyMatch(item ->
+                        "BackupAsyncWorker".equals(item.getCallerClass())
+                                && "executeBackupWithTimeout".equals(item.getCallerMethod())
+                                && item.isInLambda()
+                                && item.getLine() > 0
+                                && item.getFilePath().endsWith("BackupAsyncWorker.java")),
+                "Expected BackupAsyncWorker.executeBackupWithTimeout lambda interface call to be returned");
+
+        // Enclosing caller chunk must also be surfaced in ChatResponse.sources despite zero dense vector hits
+        assertTrue(plainResp.getSources().stream().anyMatch(src ->
+                        "BackupAsyncWorker".equals(src.getClassName())
+                                && "executeBackupWithTimeout".equals(src.getElementName())),
+                "Expected BackupAsyncWorker.executeBackupWithTimeout in ChatResponse.sources");
+
+        // Verify the LLM prompt received structured evidence, never raw empty retrieval
+        assertNotNull(capturedPrompt.get());
+        assertTrue(capturedPrompt.get().contains("BackupAsyncWorker"));
+        assertTrue(capturedPrompt.get().contains("strategy.execute(job, processHolder)"));
+        assertEquals("BackupAsyncWorker.executeBackupWithTimeout invokes strategy.execute inside its lambda.",
+                plainResp.getAnswer());
+
+        // Verify RetrievalStrategySelector + RetrievalReranker also rank BackupAsyncWorker caller body within Top-8
+        RetrievalStrategySelector selector = new RetrievalStrategySelector(
+                vectorStore, jdbcTemplate, new SymbolExtractor(), new IntentRetrievalConfig(),
+                mock(ArchitectureContextBuilder.class), null, null, sparseStore, null,
+                new RetrievalConfig(), null, null, callSiteStore);
+        RetrievalReranker reranker = new RetrievalReranker(new IntentRetrievalConfig());
+        List<Document> retrieved = selector.retrieve(
+                "Who calls execute()?", QueryIntent.RELATIONSHIP, "fixture-resi", RetrievalStrategy.HYBRID);
+        List<Document> reranked = reranker.rerankWithSymbols(
+                retrieved, QueryIntent.RELATIONSHIP, "execute", List.of("execute"), 8);
+        assertTrue(reranked.stream().anyMatch(d ->
+                        "BackupAsyncWorker".equals(d.getMetadata().get("className"))
+                                && "executeBackupWithTimeout".equals(d.getMetadata().get("elementName"))),
+                "Expected RetrievalReranker Top-8 to retain BackupAsyncWorker.executeBackupWithTimeout via ROUTE_CALL_SITE");
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/chat routes ChatMode.CALLS with structured callTarget and validates non-CALLS blank queries")
+    void testChatControllerCallsRouteAndValidationCompatibility() throws Exception {
+        Path fixture = createResilientStyleFixture(tempDir.resolve("repo-controller"));
+        indexingService.indexProject(fixture.toString(), "repo-controller");
+
+        CallsService callsService = new CallsService(callSiteStore, sparseStore, null, null);
+        ChatServiceImpl chatService = new ChatServiceImpl(
+                mock(RetrievalServiceImpl.class),
+                mock(PromptBuilder.class),
+                mock(LLMClient.class),
+                new ResponseFormatter(),
+                new IntentRetrievalConfig(),
+                callsService
+        );
+        MockMvc mockMvc = MockMvcBuilders.standaloneSetup(new ChatController(chatService)).build();
+
+        // Structurally valid ChatMode.CALLS payload omitting query and passing callTarget
+        mockMvc.perform(post("/api/v1/chat")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "mode": "CALLS",
+                                  "callTarget": "BackupStrategy.execute",
+                                  "repositoryId": "repo-controller"
+                                }
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.callLookup.status").value("FOUND"))
+                .andExpect(jsonPath("$.callLookup.normalizedTarget").value("BackupStrategy.execute()"))
+                .andExpect(jsonPath("$.callLookup.interfaceDispatchCandidates[0].callerClass").value("BackupAsyncWorker"));
+
+        // Non-CALLS request with blank query still rejected (preserving validation contract)
+        mockMvc.perform(post("/api/v1/chat")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "mode": "AUTO",
+                                  "query": "   ",
+                                  "repositoryId": "repo-controller"
+                                }
+                                """))
+                .andExpect(status().isBadRequest());
+    }
+
+    @Test
+    @DisplayName("LLM failure degrades cleanly without losing deterministic call-site results")
+    void testLlmFailureGracefulDegradation() throws IOException {
+        Path fixture = createResilientStyleFixture(tempDir.resolve("repo-llm-fail"));
+        indexingService.indexProject(fixture.toString(), "repo-llm-fail");
+
+        LLMClient failingLlm = mock(LLMClient.class);
+        when(failingLlm.generate(anyString())).thenThrow(new RuntimeException("Simulated LLM outage"));
+        CallsService service = new CallsService(callSiteStore, sparseStore, null, failingLlm);
+
+        ChatResponse resp = service.lookup(ChatRequest.forCalls("execute", "repo-llm-fail"));
+        CallLookupResponse lookup = resp.getCallLookup();
+        assertNotNull(lookup);
+        assertEquals("FOUND", lookup.getStatus());
+        assertNotNull(resp.getAnswer());
+        assertTrue(resp.getAnswer().contains("execute()"));
+        assertFalse(lookup.getInterfaceDispatchCandidates().isEmpty());
+        assertTrue(lookup.getAnalysisLimits().stream().anyMatch(n -> n.contains("Simulated LLM outage")));
+    }
+
+    @Test
+    @DisplayName("Qualified names, explicit signatures, concrete vs interface dispatch, method refs, recursion, unresolved, and noise exclusions")
+    void testDisambiguationAndEdgeCases() throws IOException {
+        Path fixture = createResilientStyleFixture(tempDir.resolve("repo-disambig"));
+        indexingService.indexProject(fixture.toString(), "repo-disambig");
+
+        CallsService service = new CallsService(callSiteStore, sparseStore, null, null);
+
+        // 1. Qualified BackupStrategy.execute excludes unrelated BackupService.execute(String)
+        CallLookupResponse strategyExec = service.lookup(ChatRequest.forCalls("BackupStrategy.execute", "repo-disambig")).getCallLookup();
+        assertEquals("FOUND", strategyExec.getStatus());
+        assertFalse(strategyExec.getInterfaceDispatchCandidates().isEmpty());
+        assertTrue(strategyExec.getConfirmedCalls().stream()
+                .noneMatch(i -> "BackupService".equals(i.getCalleeOwner())));
+
+        // 2. Signature execute(String) matches only BackupService.execute(String), not BackupStrategy.execute(BackupJob, ProcessHolder)
+        CallLookupResponse strOverload = service.lookup(ChatRequest.forCalls("execute(String)", "repo-disambig")).getCallLookup();
+        assertEquals("FOUND", strOverload.getStatus());
+        assertTrue(strOverload.getConfirmedCalls().stream()
+                .allMatch(i -> "BackupService".equals(i.getCalleeOwner())));
+        assertTrue(strOverload.getInterfaceDispatchCandidates().isEmpty());
+
+        // 3. Concrete subtype MongoBackupStrategy.execute keeps direct call confirmed and supertype dispatch separate
+        CallLookupResponse mongoExec = service.lookup(ChatRequest.forCalls("MongoBackupStrategy.execute", "repo-disambig")).getCallLookup();
+        assertEquals("FOUND", mongoExec.getStatus());
+        assertTrue(mongoExec.getConfirmedCalls().stream()
+                .anyMatch(i -> "ConcreteDirectCaller".equals(i.getCallerClass())
+                        && "MongoBackupStrategy".equals(i.getCalleeOwner())));
+        assertTrue(mongoExec.getInterfaceDispatchCandidates().stream()
+                .anyMatch(i -> "BackupAsyncWorker".equals(i.getCallerClass())
+                        && i.getNote().contains("BackupStrategy")));
+
+        // 4. Method reference BackupStrategy::execute and constructor reference BackupJob::new
+        CallLookupResponse methodRefResp = service.lookup(ChatRequest.forCalls("BackupStrategy::execute", "repo-disambig")).getCallLookup();
+        assertEquals("FOUND", methodRefResp.getStatus());
+        assertEquals(1, methodRefResp.getMethodReferences().size());
+        assertEquals("ReferenceCaller", methodRefResp.getMethodReferences().get(0).getCallerClass());
+        assertTrue(methodRefResp.getConfirmedCalls().isEmpty());
+
+        CallLookupResponse ctorRefResp = service.lookup(ChatRequest.forCalls("BackupJob::new", "repo-disambig")).getCallLookup();
+        assertEquals("FOUND", ctorRefResp.getStatus());
+        assertFalse(ctorRefResp.getMethodReferences().isEmpty());
+
+        // 5. Recursive call detection
+        CallLookupResponse recursiveResp = service.lookup(ChatRequest.forCalls("retryExecute", "repo-disambig")).getCallLookup();
+        assertEquals("FOUND", recursiveResp.getStatus());
+        assertTrue(recursiveResp.getConfirmedCalls().stream().anyMatch(CallEvidenceItem::isRecursive));
+
+        // 6. Unresolved receiver call isolated in unresolvedCandidates, comments & string literals excluded
+        CallLookupResponse unresolvedResp = service.lookup(ChatRequest.forCalls("externalPing", "repo-disambig")).getCallLookup();
+        assertEquals("FOUND", unresolvedResp.getStatus());
+        assertTrue(unresolvedResp.getConfirmedCalls().isEmpty());
+        assertEquals(1, unresolvedResp.getUnresolvedCandidates().size());
+        assertFalse(unresolvedResp.getUnresolvedCandidates().get(0).isResolved());
+        assertTrue(unresolvedResp.getUnresolvedCandidates().get(0).getNote().toLowerCase().contains("unresolved"));
+
+        CallLookupResponse noiseResp = service.lookup(ChatRequest.forCalls("fakeCommentOnlyCall", "repo-disambig")).getCallLookup();
+        assertEquals("NO_CALLERS", noiseResp.getStatus());
+        assertFalse(noiseResp.hasAnyEvidence());
+    }
+
+    @Test
+    @DisplayName("getSupportedType returns explicit NO_CALLERS, never guessing or calling LLM")
+    void testZeroCallersDoesNotInvokeLlm() throws IOException {
+        Path fixture = createResilientStyleFixture(tempDir.resolve("repo-nocallers"));
+        indexingService.indexProject(fixture.toString(), "repo-nocallers");
+
+        LLMClient failIfCalled = mock(LLMClient.class);
+        CallsService service = new CallsService(callSiteStore, sparseStore, null, failIfCalled);
+        ChatResponse resp = service.lookup(ChatRequest.forCalls("getSupportedType", "repo-nocallers"));
+
+        verify(failIfCalled, never()).generate(anyString());
+        assertEquals("NO_CALLERS", resp.getCallLookup().getStatus());
+        assertFalse(resp.getCallLookup().hasAnyEvidence());
+        assertFalse(resp.getCallLookup().getAnalysisLimits().isEmpty());
+    }
+
+    @Test
+    @DisplayName("Repository isolation prevents cross-repo call leakage and removal deletes call-site store")
+    void testRepositoryIsolationAndDeletion() throws IOException {
+        Path repoA = createResilientStyleFixture(tempDir.resolve("repo-a"));
+        Path repoB = tempDir.resolve("repo-b");
+        writeJava(repoB, "com/other/OnlyOther.java", """
+                package com.other;
+                public class OnlyOther {
+                    public void otherWork() {}
+                }
+                """);
+
+        indexingService.indexProject(repoA.toString(), "repo-a");
+        indexingService.indexProject(repoB.toString(), "repo-b");
+
+        CallsService service = new CallsService(callSiteStore, sparseStore, null, null);
+        CallLookupResponse aResp = service.lookup(ChatRequest.forCalls("execute", "repo-a")).getCallLookup();
+        CallLookupResponse bResp = service.lookup(ChatRequest.forCalls("execute", "repo-b")).getCallLookup();
+
+        assertEquals("FOUND", aResp.getStatus());
+        assertEquals("NO_CALLERS", bResp.getStatus());
+
+        RepositoryManagementServiceImpl mgmt = new RepositoryManagementServiceImpl(
+                jdbcTemplate, new RepositoryConcurrencyManager(), sparseStore, null, callSiteStore);
+        when(jdbcTemplate.update(anyString(), eq("repo-a"))).thenReturn(1);
+        assertTrue(mgmt.removeRepository("repo-a"));
+        assertFalse(callSiteStore.hasIndex("repo-a"));
+        assertTrue(callSiteStore.hasIndex("repo-b"));
+    }
+
+    @Test
+    @DisplayName("Legacy sparse/vector index detection, generation mismatch, and corrupted store errors never report silent NO_CALLERS")
+    void testLegacyMismatchAndLookupFailureStates() throws IOException {
+        Path fixture = createResilientStyleFixture(tempDir.resolve("repo-legacy"));
+        IndexingServiceImpl legacyOnlyIndexer = new IndexingServiceImpl(
+                parser, converter, vectorStore, mock(GitService.class), jdbcTemplate,
+                packageSummaryGenerator, statisticsCalculator, budgetValidator, chunkingConfig,
+                mock(RepositoryManagementService.class), new RepositoryConcurrencyManager(),
+                null, null, null, null, null, sparseStore, null, null
+        );
+        legacyOnlyIndexer.indexProject(fixture.toString(), "repo-legacy");
+
+        CallsService service = new CallsService(callSiteStore, sparseStore, jdbcTemplate, null);
+        CallLookupResponse legacyResp = service.lookup(ChatRequest.forCalls("execute", "repo-legacy")).getCallLookup();
+        assertEquals("LEGACY_INDEX", legacyResp.getStatus());
+        assertTrue(legacyResp.getStatusMessage().toLowerCase().contains("reindex"));
+
+        indexingService.indexProject(fixture.toString(), "repo-mismatch");
+        var extraSparse = sparseStore.stageGeneration("repo-mismatch");
+        extraSparse.writeDocuments(List.of());
+        sparseStore.publishGeneration(extraSparse);
+
+        CallLookupResponse mismatchResp = service.lookup(ChatRequest.forCalls("execute", "repo-mismatch")).getCallLookup();
+        assertEquals("GENERATION_MISMATCH", mismatchResp.getStatus());
+
+        Path currentPtr = callSiteStore.getBaseDir().resolve("repo-mismatch").resolve("CURRENT");
+        Files.writeString(currentPtr, "gen-corrupt-missing", StandardCharsets.UTF_8);
+        CallLookupResponse corruptResp = service.lookup(ChatRequest.forCalls("execute", "repo-mismatch")).getCallLookup();
+        assertEquals("LOOKUP_FAILED", corruptResp.getStatus());
+    }
+
+    @Test
+    @DisplayName("Spring targets distinguish @Bean factory, constructor DI, instance calls, and @Async(\"...\")")
+    void testSpringTargetsAndReindexRefresh() throws IOException {
+        Path fixture = createResilientStyleFixture(tempDir.resolve("repo-spring"));
+        indexingService.indexProject(fixture.toString(), "repo-spring");
+
+        CallsService service = new CallsService(callSiteStore, sparseStore, null, null);
+
+        CallLookupResponse beanResp = service.lookup(ChatRequest.forCalls("backupTaskExecutor", "repo-spring")).getCallLookup();
+        assertEquals("FOUND", beanResp.getStatus());
+        assertTrue(beanResp.getRelatedSpringUsages().stream()
+                .anyMatch(i -> "BEAN_FACTORY_DEFINITION".equals(i.getKind())
+                        && "AsyncConfig".equals(i.getCallerClass())));
+        assertTrue(beanResp.getRelatedSpringUsages().stream()
+                .anyMatch(i -> "DI_INJECTION".equals(i.getKind())
+                        && "HealthCheckController".equals(i.getCallerClass())));
+        assertTrue(beanResp.getRelatedSpringUsages().stream()
+                .anyMatch(i -> "ASYNC_ANNOTATION_REFERENCE".equals(i.getKind())
+                        && "BackupAsyncWorker".equals(i.getCallerClass())));
+        assertTrue(beanResp.getRelatedSpringUsages().stream()
+                .anyMatch(i -> "getActiveCount".equals(i.getCalleeName())
+                        && "HealthCheckController".equals(i.getCallerClass())));
+        assertTrue(beanResp.getAnalysisLimits().stream().anyMatch(n -> n.contains("not verified")));
+
+        CallLookupResponse typeResp = service.lookup(ChatRequest.forCalls("ThreadPoolTaskExecutor", "repo-spring")).getCallLookup();
+        assertEquals("FOUND", typeResp.getStatus());
+        assertTrue(typeResp.getConfirmedCalls().stream()
+                .anyMatch(i -> "CONSTRUCTOR_CALL".equals(i.getKind()) && "AsyncConfig".equals(i.getCallerClass())));
+        assertTrue(typeResp.getConfirmedCalls().stream()
+                .anyMatch(i -> "METHOD_CALL".equals(i.getKind()) && "HealthCheckController".equals(i.getCallerClass())));
+        assertTrue(typeResp.getRelatedSpringUsages().stream()
+                .anyMatch(i -> "DI_INJECTION".equals(i.getKind()) && "HealthCheckController".equals(i.getCallerClass())));
+
+        writeJava(fixture, "com/example/worker/ExtraCaller.java", """
+                package com.example.worker;
+                import com.example.backup.BackupJob;
+                import com.example.backup.BackupStrategy;
+                import com.example.backup.ProcessHolder;
+                public class ExtraCaller {
+                    public void runExtra(BackupStrategy strategy, BackupJob job, ProcessHolder holder) {
+                        strategy.execute(job, holder);
+                    }
+                }
+                """);
+        Files.deleteIfExists(fixture.resolve("com/example/worker/ConcreteDirectCaller.java"));
+
+        indexingService.indexProject(fixture.toString(), "repo-spring");
+        CallLookupResponse refreshed = service.lookup(ChatRequest.forCalls("BackupStrategy.execute", "repo-spring")).getCallLookup();
+        assertEquals("FOUND", refreshed.getStatus());
+        assertTrue(refreshed.getInterfaceDispatchCandidates().stream()
+                .anyMatch(i -> "ExtraCaller".equals(i.getCallerClass())));
+        assertTrue(refreshed.getConfirmedCalls().stream()
+                .noneMatch(i -> "ConcreteDirectCaller".equals(i.getCallerClass())));
+    }
+
+    @Test
+    @DisplayName("StreamingIndexingService populates versioned call-site store alongside sparse generation")
+    void testStreamingIndexingPopulatesCallSites() throws Exception {
+        Path fixture = createResilientStyleFixture(tempDir.resolve("repo-streaming"));
+        List<Path> files = List.of(
+                fixture.resolve("com/example/backup/BackupJob.java"),
+                fixture.resolve("com/example/backup/ProcessHolder.java"),
+                fixture.resolve("com/example/backup/BackupStrategy.java"),
+                fixture.resolve("com/example/worker/BackupAsyncWorker.java")
+        );
+
+        EmbeddingQueue queue = mock(EmbeddingQueue.class);
+        when(queue.getCapacity()).thenReturn(64);
+        when(queue.awaitJobCompletion(anyString(), any(Duration.class))).thenReturn(Set.of());
+        when(queue.getPersistedRecordIds(anyString())).thenReturn(Set.of());
+
+        @SuppressWarnings("unchecked")
+        ObjectProvider<EmbeddingModel> modelProvider = mock(ObjectProvider.class);
+        when(modelProvider.getIfAvailable()).thenReturn(mock(EmbeddingModel.class));
+
+        BatchEmbeddingHelper helper = mock(BatchEmbeddingHelper.class);
+
+        StreamingIndexingService streaming = new StreamingIndexingService(
+                parser,
+                converter,
+                budgetValidator,
+                packageSummaryGenerator,
+                new LargeRepoIndexingConfig(),
+                chunkingConfig,
+                queue,
+                modelProvider,
+                mock(RepositoryManagementService.class),
+                helper,
+                null,
+                sparseStore,
+                callSiteExtractor,
+                callSiteStore
+        );
+
+        streaming.index("repo-stream", fixture, files, "rev1");
+        CallsService service = new CallsService(callSiteStore, sparseStore, null, null);
+        CallLookupResponse resp = service.lookup(ChatRequest.forCalls("execute", "repo-stream")).getCallLookup();
+        assertEquals("FOUND", resp.getStatus());
+        assertTrue(resp.getInterfaceDispatchCandidates().stream()
+                .anyMatch(i -> "BackupAsyncWorker".equals(i.getCallerClass())));
+    }
+
+    @Test
+    @DisplayName("CLI CallsCommand rejects malformed targets before HTTP call, sends ChatMode.CALLS via /api/v1/chat, and Gson roundtrips ChatResponse")
+    void testCliCommandAndGsonRoundTrip() throws IOException {
+        Path fixture = createResilientStyleFixture(tempDir.resolve("repo-cli"));
+        indexingService.indexProject(fixture.toString(), "repo-cli");
+        CallsService service = new CallsService(callSiteStore, sparseStore, null, null);
+        ChatResponse realResp = service.lookup(ChatRequest.forCalls("execute", "repo-cli"));
+
+        Gson gson = new Gson();
+        String json = gson.toJson(realResp);
+        ChatResponse decoded = gson.fromJson(json, ChatResponse.class);
+        assertNotNull(decoded.getCallLookup());
+        assertEquals("FOUND", decoded.getCallLookup().getStatus());
+        assertEquals(
+                realResp.getCallLookup().getInterfaceDispatchCandidates().size(),
+                decoded.getCallLookup().getInterfaceDispatchCandidates().size());
+
+        ApiClient mockApi = mock(ApiClient.class);
+        when(mockApi.ask(any(ChatRequest.class))).thenReturn(decoded);
+        ShellContext ctx = new ShellContext();
+        ctx.setCurrentRepository("repo-cli");
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        PrintStream oldOut = System.out;
+        System.setOut(new PrintStream(out, true, StandardCharsets.UTF_8));
+        try {
+            CallsCommand cmd = new CallsCommand(mockApi, ctx, new ConsoleUI());
+            assertEquals(CommandResult.SUCCESS, cmd.execute(List.of("who", "calls", "execute")));
+            verify(mockApi, never()).ask(any());
+
+            assertEquals(CommandResult.SUCCESS, cmd.execute(List.of("execute()")));
+            verify(mockApi, times(1)).ask(argThat(req ->
+                    req.getMode() == ChatMode.CALLS
+                            && "execute()".equals(req.getCallTarget())
+                            && "repo-cli".equals(req.getRepositoryId())));
+        } finally {
+            System.setOut(oldOut);
+        }
+
+        String rendered = out.toString(StandardCharsets.UTF_8);
+        assertTrue(rendered.contains("BackupAsyncWorker"));
+        assertTrue(rendered.contains("Supporting Sources"));
+    }
+
+    private Path createResilientStyleFixture(Path root) throws IOException {
+        Files.createDirectories(root);
+        writeJava(root, "com/example/backup/BackupJob.java", """
+                package com.example.backup;
+                public class BackupJob {
+                    private String id;
+                    public BackupJob() {}
+                    public String getId() { return id; }
+                }
+                """);
+        writeJava(root, "com/example/backup/ProcessHolder.java", """
+                package com.example.backup;
+                public class ProcessHolder {
+                }
+                """);
+        writeJava(root, "com/example/backup/BackupStrategy.java", """
+                package com.example.backup;
+                public interface BackupStrategy {
+                    void execute(BackupJob job, ProcessHolder processHolder);
+                    String getSupportedType();
+                }
+                """);
+        writeJava(root, "com/example/backup/MongoBackupStrategy.java", """
+                package com.example.backup;
+                public class MongoBackupStrategy implements BackupStrategy {
+                    @Override
+                    public void execute(BackupJob job, ProcessHolder processHolder) {}
+                    @Override
+                    public String getSupportedType() { return "MONGO"; }
+                }
+                """);
+        writeJava(root, "com/example/backup/MySqlBackupStrategy.java", """
+                package com.example.backup;
+                public class MySqlBackupStrategy implements BackupStrategy {
+                    @Override
+                    public void execute(BackupJob job, ProcessHolder processHolder) {}
+                    @Override
+                    public String getSupportedType() { return "MYSQL"; }
+                }
+                """);
+        writeJava(root, "com/example/backup/BackupService.java", """
+                package com.example.backup;
+                public class BackupService {
+                    public void execute(String jobId) {
+                        // fakeCommentOnlyCall();
+                        String msg = "fakeCommentOnlyCall()";
+                    }
+                    public void run() {
+                        execute("job-1");
+                    }
+                }
+                """);
+        writeJava(root, "com/example/worker/BackupAsyncWorker.java", """
+                package com.example.worker;
+                import com.example.backup.BackupJob;
+                import com.example.backup.BackupStrategy;
+                import com.example.backup.ProcessHolder;
+                import java.util.concurrent.CompletableFuture;
+                import org.springframework.scheduling.annotation.Async;
+                import org.springframework.stereotype.Component;
+
+                @Component
+                public class BackupAsyncWorker {
+                    @Async("backupTaskExecutor")
+                    public void performBackupAsync(BackupStrategy strategy, BackupJob job, ProcessHolder processHolder) {
+                        executeBackupWithTimeout(strategy, job, processHolder);
+                    }
+
+                    public void executeBackupWithTimeout(BackupStrategy strategy, BackupJob job, ProcessHolder processHolder) {
+                        Runnable task = () -> strategy.execute(job, processHolder);
+                        CompletableFuture.runAsync(task);
+                    }
+
+                    public void retryExecute(int remaining) {
+                        if (remaining > 0) {
+                            retryExecute(remaining - 1);
+                        }
+                    }
+
+                    public void triggerUnresolved(MissingExternalType dep) {
+                        dep.externalPing();
+                    }
+                }
+                """);
+        writeJava(root, "com/example/worker/ConcreteDirectCaller.java", """
+                package com.example.worker;
+                import com.example.backup.BackupJob;
+                import com.example.backup.MongoBackupStrategy;
+                import com.example.backup.ProcessHolder;
+                public class ConcreteDirectCaller {
+                    public void runMongo(MongoBackupStrategy mongoStrategy, BackupJob job, ProcessHolder holder) {
+                        mongoStrategy.execute(job, holder);
+                    }
+                }
+                """);
+        writeJava(root, "com/example/worker/ReferenceCaller.java", """
+                package com.example.worker;
+                import com.example.backup.BackupJob;
+                import com.example.backup.BackupStrategy;
+                import com.example.backup.ProcessHolder;
+                import java.util.function.Supplier;
+                public class ReferenceCaller {
+                    @FunctionalInterface
+                    interface TriOp {
+                        void accept(BackupStrategy s, BackupJob j, ProcessHolder p);
+                    }
+                    public TriOp strategyMethodRef() {
+                        return BackupStrategy::execute;
+                    }
+                    public Supplier<BackupJob> jobConstructorRef() {
+                        return BackupJob::new;
+                    }
+                }
+                """);
+        writeJava(root, "com/example/config/ThreadPoolTaskExecutor.java", """
+                package com.example.config;
+                public class ThreadPoolTaskExecutor {
+                    public void setCorePoolSize(int size) {}
+                    public int getActiveCount() { return 0; }
+                }
+                """);
+        writeJava(root, "com/example/config/AsyncConfig.java", """
+                package com.example.config;
+                import org.springframework.context.annotation.Bean;
+                import org.springframework.context.annotation.Configuration;
+
+                @Configuration
+                public class AsyncConfig {
+                    @Bean(name = "backupTaskExecutor")
+                    public ThreadPoolTaskExecutor backupTaskExecutor() {
+                        ThreadPoolTaskExecutor executor = new ThreadPoolTaskExecutor();
+                        executor.setCorePoolSize(4);
+                        return executor;
+                    }
+                }
+                """);
+        writeJava(root, "com/example/api/HealthCheckController.java", """
+                package com.example.api;
+                import com.example.config.ThreadPoolTaskExecutor;
+                import org.springframework.web.bind.annotation.RestController;
+
+                @RestController
+                public class HealthCheckController {
+                    private final ThreadPoolTaskExecutor backupTaskExecutor;
+                    public HealthCheckController(ThreadPoolTaskExecutor backupTaskExecutor) {
+                        this.backupTaskExecutor = backupTaskExecutor;
+                    }
+                    public int activeBackups() {
+                        return backupTaskExecutor.getActiveCount();
+                    }
+                }
+                """);
+        return root;
+    }
+
+    private void writeJava(Path root, String relativePath, String content) throws IOException {
+        Path file = root.resolve(relativePath);
+        Files.createDirectories(file.getParent());
+        Files.writeString(file, content, StandardCharsets.UTF_8);
+    }
+}

@@ -78,11 +78,38 @@ public class ApiClient {
     }
 
     /**
-     * Lists all distinct indexed repository IDs.
+     * Lists all distinct indexed repository IDs, validating that the backend returned
+     * a JSON array containing only strings.
      */
-    @SuppressWarnings("unchecked")
     public java.util.List<String> listRepositories() {
-        return get("/api/v1/repositories", java.util.List.class);
+        java.util.List<?> raw = get("/api/v1/repositories", java.util.List.class);
+        if (raw == null) {
+            return null;
+        }
+        java.util.List<String> validated = new java.util.ArrayList<>(raw.size());
+        for (Object item : raw) {
+            if (!(item instanceof String s)) {
+                throw new ApiException("Backend returned an invalid repository list element.");
+            }
+            validated.add(s);
+        }
+        return java.util.Collections.unmodifiableList(validated);
+    }
+
+    /**
+     * Authoritatively queries whether {@code repositoryId} has a usable index in the backend.
+     */
+    public boolean hasUsableIndex(String repositoryId) {
+        if (repositoryId == null || repositoryId.isBlank()) {
+            return false;
+        }
+        String encoded = java.net.URLEncoder.encode(repositoryId.trim(), java.nio.charset.StandardCharsets.UTF_8)
+                .replace("+", "%20");
+        Boolean usable = get("/api/v1/repositories/" + encoded + "/usable", Boolean.class);
+        if (usable == null) {
+            throw new ApiException("Backend returned an invalid usability response.");
+        }
+        return usable;
     }
 
     /**

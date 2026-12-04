@@ -14,11 +14,15 @@ import java.util.Optional;
 import java.util.Set;
 
 /**
- * Sets the active repository for subsequent commands after verifying it exists in the backend.
+ * Sets the active repository for subsequent commands after verifying it exists and has a usable index in the backend.
  *
  * <p>Usage: {@code use <repositoryId>}
  */
 public class UseCommand implements Command {
+
+    static final int MAX_SUGGESTION_INPUT_LENGTH = 128;
+    static final int MAX_SUGGESTION_CANDIDATE_COUNT = 1_000;
+    static final int MAX_SUGGESTION_CANDIDATE_LENGTH = 128;
 
     private final ApiClient apiClient;
     private final ShellContext context;
@@ -62,7 +66,7 @@ public class UseCommand implements Command {
             return CommandResult.SUCCESS;
         }
 
-        List<String> rawRepositories;
+        List<?> rawRepositories;
         try {
             rawRepositories = apiClient.listRepositories();
         } catch (ApiException e) {
@@ -73,21 +77,31 @@ public class UseCommand implements Command {
             return CommandResult.SUCCESS;
         }
 
-        if (rawRepositories == null) {
+        Set<String> availableRepos = parseValidatedRepositoryList(rawRepositories);
+        if (availableRepos == null) {
             consoleUI.printError("Could not verify repository '" + repoId + "': backend returned an invalid response.");
             return CommandResult.SUCCESS;
         }
 
-        Set<String> availableRepos = new LinkedHashSet<>();
-        for (String candidate : rawRepositories) {
-            if (candidate != null && !candidate.isBlank()) {
-                availableRepos.add(candidate.trim());
-            }
-        }
-
         if (availableRepos.contains(repoId)) {
-            context.setCurrentRepository(repoId);
-            consoleUI.printSuccess("Switched to repository: " + repoId);
+            boolean usable;
+            try {
+                usable = apiClient.hasUsableIndex(repoId);
+            } catch (ApiException e) {
+                consoleUI.printError("Could not verify repository '" + repoId + "': " + e.getMessage());
+                return CommandResult.SUCCESS;
+            } catch (RuntimeException e) {
+                consoleUI.printError("Could not verify repository '" + repoId + "': " + e.getMessage());
+                return CommandResult.SUCCESS;
+            }
+
+            if (usable) {
+                context.setCurrentRepository(repoId);
+                consoleUI.printSuccess("Switched to repository: " + repoId);
+            } else {
+                consoleUI.printWarning("Repository '" + repoId + "' does not have a usable index (indexing may have failed or be incomplete). "
+                        + "Run 'stats " + repoId + "' or 'repos' for details.");
+            }
             return CommandResult.SUCCESS;
         }
 
@@ -101,6 +115,22 @@ public class UseCommand implements Command {
         return CommandResult.SUCCESS;
     }
 
+    static Set<String> parseValidatedRepositoryList(List<?> rawRepositories) {
+        if (rawRepositories == null) {
+            return null;
+        }
+        Set<String> availableRepos = new LinkedHashSet<>();
+        for (Object element : rawRepositories) {
+            if (!(element instanceof String candidate)) {
+                return null;
+            }
+            if (!candidate.isBlank()) {
+                availableRepos.add(candidate.trim());
+            }
+        }
+        return availableRepos;
+    }
+
     private void printCurrentRepository() {
         if (context.getCurrentRepository() == null) {
             consoleUI.printInfo("No repository selected.");
@@ -111,24 +141,38 @@ public class UseCommand implements Command {
 
     /**
      * Finds a single unambiguous close match for {@code target} among {@code candidates},
-     * returning empty if no candidate is close enough or if multiple candidates tie.
+     * returning empty when input/list bounds are exceeded, when no candidate is close enough,
+     * or when multiple candidates tie.
      */
     static Optional<String> findUnambiguousSuggestion(String target, Set<String> candidates) {
         if (target == null || target.isBlank() || candidates == null || candidates.isEmpty()) {
             return Optional.empty();
         }
+        if (target.length() > MAX_SUGGESTION_INPUT_LENGTH || candidates.size() > MAX_SUGGESTION_CANDIDATE_COUNT) {
+            return Optional.empty();
+        }
 
         String targetLower = target.toLowerCase(Locale.ROOT);
+        int targetLen = targetLower.length();
         int bestDist = Integer.MAX_VALUE;
         List<String> bestMatches = new ArrayList<>();
 
         for (String candidate : candidates) {
+            if (candidate == null || candidate.length() > MAX_SUGGESTION_CANDIDATE_LENGTH) {
+                continue;
+            }
             String candidateLower = candidate.toLowerCase(Locale.ROOT);
-            int maxLen = Math.max(targetLower.length(), candidateLower.length());
+            int candLen = candidateLower.length();
+            int maxLen = Math.max(targetLen, candLen);
             int maxAllowed = maxLen <= 2 ? 0 : (maxLen <= 5 ? 1 : 2);
-            int dist = optimalStringAlignmentDistance(targetLower, candidateLower);
+            int effectiveCap = Math.min(maxAllowed, maxLen / 2);
 
-            if (dist <= maxAllowed && dist * 2 <= maxLen) {
+            if (Math.abs(targetLen - candLen) > effectiveCap) {
+                continue;
+            }
+
+            int dist = boundedOptimalStringAlignmentDistance(targetLower, candidateLower, effectiveCap);
+            if (dist <= effectiveCap) {
                 if (dist < bestDist) {
                     bestDist = dist;
                     bestMatches.clear();
@@ -142,33 +186,60 @@ public class UseCommand implements Command {
         return bestMatches.size() == 1 ? Optional.of(bestMatches.get(0)) : Optional.empty();
     }
 
-    private static int optimalStringAlignmentDistance(String a, String b) {
+    private static int boundedOptimalStringAlignmentDistance(String a, String b, int maxDistance) {
         int m = a.length();
         int n = b.length();
-        int[][] dp = new int[m + 1][n + 1];
-
-        for (int i = 0; i <= m; i++) {
-            dp[i][0] = i;
+        if (Math.abs(m - n) > maxDistance) {
+            return maxDistance + 1;
         }
+        if (m == 0) {
+            return n;
+        }
+        if (n == 0) {
+            return m;
+        }
+
+        int[] prevPrev = new int[n + 1];
+        int[] prev = new int[n + 1];
+        int[] curr = new int[n + 1];
+
         for (int j = 0; j <= n; j++) {
-            dp[0][j] = j;
+            prev[j] = j;
         }
 
         for (int i = 1; i <= m; i++) {
+            curr[0] = i;
+            int rowMin = curr[0];
+            char ai = a.charAt(i - 1);
+
             for (int j = 1; j <= n; j++) {
-                int cost = a.charAt(i - 1) == b.charAt(j - 1) ? 0 : 1;
+                char bj = b.charAt(j - 1);
+                int cost = (ai == bj) ? 0 : 1;
                 int val = Math.min(
-                        Math.min(dp[i - 1][j] + 1, dp[i][j - 1] + 1),
-                        dp[i - 1][j - 1] + cost
+                        Math.min(prev[j] + 1, curr[j - 1] + 1),
+                        prev[j - 1] + cost
                 );
                 if (i > 1 && j > 1
-                        && a.charAt(i - 1) == b.charAt(j - 2)
-                        && a.charAt(i - 2) == b.charAt(j - 1)) {
-                    val = Math.min(val, dp[i - 2][j - 2] + 1);
+                        && ai == b.charAt(j - 2)
+                        && a.charAt(i - 2) == bj) {
+                    val = Math.min(val, prevPrev[j - 2] + 1);
                 }
-                dp[i][j] = val;
+                curr[j] = val;
+                if (val < rowMin) {
+                    rowMin = val;
+                }
             }
+
+            if (rowMin > maxDistance) {
+                return maxDistance + 1;
+            }
+
+            int[] tmp = prevPrev;
+            prevPrev = prev;
+            prev = curr;
+            curr = tmp;
         }
-        return dp[m][n];
+
+        return prev[n];
     }
 }

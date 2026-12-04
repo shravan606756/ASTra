@@ -44,6 +44,11 @@ public final class RetrievalConstants {
     public static final String ROUTE_SPARSE = "sparse";
 
     /**
+     * Route identifier for indexed call-site caller lookup candidates.
+     */
+    public static final String ROUTE_CALL_SITE = "call_site";
+
+    /**
      * Metadata key for dense rank (1-based) prior to fusion.
      */
     public static final String METADATA_DENSE_RANK = "dense_rank";

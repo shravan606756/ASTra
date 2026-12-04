@@ -10,5 +10,6 @@ public enum ChatMode {
     WORKFLOW,
     RELATIONSHIP,
     SEARCH,
-    DESIGN
+    DESIGN,
+    CALLS
 }

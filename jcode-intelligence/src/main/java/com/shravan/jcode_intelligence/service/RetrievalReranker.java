@@ -224,6 +224,17 @@ public class RetrievalReranker implements RerankingStrategy {
         return result;
     }
 
+    private boolean hasCallSiteRoute(Document doc) {
+        if (doc == null || doc.getMetadata() == null) {
+            return false;
+        }
+        Object routes = doc.getMetadata().get(RetrievalConstants.METADATA_RETRIEVAL_ROUTES);
+        if (routes instanceof Collection<?> c && c.contains(RetrievalConstants.ROUTE_CALL_SITE)) {
+            return true;
+        }
+        return routes instanceof String s && s.contains(RetrievalConstants.ROUTE_CALL_SITE);
+    }
+
     private boolean isParentContextDocument(Document doc) {
         if (doc == null || doc.getMetadata() == null) return false;
         Map<String, Object> meta = doc.getMetadata();
@@ -275,6 +286,11 @@ public class RetrievalReranker implements RerankingStrategy {
                 norm = config.getNeutralRetrievalScore();
             }
             score += config.getWRetrieval() * norm;
+        }
+
+        // Factor 2b: Direct indexed call-site provenance bonus for RELATIONSHIP queries
+        if (intent == QueryIntent.RELATIONSHIP && hasCallSiteRoute(doc)) {
+            score += 25.0;
         }
 
         // Factor 3: Exact symbol match (distinguishing primary target vs secondary supporting symbols)

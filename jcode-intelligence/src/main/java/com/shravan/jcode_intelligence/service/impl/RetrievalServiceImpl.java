@@ -327,7 +327,7 @@ public class RetrievalServiceImpl implements RetrievalService {
             case PROJECT_SUMMARY -> QueryIntent.ARCHITECTURE;
             case QUESTION_ANSWER -> QueryIntent.UNKNOWN;
             case WORKFLOW -> QueryIntent.WORKFLOW;
-            case RELATIONSHIP -> QueryIntent.RELATIONSHIP;
+            case RELATIONSHIP, CALLS -> QueryIntent.RELATIONSHIP;
             case SEARCH -> QueryIntent.SEARCH;
             case DESIGN -> QueryIntent.DESIGN;
         };

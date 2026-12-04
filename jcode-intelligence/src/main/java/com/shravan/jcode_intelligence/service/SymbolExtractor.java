@@ -21,9 +21,13 @@ public class SymbolExtractor {
 
     private static final Logger log = LoggerFactory.getLogger(SymbolExtractor.class);
 
-    // Matches qualified calls: JavaParser.parse(), Node.remove, ClassName.methodName
+    // Matches method references: BackupStrategy::execute, Foo::new
+    private static final Pattern METHOD_REFERENCE_PATTERN =
+            Pattern.compile("\\b([A-Za-z_][A-Za-z0-9_$.]*)::([A-Za-z_][A-Za-z0-9_]*)\\b");
+
+    // Matches qualified calls: JavaParser.parse(), JavaParser.parse(Arg), Node.remove, ClassName.methodName
     private static final Pattern QUALIFIED_SYMBOL_PATTERN =
-            Pattern.compile("\\b([A-Z][a-zA-Z0-9]+)\\.([a-zA-Z0-9]+)(?:\\(\\))?\\b");
+            Pattern.compile("\\b([A-Z][a-zA-Z0-9]+)\\.([a-zA-Z0-9]+)(?:\\([^)]*\\))?\\b");
 
     // Source-file suffixes that represent file extensions rather than qualified method invocations
     private static final Set<String> SOURCE_FILE_SUFFIXES = Set.of(
@@ -34,9 +38,9 @@ public class SymbolExtractor {
     private static final Pattern CLASS_NAME_PATTERN =
             Pattern.compile("\\b([A-Z][a-zA-Z0-9]{2,})\\b");
 
-    // Matches method-style identifiers with parentheses: buildPrompt(), route(), getQuery()
+    // Matches method-style identifiers with parentheses: buildPrompt(), route(), execute(BackupJob, ProcessHolder)
     private static final Pattern METHOD_WITH_PARENS_PATTERN =
-            Pattern.compile("\\b([a-z][a-zA-Z0-9]+)\\s*\\(\\)");
+            Pattern.compile("\\b([a-z][a-zA-Z0-9_]+)\\s*\\([^)]*\\)");
 
     // Matches standalone camelCase method identifiers: doFragment, indexProject, buildSummary
     private static final Pattern CAMEL_CASE_METHOD_PATTERN =
@@ -104,6 +108,23 @@ public class SymbolExtractor {
         List<String> classSymbols = new ArrayList<>();
         Optional<String> explicitParenthesizedMethod = Optional.empty();
         Optional<String> unparenthesizedDottedMember = Optional.empty();
+
+        // 0. Method references: BackupStrategy::execute, Foo::new
+        Matcher refMatcher = METHOD_REFERENCE_PATTERN.matcher(query);
+        while (refMatcher.find()) {
+            String owner = refMatcher.group(1);
+            String member = refMatcher.group(2);
+            String simpleOwner = owner.contains(".") ? owner.substring(owner.lastIndexOf('.') + 1) : owner;
+            if (!isCommonWord(simpleOwner) && seen.add(simpleOwner)) {
+                classSymbols.add(simpleOwner);
+            }
+            if (!"new".equals(member) && !isCommonWord(member) && seen.add(member)) {
+                methodSymbols.add(member);
+                if (explicitParenthesizedMethod.isEmpty()) {
+                    explicitParenthesizedMethod = Optional.of(member);
+                }
+            }
+        }
 
         // 1. Qualified calls or source-file references: JavaParser.parse(), Node.remove, MethodFragmenter.java
         Matcher qualMatcher = QUALIFIED_SYMBOL_PATTERN.matcher(query);
@@ -200,7 +221,7 @@ public class SymbolExtractor {
      */
     private boolean isCommonWord(String candidate) {
         return switch (candidate) {
-            case "How", "What", "Where", "When", "Why", "Which",
+            case "Who", "Whom", "Whose", "How", "What", "Where", "When", "Why", "Which",
                  "Does", "Can", "Could", "Would", "Should",
                  "The", "This", "That", "Are", "Was", "Were",
                  "Has", "Have", "Had", "Will", "Did",

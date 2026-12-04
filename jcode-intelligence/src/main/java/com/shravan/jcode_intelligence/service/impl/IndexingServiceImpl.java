@@ -1,5 +1,8 @@
 package com.shravan.jcode_intelligence.service.impl;
 
+import com.shravan.jcode_intelligence.model.calls.CallSiteRecord;
+import com.shravan.jcode_intelligence.parser.CallSiteExtractor;
+import com.shravan.jcode_intelligence.sparse.store.CallSiteIndexStore;
 import com.shravan.jcode_intelligence.config.ChunkingConfig;
 import com.shravan.jcode_intelligence.converter.DocumentConverter;
 import com.shravan.jcode_intelligence.model.CodeChunk;
@@ -7,6 +10,7 @@ import com.shravan.jcode_intelligence.model.EmbeddedRecord;
 import com.shravan.jcode_intelligence.model.IndexingStatistics;
 import com.shravan.jcode_intelligence.parser.EmbeddingBudgetValidator;
 import com.shravan.jcode_intelligence.parser.JavaProjectParser;
+import com.shravan.jcode_intelligence.parser.JavaSourceDiscovery;
 import com.shravan.jcode_intelligence.parser.PackageSummaryGenerator;
 import com.shravan.jcode_intelligence.parser.IndexingStatisticsCalculator;
 import com.shravan.jcode_intelligence.service.BatchEmbeddingHelper;
@@ -96,18 +100,14 @@ public class IndexingServiceImpl implements IndexingService {
     private final IndexingPipelineSelector selector;
     private final StreamingIndexingService streamingIndexingService;
     private final LuceneGenerationStore luceneGenerationStore;
+    private final CallSiteExtractor callSiteExtractor;
+    private final CallSiteIndexStore callSiteIndexStore;
 
     /**
      * Primary constructor with all dependencies including classification, queue
      * persistence,
-     * optional streaming service, and optional sparse Lucene generation store.
-     *
-     * <p>
-     * The {@link StreamingIndexingService} dependency is marked {@link Nullable} so
-     * Spring
-     * treats it as optional and permits null arguments passed by delegating
-     * constructors (e.g.
-     * during unit testing or when streaming is disabled).
+     * optional streaming service, optional sparse Lucene generation store, and
+     * optional call-site index store.
      */
     @Autowired
     public IndexingServiceImpl(
@@ -127,7 +127,9 @@ public class IndexingServiceImpl implements IndexingService {
             @Autowired(required = false) RepositoryClassifier classifier,
             @Autowired(required = false) IndexingPipelineSelector selector,
             @Nullable StreamingIndexingService streamingIndexingService,
-            @Autowired(required = false) LuceneGenerationStore luceneGenerationStore) {
+            @Autowired(required = false) LuceneGenerationStore luceneGenerationStore,
+            @Autowired(required = false) CallSiteExtractor callSiteExtractor,
+            @Autowired(required = false) CallSiteIndexStore callSiteIndexStore) {
         this.parser = parser;
         this.converter = converter;
         this.vectorStore = vectorStore;
@@ -145,6 +147,36 @@ public class IndexingServiceImpl implements IndexingService {
         this.selector = selector;
         this.streamingIndexingService = streamingIndexingService;
         this.luceneGenerationStore = luceneGenerationStore;
+        this.callSiteExtractor = callSiteExtractor;
+        this.callSiteIndexStore = callSiteIndexStore;
+    }
+
+    /**
+     * 17-argument constructor delegating with null call-site dependencies.
+     */
+    public IndexingServiceImpl(
+            JavaProjectParser parser,
+            DocumentConverter converter,
+            VectorStore vectorStore,
+            GitService gitService,
+            JdbcTemplate jdbcTemplate,
+            PackageSummaryGenerator packageSummaryGenerator,
+            IndexingStatisticsCalculator statisticsCalculator,
+            EmbeddingBudgetValidator budgetValidator,
+            ChunkingConfig chunkingConfig,
+            com.shravan.jcode_intelligence.service.RepositoryManagementService repositoryManagementService,
+            RepositoryConcurrencyManager concurrencyManager,
+            EmbeddingQueue embeddingQueue,
+            ObjectProvider<EmbeddingModel> embeddingModelProvider,
+            RepositoryClassifier classifier,
+            IndexingPipelineSelector selector,
+            StreamingIndexingService streamingIndexingService,
+            LuceneGenerationStore luceneGenerationStore) {
+        this(parser, converter, vectorStore, gitService, jdbcTemplate,
+                packageSummaryGenerator, statisticsCalculator, budgetValidator,
+                chunkingConfig, repositoryManagementService, concurrencyManager,
+                embeddingQueue, embeddingModelProvider, classifier, selector,
+                streamingIndexingService, luceneGenerationStore, null, null);
     }
 
     /**
@@ -394,6 +426,35 @@ public class IndexingServiceImpl implements IndexingService {
             }
         }
 
+        CallSiteIndexStore.StagingSession callSiteSession = null;
+        if (callSiteIndexStore != null) {
+            try {
+                String sparseGenId = (sparseSession != null) ? sparseSession.getGenerationName() : null;
+                callSiteSession = callSiteIndexStore.stageGeneration(safeRepoId, sparseGenId, sparseGenId, null);
+                CallSiteExtractor extractor = (callSiteExtractor != null) ? callSiteExtractor : new CallSiteExtractor();
+                List<Path> callSiteFiles = (eligibleFiles != null)
+                        ? eligibleFiles
+                        : new JavaSourceDiscovery().discover(rootPath);
+                List<CallSiteRecord> callSiteRecords = extractor.extractAll(
+                        rootPath, callSiteFiles, safeRepoId, callSiteSession.getGenerationId(), null);
+                callSiteIndexStore.addRecords(callSiteSession, callSiteRecords);
+                log.info("[CALL-SITE STAGING COMPLETE] Staged {} call-site record(s) in generation '{}' for repository '{}'",
+                        callSiteSession.getRecordCount(), callSiteSession.getGenerationId(), safeRepoId);
+            } catch (Exception e) {
+                log.error("[CALL-SITE STAGING ERROR] Failed to stage call-site generation for repository '{}': {}",
+                        safeRepoId, e.getMessage(), e);
+                if (callSiteSession != null) {
+                    callSiteIndexStore.discardGeneration(callSiteSession);
+                    callSiteSession = null;
+                }
+                if (sparseSession != null && luceneGenerationStore != null) {
+                    luceneGenerationStore.discardGeneration(sparseSession);
+                    sparseSession = null;
+                }
+                throw new RuntimeException("Failed to stage call-site index generation for repository " + safeRepoId, e);
+            }
+        }
+
         try {
             // [STEP 5] Delete existing vectors for this repository
             log.info("[STEP 5] Cleaning up existing vector records for repository: {}", safeRepoId);
@@ -606,10 +667,40 @@ public class IndexingServiceImpl implements IndexingService {
                     throw new RuntimeException("Failed to publish sparse generation for repository " + safeRepoId, e);
                 }
             }
+
+            if (callSiteSession != null && callSiteIndexStore != null) {
+                try {
+                    callSiteIndexStore.publishGeneration(callSiteSession);
+                    callSiteSession = null;
+                } catch (Exception e) {
+                    log.error("[CALL-SITE PUBLISH ERROR] Failed to publish call-site generation for repository '{}': {}",
+                            safeRepoId, e.getMessage(), e);
+                    callSiteIndexStore.discardGeneration(callSiteSession);
+                    callSiteSession = null;
+                    if (repositoryManagementService != null) {
+                        try {
+                            repositoryManagementService.markRepositoryInconsistent(safeRepoId,
+                                    "Call-site publish failed after indexing: " + e.getMessage());
+                        } catch (Exception markEx) {
+                            log.error("Failed to mark repository '{}' inconsistent: {}", safeRepoId, markEx.getMessage());
+                        }
+                    }
+                    throw new RuntimeException("Failed to publish call-site generation for repository " + safeRepoId, e);
+                }
+            }
         } catch (Throwable t) {
             log.error(
                     "[INDEX INCONSISTENCY] Indexing run failed for repository '{}' after sparse staging; stores may diverge: {}",
                     safeRepoId, t.getMessage());
+            if (callSiteSession != null && callSiteIndexStore != null) {
+                try {
+                    callSiteIndexStore.discardGeneration(callSiteSession);
+                } catch (Exception discardEx) {
+                    log.debug("Error discarding call-site session on failure for {}: {}", safeRepoId,
+                            discardEx.getMessage());
+                }
+                callSiteSession = null;
+            }
             if (sparseSession != null && luceneGenerationStore != null) {
                 try {
                     luceneGenerationStore.discardGeneration(sparseSession);

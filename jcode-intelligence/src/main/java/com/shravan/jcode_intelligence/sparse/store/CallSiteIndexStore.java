@@ -428,31 +428,37 @@ public class CallSiteIndexStore implements AutoCloseable {
             boolean sparseExists = safeHasSparseIndex(safeRepo);
             boolean legacyHint = Boolean.TRUE.equals(knownInVectorStore) || sparseExists;
 
-            if (!Files.exists(currentFile)) {
-                IndexInspection absent = legacyHint
-                        ? new IndexInspection(
-                        IndexStatus.LEGACY_INDEX,
-                        safeRepo,
-                        null,
-                        liveSparseGen,
-                        0,
-                        null,
-                        0,
-                        "Repository '" + safeRepo + "' was indexed with a legacy schema before call-site indexing was added. Reindex the repository to build schema v" + SCHEMA_VERSION + " call sites.")
-                        : new IndexInspection(
-                        IndexStatus.NOT_INDEXED,
-                        safeRepo,
-                        null,
-                        liveSparseGen,
-                        0,
-                        null,
-                        0,
-                        "Repository '" + safeRepo + "' is not indexed.");
-                return new InspectedSearcher(absent, null);
-            }
-
             try {
-                String currentGenDirName = Files.readString(currentFile, StandardCharsets.UTF_8).trim();
+                String currentGenDirName;
+                synchronized (lockForRepo(safeRepo)) {
+                    if (!Files.exists(currentFile)) {
+                        currentGenDirName = null;
+                    } else {
+                        currentGenDirName = readCurrentPointerWithRetry(currentFile);
+                    }
+                }
+                if (currentGenDirName == null) {
+                    IndexInspection absent = legacyHint
+                            ? new IndexInspection(
+                            IndexStatus.LEGACY_INDEX,
+                            safeRepo,
+                            null,
+                            liveSparseGen,
+                            0,
+                            null,
+                            0,
+                            "Repository '" + safeRepo + "' was indexed with a legacy schema before call-site indexing was added. Reindex the repository to build schema v" + SCHEMA_VERSION + " call sites.")
+                            : new IndexInspection(
+                            IndexStatus.NOT_INDEXED,
+                            safeRepo,
+                            null,
+                            liveSparseGen,
+                            0,
+                            null,
+                            0,
+                            "Repository '" + safeRepo + "' is not indexed.");
+                    return new InspectedSearcher(absent, null);
+                }
                 if (currentGenDirName.isEmpty()) {
                     IndexInspection emptyPtr = legacyHint
                             ? new IndexInspection(IndexStatus.LEGACY_INDEX, safeRepo, null, liveSparseGen, 0, null, 0,
@@ -1259,12 +1265,64 @@ public class CallSiteIndexStore implements AutoCloseable {
     private void writeCurrentPointer(Path repoDir, String genDirName) throws IOException {
         Path tmp = repoDir.resolve("CURRENT.tmp." + UUID.randomUUID());
         Path target = repoDir.resolve(CURRENT_FILE);
-        Files.writeString(tmp, genDirName, StandardCharsets.UTF_8);
         try {
-            Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-        } catch (AtomicMoveNotSupportedException e) {
-            Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
+            Files.writeString(tmp, genDirName, StandardCharsets.UTF_8);
+            atomicMoveWithRetry(tmp, target);
+        } finally {
+            try {
+                Files.deleteIfExists(tmp);
+            } catch (IOException ignored) {
+            }
         }
+    }
+
+    private void atomicMoveWithRetry(Path source, Path target) throws IOException {
+        IOException lastEx = null;
+        for (int i = 0; i < 15; i++) {
+            try {
+                try {
+                    Files.move(source, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+                } catch (AtomicMoveNotSupportedException e) {
+                    Files.move(source, target, StandardCopyOption.REPLACE_EXISTING);
+                }
+                return;
+            } catch (IOException e) {
+                lastEx = e;
+                try {
+                    Thread.sleep(15);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Interrupted while moving file to " + target, ie);
+                }
+            }
+        }
+        if (lastEx != null) {
+            throw lastEx;
+        }
+    }
+
+    private String readCurrentPointerWithRetry(Path currentFile) throws IOException {
+        if (Files.isDirectory(currentFile)) {
+            throw new IOException("CURRENT pointer is a directory: " + currentFile);
+        }
+        IOException lastEx = null;
+        for (int i = 0; i < 5; i++) {
+            try {
+                return Files.readString(currentFile, StandardCharsets.UTF_8).trim();
+            } catch (IOException e) {
+                lastEx = e;
+                if (Files.isDirectory(currentFile)) {
+                    throw e;
+                }
+                try {
+                    Thread.sleep(10);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Interrupted while reading " + currentFile, ie);
+                }
+            }
+        }
+        throw lastEx;
     }
 
     private void moveDirectory(Path source, Path target) throws IOException {

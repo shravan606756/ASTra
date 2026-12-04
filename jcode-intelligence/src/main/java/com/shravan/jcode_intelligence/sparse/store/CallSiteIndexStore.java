@@ -236,6 +236,7 @@ public class CallSiteIndexStore implements AutoCloseable {
                 session.writer.close();
                 session.directory.close();
 
+                String previousGenDirName = readCurrentDirNameLocked(session.repoDir);
                 String targetGenDirName = "gen-" + session.generationId;
                 Path targetGenDir = session.repoDir.resolve(targetGenDirName);
                 if (Files.exists(targetGenDir)) {
@@ -248,8 +249,13 @@ public class CallSiteIndexStore implements AutoCloseable {
                 invalidateSearcher(session.repositoryId);
 
                 List<String> history = publishedHistory.computeIfAbsent(session.repositoryId, k -> new ArrayList<>());
+                if (previousGenDirName != null && !previousGenDirName.equals(targetGenDirName)) {
+                    history.remove(previousGenDirName);
+                    history.add(previousGenDirName);
+                }
+                history.remove(targetGenDirName);
                 history.add(targetGenDirName);
-                cleanupOldGenerations(session.repoDir, targetGenDirName, history);
+                cleanupOldGenerations(session.repoDir, targetGenDirName, previousGenDirName, history);
 
                 log.info("Published call-site generation {} for repo='{}' (records={}, schema={})",
                         session.generationId, session.repositoryId, session.recordCount.get(), SCHEMA_VERSION);
@@ -308,19 +314,7 @@ public class CallSiteIndexStore implements AutoCloseable {
             return java.util.Optional.empty();
         }
         String safeRepo = LuceneGenerationStore.validateRepositoryId(repositoryId);
-        Path currentFile = baseDir.resolve(safeRepo).resolve(CURRENT_FILE);
-        if (!Files.exists(currentFile)) {
-            return java.util.Optional.empty();
-        }
-        try {
-            String dirName = Files.readString(currentFile, StandardCharsets.UTF_8).trim();
-            if (dirName.isEmpty() || !Files.isDirectory(baseDir.resolve(safeRepo).resolve(dirName))) {
-                return java.util.Optional.empty();
-            }
-            return java.util.Optional.of(dirName);
-        } catch (IOException e) {
-            return java.util.Optional.empty();
-        }
+        return java.util.Optional.ofNullable(readCurrentDirNameLocked(baseDir.resolve(safeRepo)));
     }
 
     /**
@@ -1203,9 +1197,31 @@ public class CallSiteIndexStore implements AutoCloseable {
         }
     }
 
-    private void cleanupOldGenerations(Path repoDir, String activeGenDirName, List<String> history) {
+    private String readCurrentDirNameLocked(Path repoDir) {
+        Path currentFile = repoDir.resolve(CURRENT_FILE);
+        if (!Files.exists(currentFile)) {
+            return null;
+        }
+        try {
+            String dirName = Files.readString(currentFile, StandardCharsets.UTF_8).trim();
+            if (dirName.isEmpty() || !Files.isDirectory(repoDir.resolve(dirName))) {
+                return null;
+            }
+            return dirName;
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    private void cleanupOldGenerations(Path repoDir,
+                                       String activeGenDirName,
+                                       String previousGenDirName,
+                                       List<String> history) {
         Set<String> keep = new HashSet<>();
         keep.add(activeGenDirName);
+        if (previousGenDirName != null && !previousGenDirName.isBlank()) {
+            keep.add(previousGenDirName);
+        }
         for (int i = history.size() - 1; i >= 0 && keep.size() < RETAINED_GENERATIONS; i--) {
             keep.add(history.get(i));
         }

@@ -690,8 +690,10 @@ public class IndexingServiceImpl implements IndexingService {
                             safeRepoId, e.getMessage(), e);
                     luceneGenerationStore.discardGeneration(sparseSession);
                     sparseSession = null;
+                    boolean callSiteRollbackFailed = false;
                     if (callSitePublished && callSiteIndexStore != null) {
-                        callSiteIndexStore.rollbackToGeneration(safeRepoId, priorCallSiteGenDir, newCallSiteGenId);
+                        callSiteRollbackFailed = !rollbackCallSiteGeneration(
+                                safeRepoId, priorCallSiteGenDir, newCallSiteGenId);
                         callSitePublished = false;
                     }
                     // Remove newly written dense rows only because the new sparse generation never went live
@@ -704,15 +706,21 @@ public class IndexingServiceImpl implements IndexingService {
                                 safeRepoId, delEx.getMessage());
                     }
                     if (repositoryManagementService != null) {
+                        String reason = "Sparse publish failed after dense storage: " + e.getMessage()
+                                + (callSiteRollbackFailed
+                                ? " (call-site rollback to '" + priorCallSiteGenDir + "' failed)"
+                                : "");
                         try {
-                            repositoryManagementService.markRepositoryInconsistent(safeRepoId,
-                                    "Sparse publish failed after dense storage: " + e.getMessage());
+                            repositoryManagementService.markRepositoryInconsistent(safeRepoId, reason);
                         } catch (Exception markEx) {
                             log.error("Failed to mark repository '{}' inconsistent: {}", safeRepoId,
                                     markEx.getMessage());
                         }
                     }
-                    throw new RuntimeException("Failed to publish sparse generation for repository " + safeRepoId, e);
+                    String failureMessage = callSiteRollbackFailed
+                            ? "Failed to publish sparse generation and failed to roll back call-site generation for repository " + safeRepoId
+                            : "Failed to publish sparse generation for repository " + safeRepoId;
+                    throw new RuntimeException(failureMessage, e);
                 }
             }
         } catch (Throwable t) {
@@ -730,8 +738,10 @@ public class IndexingServiceImpl implements IndexingService {
                     }
                     callSiteSession = null;
                 }
+                boolean callSiteRollbackFailed = false;
                 if (callSitePublished && callSiteIndexStore != null) {
-                    callSiteIndexStore.rollbackToGeneration(safeRepoId, priorCallSiteGenDir, newCallSiteGenId);
+                    callSiteRollbackFailed = !rollbackCallSiteGeneration(
+                            safeRepoId, priorCallSiteGenDir, newCallSiteGenId);
                     callSitePublished = false;
                 }
                 if (sparseSession != null && luceneGenerationStore != null) {
@@ -752,14 +762,21 @@ public class IndexingServiceImpl implements IndexingService {
                                 cleanupEx.getMessage());
                     }
                 }
-                if (!denseRollbackHandled && repositoryManagementService != null) {
+                if ((!denseRollbackHandled || callSiteRollbackFailed) && repositoryManagementService != null) {
+                    String reason = "Indexing failed after sparse staging: " + t.getMessage()
+                            + (callSiteRollbackFailed
+                            ? " (call-site rollback to '" + priorCallSiteGenDir + "' failed)"
+                            : "");
                     try {
-                        repositoryManagementService.markRepositoryInconsistent(safeRepoId,
-                                "Indexing failed after sparse staging: " + t.getMessage());
+                        repositoryManagementService.markRepositoryInconsistent(safeRepoId, reason);
                     } catch (Exception statusEx) {
                         log.error("Failed to persist inconsistent repository status for '{}': {}", safeRepoId,
                                 statusEx.getMessage());
                     }
+                }
+                if (callSiteRollbackFailed) {
+                    t.addSuppressed(new IllegalStateException(
+                            "Call-site rollback to '" + priorCallSiteGenDir + "' failed for repository " + safeRepoId));
                 }
             } else {
                 log.warn("Post-publish step failed for repository '{}' while generation is already live; retaining live vectors: {}",
@@ -779,6 +796,29 @@ public class IndexingServiceImpl implements IndexingService {
         }
 
         return documents.size();
+    }
+
+    private boolean rollbackCallSiteGeneration(String safeRepoId,
+                                               String priorCallSiteGenDir,
+                                               String newCallSiteGenId) {
+        if (callSiteIndexStore == null) {
+            return true;
+        }
+        try {
+            boolean rolledBack = callSiteIndexStore.rollbackToGeneration(
+                    safeRepoId, priorCallSiteGenDir, newCallSiteGenId);
+            if (!rolledBack) {
+                log.error(
+                        "[INDEX INCONSISTENCY] Failed to roll back call-site generation '{}' to '{}' for repository '{}'",
+                        newCallSiteGenId, priorCallSiteGenDir, safeRepoId);
+            }
+            return rolledBack;
+        } catch (Exception rollbackEx) {
+            log.error(
+                    "[INDEX INCONSISTENCY] Call-site rollback threw an exception for repository '{}' (failedGen='{}', priorGen='{}'): {}",
+                    safeRepoId, newCallSiteGenId, priorCallSiteGenDir, rollbackEx.getMessage(), rollbackEx);
+            return false;
+        }
     }
 
     private void deleteExistingRepositoryVectors(String repositoryId) {

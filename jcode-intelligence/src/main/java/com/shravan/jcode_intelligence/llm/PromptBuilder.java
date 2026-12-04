@@ -414,7 +414,7 @@ public class PromptBuilder {
             case ARCHITECTURE -> "architecture.st";
             case PROJECT_SUMMARY -> "summarize-project.st";
             case WORKFLOW -> "workflow.st";
-            case RELATIONSHIP -> "relationship.st";
+            case RELATIONSHIP, CALLS -> "relationship.st";
             case SEARCH -> "search.st";
             case DESIGN -> "design.st";
             default -> throw new IllegalArgumentException("Unsupported chat mode: " + mode);

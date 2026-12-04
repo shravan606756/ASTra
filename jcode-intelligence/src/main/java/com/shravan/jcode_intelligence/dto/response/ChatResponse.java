@@ -11,6 +11,9 @@ public class ChatResponse {
     /** Consolidated source entries grouped by file path and enclosing class header. */
     private List<GroupedSourceResponse> groupedSources;
 
+    /** Structured call-site lookup payload populated only for {@code ChatMode.CALLS}. */
+    private CallLookupResponse callLookup;
+
     // ── Intent-Aware Debug Fields ─────────────────────────────
 
     /** The classified query intent (e.g., METHOD, CLASS, ARCHITECTURE). Populated when astra.debug.intent=true. */
@@ -169,5 +172,17 @@ public class ChatResponse {
      */
     public void setGroupedSources(List<GroupedSourceResponse> groupedSources) {
         this.groupedSources = groupedSources;
+    }
+
+    /**
+     * Returns structured call-site lookup results when {@code ChatMode.CALLS} is used,
+     * or {@code null} for all other chat modes.
+     */
+    public CallLookupResponse getCallLookup() {
+        return callLookup;
+    }
+
+    public void setCallLookup(CallLookupResponse callLookup) {
+        this.callLookup = callLookup;
     }
 }

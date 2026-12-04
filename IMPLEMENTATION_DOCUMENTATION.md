@@ -1506,3 +1506,54 @@ DELETE FROM vector_store
 WHERE metadata->>'identity_version' IS NULL
    OR metadata->>'identity_version' != 'v2';
 ```
+
+---
+
+## 10. First-Class Call-Site Indexing & Lookup (`ChatMode.CALLS`)
+
+### Overview
+
+ASTra indexes Java call sites, method references, type hierarchies, and static Spring/DI usages into a dedicated, repository-scoped, generation-locked store (`CallSiteIndexStore`, schema version `1`, configured via `astra.indexing.call-sites.dir`, default `data/call-sites`) alongside `vector_store` and `LuceneGenerationStore` (`data/sparse-index`). Caller lookups execute deterministically against this indexed call-site graph through `CallsService` and `POST /api/v1/chat` (`ChatMode.CALLS`), rather than translating `calls` queries into unstructured `"Who calls ...?"` RAG lookups. An LLM (`LLMClient`) is invoked only after verified call-site evidence has been assembled, strictly to narrate those results—never to determine whether callers exist.
+
+### Component Responsibilities Across Layers
+
+| Layer | Component | Responsibility |
+|---|---|---|
+| Domain Models (`model/calls`) | `CallKind`, `CallSiteRecord`, `CallTarget` | Typed representation of structured targets (`METHOD`, `QUALIFIED_METHOD`, `METHOD_REFERENCE`, `TYPE`) and indexed evidence kinds (`METHOD_CALL`, `INTERFACE_CALL`, `CONSTRUCTOR_CALL`, `METHOD_REFERENCE`, `UNRESOLVED_CALL`, `UNRESOLVED_METHOD_REFERENCE`, `BEAN_FACTORY_DEFINITION`, `DI_INJECTION`, `ASYNC_ANNOTATION_REFERENCE`, `TYPE_HIERARCHY`). |
+| AST Extraction (`parser`) | `CallSiteExtractor` | Extracts call sites, lambdas, recursive self-calls, method/constructor references (with `TypeSolver` fallback), type hierarchies, and static Spring/DI usages using `JavaParserTypeSolver` + `ReflectionTypeSolver`. Ignores comments, string literals, and declarations. |
+| Indexed Storage (`sparse/store`) | `CallSiteIndexStore` | Apache Lucene versioned store (`SCHEMA_VERSION = 1`) using atomic `stage-<gen>` -> `gen-<gen>` + `CURRENT` pointer and `manifest.properties`, aligned to `LuceneGenerationStore` generations (`sparseGenerationId`). |
+| Service (`service/calls`) | `CallTargetParser`, `CallsService` | Parses and validates `calls` targets; inspects index readiness (`READY`, `LEGACY_INDEX`, `GENERATION_MISMATCH`, `NOT_INDEXED`, `LOOKUP_FAILED`); executes bounded queries; retrieves enclosing caller chunks via `LuceneGenerationStore.lookupByChunkIds` / `vector_store`; optionally narrates results via `LLMClient`. |
+| Chat API & DTOs | `ChatMode.CALLS`, `ChatRequest`, `ChatResponse`, `CallLookupResponse`, `CallEvidenceItem`, `ChatServiceImpl` | Exposes structured `callTarget` / `includeExplanation` request options and `ChatResponse.callLookup` without altering behavior or schemas for non-`CALLS` requests (`callLookup` stays `null`). |
+| Hybrid Retrieval & Reranking | `RetrievalConstants` (`ROUTE_CALL_SITE`), `RetrievalStrategySelector`, `RetrievalReranker`, `SymbolExtractor` | Enriches `RELATIONSHIP` queries with indexed caller chunks and prioritizes call-site matches over method declarations or parent summaries; filters `"Who"`/`"Whom"`/`"Whose"` and extracts `Type::method` / parameterized signatures. |
+| CLI (`cli`) | `CallsCommand`, `ConsoleUI` | Validates targets locally with `CallTargetParser`, submits `ChatRequest.forCalls(...)` via `POST /api/v1/chat`, and renders categorized call-site sections separately from `supportingSources` and `analysisLimits`. |
+
+### Supported Target Forms
+
+- **Unqualified method**: `calls execute` or `calls execute()` (both normalize to unconstrained method lookup across all overloads)
+- **Explicit parameter signature**: `calls execute(BackupJob, ProcessHolder)` or `calls execute(void)` (filters by arity and parameter type names)
+- **Type-qualified method**: `calls BackupStrategy.execute` or `calls com.example.BackupStrategy.execute(BackupJob)`
+- **Method or constructor reference**: `calls BackupStrategy::execute` or `calls BackupJob::new`
+- **Class / interface / Spring type**: `calls ThreadPoolTaskExecutor` or `calls com.example.AsyncConfig`
+
+### Evidence Categories & Chat Response Payload
+
+When `ChatMode.CALLS` runs, `ChatResponse.getCallLookup()` populates separate collections to keep certainty boundaries explicit:
+
+1. `confirmedCalls`: Statically resolved direct `METHOD_CALL` and `CONSTRUCTOR_CALL` sites.
+2. `interfaceDispatchCandidates`: Polymorphic invocations on an interface/supertype (including supertype expansion when querying concrete implementations).
+3. `methodReferences`: Resolved `::method` and `::new` references.
+4. `unresolvedCandidates`: Call sites or method references whose declaring type could not be statically resolved (retained explicitly instead of dropped or promoted).
+5. `relatedSpringUsages`: Statically inferred `@Bean` factories, constructor/field DI injections, calls on injected bean variables, and `@Async("...")` references (`springWiringVerified = false`).
+
+Enclosing caller chunks are returned separately in `ChatResponse.sources` / `groupedSources`.
+
+### Generation Alignment & Legacy Index Migration
+
+During indexing (`IndexingServiceImpl` single-pass and `StreamingIndexingService`), `CallSiteIndexStore` stages and publishes a generation paired with `LuceneGenerationStore`'s generation ID. Deletion via `RepositoryManagementServiceImpl.removeRepository(...)` cleans up `data/call-sites/<repositoryId>` atomically alongside `vector_store` and `data/sparse-index/<repositoryId>`.
+
+Repositories indexed before schema v1 will report `LEGACY_INDEX` (or `GENERATION_MISMATCH` if sparse and call-site generations diverge) rather than falsely claiming zero callers. Reindex existing repositories (for example, `index <path> <repoId>`) to populate `data/call-sites/<repoId>`.
+
+### Static Analysis Scope & Limits
+
+- Dynamic reflection (`Method.invoke`), dynamic proxies, external bytecode-only runtime callbacks, and runtime Spring `ApplicationContext` wiring are outside static AST resolution and are reported in `analysisLimits`.
+

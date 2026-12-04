@@ -2,6 +2,10 @@ package com.shravan.jcode_intelligence.service;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.ObjectReader;
+import com.shravan.jcode_intelligence.model.calls.CallSiteRecord;
+import com.shravan.jcode_intelligence.model.calls.CallTarget;
+import com.shravan.jcode_intelligence.service.calls.CallTargetParser;
+import com.shravan.jcode_intelligence.sparse.store.CallSiteIndexStore;
 import com.shravan.jcode_intelligence.config.EmbeddingQueueConfig;
 import com.shravan.jcode_intelligence.config.IntentRetrievalConfig;
 import com.shravan.jcode_intelligence.config.RetrievalConfig;
@@ -65,25 +69,9 @@ public class RetrievalStrategySelector {
     private final RetrievalConfig retrievalConfig;
     private final VectorStoreConfig vectorStoreConfig;
     private final EmbeddingQueueConfig embeddingQueueConfig;
+    private final CallSiteIndexStore callSiteIndexStore;
     private final String targetTableName;
 
-    /**
-     * Constructs a {@code RetrievalStrategySelector} with full dependencies, including
-     * optional Lucene generation store, Reciprocal Rank Fusion, and custom table/schema configuration.
-     *
-     * @param vectorStore                underlying vector store for semantic similarity lookups
-     * @param jdbcTemplate               JDBC template for direct metadata SQL queries
-     * @param symbolExtractor            extractor for isolating method and class symbols
-     * @param config                     intent retrieval and similarity threshold configuration
-     * @param architectureContextBuilder builder for architectural context
-     * @param objectMapper               shared Jackson {@link ObjectMapper} (optional, defaults to a new instance)
-     * @param retrievalExecutor          executor for concurrent sub-retrievals (optional, defaults to bounded pool)
-     * @param luceneStore                Lucene sparse generation store for BM25 retrieval (optional)
-     * @param rrf                        Reciprocal Rank Fusion component for hybrid merging (optional)
-     * @param retrievalConfig            sparse and retrieval configuration (optional)
-     * @param vectorStoreConfig          vector store naming and schema configuration (optional)
-     * @param embeddingQueueConfig       embedding queue and persistence configuration (optional)
-     */
     @Autowired
     public RetrievalStrategySelector(VectorStore vectorStore,
                                       JdbcTemplate jdbcTemplate,
@@ -96,7 +84,8 @@ public class RetrievalStrategySelector {
                                       @Autowired(required = false) ReciprocalRankFusion rrf,
                                       @Autowired(required = false) RetrievalConfig retrievalConfig,
                                       @Autowired(required = false) VectorStoreConfig vectorStoreConfig,
-                                      @Autowired(required = false) EmbeddingQueueConfig embeddingQueueConfig) {
+                                      @Autowired(required = false) EmbeddingQueueConfig embeddingQueueConfig,
+                                      @Autowired(required = false) CallSiteIndexStore callSiteIndexStore) {
         this.vectorStore = vectorStore;
         this.jdbcTemplate = jdbcTemplate;
         this.symbolExtractor = symbolExtractor;
@@ -111,6 +100,7 @@ public class RetrievalStrategySelector {
         this.rrf = (rrf != null) ? rrf : new ReciprocalRankFusion(this.retrievalConfig);
         this.vectorStoreConfig = vectorStoreConfig;
         this.embeddingQueueConfig = embeddingQueueConfig;
+        this.callSiteIndexStore = callSiteIndexStore;
 
         if (vectorStoreConfig != null) {
             this.targetTableName = vectorStoreConfig.getQualifiedTableName();
@@ -119,6 +109,23 @@ public class RetrievalStrategySelector {
         } else {
             this.targetTableName = "public.vector_store";
         }
+    }
+
+    public RetrievalStrategySelector(VectorStore vectorStore,
+                                      JdbcTemplate jdbcTemplate,
+                                      SymbolExtractor symbolExtractor,
+                                      IntentRetrievalConfig config,
+                                      ArchitectureContextBuilder architectureContextBuilder,
+                                      ObjectMapper objectMapper,
+                                      Executor retrievalExecutor,
+                                      LuceneGenerationStore luceneStore,
+                                      ReciprocalRankFusion rrf,
+                                      RetrievalConfig retrievalConfig,
+                                      VectorStoreConfig vectorStoreConfig,
+                                      EmbeddingQueueConfig embeddingQueueConfig) {
+        this(vectorStore, jdbcTemplate, symbolExtractor, config, architectureContextBuilder,
+                objectMapper, retrievalExecutor, luceneStore, rrf, retrievalConfig,
+                vectorStoreConfig, embeddingQueueConfig, null);
     }
 
     /**
@@ -905,6 +912,11 @@ public class RetrievalStrategySelector {
     private List<Document> retrieveForRelationship(String query, int rawTopK, String repositoryId, RetrievalStrategy strategy) {
         List<String> symbols = symbolExtractor.extractAll(query);
 
+        CompletableFuture<List<Document>> callSiteFuture = CompletableFuture.supplyAsync(
+                () -> lookupCallSiteCallerChunks(query, symbols, rawTopK, repositoryId),
+                retrievalExecutor
+        );
+
         CompletableFuture<List<Document>> metadataFuture = CompletableFuture.supplyAsync(
                 () -> {
                     List<Document> metaDocs = new ArrayList<>();
@@ -923,6 +935,11 @@ public class RetrievalStrategySelector {
 
         List<Document> results = new ArrayList<>();
         try {
+            results.addAll(callSiteFuture.join());
+        } catch (Exception e) {
+            log.warn("Concurrent call-site lookup failed in RELATIONSHIP strategy: {}", e.getMessage());
+        }
+        try {
             results.addAll(metadataFuture.join());
         } catch (Exception e) {
             log.warn("Concurrent metadata lookup failed in RELATIONSHIP strategy: {}", e.getMessage());
@@ -934,6 +951,96 @@ public class RetrievalStrategySelector {
         }
 
         return enrichWithParentContext(deduplicate(results), repositoryId);
+    }
+
+    private List<Document> lookupCallSiteCallerChunks(String query,
+                                                      List<String> symbols,
+                                                      int rawTopK,
+                                                      String repositoryId) {
+        if (callSiteIndexStore == null || repositoryId == null || repositoryId.isBlank()) {
+            return List.of();
+        }
+        CallSiteIndexStore.IndexInspection inspection = callSiteIndexStore.inspectRepository(repositoryId);
+        if (!inspection.isReady()) {
+            return List.of();
+        }
+
+        Set<String> candidateTargets = new LinkedHashSet<>();
+        if (symbols != null && !symbols.isEmpty()) {
+            candidateTargets.add(symbols.get(0));
+            for (String s : symbols) {
+                candidateTargets.add(s);
+            }
+        }
+        // Check if query contains a qualified form or method reference like Type.method or Type::method
+        if (query != null) {
+            for (String token : query.split("\\s+")) {
+                String cleaned = token.replaceAll("[?.,!;:\"'`]+$", "");
+                if (!cleaned.isBlank() && (cleaned.contains(".") || cleaned.contains("::") || cleaned.contains("("))) {
+                    candidateTargets.add(cleaned);
+                }
+            }
+        }
+
+        Set<String> callerChunkIds = new LinkedHashSet<>();
+        int bound = Math.max(rawTopK, 25);
+        for (String candidate : candidateTargets) {
+            try {
+                CallTarget parsed = CallTargetParser.parse(candidate);
+                CallSiteIndexStore.SearchResult sr = callSiteIndexStore.search(repositoryId, parsed, bound);
+                if (sr.inspection().isReady() && !sr.isEmpty()) {
+                    collectCallerChunkIds(sr.confirmedCalls(), callerChunkIds);
+                    collectCallerChunkIds(sr.interfaceDispatchCandidates(), callerChunkIds);
+                    collectCallerChunkIds(sr.methodReferences(), callerChunkIds);
+                    collectCallerChunkIds(sr.relatedSpringUsages(), callerChunkIds);
+                    collectCallerChunkIds(sr.unresolvedCandidates(), callerChunkIds);
+                }
+            } catch (IllegalArgumentException ignored) {
+                // Skip non-target natural language tokens
+            }
+        }
+        if (callerChunkIds.isEmpty()) {
+            return List.of();
+        }
+
+        List<String> limitedChunkIds = callerChunkIds.stream().limit(bound).toList();
+        List<Document> docs = new ArrayList<>();
+        if (luceneStore != null) {
+            docs.addAll(luceneStore.lookupByChunkIds(repositoryId, limitedChunkIds));
+        }
+        if (jdbcTemplate != null && docs.size() < limitedChunkIds.size()) {
+            String sql = "SELECT id, content, metadata FROM " + targetTableName
+                    + " WHERE (metadata->>'chunkId' = ANY (?) OR metadata->>'parentCallableId' = ANY (?))"
+                    + " AND metadata->>'repositoryId' = ?";
+            String[] idArray = limitedChunkIds.toArray(new String[0]);
+            try {
+                docs.addAll(executeQuery(sql, new Object[]{idArray, idArray, repositoryId}, RetrievalConstants.ROUTE_CALL_SITE));
+            } catch (Exception e) {
+                log.warn("Call-site chunkId fallback lookup failed for repo '{}': {}", repositoryId, e.getMessage());
+            }
+        }
+        for (Document doc : docs) {
+            Object routesObj = doc.getMetadata().get(RetrievalConstants.METADATA_RETRIEVAL_ROUTES);
+            List<String> routes = new ArrayList<>();
+            if (routesObj instanceof Collection<?> c) {
+                for (Object item : c) {
+                    routes.add(String.valueOf(item));
+                }
+            }
+            if (!routes.contains(RetrievalConstants.ROUTE_CALL_SITE)) {
+                routes.add(RetrievalConstants.ROUTE_CALL_SITE);
+            }
+            doc.getMetadata().put(RetrievalConstants.METADATA_RETRIEVAL_ROUTES, routes);
+        }
+        return docs;
+    }
+
+    private void collectCallerChunkIds(List<CallSiteRecord> records, Set<String> target) {
+        for (CallSiteRecord r : records) {
+            if (r.callerChunkId() != null && !r.callerChunkId().isBlank()) {
+                target.add(r.callerChunkId());
+            }
+        }
     }
 
     /**

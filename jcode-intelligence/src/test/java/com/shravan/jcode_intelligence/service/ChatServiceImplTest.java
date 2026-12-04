@@ -3,6 +3,7 @@ package com.shravan.jcode_intelligence.service;
 import com.shravan.jcode_intelligence.config.IntentRetrievalConfig;
 import com.shravan.jcode_intelligence.dto.request.ChatMode;
 import com.shravan.jcode_intelligence.dto.request.ChatRequest;
+import com.shravan.jcode_intelligence.dto.response.CallLookupResponse;
 import com.shravan.jcode_intelligence.dto.response.ChatResponse;
 import com.shravan.jcode_intelligence.dto.response.ChunkResponse;
 import com.shravan.jcode_intelligence.llm.LLMClient;
@@ -12,6 +13,7 @@ import com.shravan.jcode_intelligence.llm.PromptRouter;
 import com.shravan.jcode_intelligence.llm.PromptTemplateLoader;
 import com.shravan.jcode_intelligence.llm.ResponseFormatter;
 import com.shravan.jcode_intelligence.model.QueryIntent;
+import com.shravan.jcode_intelligence.service.calls.CallsService;
 import com.shravan.jcode_intelligence.service.impl.ChatServiceImpl;
 import com.shravan.jcode_intelligence.service.impl.RetrievalServiceImpl;
 import org.junit.jupiter.api.BeforeEach;
@@ -132,6 +134,41 @@ class ChatServiceImplTest {
         assertNull(response.getRetrievedChunkCount());
         assertNull(response.getSuppliedChunkCount());
         assertNull(response.getOmittedChunkCount());
+        assertNull(response.getCallLookup(), "Non-CALLS requests must leave callLookup null");
+    }
+
+    @Test
+    @DisplayName("ChatMode.CALLS routes through CallsService without invoking retrieval/prompt pipeline directly")
+    void testCallsModeDelegatesToCallsServiceWithoutChangingDefaultChatBehavior() {
+        CallLookupResponse mockLookup = new CallLookupResponse();
+        mockLookup.setStatus("FOUND");
+        mockLookup.setNormalizedTarget("execute()");
+        ChatResponse expected = new ChatResponse("execute()", "Summary of verified callers", List.of());
+        expected.setCallLookup(mockLookup);
+
+        CallsService stubCallsService = org.mockito.Mockito.mock(CallsService.class);
+        ChatRequest callsReq = ChatRequest.forCalls("execute()", "repo-1");
+        org.mockito.Mockito.when(stubCallsService.lookup(callsReq)).thenReturn(expected);
+
+        ChatServiceImpl serviceWithCalls = new ChatServiceImpl(
+                new RetrievalServiceImpl(null, null, null, null, null) {
+                    @Override
+                    public QueryIntent classifyIntent(String query, ChatMode mode) {
+                        throw new AssertionError("RetrievalService must not run for ChatMode.CALLS");
+                    }
+                },
+                promptBuilder,
+                llmClient,
+                responseFormatter,
+                config,
+                stubCallsService
+        );
+
+        ChatResponse actual = serviceWithCalls.answer(callsReq);
+        assertSame(expected, actual);
+        assertNotNull(actual.getCallLookup());
+        assertEquals("FOUND", actual.getCallLookup().getStatus());
+        org.mockito.Mockito.verify(stubCallsService).lookup(callsReq);
     }
 
     // ── Test Doubles ──────────────────────────────────────────

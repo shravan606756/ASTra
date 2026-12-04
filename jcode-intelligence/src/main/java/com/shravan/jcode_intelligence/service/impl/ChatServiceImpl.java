@@ -1,6 +1,7 @@
 package com.shravan.jcode_intelligence.service.impl;
 
 import com.shravan.jcode_intelligence.config.IntentRetrievalConfig;
+import com.shravan.jcode_intelligence.dto.request.ChatMode;
 import com.shravan.jcode_intelligence.dto.request.ChatRequest;
 import com.shravan.jcode_intelligence.dto.response.ChatResponse;
 import com.shravan.jcode_intelligence.dto.response.ChunkResponse;
@@ -11,10 +12,11 @@ import com.shravan.jcode_intelligence.llm.PromptContextResult;
 import com.shravan.jcode_intelligence.llm.ResponseFormatter;
 import com.shravan.jcode_intelligence.model.QueryIntent;
 import com.shravan.jcode_intelligence.service.ChatService;
-import com.shravan.jcode_intelligence.service.RetrievalService;
+import com.shravan.jcode_intelligence.service.calls.CallsService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.ai.document.Document;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 import java.util.List;
@@ -34,27 +36,29 @@ public class ChatServiceImpl implements ChatService {
     private final LLMClient llmClient;
     private final ResponseFormatter responseFormatter;
     private final IntentRetrievalConfig config;
+    private final CallsService callsService;
 
-    /**
-     * Constructs a {@code ChatServiceImpl} with the required retrieval, prompt, LLM,
-     * formatting, and configuration components.
-     *
-     * @param retrievalService  service for intent classification and document retrieval
-     * @param promptBuilder     builder for intent-aware prompt context assembly
-     * @param llmClient         client for LLM text generation
-     * @param responseFormatter formatter for source attribution and coordinate deduplication
-     * @param config            intent retrieval configuration for debug flags and thresholds
-     */
     public ChatServiceImpl(RetrievalServiceImpl retrievalService,
                            PromptBuilder promptBuilder,
                            LLMClient llmClient,
                            ResponseFormatter responseFormatter,
                            IntentRetrievalConfig config) {
+        this(retrievalService, promptBuilder, llmClient, responseFormatter, config, null);
+    }
+
+    @Autowired
+    public ChatServiceImpl(RetrievalServiceImpl retrievalService,
+                           PromptBuilder promptBuilder,
+                           LLMClient llmClient,
+                           ResponseFormatter responseFormatter,
+                           IntentRetrievalConfig config,
+                           @Autowired(required = false) CallsService callsService) {
         this.retrievalService = retrievalService;
         this.promptBuilder = promptBuilder;
         this.llmClient = llmClient;
         this.responseFormatter = responseFormatter;
         this.config = config;
+        this.callsService = callsService;
     }
 
     /**
@@ -71,6 +75,13 @@ public class ChatServiceImpl implements ChatService {
      */
     @Override
     public ChatResponse answer(ChatRequest request) {
+        if (request != null && request.getMode() == ChatMode.CALLS) {
+            if (callsService == null) {
+                throw new IllegalStateException("Caller lookup service is unavailable.");
+            }
+            return callsService.lookup(request);
+        }
+
         long retrievalStart = System.currentTimeMillis();
 
         // Step 1: Classify intent

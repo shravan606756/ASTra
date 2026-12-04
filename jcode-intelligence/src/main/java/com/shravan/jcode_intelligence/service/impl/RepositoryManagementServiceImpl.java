@@ -1,5 +1,6 @@
 package com.shravan.jcode_intelligence.service.impl;
 
+import com.shravan.jcode_intelligence.sparse.store.CallSiteIndexStore;
 import com.shravan.jcode_intelligence.config.EmbeddingQueueConfig;
 import com.shravan.jcode_intelligence.service.RepositoryConcurrencyManager;
 import com.shravan.jcode_intelligence.service.RepositoryManagementService;
@@ -30,32 +31,42 @@ public class RepositoryManagementServiceImpl implements RepositoryManagementServ
     private final JdbcTemplate jdbcTemplate;
     private final RepositoryConcurrencyManager concurrencyManager;
     private final LuceneGenerationStore luceneGenerationStore;
+    private final CallSiteIndexStore callSiteIndexStore;
     private final EmbeddingQueueConfig config;
     private final String targetTableName;
 
     public RepositoryManagementServiceImpl(JdbcTemplate jdbcTemplate) {
-        this(jdbcTemplate, new RepositoryConcurrencyManager(), null, null);
+        this(jdbcTemplate, new RepositoryConcurrencyManager(), null, null, null);
     }
 
     public RepositoryManagementServiceImpl(JdbcTemplate jdbcTemplate,
             RepositoryConcurrencyManager concurrencyManager) {
-        this(jdbcTemplate, concurrencyManager, null, null);
+        this(jdbcTemplate, concurrencyManager, null, null, null);
     }
 
     public RepositoryManagementServiceImpl(JdbcTemplate jdbcTemplate,
             RepositoryConcurrencyManager concurrencyManager,
             LuceneGenerationStore luceneGenerationStore) {
-        this(jdbcTemplate, concurrencyManager, luceneGenerationStore, null);
+        this(jdbcTemplate, concurrencyManager, luceneGenerationStore, null, null);
+    }
+
+    public RepositoryManagementServiceImpl(JdbcTemplate jdbcTemplate,
+            RepositoryConcurrencyManager concurrencyManager,
+            LuceneGenerationStore luceneGenerationStore,
+            EmbeddingQueueConfig config) {
+        this(jdbcTemplate, concurrencyManager, luceneGenerationStore, config, null);
     }
 
     @Autowired
     public RepositoryManagementServiceImpl(JdbcTemplate jdbcTemplate,
             @Autowired(required = false) RepositoryConcurrencyManager concurrencyManager,
             @Autowired(required = false) LuceneGenerationStore luceneGenerationStore,
-            @Autowired(required = false) EmbeddingQueueConfig config) {
+            @Autowired(required = false) EmbeddingQueueConfig config,
+            @Autowired(required = false) CallSiteIndexStore callSiteIndexStore) {
         this.jdbcTemplate = jdbcTemplate;
         this.concurrencyManager = concurrencyManager != null ? concurrencyManager : new RepositoryConcurrencyManager();
         this.luceneGenerationStore = luceneGenerationStore;
+        this.callSiteIndexStore = callSiteIndexStore;
         this.config = config != null ? config : new EmbeddingQueueConfig();
         this.targetTableName = this.config.getQualifiedTableName();
     }
@@ -142,8 +153,9 @@ public class RepositoryManagementServiceImpl implements RepositoryManagementServ
         }
         try {
             boolean isSafeSparseId = LuceneGenerationStore.isValidRepositoryId(safeRepoId);
-            // Check sparse existence before SQL deletion only if ID is safe for sparse filesystem store
+            // Check sparse and call-site existence before SQL deletion only if ID is safe for filesystem store
             boolean sparseExisted = isSafeSparseId && (luceneGenerationStore != null) && luceneGenerationStore.hasIndex(safeRepoId);
+            boolean callSiteExisted = isSafeSparseId && (callSiteIndexStore != null) && callSiteIndexStore.hasIndex(safeRepoId);
 
             String sqlVector = "DELETE FROM vector_store WHERE metadata->>'repositoryId' = ?";
             int deletedVectors = jdbcTemplate.update(sqlVector, safeRepoId);
@@ -151,19 +163,29 @@ public class RepositoryManagementServiceImpl implements RepositoryManagementServ
             String sqlStats = "DELETE FROM repository_statistics WHERE repository_id = ?";
             int deletedStats = jdbcTemplate.update(sqlStats, safeRepoId);
 
-            boolean removed = deletedVectors > 0 || deletedStats > 0 || sparseExisted;
+            boolean removed = deletedVectors > 0 || deletedStats > 0 || sparseExisted || callSiteExisted;
 
-            // Delete sparse data after commit, or immediately without an active transaction, only if safe for sparse store
-            if (removed && isSafeSparseId && luceneGenerationStore != null) {
+            // Delete sparse and call-site data after commit, or immediately without an active transaction, only if safe
+            if (removed && isSafeSparseId && (luceneGenerationStore != null || callSiteIndexStore != null)) {
                 if (TransactionSynchronizationManager.isActualTransactionActive()) {
                     TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
                         @Override
                         public void afterCommit() {
-                            luceneGenerationStore.deleteRepositoryIndex(safeRepoId);
+                            if (luceneGenerationStore != null) {
+                                luceneGenerationStore.deleteRepositoryIndex(safeRepoId);
+                            }
+                            if (callSiteIndexStore != null) {
+                                callSiteIndexStore.deleteRepositoryIndex(safeRepoId);
+                            }
                         }
                     });
                 } else {
-                    luceneGenerationStore.deleteRepositoryIndex(safeRepoId);
+                    if (luceneGenerationStore != null) {
+                        luceneGenerationStore.deleteRepositoryIndex(safeRepoId);
+                    }
+                    if (callSiteIndexStore != null) {
+                        callSiteIndexStore.deleteRepositoryIndex(safeRepoId);
+                    }
                 }
             }
 

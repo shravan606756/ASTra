@@ -1,10 +1,8 @@
 package com.shravan.jcode_intelligence.dto.request;
 
-import jakarta.validation.constraints.NotBlank;
-
+@ValidChatRequestTarget
 public class ChatRequest {
 
-    @NotBlank(message = "Query must not be blank")
     private String query;
 
     private Integer topK;
@@ -13,6 +11,10 @@ public class ChatRequest {
 
     private ChatMode mode;
 
+    private String callTarget;
+
+    private Boolean includeExplanation;
+
     public ChatRequest() {
     }
 
@@ -20,6 +22,14 @@ public class ChatRequest {
         this.query = query;
         this.topK = topK;
         this.repositoryId = repositoryId;
+    }
+
+    public static ChatRequest forCalls(String callTarget, String repositoryId) {
+        ChatRequest request = new ChatRequest(callTarget, 50, repositoryId);
+        request.setMode(ChatMode.CALLS);
+        request.setCallTarget(callTarget);
+        request.setIncludeExplanation(Boolean.TRUE);
+        return request;
     }
 
     public String getQuery() {
@@ -32,6 +42,10 @@ public class ChatRequest {
 
     public Integer getTopK() {
         return topK != null ? topK : 5;
+    }
+
+    public Integer getRawTopK() {
+        return topK;
     }
 
     public void setTopK(Integer topK) {
@@ -53,5 +67,20 @@ public class ChatRequest {
     public void setMode(ChatMode mode) {
         this.mode = mode;
     }
-}
 
+    public String getCallTarget() {
+        return callTarget;
+    }
+
+    public void setCallTarget(String callTarget) {
+        this.callTarget = callTarget;
+    }
+
+    public Boolean getIncludeExplanation() {
+        return includeExplanation;
+    }
+
+    public void setIncludeExplanation(Boolean includeExplanation) {
+        this.includeExplanation = includeExplanation;
+    }
+}

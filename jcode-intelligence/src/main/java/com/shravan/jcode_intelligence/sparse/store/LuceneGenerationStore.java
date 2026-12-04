@@ -9,9 +9,14 @@ import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.MultiReader;
+import org.apache.lucene.index.Term;
+import org.apache.lucene.search.BooleanClause;
+import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.IndexSearcher;
+import org.apache.lucene.search.PrefixQuery;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.ScoreDoc;
+import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.search.TopDocs;
 import org.apache.lucene.search.similarities.BM25Similarity;
 import org.apache.lucene.store.AlreadyClosedException;
@@ -181,6 +186,7 @@ public class LuceneGenerationStore implements AutoCloseable {
         private final String revision;
         private final AtomicBoolean isClosed = new AtomicBoolean(false);
         private final AtomicInteger stagedDocsCount = new AtomicInteger(0);
+        private final AtomicBoolean currentPointerCommitted = new AtomicBoolean(false);
 
         public StagingSession(String repositoryId, String generationName, Path stagingDir,
                               Directory directory, IndexWriter indexWriter, LuceneDocumentMapper mapper) {
@@ -221,6 +227,14 @@ public class LuceneGenerationStore implements AutoCloseable {
 
         public IndexWriter getIndexWriter() {
             return indexWriter;
+        }
+
+        public boolean isCurrentPointerCommitted() {
+            return currentPointerCommitted.get();
+        }
+
+        void markCurrentPointerCommitted() {
+            currentPointerCommitted.set(true);
         }
 
         public void writeDocuments(List<Document> documents) throws IOException {
@@ -341,6 +355,7 @@ public class LuceneGenerationStore implements AutoCloseable {
                         StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE);
 
                 atomicMoveWithRetry(currentTmp, currentFile);
+                session.markCurrentPointerCommitted();
             } finally {
                 try {
                     Files.deleteIfExists(currentTmp);
@@ -528,6 +543,90 @@ public class LuceneGenerationStore implements AutoCloseable {
     }
 
     /**
+     * Exact lookup of stored documents by {@code chunkId} within a repository's active sparse generation.
+     */
+    public List<Document> lookupByChunkIds(String repositoryId, java.util.Collection<String> chunkIds) {
+        if (!config.isSparseEnabled() || closed.get()) {
+            return Collections.emptyList();
+        }
+        if (repositoryId == null || repositoryId.isBlank() || chunkIds == null || chunkIds.isEmpty()) {
+            return Collections.emptyList();
+        }
+
+        Path repoDir = resolveRepoDir(repositoryId);
+        String safeRepoId = repoDir.getFileName().toString();
+        SearcherHolder holder = acquireSearcher(safeRepoId);
+        if (holder == null) {
+            return Collections.emptyList();
+        }
+
+        try {
+            BooleanQuery.Builder chunkFilter = new BooleanQuery.Builder();
+            int added = 0;
+            for (String cid : chunkIds) {
+                if (cid != null && !cid.isBlank()) {
+                    chunkFilter.add(new TermQuery(new Term("chunkId", cid)), BooleanClause.Occur.SHOULD);
+                    chunkFilter.add(new TermQuery(new Term("parentCallableId", cid)), BooleanClause.Occur.SHOULD);
+                    String fragmentPrefix = toFragmentPrefix(cid);
+                    if (fragmentPrefix != null) {
+                        chunkFilter.add(new PrefixQuery(new Term("chunkId", fragmentPrefix)), BooleanClause.Occur.SHOULD);
+                    }
+                    added++;
+                }
+            }
+            if (added == 0) {
+                return Collections.emptyList();
+            }
+            BooleanQuery query = new BooleanQuery.Builder()
+                    .add(new TermQuery(new Term("repositoryId", safeRepoId)), BooleanClause.Occur.MUST)
+                    .add(chunkFilter.build(), BooleanClause.Occur.MUST)
+                    .build();
+            int pageSize = Math.max(added * 10, 50);
+            List<Document> results = new ArrayList<>();
+            ScoreDoc after = null;
+            while (true) {
+                TopDocs topDocs = (after == null)
+                        ? holder.searcher.search(query, pageSize)
+                        : holder.searcher.searchAfter(after, query, pageSize);
+                if (topDocs.scoreDocs.length == 0) {
+                    break;
+                }
+                for (ScoreDoc sd : topDocs.scoreDocs) {
+                    org.apache.lucene.document.Document luceneDoc = holder.searcher.storedFields().document(sd.doc);
+                    results.add(mapper.toSpringAiDocument(luceneDoc, sd.score));
+                }
+                if (topDocs.scoreDocs.length < pageSize) {
+                    break;
+                }
+                after = topDocs.scoreDocs[topDocs.scoreDocs.length - 1];
+            }
+            return results;
+        } catch (IOException e) {
+            log.debug("Lucene chunkId lookup failed for repo {}: {}", safeRepoId, e.getMessage());
+            return Collections.emptyList();
+        } finally {
+            holder.releaseRef();
+        }
+    }
+
+    private static String toFragmentPrefix(String callableChunkId) {
+        if (callableChunkId == null) {
+            return null;
+        }
+        int idx = callableChunkId.indexOf("::METHOD::");
+        if (idx >= 0) {
+            return callableChunkId.substring(0, idx) + "::METHOD_FRAGMENT::METHOD::"
+                    + callableChunkId.substring(idx + "::METHOD::".length()) + "#fragment";
+        }
+        idx = callableChunkId.indexOf("::CONSTRUCTOR::");
+        if (idx >= 0) {
+            return callableChunkId.substring(0, idx) + "::METHOD_FRAGMENT::CONSTRUCTOR::"
+                    + callableChunkId.substring(idx + "::CONSTRUCTOR::".length()) + "#fragment";
+        }
+        return null;
+    }
+
+    /**
      * Executes an unscoped search across all active repository generations, merging top results.
      */
     public List<Document> searchUnscoped(String queryStr, int topK) {
@@ -646,6 +745,17 @@ public class LuceneGenerationStore implements AutoCloseable {
         } catch (Exception e) {
             log.debug("Failed to read current generation for repo {}: {}", repositoryId, e.getMessage());
             return java.util.Optional.empty();
+        }
+    }
+
+    public boolean hasCurrentPointerFile(String repositoryId) {
+        if (!isValidRepositoryId(repositoryId)) {
+            return false;
+        }
+        try {
+            return Files.exists(resolveRepoDir(repositoryId).resolve("CURRENT"));
+        } catch (Exception e) {
+            return true;
         }
     }
 

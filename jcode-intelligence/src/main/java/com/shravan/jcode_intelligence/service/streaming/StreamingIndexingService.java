@@ -1,5 +1,8 @@
 package com.shravan.jcode_intelligence.service.streaming;
 
+import com.shravan.jcode_intelligence.model.calls.CallSiteRecord;
+import com.shravan.jcode_intelligence.parser.CallSiteExtractor;
+import com.shravan.jcode_intelligence.sparse.store.CallSiteIndexStore;
 import com.shravan.jcode_intelligence.config.ChunkingConfig;
 import com.shravan.jcode_intelligence.config.LargeRepoIndexingConfig;
 import com.shravan.jcode_intelligence.config.MemoryClassificationConfig;
@@ -123,6 +126,8 @@ public class StreamingIndexingService {
     private final BatchEmbeddingHelper batchEmbeddingHelper;
     private final MemoryClassificationConfig memoryClassificationConfig;
     private final LuceneGenerationStore luceneGenerationStore;
+    private final CallSiteExtractor callSiteExtractor;
+    private final CallSiteIndexStore callSiteIndexStore;
 
     @Autowired
     public StreamingIndexingService(
@@ -137,7 +142,9 @@ public class StreamingIndexingService {
             RepositoryManagementService repositoryManagementService,
             @Autowired(required = false) BatchEmbeddingHelper batchEmbeddingHelper,
             @Autowired(required = false) MemoryClassificationConfig memoryClassificationConfig,
-            @Autowired(required = false) LuceneGenerationStore luceneGenerationStore) {
+            @Autowired(required = false) LuceneGenerationStore luceneGenerationStore,
+            @Autowired(required = false) CallSiteExtractor callSiteExtractor,
+            @Autowired(required = false) CallSiteIndexStore callSiteIndexStore) {
         this.parser = Objects.requireNonNull(parser, "parser must not be null");
         this.converter = Objects.requireNonNull(converter, "converter must not be null");
         this.budgetValidator = Objects.requireNonNull(budgetValidator, "budgetValidator must not be null");
@@ -151,6 +158,27 @@ public class StreamingIndexingService {
         this.batchEmbeddingHelper = batchEmbeddingHelper;
         this.memoryClassificationConfig = memoryClassificationConfig;
         this.luceneGenerationStore = luceneGenerationStore;
+        this.callSiteExtractor = callSiteExtractor;
+        this.callSiteIndexStore = callSiteIndexStore;
+    }
+
+    public StreamingIndexingService(
+            JavaProjectParser parser,
+            DocumentConverter converter,
+            EmbeddingBudgetValidator budgetValidator,
+            PackageSummaryGenerator packageSummaryGenerator,
+            LargeRepoIndexingConfig largeRepoConfig,
+            ChunkingConfig chunkingConfig,
+            EmbeddingQueue embeddingQueue,
+            ObjectProvider<EmbeddingModel> embeddingModelProvider,
+            RepositoryManagementService repositoryManagementService,
+            BatchEmbeddingHelper batchEmbeddingHelper,
+            MemoryClassificationConfig memoryClassificationConfig,
+            LuceneGenerationStore luceneGenerationStore) {
+        this(parser, converter, budgetValidator, packageSummaryGenerator,
+                largeRepoConfig, chunkingConfig, embeddingQueue, embeddingModelProvider,
+                repositoryManagementService, batchEmbeddingHelper, memoryClassificationConfig,
+                luceneGenerationStore, null, null);
     }
 
     public StreamingIndexingService(
@@ -275,6 +303,29 @@ public class StreamingIndexingService {
             }
         }
 
+        CallSiteIndexStore.StagingSession callSiteSession = null;
+        CallSiteExtractor resolvedCallSiteExtractor = null;
+        CallSiteExtractor.ExtractionContext callSiteCtx = null;
+        if (callSiteIndexStore != null) {
+            try {
+                String sparseGenId = (sparseSession != null) ? sparseSession.getGenerationName() : null;
+                callSiteSession = callSiteIndexStore.stageGeneration(repoId, sparseGenId, sparseGenId, revision);
+                resolvedCallSiteExtractor = (callSiteExtractor != null) ? callSiteExtractor : new CallSiteExtractor();
+                callSiteCtx = resolvedCallSiteExtractor.createContext(
+                        projectRoot, eligibleFiles, repoId, callSiteSession.getGenerationId(), revision);
+            } catch (Exception e) {
+                log.error("[STREAMING CALL-SITE STAGING ERROR] Failed to stage call-site generation for '{}': {}",
+                        repoId, e.getMessage(), e);
+                if (callSiteSession != null) {
+                    callSiteIndexStore.discardGeneration(callSiteSession);
+                }
+                if (sparseSession != null && luceneGenerationStore != null) {
+                    luceneGenerationStore.discardGeneration(sparseSession);
+                }
+                throw new RuntimeException("Failed to stage call-site index generation for repository " + repoId, e);
+            }
+        }
+
         // Register job with worker and sub-batch hints and an unbounded total hint
         embeddingQueue.registerJob(jobId, repoId, configuredWorkers, maxSubBatchSize, Integer.MAX_VALUE);
         log.info(
@@ -319,6 +370,10 @@ public class StreamingIndexingService {
                     List<CodeChunk> fileChunks = (projectRoot != null)
                             ? parser.parse(projectRoot, List.of(file))
                             : parser.parse(List.of(file));
+                    if (callSiteSession != null && callSiteCtx != null) {
+                        List<CallSiteRecord> fileCallSites = resolvedCallSiteExtractor.extractFromFile(callSiteCtx, file);
+                        callSiteIndexStore.addRecords(callSiteSession, fileCallSites);
+                    }
                     processedFiles++;
                     if (fileChunks != null && !fileChunks.isEmpty()) {
                         packageAccumulator.accumulate(fileChunks);
@@ -406,6 +461,19 @@ public class StreamingIndexingService {
                 }
             }
 
+            if (callSiteSession != null && callSiteIndexStore != null) {
+                try {
+                    callSiteIndexStore.publishGeneration(callSiteSession);
+                    callSiteSession = null;
+                } catch (Exception e) {
+                    log.error("[STREAMING CALL-SITE PUBLISH ERROR] Failed to publish call-site generation for '{}': {}",
+                            repoId, e.getMessage(), e);
+                    callSiteIndexStore.discardGeneration(callSiteSession);
+                    callSiteSession = null;
+                    throw new RuntimeException("Call-site publish failed after streaming persistence: " + e.getMessage(), e);
+                }
+            }
+
             // Post-success cleanup for re-indexing: remove obsolete dense rows from previous runs
             if (repositoryPreviouslyIndexed && repositoryManagementService != null) {
                 Set<String> obsoleteVectorIds = new HashSet<>(preExistingVectorIds);
@@ -461,7 +529,15 @@ public class StreamingIndexingService {
                         jobId, settleEx.getMessage());
             }
 
-            // 4. Discard uncommitted sparse session
+            // 4. Discard uncommitted sparse and call-site sessions
+            if (callSiteSession != null && callSiteIndexStore != null) {
+                try {
+                    callSiteIndexStore.discardGeneration(callSiteSession);
+                } catch (Exception discardEx) {
+                    log.debug("Error discarding call-site session on failure for {}: {}", repoId, discardEx.getMessage());
+                }
+                callSiteSession = null;
+            }
             if (sparseSession != null && luceneGenerationStore != null) {
                 try {
                     luceneGenerationStore.discardGeneration(sparseSession);

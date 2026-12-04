@@ -78,4 +78,24 @@ class RepositoryControllerTest {
         assertEquals(HttpStatus.OK, statsResponse.getStatusCode());
         verify(service).getRepositoryStats("repo@v1");
     }
+
+    @Test
+    @DisplayName("isRepositoryUsable delegates trimmed ID to service and rejects blank or null IDs")
+    void testIsRepositoryUsable() {
+        assertThrows(IllegalArgumentException.class, () -> controller.isRepositoryUsable(null));
+        assertThrows(IllegalArgumentException.class, () -> controller.isRepositoryUsable(""));
+        assertThrows(IllegalArgumentException.class, () -> controller.isRepositoryUsable("   "));
+        verifyNoInteractions(service);
+
+        when(service.hasUsableIndex("resi1")).thenReturn(true);
+        when(service.hasUsableIndex("broken-repo")).thenReturn(false);
+
+        ResponseEntity<Boolean> okResp = controller.isRepositoryUsable(" resi1 ");
+        assertEquals(HttpStatus.OK, okResp.getStatusCode());
+        assertEquals(Boolean.TRUE, okResp.getBody());
+
+        ResponseEntity<Boolean> badResp = controller.isRepositoryUsable("broken-repo");
+        assertEquals(HttpStatus.OK, badResp.getStatusCode());
+        assertEquals(Boolean.FALSE, badResp.getBody());
+    }
 }

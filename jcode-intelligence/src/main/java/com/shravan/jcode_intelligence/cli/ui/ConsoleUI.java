@@ -264,6 +264,10 @@ public class ConsoleUI {
      */
     public void printChatResponse(com.shravan.jcode_intelligence.dto.response.ChatResponse response) {
         stopProgressAnimation();
+        if (response != null && response.getCallLookup() != null) {
+            printCallsChatResponse(response);
+            return;
+        }
         printSection("Question");
         printInfo(response.getQuery());
 
@@ -324,6 +328,114 @@ public class ConsoleUI {
         }
 
         System.out.println();
+    }
+
+    /**
+     * Renders a chat response containing structured call-site lookup evidence, keeping
+     * confirmed direct calls, interface/polymorphic dispatch candidates, method references,
+     * unresolved candidates, and static Spring/DI usages clearly separated from supporting sources.
+     */
+    public void printCallsChatResponse(com.shravan.jcode_intelligence.dto.response.ChatResponse response) {
+        stopProgressAnimation();
+        if (response == null || response.getCallLookup() == null) {
+            printError("No response received from call-site lookup.");
+            return;
+        }
+        com.shravan.jcode_intelligence.dto.response.CallLookupResponse lookup = response.getCallLookup();
+
+        printSection("Call Lookup Target");
+        String targetLabel = (lookup.getNormalizedTarget() != null && !lookup.getNormalizedTarget().isBlank())
+                ? lookup.getNormalizedTarget()
+                : lookup.getTarget();
+        String kindLabel = (lookup.getTargetKind() != null && !lookup.getTargetKind().isBlank())
+                ? " [" + lookup.getTargetKind() + "]"
+                : "";
+        printInfo(targetLabel + kindLabel + "  (repo: " + lookup.getRepositoryId()
+                + (lookup.getSchemaVersion() != null ? ", schema v" + lookup.getSchemaVersion() : "")
+                + ", " + lookup.getQueryLatencyMs() + " ms)");
+
+        String status = lookup.getStatus();
+        if ("INVALID_TARGET".equals(status) || "LOOKUP_FAILED".equals(status)) {
+            printError(lookup.getStatusMessage());
+            return;
+        }
+        if ("LEGACY_INDEX".equals(status) || "GENERATION_MISMATCH".equals(status) || "NOT_INDEXED".equals(status)) {
+            printWarning(lookup.getStatusMessage());
+            return;
+        }
+
+        if ("NO_CALLERS".equals(status) || !lookup.hasAnyEvidence()) {
+            printSection("Result");
+            printInfo(lookup.getStatusMessage());
+        } else {
+            printEvidenceSection("Confirmed Direct Calls", lookup.getConfirmedCalls());
+            printEvidenceSection("Interface / Polymorphic Dispatch Candidates", lookup.getInterfaceDispatchCandidates());
+            printEvidenceSection("Method References", lookup.getMethodReferences());
+            printEvidenceSection("Unresolved Candidates", lookup.getUnresolvedCandidates());
+            printEvidenceSection("Related Spring / DI Usages (Static Inference)", lookup.getRelatedSpringUsages());
+        }
+
+        if (response.getAnswer() != null && !response.getAnswer().isBlank()) {
+            printSection("Summary");
+            printInfo(answerFormatter.format(response.getAnswer()));
+        }
+
+        if (response.getSources() != null && !response.getSources().isEmpty()) {
+            printSection("Supporting Sources (" + response.getSources().size() + ")");
+            for (com.shravan.jcode_intelligence.dto.response.ChunkResponse src : response.getSources()) {
+                String path = src.getFilePath() != null ? src.getFilePath().replace("\\", "/") : "<unknown>";
+                String owner = (src.getClassName() != null && !src.getClassName().isBlank())
+                        ? src.getClassName() + "." + (src.getElementName() != null ? src.getElementName() : "")
+                        : src.getElementName();
+                printInfo("  • " + path + ":" + src.getStartLine() + "-" + src.getEndLine()
+                        + (owner != null && !owner.isBlank() ? " (" + owner + ")" : ""));
+            }
+        }
+
+        if (lookup.getAnalysisLimits() != null && !lookup.getAnalysisLimits().isEmpty()) {
+            printSection("Analysis Notes");
+            for (String note : lookup.getAnalysisLimits()) {
+                printInfo("  - " + note);
+            }
+        }
+
+        System.out.println();
+    }
+
+    private void printEvidenceSection(
+            String title,
+            java.util.List<com.shravan.jcode_intelligence.dto.response.CallEvidenceItem> items) {
+        if (items == null || items.isEmpty()) {
+            return;
+        }
+        printSection(title + " (" + items.size() + ")");
+        for (com.shravan.jcode_intelligence.dto.response.CallEvidenceItem item : items) {
+            StringBuilder line = new StringBuilder("  • ");
+            String path = item.getFilePath() != null ? item.getFilePath().replace("\\", "/") : "<unknown>";
+            line.append(path).append(":").append(item.getLine());
+            if (item.getCallerClass() != null && !item.getCallerClass().isBlank()) {
+                line.append(" — ").append(item.getCallerClass());
+                if (item.getCallerMethod() != null && !item.getCallerMethod().isBlank()) {
+                    line.append(".").append(item.getCallerMethod());
+                }
+            }
+            if (item.isInLambda()) {
+                line.append(" [lambda]");
+            }
+            if (item.isRecursive()) {
+                line.append(" [recursive]");
+            }
+            if (item.getKind() != null) {
+                line.append(" [").append(item.getKind()).append("]");
+            }
+            printInfo(line.toString());
+            if (item.getSnippet() != null && !item.getSnippet().isBlank()) {
+                printInfo("      call: " + item.getSnippet());
+            }
+            if (item.getNote() != null && !item.getNote().isBlank()) {
+                printInfo("      note: " + item.getNote());
+            }
+        }
     }
 
     public void clearScreen() {

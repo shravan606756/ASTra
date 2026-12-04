@@ -426,11 +426,16 @@ public class IndexingServiceImpl implements IndexingService {
             }
         }
 
+        String priorCallSiteGenDir = (callSiteIndexStore != null)
+                ? callSiteIndexStore.getCurrentGeneration(safeRepoId).orElse(null)
+                : null;
+        String newCallSiteGenId = null;
         CallSiteIndexStore.StagingSession callSiteSession = null;
         if (callSiteIndexStore != null) {
             try {
                 String sparseGenId = (sparseSession != null) ? sparseSession.getGenerationName() : null;
                 callSiteSession = callSiteIndexStore.stageGeneration(safeRepoId, sparseGenId, sparseGenId, null);
+                newCallSiteGenId = callSiteSession.getGenerationId();
                 CallSiteExtractor extractor = (callSiteExtractor != null) ? callSiteExtractor : new CallSiteExtractor();
                 List<Path> callSiteFiles = (eligibleFiles != null)
                         ? eligibleFiles
@@ -455,6 +460,9 @@ public class IndexingServiceImpl implements IndexingService {
             }
         }
 
+        boolean callSitePublished = false;
+        boolean sparsePublished = false;
+        boolean denseRollbackHandled = false;
         try {
             // [STEP 5] Delete existing vectors for this repository
             log.info("[STEP 5] Cleaning up existing vector records for repository: {}", safeRepoId);
@@ -625,6 +633,41 @@ public class IndexingServiceImpl implements IndexingService {
                     "[STEP 6 COMPLETE] Successfully embedded & indexed {} document(s) across {} batch(es) in {} ms using {} worker(s)",
                     totalDocs, totalBatches, embeddingDuration, workerCount);
 
+            // Publish call-site generation before sparse generation so any sparse publish failure
+            // can cleanly restore the prior call-site generation alongside the untouched prior sparse index.
+            if (callSiteSession != null && callSiteIndexStore != null) {
+                try {
+                    callSiteIndexStore.publishGeneration(callSiteSession);
+                    callSitePublished = true;
+                    callSiteSession = null;
+                } catch (Exception e) {
+                    log.error("[CALL-SITE PUBLISH ERROR] Failed to publish call-site generation for repository '{}': {}",
+                            safeRepoId, e.getMessage(), e);
+                    callSiteIndexStore.discardGeneration(callSiteSession);
+                    callSiteSession = null;
+                    if (sparseSession != null && luceneGenerationStore != null) {
+                        luceneGenerationStore.discardGeneration(sparseSession);
+                        sparseSession = null;
+                    }
+                    try {
+                        deleteExistingRepositoryVectors(safeRepoId);
+                        denseRollbackHandled = true;
+                    } catch (Exception delEx) {
+                        log.error("Failed to clean up dense vectors after call-site publication failure for '{}': {}",
+                                safeRepoId, delEx.getMessage());
+                    }
+                    if (repositoryManagementService != null) {
+                        try {
+                            repositoryManagementService.markRepositoryInconsistent(safeRepoId,
+                                    "Call-site publish failed after dense storage: " + e.getMessage());
+                        } catch (Exception markEx) {
+                            log.error("Failed to mark repository '{}' inconsistent: {}", safeRepoId, markEx.getMessage());
+                        }
+                    }
+                    throw new RuntimeException("Failed to publish call-site generation for repository " + safeRepoId, e);
+                }
+            }
+
             // Publish sparse generation after queue persistence or all fallback writes and
             // before statistics
             if (sparseSession != null && luceneGenerationStore != null) {
@@ -639,17 +682,22 @@ public class IndexingServiceImpl implements IndexingService {
                                 "[SPARSE COUNT MISMATCH] Published sparse index document count ({}) does not match input document count ({}) for repository '{}'",
                                 sparseCount, documents.size(), safeRepoId);
                     }
+                    sparsePublished = true;
                     sparseSession = null;
                 } catch (Exception e) {
                     log.error(
-                            "[INDEX INCONSISTENCY] Failed to publish sparse generation for repository '{}' after dense data was indexed; stores diverged: {}",
+                            "[INDEX INCONSISTENCY] Failed to publish sparse generation for repository '{}' after dense data was indexed; rolling back coordinated stores: {}",
                             safeRepoId, e.getMessage(), e);
                     luceneGenerationStore.discardGeneration(sparseSession);
                     sparseSession = null;
-                    // Remove newly written dense rows so stores do not diverge with new dense live
-                    // against old sparse
+                    if (callSitePublished && callSiteIndexStore != null) {
+                        callSiteIndexStore.rollbackToGeneration(safeRepoId, priorCallSiteGenDir, newCallSiteGenId);
+                        callSitePublished = false;
+                    }
+                    // Remove newly written dense rows only because the new sparse generation never went live
                     try {
                         deleteExistingRepositoryVectors(safeRepoId);
+                        denseRollbackHandled = true;
                     } catch (Exception delEx) {
                         log.error(
                                 "Failed to clean up dense vectors after sparse publication failure for repository '{}': {}",
@@ -667,64 +715,55 @@ public class IndexingServiceImpl implements IndexingService {
                     throw new RuntimeException("Failed to publish sparse generation for repository " + safeRepoId, e);
                 }
             }
-
-            if (callSiteSession != null && callSiteIndexStore != null) {
-                try {
-                    callSiteIndexStore.publishGeneration(callSiteSession);
-                    callSiteSession = null;
-                } catch (Exception e) {
-                    log.error("[CALL-SITE PUBLISH ERROR] Failed to publish call-site generation for repository '{}': {}",
-                            safeRepoId, e.getMessage(), e);
-                    callSiteIndexStore.discardGeneration(callSiteSession);
-                    callSiteSession = null;
-                    if (repositoryManagementService != null) {
-                        try {
-                            repositoryManagementService.markRepositoryInconsistent(safeRepoId,
-                                    "Call-site publish failed after indexing: " + e.getMessage());
-                        } catch (Exception markEx) {
-                            log.error("Failed to mark repository '{}' inconsistent: {}", safeRepoId, markEx.getMessage());
-                        }
-                    }
-                    throw new RuntimeException("Failed to publish call-site generation for repository " + safeRepoId, e);
-                }
-            }
         } catch (Throwable t) {
-            log.error(
-                    "[INDEX INCONSISTENCY] Indexing run failed for repository '{}' after sparse staging; stores may diverge: {}",
-                    safeRepoId, t.getMessage());
-            if (callSiteSession != null && callSiteIndexStore != null) {
-                try {
-                    callSiteIndexStore.discardGeneration(callSiteSession);
-                } catch (Exception discardEx) {
-                    log.debug("Error discarding call-site session on failure for {}: {}", safeRepoId,
-                            discardEx.getMessage());
+            boolean newGenerationLive = sparsePublished || (luceneGenerationStore == null && callSitePublished);
+            if (!newGenerationLive) {
+                log.error(
+                        "[INDEX INCONSISTENCY] Indexing run failed for repository '{}' before new generation became live: {}",
+                        safeRepoId, t.getMessage());
+                if (callSiteSession != null && callSiteIndexStore != null) {
+                    try {
+                        callSiteIndexStore.discardGeneration(callSiteSession);
+                    } catch (Exception discardEx) {
+                        log.debug("Error discarding call-site session on failure for {}: {}", safeRepoId,
+                                discardEx.getMessage());
+                    }
+                    callSiteSession = null;
                 }
-                callSiteSession = null;
-            }
-            if (sparseSession != null && luceneGenerationStore != null) {
-                try {
-                    luceneGenerationStore.discardGeneration(sparseSession);
-                } catch (Exception discardEx) {
-                    log.debug("Error discarding sparse session on failure for {}: {}", safeRepoId,
-                            discardEx.getMessage());
+                if (callSitePublished && callSiteIndexStore != null) {
+                    callSiteIndexStore.rollbackToGeneration(safeRepoId, priorCallSiteGenDir, newCallSiteGenId);
+                    callSitePublished = false;
                 }
-                sparseSession = null;
-            }
-            // Remove partially written dense rows on failure
-            try {
-                deleteExistingRepositoryVectors(safeRepoId);
-            } catch (Exception cleanupEx) {
-                log.error("Failed to clean up dense vectors on indexing failure for '{}': {}", safeRepoId,
-                        cleanupEx.getMessage());
-            }
-            if (repositoryManagementService != null) {
-                try {
-                    repositoryManagementService.markRepositoryInconsistent(safeRepoId,
-                            "Indexing failed after sparse staging: " + t.getMessage());
-                } catch (Exception statusEx) {
-                    log.error("Failed to persist inconsistent repository status for '{}': {}", safeRepoId,
-                            statusEx.getMessage());
+                if (sparseSession != null && luceneGenerationStore != null) {
+                    try {
+                        luceneGenerationStore.discardGeneration(sparseSession);
+                    } catch (Exception discardEx) {
+                        log.debug("Error discarding sparse session on failure for {}: {}", safeRepoId,
+                                discardEx.getMessage());
+                    }
+                    sparseSession = null;
                 }
+                // Remove newly written dense rows only when their generation is not live
+                if (!denseRollbackHandled) {
+                    try {
+                        deleteExistingRepositoryVectors(safeRepoId);
+                    } catch (Exception cleanupEx) {
+                        log.error("Failed to clean up dense vectors on indexing failure for '{}': {}", safeRepoId,
+                                cleanupEx.getMessage());
+                    }
+                }
+                if (!denseRollbackHandled && repositoryManagementService != null) {
+                    try {
+                        repositoryManagementService.markRepositoryInconsistent(safeRepoId,
+                                "Indexing failed after sparse staging: " + t.getMessage());
+                    } catch (Exception statusEx) {
+                        log.error("Failed to persist inconsistent repository status for '{}': {}", safeRepoId,
+                                statusEx.getMessage());
+                    }
+                }
+            } else {
+                log.warn("Post-publish step failed for repository '{}' while generation is already live; retaining live vectors: {}",
+                        safeRepoId, t.getMessage());
             }
             throw t;
         }

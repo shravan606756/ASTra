@@ -19,6 +19,7 @@ import com.shravan.jcode_intelligence.dto.request.ChatRequest;
 import com.shravan.jcode_intelligence.dto.response.CallEvidenceItem;
 import com.shravan.jcode_intelligence.dto.response.CallLookupResponse;
 import com.shravan.jcode_intelligence.dto.response.ChatResponse;
+import com.shravan.jcode_intelligence.exception.GlobalExceptionHandler;
 import com.shravan.jcode_intelligence.llm.LLMClient;
 import com.shravan.jcode_intelligence.llm.LLMResponse;
 import com.shravan.jcode_intelligence.llm.PromptBuilder;
@@ -257,7 +258,9 @@ class CallsFeatureIntegrationTest {
                 new IntentRetrievalConfig(),
                 callsService
         );
-        MockMvc mockMvc = MockMvcBuilders.standaloneSetup(new ChatController(chatService)).build();
+        MockMvc mockMvc = MockMvcBuilders.standaloneSetup(new ChatController(chatService))
+                .setControllerAdvice(new GlobalExceptionHandler())
+                .build();
 
         // Structurally valid ChatMode.CALLS payload omitting query and passing callTarget
         mockMvc.perform(post("/api/v1/chat")
@@ -274,7 +277,7 @@ class CallsFeatureIntegrationTest {
                 .andExpect(jsonPath("$.callLookup.normalizedTarget").value("BackupStrategy.execute()"))
                 .andExpect(jsonPath("$.callLookup.interfaceDispatchCandidates[0].callerClass").value("BackupAsyncWorker"));
 
-        // Non-CALLS request with blank query still rejected (preserving validation contract)
+        // Non-CALLS request with blank query reports validation error directly under 'query'
         mockMvc.perform(post("/api/v1/chat")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
@@ -284,7 +287,22 @@ class CallsFeatureIntegrationTest {
                                   "repositoryId": "repo-controller"
                                 }
                                 """))
-                .andExpect(status().isBadRequest());
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.details.query").value("Query must not be blank"))
+                .andExpect(jsonPath("$.details.queryOrCallTargetValid").doesNotExist());
+
+        // CALLS request with both callTarget and query blank reports validation error under 'callTarget'
+        mockMvc.perform(post("/api/v1/chat")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "mode": "CALLS",
+                                  "query": "   ",
+                                  "repositoryId": "repo-controller"
+                                }
+                                """))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.details.callTarget").exists());
     }
 
     @Test
@@ -653,6 +671,169 @@ class CallsFeatureIntegrationTest {
         // Dense vectors were deleted both pre-write and on publish rollback (un-live generation cleaned up)
         verify(trackingJdbc, atLeast(2)).update(contains("DELETE FROM vector_store"), eq(repoId));
         verify(mockRepoMgmt).markRepositoryInconsistent(eq(repoId), anyString());
+    }
+
+    @Test
+    @DisplayName("Overloaded method references without disambiguating functional target are recorded as unresolved instead of resolved=true")
+    void testOverloadedMethodReferenceFallbackStaysUnresolved() throws IOException {
+        Path project = tempDir.resolve("repo-overload-ref");
+        writeJava(project, "com/example/OverloadedFmt.java", """
+                package com.example;
+                public class OverloadedFmt {
+                    public static String format(String s) { return s; }
+                    public static String format(int i) { return String.valueOf(i); }
+                    public Object useAmbiguous() {
+                        // Missing target functional interface triggers fallback
+                        MissingTargetHolder.accept(OverloadedFmt::format);
+                        return null;
+                    }
+                }
+                """);
+
+        indexingService.indexProject(project.toString(), "repo-overload-ref");
+        CallsService service = new CallsService(callSiteStore, sparseStore, null, null);
+        CallLookupResponse resp = service.lookup(ChatRequest.forCalls("OverloadedFmt::format", "repo-overload-ref"))
+                .getCallLookup();
+
+        assertEquals("FOUND", resp.getStatus());
+        assertTrue(resp.getMethodReferences().isEmpty(), "Ambiguous overload must not be emitted as resolved");
+        assertEquals(1, resp.getUnresolvedCandidates().size());
+        assertFalse(resp.getUnresolvedCandidates().get(0).isResolved());
+        assertTrue(resp.getUnresolvedCandidates().get(0).getNote().toLowerCase().contains("ambiguous"));
+    }
+
+    @Test
+    @DisplayName("Calls inside method-local and anonymous classes resolve callerChunkId to indexed enclosing chunks while keeping local identity")
+    void testLocalAndAnonymousClassCallersResolveSupportingChunks() throws IOException {
+        Path project = tempDir.resolve("repo-local-class");
+        writeJava(project, "com/example/OuterService.java", """
+                package com.example;
+                public class OuterService {
+                    public void targetOp() {}
+                    public void performWithLocalClass() {
+                        class LocalHelper {
+                            void invokeLocal() {
+                                targetOp();
+                            }
+                        }
+                        Runnable r = new Runnable() {
+                            @Override
+                            public void run() {
+                                targetOp();
+                            }
+                        };
+                        new LocalHelper().invokeLocal();
+                        r.run();
+                    }
+                }
+                """);
+
+        indexingService.indexProject(project.toString(), "repo-local-class");
+        CallsService service = new CallsService(callSiteStore, sparseStore, null, null);
+        ChatResponse chatResp = service.lookup(ChatRequest.forCalls("OuterService.targetOp", "repo-local-class"));
+        CallLookupResponse lookup = chatResp.getCallLookup();
+
+        assertEquals("FOUND", lookup.getStatus());
+        assertEquals(2, lookup.getConfirmedCalls().size());
+        assertTrue(lookup.getConfirmedCalls().stream()
+                .anyMatch(item -> "LocalHelper".equals(item.getCallerClass())
+                        && "invokeLocal".equals(item.getCallerMethod())));
+        assertFalse(chatResp.getSources().isEmpty(), "Supporting chunks must resolve for local/anonymous callers");
+        assertTrue(chatResp.getSources().stream()
+                .anyMatch(src -> "OuterService".equals(src.getClassName())
+                        && "performWithLocalClass".equals(src.getElementName())));
+    }
+
+    @Test
+    @DisplayName("Oversized methods fragmented into METHOD_FRAGMENT chunks still resolve in supportingSources")
+    void testOversizedFragmentedMethodSupportsCallerChunkLookup() throws IOException {
+        Path project = tempDir.resolve("repo-fragmented");
+        StringBuilder statements = new StringBuilder();
+        for (int i = 0; i < 30; i++) {
+            statements.append("        int step").append(i).append(" = ").append(i).append(" + 1;\n");
+        }
+        statements.append("        fragmentedTarget();\n");
+        writeJava(project, "com/example/BigCaller.java", """
+                package com.example;
+                public class BigCaller {
+                    public void fragmentedTarget() {}
+                    public int executeHuge() {
+                """ + statements + """
+                        return 0;
+                    }
+                }
+                """);
+
+        ChunkingConfig smallBudgetConfig = new ChunkingConfig() {
+            @Override
+            public int getMaxMethodChars() {
+                return 220;
+            }
+
+            @Override
+            public int getMaxFragmentChars() {
+                return 140;
+            }
+        };
+        JavaParser jp = new JavaParserConfig().javaParser();
+        MetadataExtractor meta = new MetadataExtractor();
+        var smallEstimator = new CharBasedBudgetEstimator(smallBudgetConfig);
+        ChunkGenerator smallGen = new ChunkGenerator(
+                meta, new ClassSummaryBuilder(),
+                new MethodFragmenter(meta, smallEstimator), smallEstimator);
+        JavaProjectParser fragmentingParser = new JavaProjectParser(jp, new AstVisitor(smallGen));
+
+        IndexingServiceImpl fragIndexer = new IndexingServiceImpl(
+                fragmentingParser, converter, vectorStore, mock(GitService.class), jdbcTemplate,
+                packageSummaryGenerator, statisticsCalculator, budgetValidator, smallBudgetConfig,
+                mock(RepositoryManagementService.class), new RepositoryConcurrencyManager(),
+                null, null, null, null, null, sparseStore, callSiteExtractor, callSiteStore
+        );
+        fragIndexer.indexProject(project.toString(), "repo-fragmented");
+
+        CallsService service = new CallsService(callSiteStore, sparseStore, null, null);
+        ChatResponse chatResp = service.lookup(ChatRequest.forCalls("fragmentedTarget", "repo-fragmented"));
+        CallLookupResponse lookup = chatResp.getCallLookup();
+
+        assertEquals("FOUND", lookup.getStatus());
+        assertEquals(1, lookup.getConfirmedCalls().size());
+        assertTrue(chatResp.getSources().stream()
+                .anyMatch(src -> "METHOD_FRAGMENT".equals(src.getType())
+                        && src.getContent() != null
+                        && src.getContent().contains("fragmentedTarget()")),
+                "Expected the METHOD_FRAGMENT containing the call site to be returned in supportingSources");
+    }
+
+    @Test
+    @DisplayName("CallSiteExtractor catches StackOverflowError cleanly while propagating OutOfMemoryError")
+    void testStackOverflowCaughtWhileOutOfMemoryPropagates() throws Exception {
+        Path project = tempDir.resolve("repo-errors");
+        Path file = project.resolve("com/example/Simple.java");
+        writeJava(project, "com/example/Simple.java", """
+                package com.example;
+                public class Simple {
+                    public void helper() {}
+                    public void callIt() {
+                        helper();
+                    }
+                }
+                """);
+
+        JavaParser mockStackOverflowParser = mock(JavaParser.class);
+        when(mockStackOverflowParser.parse(any(Path.class))).thenThrow(new StackOverflowError("Simulated recursion depth"));
+        var ctor = CallSiteExtractor.ExtractionContext.class.getDeclaredConstructors()[0];
+        ctor.setAccessible(true);
+        CallSiteExtractor.ExtractionContext soCtx = (CallSiteExtractor.ExtractionContext) ctor.newInstance(
+                project, mockStackOverflowParser, null, "repo-errors", "g1", null);
+        List<com.shravan.jcode_intelligence.model.calls.CallSiteRecord> soResult =
+                assertDoesNotThrow(() -> callSiteExtractor.extractFromFile(soCtx, file));
+        assertTrue(soResult.isEmpty());
+
+        JavaParser mockOomParser = mock(JavaParser.class);
+        when(mockOomParser.parse(any(Path.class))).thenThrow(new OutOfMemoryError("Simulated OOM"));
+        CallSiteExtractor.ExtractionContext oomCtx = (CallSiteExtractor.ExtractionContext) ctor.newInstance(
+                project, mockOomParser, null, "repo-errors", "g1", null);
+        assertThrows(OutOfMemoryError.class, () -> callSiteExtractor.extractFromFile(oomCtx, file));
     }
 
     private Path createResilientStyleFixture(Path root) throws IOException {

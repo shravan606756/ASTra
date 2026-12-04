@@ -13,6 +13,7 @@ import org.apache.lucene.index.Term;
 import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.IndexSearcher;
+import org.apache.lucene.search.PrefixQuery;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.ScoreDoc;
 import org.apache.lucene.search.TermQuery;
@@ -555,6 +556,11 @@ public class LuceneGenerationStore implements AutoCloseable {
             for (String cid : chunkIds) {
                 if (cid != null && !cid.isBlank()) {
                     chunkFilter.add(new TermQuery(new Term("chunkId", cid)), BooleanClause.Occur.SHOULD);
+                    chunkFilter.add(new TermQuery(new Term("parentCallableId", cid)), BooleanClause.Occur.SHOULD);
+                    String fragmentPrefix = toFragmentPrefix(cid);
+                    if (fragmentPrefix != null) {
+                        chunkFilter.add(new PrefixQuery(new Term("chunkId", fragmentPrefix)), BooleanClause.Occur.SHOULD);
+                    }
                     added++;
                 }
             }
@@ -565,7 +571,7 @@ public class LuceneGenerationStore implements AutoCloseable {
                     .add(new TermQuery(new Term("repositoryId", safeRepoId)), BooleanClause.Occur.MUST)
                     .add(chunkFilter.build(), BooleanClause.Occur.MUST)
                     .build();
-            TopDocs topDocs = holder.searcher.search(query, Math.max(added * 2, 20));
+            TopDocs topDocs = holder.searcher.search(query, Math.max(added * 10, 50));
             List<Document> results = new ArrayList<>(topDocs.scoreDocs.length);
             for (ScoreDoc sd : topDocs.scoreDocs) {
                 org.apache.lucene.document.Document luceneDoc = holder.searcher.storedFields().document(sd.doc);
@@ -578,6 +584,23 @@ public class LuceneGenerationStore implements AutoCloseable {
         } finally {
             holder.releaseRef();
         }
+    }
+
+    private static String toFragmentPrefix(String callableChunkId) {
+        if (callableChunkId == null) {
+            return null;
+        }
+        int idx = callableChunkId.indexOf("::METHOD::");
+        if (idx >= 0) {
+            return callableChunkId.substring(0, idx) + "::METHOD_FRAGMENT::METHOD::"
+                    + callableChunkId.substring(idx + "::METHOD::".length()) + "#fragment";
+        }
+        idx = callableChunkId.indexOf("::CONSTRUCTOR::");
+        if (idx >= 0) {
+            return callableChunkId.substring(0, idx) + "::METHOD_FRAGMENT::CONSTRUCTOR::"
+                    + callableChunkId.substring(idx + "::CONSTRUCTOR::".length()) + "#fragment";
+        }
+        return null;
     }
 
     /**

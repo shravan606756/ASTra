@@ -267,53 +267,72 @@ public class CallsService {
     private List<ChunkResponse> fetchSupportingChunks(String repositoryId,
                                                       String expectedRevision,
                                                       CallSiteIndexStore.SearchResult result) {
-        Set<String> orderedChunkIds = new LinkedHashSet<>();
-        collectChunkIds(result.confirmedCalls(), orderedChunkIds);
-        collectChunkIds(result.interfaceDispatchCandidates(), orderedChunkIds);
-        collectChunkIds(result.methodReferences(), orderedChunkIds);
-        collectChunkIds(result.relatedSpringUsages(), orderedChunkIds);
-        collectChunkIds(result.unresolvedCandidates(), orderedChunkIds);
+        Map<String, List<Integer>> callLinesByChunkId = new LinkedHashMap<>();
+        collectChunkIds(result.confirmedCalls(), callLinesByChunkId);
+        collectChunkIds(result.interfaceDispatchCandidates(), callLinesByChunkId);
+        collectChunkIds(result.methodReferences(), callLinesByChunkId);
+        collectChunkIds(result.relatedSpringUsages(), callLinesByChunkId);
+        collectChunkIds(result.unresolvedCandidates(), callLinesByChunkId);
 
-        if (orderedChunkIds.isEmpty()) {
+        if (callLinesByChunkId.isEmpty()) {
             return List.of();
         }
 
-        List<String> boundedIds = orderedChunkIds.stream().limit(MAX_SUPPORTING_CHUNKS).toList();
-        Map<String, Document> byChunkId = new LinkedHashMap<>();
+        List<String> boundedIds = callLinesByChunkId.keySet().stream().limit(MAX_SUPPORTING_CHUNKS).toList();
+        Map<String, Document> byExactChunkId = new LinkedHashMap<>();
+        Map<String, List<Document>> byParentCallableId = new LinkedHashMap<>();
 
         if (luceneGenerationStore != null) {
             try {
                 for (Document doc : luceneGenerationStore.lookupByChunkIds(repositoryId, boundedIds)) {
-                    String cid = metaString(doc.getMetadata(), "chunkId");
-                    if (cid != null && matchesRevision(doc.getMetadata(), expectedRevision)) {
-                        byChunkId.putIfAbsent(cid, doc);
-                    }
+                    indexRetrievedSupportingDoc(doc, expectedRevision, byExactChunkId, byParentCallableId);
                 }
             } catch (Exception e) {
                 log.debug("Sparse caller chunk lookup failed for '{}': {}", repositoryId, e.getMessage());
             }
         }
 
-        if (jdbcTemplate != null && byChunkId.size() < boundedIds.size()) {
+        if (jdbcTemplate != null) {
             List<String> missing = new ArrayList<>();
             for (String id : boundedIds) {
-                if (!byChunkId.containsKey(id)) {
+                if (!byExactChunkId.containsKey(id) && !byParentCallableId.containsKey(id)) {
                     missing.add(id);
                 }
             }
-            for (Document doc : lookupVectorStoreChunks(repositoryId, missing)) {
-                String cid = metaString(doc.getMetadata(), "chunkId");
-                if (cid != null && matchesRevision(doc.getMetadata(), expectedRevision)) {
-                    byChunkId.putIfAbsent(cid, doc);
+            if (!missing.isEmpty()) {
+                for (Document doc : lookupVectorStoreChunks(repositoryId, missing)) {
+                    indexRetrievedSupportingDoc(doc, expectedRevision, byExactChunkId, byParentCallableId);
                 }
             }
         }
 
         List<Document> orderedDocs = new ArrayList<>();
+        Set<String> addedDocIds = new LinkedHashSet<>();
         for (String id : boundedIds) {
-            Document doc = byChunkId.get(id);
-            if (doc != null) {
-                orderedDocs.add(doc);
+            Document exact = byExactChunkId.get(id);
+            if (exact != null) {
+                if (addedDocIds.add(docKey(exact))) {
+                    orderedDocs.add(exact);
+                }
+                continue;
+            }
+            List<Document> fragments = byParentCallableId.get(id);
+            if (fragments != null && !fragments.isEmpty()) {
+                List<Integer> callLines = callLinesByChunkId.getOrDefault(id, List.of());
+                List<Document> lineMatched = new ArrayList<>();
+                for (Document frag : fragments) {
+                    int start = metaInt(frag.getMetadata(), "startLine");
+                    int end = metaInt(frag.getMetadata(), "endLine");
+                    if (start > 0 && end >= start && callLines.stream().anyMatch(l -> l >= start && l <= end)) {
+                        lineMatched.add(frag);
+                    }
+                }
+                List<Document> selectedFragments = lineMatched.isEmpty() ? fragments : lineMatched;
+                for (Document frag : selectedFragments) {
+                    if (addedDocIds.add(docKey(frag))) {
+                        orderedDocs.add(frag);
+                    }
+                }
             }
         }
         if (responseFormatter != null) {
@@ -326,10 +345,38 @@ public class CallsService {
         return chunks;
     }
 
-    private void collectChunkIds(List<CallSiteRecord> records, Set<String> target) {
+    private void indexRetrievedSupportingDoc(Document doc,
+                                             String expectedRevision,
+                                             Map<String, Document> byExactChunkId,
+                                             Map<String, List<Document>> byParentCallableId) {
+        if (doc == null || !matchesRevision(doc.getMetadata(), expectedRevision)) {
+            return;
+        }
+        String cid = metaString(doc.getMetadata(), "chunkId");
+        if (cid != null && !cid.isBlank()) {
+            byExactChunkId.putIfAbsent(cid, doc);
+        }
+        String parentCallableId = metaString(doc.getMetadata(), "parentCallableId");
+        if ((parentCallableId == null || parentCallableId.isBlank()) && cid != null && cid.contains("::METHOD_FRAGMENT::")) {
+            parentCallableId = cid.replace("::METHOD_FRAGMENT::", "::").replaceAll("#fragment\\d+$", "");
+        }
+        if (parentCallableId != null && !parentCallableId.isBlank()) {
+            byParentCallableId.computeIfAbsent(parentCallableId, k -> new ArrayList<>()).add(doc);
+        }
+    }
+
+    private static String docKey(Document doc) {
+        String cid = metaString(doc.getMetadata(), "chunkId");
+        return cid != null && !cid.isBlank() ? cid : doc.getId();
+    }
+
+    private void collectChunkIds(List<CallSiteRecord> records, Map<String, List<Integer>> target) {
         for (CallSiteRecord r : records) {
             if (r.callerChunkId() != null && !r.callerChunkId().isBlank()) {
-                target.add(r.callerChunkId());
+                List<Integer> lines = target.computeIfAbsent(r.callerChunkId(), k -> new ArrayList<>());
+                if (r.callLine() > 0) {
+                    lines.add(r.callLine());
+                }
             }
         }
     }
@@ -340,11 +387,14 @@ public class CallsService {
         }
         try {
             String sql = "SELECT id, content, metadata FROM " + vectorTableName
-                    + " WHERE metadata->>'chunkId' = ANY (?) AND metadata->>'repositoryId' = ?";
+                    + " WHERE (metadata->>'chunkId' = ANY (?) OR metadata->>'parentCallableId' = ANY (?))"
+                    + " AND metadata->>'repositoryId' = ?";
             String[] idArray = chunkIds.toArray(new String[0]);
             return jdbcTemplate.query(sql, ps -> {
-                ps.setArray(1, ps.getConnection().createArrayOf("text", idArray));
-                ps.setString(2, repositoryId);
+                var arr = ps.getConnection().createArrayOf("text", idArray);
+                ps.setArray(1, arr);
+                ps.setArray(2, arr);
+                ps.setString(3, repositoryId);
             }, (rs, rowNum) -> {
                 String id = rs.getString("id");
                 String content = rs.getString("content");

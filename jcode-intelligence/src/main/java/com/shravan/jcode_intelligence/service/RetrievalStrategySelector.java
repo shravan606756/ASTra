@@ -1009,7 +1009,15 @@ public class RetrievalStrategySelector {
             docs.addAll(luceneStore.lookupByChunkIds(repositoryId, limitedChunkIds));
         }
         if (jdbcTemplate != null && docs.size() < limitedChunkIds.size()) {
-            docs.addAll(lookupByChunkIds(limitedChunkIds, repositoryId));
+            String sql = "SELECT id, content, metadata FROM " + targetTableName
+                    + " WHERE (metadata->>'chunkId' = ANY (?) OR metadata->>'parentCallableId' = ANY (?))"
+                    + " AND metadata->>'repositoryId' = ?";
+            String[] idArray = limitedChunkIds.toArray(new String[0]);
+            try {
+                docs.addAll(executeQuery(sql, new Object[]{idArray, idArray, repositoryId}, RetrievalConstants.ROUTE_CALL_SITE));
+            } catch (Exception e) {
+                log.warn("Call-site chunkId fallback lookup failed for repo '{}': {}", repositoryId, e.getMessage());
+            }
         }
         for (Document doc : docs) {
             Object routesObj = doc.getMetadata().get(RetrievalConstants.METADATA_RETRIEVAL_ROUTES);

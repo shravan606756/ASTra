@@ -60,6 +60,9 @@ public class LuceneDocumentMapper {
         if (meta.containsKey("chunkId") && meta.get("chunkId") != null) {
             luceneDoc.add(new StringField("chunkId", meta.get("chunkId").toString(), Field.Store.YES));
         }
+        if (meta.containsKey("parentCallableId") && meta.get("parentCallableId") != null) {
+            luceneDoc.add(new StringField("parentCallableId", meta.get("parentCallableId").toString(), Field.Store.YES));
+        }
         if (meta.containsKey("type") && meta.get("type") != null) {
             luceneDoc.add(new StringField("type", meta.get("type").toString(), Field.Store.YES));
         }

@@ -300,6 +300,73 @@ public class CallSiteIndexStore implements AutoCloseable {
         }
     }
 
+    /**
+     * Returns the current published generation directory name (e.g. {@code gen-<uuid>}) if present.
+     */
+    public java.util.Optional<String> getCurrentGeneration(String repositoryId) {
+        if (!LuceneGenerationStore.isValidRepositoryId(repositoryId)) {
+            return java.util.Optional.empty();
+        }
+        String safeRepo = LuceneGenerationStore.validateRepositoryId(repositoryId);
+        Path currentFile = baseDir.resolve(safeRepo).resolve(CURRENT_FILE);
+        if (!Files.exists(currentFile)) {
+            return java.util.Optional.empty();
+        }
+        try {
+            String dirName = Files.readString(currentFile, StandardCharsets.UTF_8).trim();
+            if (dirName.isEmpty() || !Files.isDirectory(baseDir.resolve(safeRepo).resolve(dirName))) {
+                return java.util.Optional.empty();
+            }
+            return java.util.Optional.of(dirName);
+        } catch (IOException e) {
+            return java.util.Optional.empty();
+        }
+    }
+
+    /**
+     * Restores the {@code CURRENT} pointer back to {@code priorGenDirName} (or deletes the
+     * repository call-site index if {@code priorGenDirName} is null/blank) after a coordinated
+     * downstream store publish failure.
+     */
+    public boolean rollbackToGeneration(String repositoryId, String priorGenDirName, String failedGenerationId) {
+        String safeRepo = LuceneGenerationStore.validateRepositoryId(repositoryId);
+        if (priorGenDirName == null || priorGenDirName.isBlank()) {
+            return deleteRepositoryIndex(safeRepo);
+        }
+        Object lock = lockForRepo(safeRepo);
+        synchronized (lock) {
+            Path repoDir = baseDir.resolve(safeRepo);
+            Path priorDir = repoDir.resolve(priorGenDirName);
+            if (!Files.isDirectory(priorDir) || !Files.exists(priorDir.resolve(MANIFEST_FILE))) {
+                log.warn("Cannot restore call-site generation '{}' for '{}': directory or manifest missing",
+                        priorGenDirName, safeRepo);
+                return false;
+            }
+            try {
+                writeCurrentPointer(repoDir, priorGenDirName);
+                invalidateSearcher(safeRepo);
+                if (failedGenerationId != null && !failedGenerationId.isBlank()) {
+                    String failedDirName = failedGenerationId.startsWith("gen-")
+                            ? failedGenerationId
+                            : "gen-" + failedGenerationId;
+                    if (!failedDirName.equals(priorGenDirName)) {
+                        List<String> history = publishedHistory.get(safeRepo);
+                        if (history != null) {
+                            history.remove(failedDirName);
+                        }
+                        deleteDirectoryRecursively(repoDir.resolve(failedDirName));
+                    }
+                }
+                log.info("Rolled back call-site generation for repo='{}' to '{}'", safeRepo, priorGenDirName);
+                return true;
+            } catch (IOException e) {
+                log.warn("Failed to roll back call-site generation for '{}' to '{}': {}",
+                        safeRepo, priorGenDirName, e.getMessage());
+                return false;
+            }
+        }
+    }
+
     // ── Inspection & Generation Locking ──────────────────────
 
     public IndexInspection inspectRepository(String repositoryId) {
@@ -398,9 +465,8 @@ public class CallSiteIndexStore implements AutoCloseable {
             }
 
             if (luceneGenerationStore != null
-                    && liveSparseGen != null
                     && !manifestSparseGen.isBlank()
-                    && !liveSparseGen.equals(manifestSparseGen)) {
+                    && (liveSparseGen == null || !liveSparseGen.equals(manifestSparseGen))) {
                 return new IndexInspection(
                         IndexStatus.GENERATION_MISMATCH,
                         safeRepo,
@@ -410,7 +476,7 @@ public class CallSiteIndexStore implements AutoCloseable {
                         revision,
                         recordCount,
                         "Call-site index generation (" + manifestSparseGen + ") is out of sync with sparse index generation ("
-                                + liveSparseGen + ") for '" + safeRepo + "'. Reindex the repository."
+                                + (liveSparseGen != null ? liveSparseGen : "missing") + ") for '" + safeRepo + "'. Reindex the repository."
                 );
             }
 

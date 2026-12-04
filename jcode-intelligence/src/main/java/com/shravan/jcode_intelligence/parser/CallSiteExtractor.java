@@ -28,6 +28,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.*;
@@ -148,8 +149,19 @@ public class CallSiteExtractor {
             return List.of();
         }
         try {
+            if (!Files.isRegularFile(file) || !Files.isReadable(file)) {
+                throw new UncheckedIOException(
+                        new IOException("Java source file is missing or unreadable: " + file));
+            }
             ParseResult<CompilationUnit> result = ctx.javaParser.parse(file);
             if (!result.isSuccessful() || result.getResult().isEmpty()) {
+                for (com.github.javaparser.Problem problem : result.getProblems()) {
+                    if (problem.getCause().map(IOException.class::isInstance).orElse(false)) {
+                        throw new UncheckedIOException(new IOException(
+                                "Failed to read Java source file for call-site extraction: " + file,
+                                problem.getCause().get()));
+                    }
+                }
                 log.debug("Skipping call-site extraction for unparseable file {}: {}", file, result.getProblems());
                 return List.of();
             }
@@ -180,9 +192,15 @@ public class CallSiteExtractor {
             }
 
             return records;
+        } catch (IOException e) {
+            log.warn("Call-site extraction failed reading {}: {}", file, e.getMessage());
+            throw new UncheckedIOException("Failed to read Java source file for call-site extraction: " + file, e);
+        } catch (UncheckedIOException e) {
+            log.warn("Call-site extraction failed reading {}: {}", file, e.getMessage());
+            throw e;
         } catch (Exception e) {
             log.warn("Call-site extraction failed for {}: {}", file, e.getMessage());
-            return List.of();
+            throw new IllegalStateException("Call-site extraction failed for " + file + ": " + e.getMessage(), e);
         }
     }
 

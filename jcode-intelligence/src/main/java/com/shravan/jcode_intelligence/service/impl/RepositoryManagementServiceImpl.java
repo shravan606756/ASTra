@@ -104,6 +104,33 @@ public class RepositoryManagementServiceImpl implements RepositoryManagementServ
     }
 
     @Override
+    public boolean hasUsableIndex(String repositoryId) {
+        if (repositoryId == null || repositoryId.isBlank()) {
+            return false;
+        }
+        String safeRepoId = repositoryId.trim();
+
+        String statusSql = "SELECT status FROM repository_statistics WHERE repository_id = ?";
+        List<String> statuses = jdbcTemplate.queryForList(statusSql, String.class, safeRepoId);
+        for (String status : statuses) {
+            if ("INCONSISTENT".equalsIgnoreCase(status != null ? status.trim() : "")) {
+                return false;
+            }
+        }
+
+        String vectorSql = "SELECT EXISTS(SELECT 1 FROM " + targetTableName + " WHERE metadata->>'repositoryId' = ?)";
+        Boolean hasDense = jdbcTemplate.queryForObject(vectorSql, Boolean.class, safeRepoId);
+        if (Boolean.TRUE.equals(hasDense)) {
+            return true;
+        }
+
+        if (luceneGenerationStore != null && LuceneGenerationStore.isValidRepositoryId(safeRepoId)) {
+            return luceneGenerationStore.isGenerationReady(safeRepoId);
+        }
+        return false;
+    }
+
+    @Override
     @org.springframework.transaction.annotation.Transactional
     public boolean removeRepository(String repositoryId) {
         if (repositoryId == null || repositoryId.isBlank()) {

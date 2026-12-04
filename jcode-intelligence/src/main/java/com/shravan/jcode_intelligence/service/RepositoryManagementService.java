@@ -33,6 +33,15 @@ public interface RepositoryManagementService {
     com.shravan.jcode_intelligence.dto.response.RepositoryStatsDTO getRepositoryStats(String repositoryId);
 
     /**
+     * Returns whether the specified repository currently has a usable, consistent index
+     * (either populated vectors in {@code vector_store} or a ready sparse generation, and
+     * not marked {@code INCONSISTENT} in {@code repository_statistics}).
+     */
+    default boolean hasUsableIndex(String repositoryId) {
+        return false;
+    }
+
+    /**
      * Marks a repository as inconsistent in repository_statistics when stores diverge or indexing fails.
      */
     default void markRepositoryInconsistent(String repositoryId, String reason) {

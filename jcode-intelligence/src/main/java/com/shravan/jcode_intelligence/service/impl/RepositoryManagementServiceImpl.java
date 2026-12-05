@@ -1,5 +1,6 @@
 package com.shravan.jcode_intelligence.service.impl;
 
+import com.shravan.jcode_intelligence.graph.CodeGraphService;
 import com.shravan.jcode_intelligence.sparse.store.CallSiteIndexStore;
 import com.shravan.jcode_intelligence.config.EmbeddingQueueConfig;
 import com.shravan.jcode_intelligence.service.RepositoryConcurrencyManager;
@@ -32,29 +33,38 @@ public class RepositoryManagementServiceImpl implements RepositoryManagementServ
     private final RepositoryConcurrencyManager concurrencyManager;
     private final LuceneGenerationStore luceneGenerationStore;
     private final CallSiteIndexStore callSiteIndexStore;
+    private final CodeGraphService codeGraphService;
     private final EmbeddingQueueConfig config;
     private final String targetTableName;
 
     public RepositoryManagementServiceImpl(JdbcTemplate jdbcTemplate) {
-        this(jdbcTemplate, new RepositoryConcurrencyManager(), null, null, null);
+        this(jdbcTemplate, new RepositoryConcurrencyManager(), null, null, null, null);
     }
 
     public RepositoryManagementServiceImpl(JdbcTemplate jdbcTemplate,
             RepositoryConcurrencyManager concurrencyManager) {
-        this(jdbcTemplate, concurrencyManager, null, null, null);
+        this(jdbcTemplate, concurrencyManager, null, null, null, null);
     }
 
     public RepositoryManagementServiceImpl(JdbcTemplate jdbcTemplate,
             RepositoryConcurrencyManager concurrencyManager,
             LuceneGenerationStore luceneGenerationStore) {
-        this(jdbcTemplate, concurrencyManager, luceneGenerationStore, null, null);
+        this(jdbcTemplate, concurrencyManager, luceneGenerationStore, null, null, null);
     }
 
     public RepositoryManagementServiceImpl(JdbcTemplate jdbcTemplate,
             RepositoryConcurrencyManager concurrencyManager,
             LuceneGenerationStore luceneGenerationStore,
             EmbeddingQueueConfig config) {
-        this(jdbcTemplate, concurrencyManager, luceneGenerationStore, config, null);
+        this(jdbcTemplate, concurrencyManager, luceneGenerationStore, config, null, null);
+    }
+
+    public RepositoryManagementServiceImpl(JdbcTemplate jdbcTemplate,
+            RepositoryConcurrencyManager concurrencyManager,
+            LuceneGenerationStore luceneGenerationStore,
+            EmbeddingQueueConfig config,
+            CallSiteIndexStore callSiteIndexStore) {
+        this(jdbcTemplate, concurrencyManager, luceneGenerationStore, config, callSiteIndexStore, null);
     }
 
     @Autowired
@@ -62,11 +72,13 @@ public class RepositoryManagementServiceImpl implements RepositoryManagementServ
             @Autowired(required = false) RepositoryConcurrencyManager concurrencyManager,
             @Autowired(required = false) LuceneGenerationStore luceneGenerationStore,
             @Autowired(required = false) EmbeddingQueueConfig config,
-            @Autowired(required = false) CallSiteIndexStore callSiteIndexStore) {
+            @Autowired(required = false) CallSiteIndexStore callSiteIndexStore,
+            @Autowired(required = false) CodeGraphService codeGraphService) {
         this.jdbcTemplate = jdbcTemplate;
         this.concurrencyManager = concurrencyManager != null ? concurrencyManager : new RepositoryConcurrencyManager();
         this.luceneGenerationStore = luceneGenerationStore;
         this.callSiteIndexStore = callSiteIndexStore;
+        this.codeGraphService = codeGraphService;
         this.config = config != null ? config : new EmbeddingQueueConfig();
         this.targetTableName = this.config.getQualifiedTableName();
     }
@@ -163,7 +175,9 @@ public class RepositoryManagementServiceImpl implements RepositoryManagementServ
             String sqlStats = "DELETE FROM repository_statistics WHERE repository_id = ?";
             int deletedStats = jdbcTemplate.update(sqlStats, safeRepoId);
 
-            boolean removed = deletedVectors > 0 || deletedStats > 0 || sparseExisted || callSiteExisted;
+            int deletedGraphRows = (codeGraphService != null) ? codeGraphService.deleteRepositoryGraph(safeRepoId) : 0;
+
+            boolean removed = deletedVectors > 0 || deletedStats > 0 || deletedGraphRows > 0 || sparseExisted || callSiteExisted;
 
             // Delete sparse and call-site data after commit, or immediately without an active transaction, only if safe
             if (removed && isSafeSparseId && (luceneGenerationStore != null || callSiteIndexStore != null)) {

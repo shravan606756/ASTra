@@ -1,0 +1,376 @@
+package com.shravan.jcode_intelligence.parser;
+
+import com.github.javaparser.JavaParser;
+import com.github.javaparser.ParserConfiguration;
+import com.github.javaparser.resolution.TypeSolver;
+import com.github.javaparser.resolution.declarations.ResolvedReferenceTypeDeclaration;
+import com.github.javaparser.resolution.model.SymbolReference;
+import com.github.javaparser.symbolsolver.JavaSymbolSolver;
+import com.github.javaparser.symbolsolver.resolution.typesolvers.CombinedTypeSolver;
+import com.github.javaparser.symbolsolver.resolution.typesolvers.JavaParserTypeSolver;
+import com.github.javaparser.symbolsolver.resolution.typesolvers.ReflectionTypeSolver;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.atomic.AtomicReferenceArray;
+import java.util.function.BiFunction;
+import java.util.function.Supplier;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/**
+ * Shared utilities for fast, bounded, per-worker JavaParser {@link TypeSolver} construction
+ * and deterministic work-stealing parallel extraction across files.
+ */
+public final class TypeSolverSupport {
+
+    private static final Logger log = LoggerFactory.getLogger(TypeSolverSupport.class);
+
+    public static final int DEFAULT_MAX_WORKERS = 4;
+
+    private static final Pattern PACKAGE_DECL_PATTERN =
+            Pattern.compile("^\\s*package\\s+([a-zA-Z_][a-zA-Z0-9_.]*)\\s*;");
+    private static final Pattern TYPE_DECL_START_PATTERN =
+            Pattern.compile("^\\s*(?:public|protected|private|abstract|final|sealed|non-sealed|static)?\\s*"
+                    + "(?:class|interface|enum|record|@interface)\\b");
+    private static final List<String> IGNORED_SOLVER_PATH_SEGMENTS = List.of(
+            "/.mvn/", "/target/", "/build/", "/test_sourcecode/",
+            "/src/test/resources/", "/test-resources/"
+    );
+    private static final int PACKAGE_SCAN_MAX_LINES = 120;
+    private static final long JAVAPARSER_SOLVER_CACHE_LIMIT = 64L;
+    private static final int POSITIVE_TYPE_CACHE_LIMIT = 256;
+    private static final int NEGATIVE_TYPE_CACHE_LIMIT = 16_384;
+    private static final int PROGRESS_LOG_INTERVAL = 200;
+
+    private TypeSolverSupport() {
+    }
+
+    /**
+     * Infers source root directories from package declarations and standard Maven/Gradle paths
+     * without loading full source files into memory and excluding build/test-fixture trees
+     * when real project source roots are present.
+     */
+    public static Set<Path> inferSourceRoots(Path projectRoot, List<Path> eligibleFiles) {
+        Path absProjectRoot = projectRoot != null ? projectRoot.toAbsolutePath().normalize() : null;
+        Set<Path> roots = new LinkedHashSet<>();
+        Set<Path> fallbackRoots = new LinkedHashSet<>();
+
+        if (eligibleFiles != null) {
+            for (Path file : eligibleFiles) {
+                if (file == null) {
+                    continue;
+                }
+                Path abs = file.toAbsolutePath().normalize();
+                Path candidate = inferSourceRootForFile(abs);
+                if (candidate == null) {
+                    continue;
+                }
+                if (isIgnoredSolverPath(abs, absProjectRoot)) {
+                    fallbackRoots.add(candidate);
+                } else {
+                    roots.add(candidate);
+                }
+            }
+        }
+        if (roots.isEmpty() && !fallbackRoots.isEmpty()) {
+            roots.addAll(fallbackRoots);
+        }
+        if (absProjectRoot != null) {
+            Path mainJava = absProjectRoot.resolve("src").resolve("main").resolve("java");
+            Path testJava = absProjectRoot.resolve("src").resolve("test").resolve("java");
+            if (Files.isDirectory(mainJava)) {
+                roots.add(mainJava);
+            }
+            if (Files.isDirectory(testJava)) {
+                roots.add(testJava);
+            }
+            if (roots.isEmpty() && Files.isDirectory(absProjectRoot)) {
+                roots.add(absProjectRoot);
+            }
+        }
+        return roots;
+    }
+
+    private static Path inferSourceRootForFile(Path absFile) {
+        try {
+            String pkg = readPackageName(absFile);
+            if (pkg != null) {
+                int depth = pkg.split("\\.").length + 1;
+                Path candidate = absFile;
+                for (int i = 0; i < depth && candidate != null; i++) {
+                    candidate = candidate.getParent();
+                }
+                return candidate;
+            }
+            return absFile.getParent();
+        } catch (IOException ignored) {
+            return null;
+        }
+    }
+
+    private static String readPackageName(Path absFile) throws IOException {
+        try (BufferedReader reader = Files.newBufferedReader(absFile)) {
+            for (int lineCount = 0; lineCount < PACKAGE_SCAN_MAX_LINES; lineCount++) {
+                String line = reader.readLine();
+                if (line == null) {
+                    break;
+                }
+                Matcher pkgMatcher = PACKAGE_DECL_PATTERN.matcher(line);
+                if (pkgMatcher.find()) {
+                    return pkgMatcher.group(1);
+                }
+                if (TYPE_DECL_START_PATTERN.matcher(line).find()) {
+                    break;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static boolean isIgnoredSolverPath(Path absFile, Path absProjectRoot) {
+        String checkPath;
+        if (absProjectRoot != null && absFile.startsWith(absProjectRoot)) {
+            checkPath = absProjectRoot.relativize(absFile).toString();
+        } else {
+            checkPath = absFile.toString();
+        }
+        String normalized = "/" + checkPath.replace('\\', '/').toLowerCase(Locale.ROOT) + "/";
+        for (String segment : IGNORED_SOLVER_PATH_SEGMENTS) {
+            if (normalized.contains(segment)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Builds a dedicated per-worker {@link TypeSolver} wrapped in a bounded cache.
+     * Note: JavaParser's {@link JavaParserTypeSolver} and AST nodes are not thread-safe across
+     * threads, so each worker thread must own its own instance.
+     */
+    public static TypeSolver createTypeSolver(Set<Path> sourceRoots) {
+        ParserConfiguration solverConfig = new ParserConfiguration()
+                .setLanguageLevel(ParserConfiguration.LanguageLevel.JAVA_21);
+        CombinedTypeSolver combined = new CombinedTypeSolver();
+        if (sourceRoots != null) {
+            for (Path root : sourceRoots) {
+                try {
+                    if (root != null && Files.isDirectory(root)) {
+                        combined.add(new JavaParserTypeSolver(root, solverConfig, JAVAPARSER_SOLVER_CACHE_LIMIT));
+                    }
+                } catch (Exception e) {
+                    log.debug("Skipping JavaParserTypeSolver for {}: {}", root, e.getMessage());
+                }
+            }
+        }
+        combined.add(new ReflectionTypeSolver(true));
+        try {
+            combined.add(new ReflectionTypeSolver(false));
+        } catch (Exception e) {
+            log.debug("Classpath ReflectionTypeSolver unavailable, keeping JRE-only solver: {}", e.getMessage());
+        }
+        return new CachingTypeSolver(combined, POSITIVE_TYPE_CACHE_LIMIT, NEGATIVE_TYPE_CACHE_LIMIT);
+    }
+
+    /**
+     * Builds a per-worker {@link JavaParser} configured for Java 21 with {@link JavaSymbolSolver}.
+     */
+    public static JavaParser createJavaParser(TypeSolver typeSolver) {
+        ParserConfiguration config = new ParserConfiguration();
+        config.setLanguageLevel(ParserConfiguration.LanguageLevel.JAVA_21);
+        if (typeSolver != null) {
+            config.setSymbolResolver(new JavaSymbolSolver(typeSolver));
+        }
+        return new JavaParser(config);
+    }
+
+    /**
+     * Processes {@code files} across up to {@code maxWorkers} threads, creating one isolated
+     * worker context per thread via {@code workerContextSupplier} and returning outputs in the
+     * exact input file order. Any thrown {@link Error} or {@link RuntimeException} aborts waiting
+     * workers and propagates without masking {@link OutOfMemoryError}.
+     */
+    public static <C, R> List<R> mapFilesWithPerWorkerContext(
+            String stageName,
+            String repositoryId,
+            List<Path> files,
+            int maxWorkers,
+            Supplier<C> workerContextSupplier,
+            BiFunction<C, Path, R> fileMapper) {
+        if (files == null || files.isEmpty()) {
+            return List.of();
+        }
+        int total = files.size();
+        int available = Math.max(1, Runtime.getRuntime().availableProcessors());
+        int workers = Math.min(Math.max(1, maxWorkers), Math.min(total, available));
+        if (total < 4 || workers <= 1) {
+            C ctx = workerContextSupplier.get();
+            List<R> out = new ArrayList<>(total);
+            for (Path file : files) {
+                out.add(fileMapper.apply(ctx, file));
+            }
+            return out;
+        }
+
+        log.info("Starting {} across {} file(s) using {} worker(s) (repo='{}')",
+                stageName, total, workers, repositoryId);
+        long startNanos = System.nanoTime();
+
+        AtomicInteger nextIndex = new AtomicInteger(0);
+        AtomicInteger completed = new AtomicInteger(0);
+        AtomicReference<Throwable> firstError = new AtomicReference<>();
+        AtomicReferenceArray<R> results = new AtomicReferenceArray<>(total);
+
+        AtomicInteger threadNum = new AtomicInteger(1);
+        ExecutorService pool = Executors.newFixedThreadPool(workers, runnable -> {
+            Thread t = new Thread(runnable, stageName + "-worker-" + threadNum.getAndIncrement());
+            t.setDaemon(true);
+            return t;
+        });
+
+        try {
+            List<Future<?>> futures = new ArrayList<>(workers);
+            for (int w = 0; w < workers; w++) {
+                futures.add(pool.submit(() -> {
+                    try {
+                        C ctx = workerContextSupplier.get();
+                        while (firstError.get() == null) {
+                            int idx = nextIndex.getAndIncrement();
+                            if (idx >= total) {
+                                break;
+                            }
+                            R mapped = fileMapper.apply(ctx, files.get(idx));
+                            results.set(idx, mapped);
+                            int done = completed.incrementAndGet();
+                            if (done % PROGRESS_LOG_INTERVAL == 0 || done == total) {
+                                log.info("{} progress: {}/{} file(s) (repo='{}')",
+                                        stageName, done, total, repositoryId);
+                            }
+                        }
+                    } catch (Throwable t) {
+                        firstError.compareAndSet(null, t);
+                    }
+                }));
+            }
+            for (Future<?> future : futures) {
+                try {
+                    future.get();
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    firstError.compareAndSet(null, new IllegalStateException(stageName + " interrupted", ie));
+                } catch (Exception e) {
+                    Throwable cause = e.getCause() != null ? e.getCause() : e;
+                    firstError.compareAndSet(null, cause);
+                }
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+
+        Throwable failure = firstError.get();
+        if (failure != null) {
+            if (failure instanceof Error err) {
+                throw err;
+            }
+            if (failure instanceof RuntimeException re) {
+                throw re;
+            }
+            throw new IllegalStateException(stageName + " failed: " + failure.getMessage(), failure);
+        }
+
+        long elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L;
+        log.info("Completed {} across {} file(s) in {} ms (repo='{}')",
+                stageName, total, elapsedMs, repositoryId);
+
+        List<R> ordered = new ArrayList<>(total);
+        for (int i = 0; i < total; i++) {
+            ordered.add(results.get(i));
+        }
+        return ordered;
+    }
+
+    /**
+     * Bounded LRU per-worker {@link TypeSolver} cache so negative lookups (e.g. {@code java.lang.*}
+     * checked against all source roots) resolve in O(1) with zero retained AST memory, while only a
+     * small hot working set of solved declarations is kept strongly referenced.
+     */
+    static final class CachingTypeSolver implements TypeSolver {
+
+        private final TypeSolver delegate;
+        private final Map<String, SymbolReference<ResolvedReferenceTypeDeclaration>> positiveCache;
+        private final Map<String, Boolean> negativeCache;
+        private TypeSolver parent;
+
+        CachingTypeSolver(TypeSolver delegate, int maxPositiveEntries, int maxNegativeEntries) {
+            this.delegate = delegate;
+            this.delegate.setParent(this);
+            this.positiveCache = new LinkedHashMap<>(128, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(
+                        Map.Entry<String, SymbolReference<ResolvedReferenceTypeDeclaration>> eldest) {
+                    return size() > maxPositiveEntries;
+                }
+            };
+            this.negativeCache = new LinkedHashMap<>(256, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, Boolean> eldest) {
+                    return size() > maxNegativeEntries;
+                }
+            };
+        }
+
+        @Override
+        public TypeSolver getParent() {
+            return parent;
+        }
+
+        @Override
+        public void setParent(TypeSolver parent) {
+            this.parent = parent;
+        }
+
+        @Override
+        public SymbolReference<ResolvedReferenceTypeDeclaration> tryToSolveType(String name) {
+            if (name == null || name.isBlank()) {
+                return SymbolReference.unsolved();
+            }
+            if (Boolean.TRUE.equals(negativeCache.get(name))) {
+                return SymbolReference.unsolved();
+            }
+            SymbolReference<ResolvedReferenceTypeDeclaration> cached = positiveCache.get(name);
+            if (cached != null) {
+                return cached;
+            }
+            SymbolReference<ResolvedReferenceTypeDeclaration> resolved = delegate.tryToSolveType(name);
+            if (resolved.isSolved()) {
+                positiveCache.put(name, resolved);
+            } else {
+                negativeCache.put(name, Boolean.TRUE);
+            }
+            return resolved;
+        }
+
+        @Override
+        public SymbolReference<ResolvedReferenceTypeDeclaration> tryToSolveTypeInModule(
+                String qualifiedModuleName, String simpleTypeName) {
+            return delegate.tryToSolveTypeInModule(qualifiedModuleName, simpleTypeName);
+        }
+    }
+}

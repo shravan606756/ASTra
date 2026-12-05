@@ -1557,3 +1557,103 @@ Repositories indexed before schema v1 will report `LEGACY_INDEX` (or `GENERATION
 
 - Dynamic reflection (`Method.invoke`), dynamic proxies, external bytecode-only runtime callbacks, and runtime Spring `ApplicationContext` wiring are outside static AST resolution and are reported in `analysisLimits`.
 
+---
+
+## 20. Branch Diff Summary (`feat/ast-erasure-identity-keys` vs `main`)
+
+Compared to `main`, this branch adds four coordinated subsystems across parsing, persistence, retrieval/prompt assembly, and evaluation while preserving existing two-list hybrid behavior when graph retrieval is disabled or unavailable:
+
+| Area | Summary of Changes vs `main` | Key Components |
+|---|---|---|
+| **1. AST-Erased Identity Keys** | Replaces volatile raw signature strings with deterministic AST-erased parameter types, leftmost type-variable bounds, varargs-to-array normalization, compact record constructors, and Windows/Linux path parity using the existing converters and `DocumentIdGenerator`. | `MetadataExtractor`, `DocumentIdGenerator`, `FixtureProjectChunkIdentityTest` |
+| **2. Generation-Isolated PG16 Code Graph** | Stores typed AST-resolved code-graph nodes and edges (`CALLS`, `STATIC_CALL`, `CONSTRUCTOR_CALL`, `INTERFACE_DISPATCH`, `METHOD_REF`, `OVERRIDES`, `EXTENDS`, `IMPLEMENTS`) in PostgreSQL 16 with `FOR UPDATE` job fencing, coherence validation, both-pipeline integration, and `RepositoryManagementServiceImpl` guard cleanup. | `CodeGraphStore`, `CodeGraphExtractor`, `CodeGraphService`, `IndexingServiceImpl`, `StreamingIndexingService`, `RepositoryManagementServiceImpl` |
+| **3. Bounded Multi-Hop Retrieval, 3-List RRF & Graph Prompts** | Implements weighted best-first traversal with edge tiers (`edge_tier`, `edge_weight`), uncapped generation-level snapshot caching, 3-list `ReciprocalRankFusion`, single-embedding/single-semantic-batch execution, and strict rendered prompt budgets (`<= 20` docs, `<= 16,000` rendered chars, unsplit triplets, exact supplied attribution). | `CodeGraphStore`, `CodeGraphService`, `ReciprocalRankFusion`, `RetrievalStrategySelector`, `RetrievalReranker`, `PromptBuilder`, `RetrievalConfig` |
+| **4. Controlled `A2`–`A10` Ablation & Metrics Harness** | Adds invariant-pinned multi-arm benchmarking (`A2`–`A10`), `Recall@5/10/20`, `MRR`, `nDCG@10`, post-trim `suppliedSpanFraction`, `allEvidenceHitRate`, shown-span signature-only evidence rules, `edgePrecision`/`edgeRecall`, revision-aware citation/faithfulness gating, pinned run provenance, and failure/fallback counts. | `AblationArm`, `AblationReport`, `AblationBenchmarkRunner`, `RetrievalEvaluator`, `ExpectedEdgeDefinition`, `BenchmarkSummaryDTO` |
+
+---
+
+## 21. AST-Erased Callable Identity Keys
+
+To keep deterministic chunk IDs and UUIDs stable across formatting, modifier, `throws` clause, parameter-name, generic type-argument, and cross-platform path edits without introducing parallel UUID formulas:
+
+1. **AST Erasure (`MetadataExtractor`)**:
+   - `MetadataExtractor.ErasedType` and `resolveErasedParameterType(...)` / `resolveErasedType(...)` remove generic type arguments and inline type annotations (`stripTypeAnnotations`), resolve `TypeParameter` references to their leftmost bound (`java.lang.Object` when unbounded), and normalize varargs (`T...`) into arrays (`T[]`).
+   - Imports, enclosing owner types, and package declarations are used to qualify internal/known types deterministically (`verifiedQualified = true`), while unresolvable external simple names retain deterministic spelling without being promoted as verified resolver matches (`verifiedQualified = false`).
+   - `getCompactConstructorIdentityKey(CompactConstructorDeclaration)` derives compact constructor signatures directly from enclosing `RecordDeclaration` component parameters.
+2. **Seed & Path Normalization (`DocumentIdGenerator`)**:
+   - `normalizeFilePath(path, checkoutRoot)` strips matching root prefixes before delegating to `Path.relativize()`, converts `\` to `/`, and removes leading slashes consistently on both Windows and Linux paths.
+   - `DocumentIdGenerator` preserves single canonical UUID derivation through existing converters (`DocumentConverter`), keeping callable keys (`getMethodIdentityKey`, `getConstructorIdentityKey`, `getCompactConstructorIdentityKey`) invariant under line shifts, modifiers, `throws` declarations, and parameter renames.
+3. **Verification**: Covered by `HierarchicalChunkingTest`, `DocumentIdGeneratorTest`, and `FixtureProjectChunkIdentityTest`.
+
+---
+
+## 22. Generation-Isolated PostgreSQL 16 Code Graph & Retrieval
+
+### Relational Schema & Lifecycle (`CodeGraphStore`)
+
+`CodeGraphStore` manages three generation-scoped tables with cascading deletes on generation removal and additive schema evolution via `CREATE TABLE IF NOT EXISTS` and `ALTER TABLE ... ADD COLUMN IF NOT EXISTS`:
+
+| Table | Purpose & Key Columns | Indexes |
+|---|---|---|
+| `code_graph_generations` | Tracks `repository_id`, `generation_id`, `job_id`, `sparse_generation_id`, `revision`, identity column `generation_seq`, `status` (`STAGING`, `ACTIVE`, `SUPERSEDED`, `FAILED`, `INCOHERENT`), `coherent`, `incoherence_reason`, `is_active`, `node_count`, `edge_count`. | Primary key `(repository_id, generation_id)`; partial unique index `idx_code_graph_gen_active_repo` (`WHERE is_active = TRUE`). |
+| `code_graph_nodes` | Stores canonical deterministic `node_id` matching `vector_store` UUIDs alongside `chunk_id`, `logical_id`, `parent_chunk_id`, `node_type`, `package_name`, `class_name`, `element_name`, `signature`, `identity_key`, `file_path`, line bounds, `super_class`, interfaces, and modifiers. | PK `(repository_id, generation_id, node_id)`; lookup indexes `idx_code_graph_nodes_chunk`, `idx_code_graph_nodes_logical`, `idx_code_graph_nodes_element`. |
+| `code_graph_edges` | Stores deterministic `edge_id`, `source_node_id`, `target_node_id`, `edge_kind` (`GraphEdgeKind`), `resolution_mode`, line/column, `callee_owner_fqn`, `callee_identity_key`, `snippet`, `edge_tier` (default `1`), and `edge_weight` (default `1.0`). | PK `(repository_id, generation_id, edge_id)`; adjacency indexes `idx_code_graph_edges_source`, `idx_code_graph_edges_target`, `idx_code_graph_edges_kind`. |
+
+### Fencing, Coherence & Pipeline Integration
+
+- **Whole-Repo & Streaming Coordination**: `CodeGraphService` integrates with `IndexingServiceImpl.indexProject(...)` and `StreamingIndexingService.index(...)` to stage AST observations (`CodeGraphExtractor`) and resolve cross-file calls, static calls, constructor calls, method references, interface dispatch fan-out, inheritance (`EXTENDS`, `IMPLEMENTS`), and `@Override` chains **before** publication. Completed `ACTIVE` and `SUPERSEDED` generations are fenced via `SELECT ... FOR UPDATE`, `job_id` checks, and `generation_seq` checks against file retries or stale jobs.
+- **Deletion Guard**: `RepositoryManagementServiceImpl` removes all repository graph data via `CodeGraphStore.deleteRepositoryGraph(repo)` under its existing removal guard alongside PGVector dense rows, Lucene sparse indexes, and `CallSiteIndexStore`.
+- **Degraded Fallback**: On staging/publish failures or sparse-vs-graph generation mismatches, `CodeGraphStore.recordIncoherentGeneration(...)` discards staged rows and records why without disturbing prior `ACTIVE` generations; retrieval transparently serves the existing dense/sparse path and surfaces `graphStatus` and `graphFallbackReason` on `RetrievalService.RetrievalDiagnostics`.
+
+### Bounded Best-First Traversal, Uncapped Caching & Query Plans
+
+- **Edge Tiers & Weights (`GraphEdgeRecord`, `RetrievalConfig`)**:
+  - Tier 1 (weight `1.0` / `0.95`): direct calls, static calls, constructors, method references, `OVERRIDES`, `EXTENDS`, `IMPLEMENTS`, direct `INTERFACE_DISPATCH`.
+  - Tier 2 (weight `0.85` / `0.80`): `INHERITED`, `FAN_OUT`, `OVERRIDE_FAN_OUT` (enabled at default `graphMaxTier = 2`).
+  - Tier 3 (weight `0.25`): `HEURISTIC` / `WEAK` (excluded at default `maxTier = 2`).
+- **Best-First Relaxation (`CodeGraphStore.runBoundedTraversal`)**:
+  - Uses a max-score priority queue ordered deterministically by `(score DESC, hops ASC, nodeId ASC)` over `nextScore = currentScore * clamp(edgeWeight) * hopDecay` (default `hopDecay = 0.85`, `minScoreThreshold = 0.25`, `maxHops = 2`, `maxFanoutPerNode = 32`, `maxVisitedNodes = 200`, `maxCandidates = 20`).
+  - Deduplicates parallel edges per distinct neighbor, handles cycles and seed reentry, re-relaxes stronger deeper paths over weaker shallower paths, enforces inclusive `>= minScoreThreshold` and `<= maxHops` bounds, and emits unsplit single-line triplets (`Source -[EDGE_KIND]-> Target`).
+- **Why PostgreSQL Recursive `UNION` + `ORDER BY`/`LIMIT` Is Not Used**:
+  - Verified directly on PostgreSQL 16 (`testAdjacencyQueryPlansAndRecursiveUnionBeamLimitation`): placing `ORDER BY` / `LIMIT` inside a `WITH RECURSIVE ... UNION ...` term raises `ERROR: ORDER BY in a recursive query is not implemented`, while placing `ORDER BY ... LIMIT` on an outer query materializes the unbounded recursive closure before truncation rather than pruning per best-first state.
+- **Uncapped Generation Snapshot Cache (`GenerationGraphSnapshot`)**:
+  - `useCache = true` loads the full uncapped `(nodesById, incidentEdgesByNode)` snapshot for `(repositoryId, generationId)` once (2 SQL round-trips on cold miss, `0` on subsequent hits) and is evicted on publish/discard/incoherent/delete. `useCache = false` uses bounded `O(hops)` batched `ANY(?)` adjacency queries (`<= 2 + maxHops` round-trips without SQL `LIMIT`), yielding bit-for-bit identical hits without binding caps.
+
+### 3-List RRF Fusion & Bounded Prompt Rendering
+
+- **3-List RRF & Equivalence (`ReciprocalRankFusion`, `RetrievalStrategySelector`, `RetrievalReranker`)**:
+  - Added 3-list `fuse(denseDocs, sparseDocs, graphDocs, ...)` overloads with default `graphWeight = 0.4` (`RetrievalConfig.BASELINE_GRAPH_WEIGHT`). When `graphEnabled = false`, `graphWeight <= 0`, or `graphDocs` is null/empty, calls delegate directly to the two-list `fuse(...)` path for identical scores, ranks, and metadata.
+  - Combined candidates record `METADATA_GRAPH_RANK`, `METADATA_GRAPH_SCORE`, `METADATA_GRAPH_HOP`, `METADATA_GRAPH_TRIPLETS`, `ROUTE_GRAPH`, and combined `METADATA_FUSION_PROVENANCE` (`DENSE_SPARSE_AND_GRAPH`, `DENSE_AND_GRAPH`, `SPARSE_AND_GRAPH`, `GRAPH_ONLY`). `RetrievalStrategySelector` performs at most one vector embedding lookup (`fetchCandidatesAsync`) and `RetrievalServiceImpl` / `CrossEncoderReranker` scores candidates in one semantic batch while preserving `STATUS_DEGRADED_*` and stale-generation filtering.
+- **Graph & Citation Prompt Budgeting (`PromptBuilder`)**:
+  - Non-graph prompts keep existing behavior unchanged.
+  - When graph documents are present, `PromptBuilder` adds `buildPromptContext(..., ChatMode, boolean includeCitations)` and enforces **at most `Math.min(20, maxContextDocuments)` documents** and **`Math.min(16_000, Math.max(0, maxContextSize - reservedResponseSize))` actually rendered context characters** (including `ARCHITECTURE` and `PROJECT_SUMMARY` modes and `citation.st`). Prompts include section headings, `Source:` labels, `=== SOURCE LOCATIONS ===` (architecture mode), and unsplit `- <triplet>` lines under `=== CODE GRAPH RELATIONSHIPS ===`, with `PromptContextResult.suppliedDocuments()` and `omittedDocuments()` partitioned strictly so omitted documents and their exclusive triplets never appear as supplied.
+
+---
+
+## 23. Controlled Multi-Arm Evaluation (`A2`–`A10`) & Shown-Span Metrics
+
+### Experimental Arms & Pinned Provenance
+
+`AblationBenchmarkRunner` executes controlled comparisons across `AblationArm.A2` through `AblationArm.A10` (`AblationArm.standardSequence()`) while holding indexed content (`indexedContentDigest`), `rerankingStrategy`, `finalTopK`, and `PromptBuilder` limits (`maxContextDocuments`, `maxContextSize`, `reservedResponseSize`) identical across all arms:
+
+| Arm | Strategy & Feature Isolation |
+|---|---|
+| `A2` | Dense vector retrieval baseline (`DENSE`, parent off, call-sites off, graph off) |
+| `A3` | Sparse BM25 baseline (`SPARSE`, parent off, call-sites off, graph off) |
+| `A4` | Hybrid 2-list RRF (`HYBRID`, no parent enrichment, no call-sites, no graph) |
+| `A5` | Hybrid RRF + parent/class enrichment |
+| `A6` | Hybrid RRF + parent enrichment + call-site index (`callSitesEnabled = true`) |
+| `A7` | Hybrid + Code Graph 1-hop (`maxHops = 1, maxTier = 1`) |
+| `A8` | Hybrid + Code Graph 2-hop (`maxHops = 2, maxTier = 1`) |
+| `A9` | Hybrid + Code Graph 2-hop Tier 1–2 (`maxHops = 2, maxTier = 2` dispatch/fanout + decay) |
+| `A10` | Hybrid + Code Graph 2-hop Tier 1–3 (`maxHops = 2, maxTier = 3` including heuristic edges) |
+
+Every `ArmEvaluationResult` pins `model` (`embeddingModel`, `generationModel`), `JudgeSettings` (`judgeModel`, `temperature`, `revisionAwareCitationValidation`, `judgeTemplateDigest`), canonical SHA-256 `policyChecksum`, `armId`, `sourceRevision` + `revisionStatus`, `HardwareFingerprint`, `WarmColdState` (`COLD` / `WARM`), `indexTimeMs`, `peakHeapBytes`, and per-arm failure/fallback counters (`failedQueries`, `timeoutQueries`, `failedGenerations`, `degradedDenseFallbacks`, `degradedSparseFallbacks`, `graphFallbacks`, `rerankerFallbacks`, `skippedCitations`).
+
+### Metrics, Revision-Aware Judging & Signature-Only Rules
+
+- **Expanded Metrics (`RetrievalEvaluator`, `QueryQualityMetricsDTO`, `BenchmarkSummaryDTO`)**: Added `Recall@5`, `Recall@10`, `Recall@20`, `MRR`, `nDCG@10`, `allEvidenceHitRate`, post-trim `suppliedSpanFraction` and `suppliedAllEvidenceHitRate` (evaluated strictly on `PromptBuilder.suppliedDocuments()`), `contextPrecision`, `edgePrecision` / `edgeRecall` (`ExpectedEdgeDefinition`), `p50LatencyMs` / `p95LatencyMs`, `totalPromptTokens` / `averagePromptTokens`, `indexTimeMs`, and `peakHeapBytes` (`AblationBenchmarkRunner.measureIndexing`).
+- **Shown-Span Signature-Only Evidence**: `RetrievalEvaluator.matchesShownSpanSignatureOnly(...)` credits signature-only evidence (`signatureOnly = true` chunks or ground truths) **only** when the symbol signature/declaration renders on a non-omission line inside `shownDoc.getText()` overlapping its `[startLine, endLine]` span—never crediting `// ... additional ... signatures omitted` comments or documents removed by prompt trimming.
+- **Revision-Aware Citation & Faithfulness**: Delegates citation and claim verification through `GenerationBenchmarkRunner`, `CitationValidator`, and `GenerationEvaluator`. When `sourceRoot` is configured, non-`MATCHED` checkouts (`DIRTY`, `MISMATCHED`, `UNAVAILABLE`) withhold `faithfulness`, `citationPrecision`, and `citationRecall` (`null`) and increment `skippedCitations`. Default CI tests in `AblationBenchmarkRunnerTest` run deterministically using stubbed offline models with zero live LLM inference.
+
+

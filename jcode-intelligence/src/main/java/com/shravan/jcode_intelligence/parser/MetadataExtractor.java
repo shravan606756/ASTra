@@ -3,14 +3,31 @@ package com.shravan.jcode_intelligence.parser;
 import com.github.javaparser.ast.CompilationUnit;
 import com.github.javaparser.ast.ImportDeclaration;
 import com.github.javaparser.ast.Node;
+import com.github.javaparser.ast.NodeList;
 import com.github.javaparser.ast.body.*;
 import com.github.javaparser.ast.comments.JavadocComment;
 import com.github.javaparser.ast.nodeTypes.NodeWithModifiers;
+import com.github.javaparser.ast.type.ArrayType;
 import com.github.javaparser.ast.type.ClassOrInterfaceType;
+import com.github.javaparser.ast.type.IntersectionType;
+import com.github.javaparser.ast.type.PrimitiveType;
+import com.github.javaparser.ast.type.Type;
+import com.github.javaparser.ast.type.TypeParameter;
+import com.github.javaparser.ast.type.UnionType;
+import com.github.javaparser.ast.type.VarType;
+import com.github.javaparser.ast.type.VoidType;
+import com.github.javaparser.ast.type.WildcardType;
 import com.shravan.jcode_intelligence.model.CodeChunk;
 import org.springframework.stereotype.Component;
 
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 /**
@@ -228,14 +245,22 @@ public class MetadataExtractor {
         return constructor.getDeclarationAsString(true, true, true);
     }
 
-    // ── Identity key extraction ───────────────────────────────
+    // ── Identity key & AST erasure extraction ─────────────────
+
+    /**
+     * Erased parameter type spelling paired with whether the type was uniquely qualified
+     * from AST declarations, explicit imports, owner types, or language primitives/bounds.
+     */
+    public record ErasedType(String spelling, boolean verifiedQualified) {
+    }
 
     public String getMethodIdentityKey(MethodDeclaration method) {
         if (method == null) {
             return "";
         }
+        CompilationUnit cu = method.findCompilationUnit().orElse(null);
         String paramTypes = method.getParameters().stream()
-                .map(p -> p.getType().asString() + (p.isVarArgs() ? "..." : ""))
+                .map(p -> resolveErasedParameterType(p, method, cu).spelling())
                 .collect(Collectors.joining(","));
         return method.getNameAsString() + "(" + paramTypes + ")";
     }
@@ -244,8 +269,9 @@ public class MetadataExtractor {
         if (constructor == null) {
             return "";
         }
+        CompilationUnit cu = constructor.findCompilationUnit().orElse(null);
         String paramTypes = constructor.getParameters().stream()
-                .map(p -> p.getType().asString() + (p.isVarArgs() ? "..." : ""))
+                .map(p -> resolveErasedParameterType(p, constructor, cu).spelling())
                 .collect(Collectors.joining(","));
         return constructor.getNameAsString() + "(" + paramTypes + ")";
     }
@@ -254,12 +280,297 @@ public class MetadataExtractor {
         if (compactCtor == null) {
             return "";
         }
+        CompilationUnit cu = compactCtor.findCompilationUnit().orElse(null);
         String paramTypes = compactCtor.findAncestor(RecordDeclaration.class)
                 .map(rec -> rec.getParameters().stream()
-                        .map(p -> p.getType().asString() + (p.isVarArgs() ? "..." : ""))
+                        .map(p -> resolveErasedParameterType(p, rec, cu).spelling())
                         .collect(Collectors.joining(",")))
                 .orElse("");
         return compactCtor.getNameAsString() + "(" + paramTypes + ")";
+    }
+
+    public ErasedType resolveErasedParameterType(Parameter param, Node contextNode) {
+        CompilationUnit cu = contextNode != null
+                ? contextNode.findCompilationUnit().orElse(null)
+                : (param != null ? param.findCompilationUnit().orElse(null) : null);
+        return resolveErasedParameterType(param, contextNode, cu);
+    }
+
+    private ErasedType resolveErasedParameterType(Parameter param, Node contextNode, CompilationUnit cu) {
+        if (param == null || param.getType() == null) {
+            return new ErasedType("", false);
+        }
+        return resolveErasedType(param.getType(), param.isVarArgs(), contextNode, cu, new HashSet<>());
+    }
+
+    public ErasedType resolveErasedType(Type type, boolean isVarArgs, Node contextNode) {
+        CompilationUnit cu = contextNode != null
+                ? contextNode.findCompilationUnit().orElse(null)
+                : (type != null ? type.findCompilationUnit().orElse(null) : null);
+        return resolveErasedType(type, isVarArgs, contextNode, cu, new HashSet<>());
+    }
+
+    private ErasedType resolveErasedType(Type type,
+                                         boolean isVarArgs,
+                                         Node contextNode,
+                                         CompilationUnit cu,
+                                         Set<String> visitedTypeVars) {
+        if (type == null) {
+            return new ErasedType("", false);
+        }
+        int arrayDepth = isVarArgs ? 1 : 0;
+        Type base = type;
+        while (base instanceof ArrayType arrayType) {
+            arrayDepth++;
+            base = arrayType.getComponentType();
+        }
+        String arraySuffix = "[]".repeat(arrayDepth);
+
+        if (base instanceof PrimitiveType pt) {
+            return new ErasedType(pt.getType().asString() + arraySuffix, true);
+        }
+        if (base instanceof VoidType) {
+            return new ErasedType("void" + arraySuffix, true);
+        }
+        if (base instanceof WildcardType wt) {
+            if (wt.getExtendedType().isPresent()) {
+                ErasedType bound = resolveErasedType(
+                        wt.getExtendedType().get(), false, contextNode, cu, visitedTypeVars);
+                return new ErasedType(bound.spelling() + arraySuffix, bound.verifiedQualified());
+            }
+            return new ErasedType("java.lang.Object" + arraySuffix, true);
+        }
+        if (base instanceof IntersectionType it) {
+            if (it.getElements().isEmpty()) {
+                return new ErasedType("java.lang.Object" + arraySuffix, true);
+            }
+            ErasedType leftmost = resolveErasedType(
+                    it.getElements().get(0), false, contextNode, cu, visitedTypeVars);
+            return new ErasedType(leftmost.spelling() + arraySuffix, leftmost.verifiedQualified());
+        }
+        if (base instanceof UnionType ut) {
+            if (ut.getElements().isEmpty()) {
+                return new ErasedType("java.lang.Throwable" + arraySuffix, true);
+            }
+            ErasedType first = resolveErasedType(
+                    ut.getElements().get(0), false, contextNode, cu, visitedTypeVars);
+            return new ErasedType(first.spelling() + arraySuffix, first.verifiedQualified());
+        }
+        if (base instanceof VarType) {
+            return new ErasedType("var" + arraySuffix, false);
+        }
+        if (base instanceof ClassOrInterfaceType cit) {
+            List<String> segments = extractRawTypeSegments(cit);
+            if (segments.isEmpty()) {
+                return new ErasedType("java.lang.Object" + arraySuffix, false);
+            }
+            if (segments.size() == 1) {
+                String singleName = segments.get(0);
+                Map<String, TypeParameter> typeVars = collectVisibleTypeParameters(contextNode);
+                TypeParameter tp = typeVars.get(singleName);
+                if (tp != null) {
+                    ErasedType boundResult = eraseTypeParameter(tp, contextNode, cu, visitedTypeVars);
+                    return new ErasedType(boundResult.spelling() + arraySuffix, boundResult.verifiedQualified());
+                }
+            }
+            ErasedType resolved = resolveClassOrInterfaceSegments(segments, contextNode, cu);
+            return new ErasedType(resolved.spelling() + arraySuffix, resolved.verifiedQualified());
+        }
+        return new ErasedType(base.asString().replaceAll("\\s+", "") + arraySuffix, false);
+    }
+
+    private ErasedType eraseTypeParameter(TypeParameter tp,
+                                            Node contextNode,
+                                            CompilationUnit cu,
+                                            Set<String> visitedTypeVars) {
+        String name = tp.getNameAsString();
+        if (!visitedTypeVars.add(name)) {
+            return new ErasedType("java.lang.Object", true);
+        }
+        try {
+            NodeList<ClassOrInterfaceType> bounds = tp.getTypeBound();
+            if (bounds == null || bounds.isEmpty()) {
+                return new ErasedType("java.lang.Object", true);
+            }
+            Node tpScope = tp.getParentNode().orElse(contextNode);
+            return resolveErasedType(bounds.get(0), false, tpScope, cu, visitedTypeVars);
+        } finally {
+            visitedTypeVars.remove(name);
+        }
+    }
+
+    private List<String> extractRawTypeSegments(ClassOrInterfaceType cit) {
+        List<String> segments = new ArrayList<>();
+        ClassOrInterfaceType cursor = cit;
+        while (cursor != null) {
+            segments.add(0, cursor.getNameAsString());
+            cursor = cursor.getScope().orElse(null);
+        }
+        return segments;
+    }
+
+    private Map<String, TypeParameter> collectVisibleTypeParameters(Node contextNode) {
+        Map<String, TypeParameter> map = new LinkedHashMap<>();
+        Node cursor = contextNode;
+        while (cursor != null) {
+            if (cursor instanceof MethodDeclaration md) {
+                for (TypeParameter tp : md.getTypeParameters()) {
+                    map.putIfAbsent(tp.getNameAsString(), tp);
+                }
+                if (md.isStatic()) {
+                    break;
+                }
+            } else if (cursor instanceof ConstructorDeclaration cd) {
+                for (TypeParameter tp : cd.getTypeParameters()) {
+                    map.putIfAbsent(tp.getNameAsString(), tp);
+                }
+            } else if (cursor instanceof InitializerDeclaration init) {
+                if (init.isStatic()) {
+                    break;
+                }
+            } else if (cursor instanceof ClassOrInterfaceDeclaration cid) {
+                for (TypeParameter tp : cid.getTypeParameters()) {
+                    map.putIfAbsent(tp.getNameAsString(), tp);
+                }
+                if (cid.isStatic() || isNestedInsideStaticContainer(cid)) {
+                    break;
+                }
+            } else if (cursor instanceof RecordDeclaration rd) {
+                for (TypeParameter tp : rd.getTypeParameters()) {
+                    map.putIfAbsent(tp.getNameAsString(), tp);
+                }
+                if (rd.getParentNode().filter(TypeDeclaration.class::isInstance).isPresent()) {
+                    break;
+                }
+            } else if (cursor instanceof EnumDeclaration ed) {
+                if (ed.getParentNode().filter(TypeDeclaration.class::isInstance).isPresent()) {
+                    break;
+                }
+            }
+            cursor = cursor.getParentNode().orElse(null);
+        }
+        return map;
+    }
+
+    private static boolean isNestedInsideStaticContainer(ClassOrInterfaceDeclaration cid) {
+        Optional<Node> parentOpt = cid.getParentNode();
+        if (parentOpt.isEmpty()) {
+            return false;
+        }
+        Node parent = parentOpt.get();
+        if (parent instanceof ClassOrInterfaceDeclaration outerClass && outerClass.isInterface()) {
+            return true;
+        }
+        return parent instanceof EnumDeclaration || parent instanceof RecordDeclaration;
+    }
+
+    private ErasedType resolveClassOrInterfaceSegments(List<String> segments,
+                                                       Node contextNode,
+                                                       CompilationUnit cu) {
+        String pkg = cu != null ? getPackageName(cu) : "";
+        String first = segments.get(0);
+        String tail = segments.size() > 1 ? "." + String.join(".", segments.subList(1, segments.size())) : "";
+
+        // 1. Enclosing owner / member types in enclosing type chain
+        Node cursor = contextNode;
+        while (cursor != null) {
+            if (cursor instanceof TypeDeclaration<?> ownerTd) {
+                TypeDeclaration<?> memberMatch = findDirectMemberType(ownerTd, first);
+                if (memberMatch != null) {
+                    return new ErasedType(buildTypeFqn(memberMatch, pkg) + tail, true);
+                }
+                if (ownerTd.getNameAsString().equals(first)) {
+                    return new ErasedType(buildTypeFqn(ownerTd, pkg) + tail, true);
+                }
+            }
+            cursor = cursor.getParentNode().orElse(null);
+        }
+
+        // 2. Top-level types declared in the same CompilationUnit
+        if (cu != null) {
+            for (TypeDeclaration<?> topTd : cu.getTypes()) {
+                if (topTd.getNameAsString().equals(first)) {
+                    String topFqn = pkg.isBlank() ? first : pkg + "." + first;
+                    return new ErasedType(topFqn + tail, true);
+                }
+            }
+        }
+
+        // 3. Explicit single-type / static nested imports
+        Map<String, String> explicitImports = new HashMap<>();
+        List<String> wildcardImports = new ArrayList<>();
+        if (cu != null) {
+            for (ImportDeclaration imp : cu.getImports()) {
+                String impName = imp.getNameAsString();
+                if (imp.isAsterisk()) {
+                    if (!imp.isStatic()) {
+                        wildcardImports.add(impName);
+                    }
+                    continue;
+                }
+                int lastDot = impName.lastIndexOf('.');
+                String simple = lastDot >= 0 ? impName.substring(lastDot + 1) : impName;
+                explicitImports.putIfAbsent(simple, impName);
+            }
+        }
+        if (explicitImports.containsKey(first)) {
+            return new ErasedType(explicitImports.get(first) + tail, true);
+        }
+
+        // 4. Implicit java.lang.* built-in types (only when not shadowed by CU/imports)
+        if (isJavaLangClass(segments)) {
+            return new ErasedType("java.lang." + String.join(".", segments), true);
+        }
+
+        // 5. Explicitly package-qualified reference in source (e.g. java.util.List or com.ext.Foo)
+        String joined = String.join(".", segments);
+        if (segments.size() >= 2 && Character.isLowerCase(first.charAt(0))) {
+            return new ErasedType(joined, true);
+        }
+
+        // 6. External or same-package type without explicit import or CU declaration:
+        //    - If wildcard imports exist or package is blank, cannot uniquely qualify -> deterministic simple spelling, unverified
+        //    - If package is explicit and no wildcard imports exist, resolve via package deterministically without treating as verified resolver match
+        if (!wildcardImports.isEmpty() || pkg.isBlank()) {
+            return new ErasedType(joined, false);
+        }
+        return new ErasedType(pkg + "." + joined, false);
+    }
+
+    private static TypeDeclaration<?> findDirectMemberType(TypeDeclaration<?> owner, String name) {
+        for (BodyDeclaration<?> member : owner.getMembers()) {
+            if (member instanceof TypeDeclaration<?> td && td.getNameAsString().equals(name)) {
+                return td;
+            }
+        }
+        return null;
+    }
+
+    private static String buildTypeFqn(TypeDeclaration<?> type, String packageName) {
+        List<String> chain = new ArrayList<>();
+        chain.add(type.getNameAsString());
+        Node current = type.getParentNode().orElse(null);
+        while (current != null) {
+            if (current instanceof TypeDeclaration<?> parentType) {
+                chain.add(0, parentType.getNameAsString());
+            }
+            current = current.getParentNode().orElse(null);
+        }
+        String joined = String.join(".", chain);
+        return (packageName == null || packageName.isBlank()) ? joined : packageName + "." + joined;
+    }
+
+    private static boolean isJavaLangClass(List<String> segments) {
+        if (segments.isEmpty()) {
+            return false;
+        }
+        String binaryTail = String.join("$", segments);
+        try {
+            Class<?> cls = Class.forName("java.lang." + binaryTail, false, Object.class.getClassLoader());
+            return !cls.isSynthetic();
+        } catch (ClassNotFoundException | LinkageError e) {
+            return false;
+        }
     }
 
     // ── Chunk population ──────────────────────────────────────

@@ -216,6 +216,10 @@ public class RetrievalBenchmark {
         }
 
         long startTime = System.currentTimeMillis();
+        Boolean previousGraphOverride = (retrievalConfig != null) ? retrievalConfig.getGraphEnabledOverride() : null;
+        if (retrievalConfig != null && request.getGraphEnabled() != null) {
+            retrievalConfig.setGraphEnabledOverride(request.getGraphEnabled());
+        }
         try {
             boolean isCustom = request.isCustomQuestionMode();
             List<BenchmarkQueryDefinition> queries;
@@ -292,6 +296,10 @@ public class RetrievalBenchmark {
                     ? strategyOverride
                     : (retrievalConfig != null ? retrievalConfig.getStrategy() : RetrievalStrategy.DENSE);
             response.setEffectiveStrategy(effectiveStrategy.name());
+            boolean effectiveGraphEnabled = request.getGraphEnabled() != null
+                    ? request.getGraphEnabled()
+                    : (retrievalConfig != null && retrievalConfig.isGraphEnabled());
+            response.setGraphEnabled(effectiveGraphEnabled);
 
             if (summary.isHasGroundTruth()) {
                 log.info(
@@ -313,6 +321,9 @@ public class RetrievalBenchmark {
 
             return response;
         } finally {
+            if (retrievalConfig != null) {
+                retrievalConfig.setGraphEnabledOverride(previousGraphOverride);
+            }
             isRunning.set(false);
         }
     }

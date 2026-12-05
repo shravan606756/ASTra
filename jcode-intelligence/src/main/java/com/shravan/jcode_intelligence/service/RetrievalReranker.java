@@ -426,6 +426,10 @@ public class RetrievalReranker implements RerankingStrategy {
             if (dense2 instanceof Number n4) {
                 return n4.doubleValue();
             }
+            Object graphScore = meta.get(RetrievalConstants.METADATA_GRAPH_SCORE);
+            if (graphScore instanceof Number ng) {
+                return ng.doubleValue();
+            }
         }
         if (doc.getScore() != null) {
             return doc.getScore();

@@ -406,6 +406,7 @@ public class GenerationBenchmarkRunner {
             summary.setTotalPromptTokens(sumPromptTokens);
             summary.setTotalCompletionTokens(sumCompletionTokens);
             summary.setTotalTokens(sumTotalTokens);
+            summary.setAveragePromptTokens(countQueriesWithTokens > 0 ? round4((double) sumPromptTokens / countQueriesWithTokens) : null);
             summary.setAverageTokensPerQuery(countQueriesWithTokens > 0 ? round4((double) sumTotalTokens / countQueriesWithTokens) : null);
         }
 

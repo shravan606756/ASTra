@@ -21,8 +21,16 @@ public class RetrievalConfig {
     public static final int BASELINE_RRF_K = 60;
     public static final double BASELINE_DENSE_WEIGHT = 0.5;
     public static final double BASELINE_SPARSE_WEIGHT = 0.5;
+    public static final double BASELINE_GRAPH_WEIGHT = 0.4;
     public static final int BASELINE_MAX_CANDIDATE_DEPTH = 100;
     public static final float BASELINE_PACKAGE_NAME_BOOST = 1.0f;
+    public static final int BASELINE_GRAPH_MAX_HOPS = 2;
+    public static final double BASELINE_GRAPH_HOP_DECAY = 0.85;
+    public static final double BASELINE_GRAPH_MIN_SCORE = 0.25;
+    public static final int BASELINE_GRAPH_MAX_TIER = 2;
+    public static final int BASELINE_GRAPH_MAX_FANOUT_PER_NODE = 32;
+    public static final int BASELINE_GRAPH_MAX_VISITED_NODES = 200;
+    public static final int BASELINE_GRAPH_MAX_CANDIDATES = 20;
 
     @Value("${astra.retrieval.strategy:HYBRID}")
     private RetrievalStrategy strategy = RetrievalStrategy.HYBRID;
@@ -72,6 +80,38 @@ public class RetrievalConfig {
     @Value("${astra.retrieval.rrf.weight.sparse:0.5}")
     private double defaultSparseWeight = BASELINE_SPARSE_WEIGHT;
 
+    @Value("${astra.retrieval.rrf.weight.graph:0.4}")
+    private double defaultGraphWeight = BASELINE_GRAPH_WEIGHT;
+
+    @Value("${astra.retrieval.graph.enabled:true}")
+    private boolean graphEnabled = true;
+
+    private final ThreadLocal<Boolean> graphEnabledThreadOverride = new ThreadLocal<>();
+
+    @Value("${astra.retrieval.call-sites.enabled:true}")
+    private boolean callSitesEnabled = true;
+
+    @Value("${astra.retrieval.graph.max-hops:2}")
+    private int graphMaxHops = BASELINE_GRAPH_MAX_HOPS;
+
+    @Value("${astra.retrieval.graph.hop-decay:0.85}")
+    private double graphHopDecay = BASELINE_GRAPH_HOP_DECAY;
+
+    @Value("${astra.retrieval.graph.min-score:0.25}")
+    private double graphMinScoreThreshold = BASELINE_GRAPH_MIN_SCORE;
+
+    @Value("${astra.retrieval.graph.max-tier:2}")
+    private int graphMaxTier = BASELINE_GRAPH_MAX_TIER;
+
+    @Value("${astra.retrieval.graph.max-fanout-per-node:32}")
+    private int graphMaxFanoutPerNode = BASELINE_GRAPH_MAX_FANOUT_PER_NODE;
+
+    @Value("${astra.retrieval.graph.max-visited-nodes:200}")
+    private int graphMaxVisitedNodes = BASELINE_GRAPH_MAX_VISITED_NODES;
+
+    @Value("${astra.retrieval.graph.max-candidates:20}")
+    private int graphMaxCandidates = BASELINE_GRAPH_MAX_CANDIDATES;
+
     @Value("${astra.retrieval.max-candidate-depth:100}")
     private int maxCandidateDepth = BASELINE_MAX_CANDIDATE_DEPTH;
 
@@ -80,6 +120,7 @@ public class RetrievalConfig {
 
     private final Map<QueryIntent, Double> denseIntentWeights = new EnumMap<>(QueryIntent.class);
     private final Map<QueryIntent, Double> sparseIntentWeights = new EnumMap<>(QueryIntent.class);
+    private final Map<QueryIntent, Double> graphIntentWeights = new EnumMap<>(QueryIntent.class);
 
     public RetrievalConfig() {
         denseIntentWeights.put(QueryIntent.SEARCH, 0.3);
@@ -131,6 +172,30 @@ public class RetrievalConfig {
         }
         if (Double.isNaN(defaultSparseWeight) || defaultSparseWeight < 0.0) {
             throw new IllegalArgumentException("defaultSparseWeight must be non-negative, got: " + defaultSparseWeight);
+        }
+        if (Double.isNaN(defaultGraphWeight) || defaultGraphWeight < 0.0) {
+            throw new IllegalArgumentException("defaultGraphWeight must be non-negative, got: " + defaultGraphWeight);
+        }
+        if (graphMaxHops < 1) {
+            throw new IllegalArgumentException("astra.retrieval.graph.max-hops must be >= 1, got: " + graphMaxHops);
+        }
+        if (Double.isNaN(graphHopDecay) || graphHopDecay <= 0.0 || graphHopDecay >= 1.0) {
+            throw new IllegalArgumentException("astra.retrieval.graph.hop-decay must be in (0.0, 1.0), got: " + graphHopDecay);
+        }
+        if (Double.isNaN(graphMinScoreThreshold) || graphMinScoreThreshold < 0.0) {
+            throw new IllegalArgumentException("astra.retrieval.graph.min-score must be >= 0.0, got: " + graphMinScoreThreshold);
+        }
+        if (graphMaxTier < 1) {
+            throw new IllegalArgumentException("astra.retrieval.graph.max-tier must be >= 1, got: " + graphMaxTier);
+        }
+        if (graphMaxFanoutPerNode < 1) {
+            throw new IllegalArgumentException("astra.retrieval.graph.max-fanout-per-node must be >= 1, got: " + graphMaxFanoutPerNode);
+        }
+        if (graphMaxVisitedNodes < 1) {
+            throw new IllegalArgumentException("astra.retrieval.graph.max-visited-nodes must be >= 1, got: " + graphMaxVisitedNodes);
+        }
+        if (graphMaxCandidates < 1) {
+            throw new IllegalArgumentException("astra.retrieval.graph.max-candidates must be >= 1, got: " + graphMaxCandidates);
         }
         if (executorCorePoolSize < 1) {
             throw new IllegalArgumentException("astra.retrieval.executor.core-pool-size must be >= 1, got: " + executorCorePoolSize);
@@ -305,5 +370,111 @@ public class RetrievalConfig {
         if (intent != null) {
             sparseIntentWeights.put(intent, weight);
         }
+    }
+
+    public boolean isGraphEnabled() {
+        Boolean override = graphEnabledThreadOverride.get();
+        return override != null ? override : graphEnabled;
+    }
+
+    public Boolean getGraphEnabledOverride() {
+        return graphEnabledThreadOverride.get();
+    }
+
+    public void setGraphEnabledOverride(Boolean override) {
+        if (override == null) {
+            graphEnabledThreadOverride.remove();
+        } else {
+            graphEnabledThreadOverride.set(override);
+        }
+    }
+
+    public void setGraphEnabled(boolean graphEnabled) {
+        this.graphEnabled = graphEnabled;
+    }
+
+    public boolean isCallSitesEnabled() {
+        return callSitesEnabled;
+    }
+
+    public void setCallSitesEnabled(boolean callSitesEnabled) {
+        this.callSitesEnabled = callSitesEnabled;
+    }
+
+    public double getDefaultGraphWeight() {
+        return defaultGraphWeight;
+    }
+
+    public void setDefaultGraphWeight(double defaultGraphWeight) {
+        this.defaultGraphWeight = defaultGraphWeight;
+    }
+
+    public double getGraphWeight(QueryIntent intent) {
+        if (intent != null && graphIntentWeights.containsKey(intent)) {
+            return graphIntentWeights.get(intent);
+        }
+        return defaultGraphWeight;
+    }
+
+    public void setGraphWeight(QueryIntent intent, double weight) {
+        if (intent != null) {
+            graphIntentWeights.put(intent, weight);
+        }
+    }
+
+    public int getGraphMaxHops() {
+        return graphMaxHops;
+    }
+
+    public void setGraphMaxHops(int graphMaxHops) {
+        this.graphMaxHops = graphMaxHops;
+    }
+
+    public double getGraphHopDecay() {
+        return graphHopDecay;
+    }
+
+    public void setGraphHopDecay(double graphHopDecay) {
+        this.graphHopDecay = graphHopDecay;
+    }
+
+    public double getGraphMinScoreThreshold() {
+        return graphMinScoreThreshold;
+    }
+
+    public void setGraphMinScoreThreshold(double graphMinScoreThreshold) {
+        this.graphMinScoreThreshold = graphMinScoreThreshold;
+    }
+
+    public int getGraphMaxTier() {
+        return graphMaxTier;
+    }
+
+    public void setGraphMaxTier(int graphMaxTier) {
+        this.graphMaxTier = graphMaxTier;
+    }
+
+    public int getGraphMaxFanoutPerNode() {
+        return graphMaxFanoutPerNode;
+    }
+
+    public void setGraphMaxFanoutPerNode(int graphMaxFanoutPerNode) {
+        this.graphMaxFanoutPerNode = graphMaxFanoutPerNode;
+    }
+
+    public int getGraphMaxVisitedNodes() {
+        return graphMaxVisitedNodes;
+    }
+
+    public void setGraphMaxVisitedNodes(int graphMaxVisitedNodes) {
+        this.graphMaxVisitedNodes = graphMaxVisitedNodes;
+    }
+
+    public int getGraphMaxCandidates() {
+        return graphMaxCandidates;
+    }
+
+    public void setGraphMaxCandidates(int graphMaxCandidates) {
+        this.graphMaxCandidates = graphMaxCandidates;
     }
 }

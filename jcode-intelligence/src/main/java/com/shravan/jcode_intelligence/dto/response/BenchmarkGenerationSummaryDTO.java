@@ -18,6 +18,7 @@ public class BenchmarkGenerationSummaryDTO {
     private Long totalPromptTokens;
     private Long totalCompletionTokens;
     private Long totalTokens;
+    private Double averagePromptTokens;
     private Double averageTokensPerQuery;
 
     // ── Semantic Quality Metrics ───────────────────
@@ -213,5 +214,13 @@ public class BenchmarkGenerationSummaryDTO {
 
     public void setRevisionStatus(String revisionStatus) {
         this.revisionStatus = revisionStatus;
+    }
+
+    public Double getAveragePromptTokens() {
+        return averagePromptTokens;
+    }
+
+    public void setAveragePromptTokens(Double averagePromptTokens) {
+        this.averagePromptTokens = averagePromptTokens;
     }
 }

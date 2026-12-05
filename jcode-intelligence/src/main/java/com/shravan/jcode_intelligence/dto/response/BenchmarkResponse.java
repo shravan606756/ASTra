@@ -20,6 +20,7 @@ public class BenchmarkResponse {
     private String retrievalConfiguration;
     private String effectiveStrategy;
     private String rerankingStrategy;
+    private Boolean graphEnabled;
     private int topK;
     private int failedQueryCount;
     private String timestamp;
@@ -110,6 +111,14 @@ public class BenchmarkResponse {
 
     public void setRerankingStrategy(String rerankingStrategy) {
         this.rerankingStrategy = rerankingStrategy;
+    }
+
+    public Boolean getGraphEnabled() {
+        return graphEnabled;
+    }
+
+    public void setGraphEnabled(Boolean graphEnabled) {
+        this.graphEnabled = graphEnabled;
     }
 
     public int getFailedQueryCount() {

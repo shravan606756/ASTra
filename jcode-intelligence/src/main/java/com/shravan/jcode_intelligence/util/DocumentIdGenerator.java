@@ -87,23 +87,28 @@ public final class DocumentIdGenerator {
         if (path == null || path.isBlank()) {
             return "";
         }
+        String normalized = path.replace('\\', '/').trim();
         if (checkoutRoot != null) {
+            String slashRoot = checkoutRoot.toString().replace('\\', '/').trim();
+            while (slashRoot.endsWith("/") && slashRoot.length() > 1) {
+                slashRoot = slashRoot.substring(0, slashRoot.length() - 1);
+            }
+            if (!slashRoot.isEmpty() && normalized.length() > slashRoot.length()
+                    && normalized.startsWith(slashRoot)
+                    && normalized.charAt(slashRoot.length()) == '/') {
+                return stripLeadingSlashes(normalized.substring(slashRoot.length() + 1));
+            }
             try {
-                java.nio.file.Path cp = java.nio.file.Path.of(path);
+                java.nio.file.Path cp = java.nio.file.Path.of(normalized);
                 java.nio.file.Path root = checkoutRoot.toAbsolutePath().normalize();
                 java.nio.file.Path abs = cp.isAbsolute() ? cp.normalize() : root.resolve(cp).normalize();
                 if (abs.startsWith(root)) {
-                    java.nio.file.Path rel = root.relativize(abs);
-                    String relStr = rel.toString().replace('\\', '/').trim();
-                    while (relStr.startsWith("/")) {
-                        relStr = relStr.substring(1);
-                    }
-                    return relStr;
+                    String relStr = abs.equals(root) ? "" : root.relativize(abs).toString().replace('\\', '/').trim();
+                    return stripLeadingSlashes(relStr);
                 }
             } catch (Exception ignored) {
             }
         }
-        String normalized = path.replace('\\', '/').trim();
         java.util.regex.Matcher m = KNOWN_CHECKOUT_ROOT_PATTERN.matcher(normalized);
         if (m.matches() && m.group(1) != null && !m.group(1).isBlank()) {
             normalized = m.group(1);
@@ -116,10 +121,15 @@ public final class DocumentIdGenerator {
         if (normalized.length() >= 3 && Character.isLetter(normalized.charAt(0)) && normalized.charAt(1) == ':' && normalized.charAt(2) == '/') {
             normalized = normalized.substring(3);
         }
-        while (normalized.startsWith("/")) {
-            normalized = normalized.substring(1);
+        return stripLeadingSlashes(normalized);
+    }
+
+    private static String stripLeadingSlashes(String value) {
+        String s = value;
+        while (s.startsWith("/")) {
+            s = s.substring(1);
         }
-        return normalized;
+        return s;
     }
 
     /**
@@ -166,7 +176,7 @@ public final class DocumentIdGenerator {
         }
         if (!safeSig.isEmpty()) {
             seed.append(':').append(safeSig);
-        } else if (!lineRange.isEmpty()) {
+        } else if (safeChunkId.isEmpty() && !lineRange.isEmpty()) {
             seed.append(':').append(lineRange);
         }
         if (!frag.isEmpty()) {
@@ -264,7 +274,7 @@ public final class DocumentIdGenerator {
 
         List<String> paramTypes = new ArrayList<>(rawParams.size());
         for (String param : rawParams) {
-            String cleanParam = param.replaceAll("@[A-Za-z0-9_$.]+(?:\\([^)]*\\))?\\s*", "").trim();
+            String cleanParam = stripTypeAnnotations(param).trim();
             cleanParam = cleanParam.replaceAll("^(?:final|volatile)\\s+", "").trim();
 
             int pDepth = 0;
@@ -278,20 +288,83 @@ public final class DocumentIdGenerator {
                 }
             }
 
+            String typeOnly;
             if (lastSpaceOutsideGenerics > 0) {
                 String typePart = cleanParam.substring(0, lastSpaceOutsideGenerics).trim();
                 String namePart = cleanParam.substring(lastSpaceOutsideGenerics + 1).trim();
                 if (isValidJavaIdentifier(namePart)) {
-                    paramTypes.add(typePart);
+                    typeOnly = typePart;
                 } else {
-                    paramTypes.add(cleanParam);
+                    typeOnly = cleanParam;
                 }
             } else {
-                paramTypes.add(cleanParam);
+                typeOnly = cleanParam;
             }
+            paramTypes.add(eraseRawParameterTypeString(typeOnly));
         }
 
         return name + "(" + String.join(",", paramTypes) + ")";
+    }
+
+    private static String stripTypeAnnotations(String input) {
+        if (input == null || input.indexOf('@') < 0) {
+            return input == null ? "" : input;
+        }
+        StringBuilder out = new StringBuilder(input.length());
+        int i = 0;
+        while (i < input.length()) {
+            char c = input.charAt(i);
+            if (c == '@') {
+                i++;
+                while (i < input.length() && (Character.isJavaIdentifierPart(input.charAt(i)) || input.charAt(i) == '.')) {
+                    i++;
+                }
+                while (i < input.length() && Character.isWhitespace(input.charAt(i))) {
+                    i++;
+                }
+                if (i < input.length() && input.charAt(i) == '(') {
+                    int parenDepth = 1;
+                    i++;
+                    while (i < input.length() && parenDepth > 0) {
+                        char pc = input.charAt(i++);
+                        if (pc == '(') parenDepth++;
+                        else if (pc == ')') parenDepth--;
+                    }
+                }
+                while (i < input.length() && Character.isWhitespace(input.charAt(i))) {
+                    i++;
+                }
+                continue;
+            }
+            out.append(c);
+            i++;
+        }
+        return out.toString();
+    }
+
+    private static String eraseRawParameterTypeString(String typeStr) {
+        if (typeStr == null || typeStr.isEmpty()) {
+            return "";
+        }
+        StringBuilder noGenerics = new StringBuilder(typeStr.length());
+        int angleDepth = 0;
+        for (int i = 0; i < typeStr.length(); i++) {
+            char c = typeStr.charAt(i);
+            if (c == '<') {
+                angleDepth++;
+            } else if (c == '>') {
+                if (angleDepth > 0) {
+                    angleDepth--;
+                }
+            } else if (angleDepth == 0) {
+                noGenerics.append(c);
+            }
+        }
+        String normalized = noGenerics.toString().replaceAll("\\s+", "");
+        if (normalized.endsWith("...")) {
+            normalized = normalized.substring(0, normalized.length() - 3) + "[]";
+        }
+        return normalized;
     }
 
     private static boolean isValidJavaIdentifier(String s) {

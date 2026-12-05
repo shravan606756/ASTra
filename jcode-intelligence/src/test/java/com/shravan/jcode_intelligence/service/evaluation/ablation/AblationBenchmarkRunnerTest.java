@@ -1,0 +1,544 @@
+package com.shravan.jcode_intelligence.service.evaluation.ablation;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.shravan.jcode_intelligence.config.IntentRetrievalConfig;
+import com.shravan.jcode_intelligence.config.RetrievalConfig;
+import com.shravan.jcode_intelligence.dto.request.ChatMode;
+import com.shravan.jcode_intelligence.llm.LLMClient;
+import com.shravan.jcode_intelligence.llm.LLMResponse;
+import com.shravan.jcode_intelligence.llm.PromptBuilder;
+import com.shravan.jcode_intelligence.llm.PromptRouter;
+import com.shravan.jcode_intelligence.llm.PromptTemplateLoader;
+import com.shravan.jcode_intelligence.model.QueryIntent;
+import com.shravan.jcode_intelligence.model.RetrievalStrategy;
+import com.shravan.jcode_intelligence.model.benchmark.BenchmarkQueryDefinition;
+import com.shravan.jcode_intelligence.model.benchmark.BenchmarkSuite;
+import com.shravan.jcode_intelligence.model.benchmark.ExpectedEdgeDefinition;
+import com.shravan.jcode_intelligence.model.benchmark.RelevantChunkDefinition;
+import com.shravan.jcode_intelligence.service.ArchitectureAnalyzer;
+import com.shravan.jcode_intelligence.service.ArchitectureContextBuilder;
+import com.shravan.jcode_intelligence.service.RetrievalConstants;
+import com.shravan.jcode_intelligence.service.RetrievalEvaluator;
+import com.shravan.jcode_intelligence.service.RetrievalService;
+import com.shravan.jcode_intelligence.service.evaluation.ablation.AblationReport.*;
+import com.shravan.jcode_intelligence.service.evaluation.citation.CitationMetricsCalculator;
+import com.shravan.jcode_intelligence.service.evaluation.citation.CitationParser;
+import com.shravan.jcode_intelligence.service.evaluation.citation.CitationValidator;
+import com.shravan.jcode_intelligence.service.evaluation.generation.GenerationBenchmarkRunner;
+import com.shravan.jcode_intelligence.service.evaluation.generation.GenerationEvaluator;
+import com.shravan.jcode_intelligence.service.evaluation.generation.LlmRetryHelper;
+import org.eclipse.jgit.api.Git;
+import org.eclipse.jgit.revwalk.RevCommit;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.springframework.ai.chat.prompt.ChatOptions;
+import org.springframework.ai.document.Document;
+import org.springframework.core.io.DefaultResourceLoader;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.RowMapper;
+
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.*;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+/**
+ * Deterministic CI test suite validating the controlled {@code A2}..{@code A10} evaluation harness,
+ * invariant enforcement, post-trim span fraction, shown-span signature-only evidence rules,
+ * edge precision/recall, revision-aware citation/faithfulness judging, pinned metadata, and
+ * failure/fallback tracking without live LLM inference.
+ */
+class AblationBenchmarkRunnerTest {
+
+    @TempDir
+    Path tempDir;
+
+    private static Document doc(String id, String file, String cls, String elem, int start, int end,
+                                String code, Map<String, Object> extra) {
+        Map<String, Object> meta = new LinkedHashMap<>();
+        meta.put("repositoryId", "ablation-repo");
+        meta.put("filePath", file);
+        meta.put("className", cls);
+        meta.put("elementName", elem);
+        meta.put("methodName", elem);
+        meta.put("type", cls.equals(elem) ? "CLASS" : "METHOD");
+        meta.put("startLine", start);
+        meta.put("endLine", end);
+        meta.put("chunkId", id);
+        if (extra != null) {
+            meta.putAll(extra);
+        }
+        return new Document(id, code, meta);
+    }
+
+    private static PromptBuilder createPromptBuilder() {
+        JdbcTemplate stubJdbc = new JdbcTemplate() {
+            @Override
+            @SuppressWarnings("unchecked")
+            public <T> T queryForObject(String sql, Class<T> requiredType, Object... args) {
+                return requiredType == Integer.class ? (T) Integer.valueOf(1) : null;
+            }
+
+            @Override
+            public <T> List<T> query(String sql, Object[] args, RowMapper<T> rowMapper) {
+                return List.of();
+            }
+        };
+        return new PromptBuilder(new PromptRouter(), new PromptTemplateLoader(new DefaultResourceLoader()),
+                new ArchitectureContextBuilder(stubJdbc), new ArchitectureAnalyzer());
+    }
+
+    @Test
+    @DisplayName("Runs A2..A10 under pinned invariants with Recall@5/10/20, MRR, nDCG@10, edge P/R, clean checkout citation/faithfulness, and fallbacks")
+    void testA2ThroughA10StandardSuiteDeterministicOnCleanPinnedCheckout() throws Exception {
+        // 1. Create clean pinned JGit checkout
+        Path repoDir = tempDir.resolve("clean-checkout");
+        Path pkg = repoDir.resolve("src/main/java/com/acme");
+        Files.createDirectories(pkg);
+        Path entryFile = pkg.resolve("Controller.java");
+        Path serviceFile = pkg.resolve("PaymentService.java");
+        Path implFile = pkg.resolve("CardProcessor.java");
+
+        Files.writeString(entryFile, """
+                package com.acme;
+                public class Controller {
+                    public void handle() {
+                        new PaymentService().process();
+                    }
+                }
+                """, StandardCharsets.UTF_8);
+        Files.writeString(serviceFile, """
+                package com.acme;
+                public class PaymentService {
+                    public void process() {
+                        new CardProcessor().charge();
+                    }
+                }
+                """, StandardCharsets.UTF_8);
+        Files.writeString(implFile, """
+                package com.acme;
+                public class CardProcessor {
+                    public void charge() {
+                    }
+                }
+                """, StandardCharsets.UTF_8);
+
+        String pinnedRevision;
+        try (Git git = Git.init().setDirectory(repoDir.toFile()).call()) {
+            git.add().addFilepattern(".").call();
+            RevCommit commit = git.commit().setMessage("Pinned fixture").setAuthor("CI", "ci@test").call();
+            pinnedRevision = commit.getId().getName();
+        }
+
+        // 2. Capture indexing metrics once for shared indexed content across all arms A2..A10
+        AblationBenchmarkRunner.IndexingMeasurement idxMeasure = AblationBenchmarkRunner.measureIndexing(() -> {
+            // deterministic lightweight indexing simulation
+            int sum = 0;
+            for (int i = 0; i < 100; i++) sum += i;
+            assertTrue(sum > 0);
+        });
+        assertTrue(idxMeasure.peakHeapBytes() > 0);
+
+        Document entryDoc = doc("doc-ctrl", "src/main/java/com/acme/Controller.java", "Controller", "handle",
+                3, 5, "public void handle() { new PaymentService().process(); }", Map.of());
+        Document serviceDoc = doc("doc-svc", "src/main/java/com/acme/PaymentService.java", "PaymentService", "process",
+                3, 5, "public void process() { new CardProcessor().charge(); }",
+                Map.of(RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_GRAPH),
+                        RetrievalConstants.METADATA_GRAPH_TRIPLETS, List.of("Controller.handle -[CALLS]-> PaymentService.process")));
+        Document implDoc = doc("doc-impl", "src/main/java/com/acme/CardProcessor.java", "CardProcessor", "charge",
+                3, 4, "public void charge() {}",
+                Map.of(RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_GRAPH),
+                        RetrievalConstants.METADATA_GRAPH_TRIPLETS, List.of(
+                                "Controller.handle -[CALLS]-> PaymentService.process",
+                                "PaymentService.process -[INTERFACE_DISPATCH]-> CardProcessor.charge")));
+        List<Document> distractors = new ArrayList<>();
+        for (int i = 0; i < 18; i++) {
+            distractors.add(doc("noise-" + i, "src/main/java/com/acme/PaymentService.java", "PaymentService", "noop" + i,
+                    1, 2, "void noop" + i + "() {}", Map.of()));
+        }
+
+        RetrievalConfig retrievalConfig = new RetrievalConfig();
+        IntentRetrievalConfig intentConfig = new IntentRetrievalConfig();
+        PromptBuilder promptBuilder = createPromptBuilder();
+
+        // RetrievalService deterministic arm-aware mock returning consistent behavior per arm
+        RetrievalService armAwareRetrieval = new RetrievalService() {
+            @Override
+            public RetrievalDiagnostics retrieveWithDiagnostics(String query, int topK, String repositoryId,
+                                                                ChatMode mode, RetrievalStrategy strategy,
+                                                                String rerankingStrategy) {
+                if ("Q_FAIL".equals(query)) {
+                    throw new RuntimeException("Simulated retrieval timeout");
+                }
+                List<Document> docs = new ArrayList<>();
+                Map<String, Object> fallbackMeta = new LinkedHashMap<>(entryDoc.getMetadata());
+                if (strategy == RetrievalStrategy.SPARSE) {
+                    // Simulate dense degradation flag cleanly only when tested
+                    docs.add(entryDoc);
+                } else if (!retrievalConfig.isGraphEnabled()) {
+                    docs.add(entryDoc);
+                    docs.addAll(distractors.subList(0, 8));
+                    docs.add(serviceDoc); // pushed beyond rank 5 in non-graph arms
+                } else {
+                    docs.add(entryDoc);
+                    docs.add(serviceDoc);
+                    if (retrievalConfig.getGraphMaxTier() >= 2 && retrievalConfig.getGraphMaxHops() >= 2) {
+                        docs.add(implDoc);
+                    }
+                    docs.addAll(distractors);
+                }
+                String graphStatus = retrievalConfig.isGraphEnabled()
+                        ? (retrievalConfig.getGraphMaxTier() >= 3 ? "COHERENT" : "COHERENT")
+                        : null;
+                return new RetrievalDiagnostics(
+                        docs.subList(0, Math.min(topK, docs.size())),
+                        docs,
+                        Map.of("vector", docs.size()),
+                        QueryIntent.RELATIONSHIP,
+                        strategy,
+                        rerankingStrategy,
+                        8L, 5L, 2L,
+                        rerankingStrategy,
+                        null, 512, Math.min(10, docs.size()),
+                        graphStatus, null
+                );
+            }
+
+            @Override public List<Document> retrieve(String query, int topK, String repositoryId, ChatMode mode, RetrievalStrategy strategy) { return List.of(); }
+            @Override public List<Document> retrieve(String query, int topK, String repositoryId, ChatMode mode) { return List.of(); }
+            @Override public List<Document> retrieve(String query, int topK, String repositoryId) { return List.of(); }
+            @Override public List<Document> retrieve(String query, int topK) { return List.of(); }
+            @Override public List<Document> retrieve(String query) { return List.of(); }
+        };
+
+        // Deterministic offline LLMClient serving both generator & judge calls
+        LLMClient deterministicLlm = new LLMClient(null) {
+            @Override
+            public LLMResponse generateWithUsage(String prompt, ChatOptions options) {
+                if (prompt != null && prompt.contains("CLAIM VERIFICATION")) {
+                    // Fallback match
+                    return judgeResponse();
+                }
+                if (prompt != null && prompt.contains("INLINE CITATIONS TO VERIFY")) {
+                    return judgeResponse();
+                }
+                return new LLMResponse(
+                        "Controller handles request [cite: src/main/java/com/acme/Controller.java:3-5#handle].",
+                        120, 30, 15L, "det-gen-model");
+            }
+
+            private LLMResponse judgeResponse() {
+                return new LLMResponse("""
+                        {
+                          "claims": [
+                            { "claim": "Controller invokes handle", "verdict": "SUPPORTED" }
+                          ],
+                          "relevancyRating": 5,
+                          "correctnessRating": 5,
+                          "citationVerdicts": [
+                            { "citationIndex": 0, "verdict": "SUPPORTED", "rationale": "Exact span match" }
+                          ]
+                        }
+                        """, 90, 25, 10L, "det-judge-model");
+            }
+        };
+
+        PromptTemplateLoader tplLoader = new PromptTemplateLoader(new DefaultResourceLoader());
+        GenerationBenchmarkRunner genRunner = new GenerationBenchmarkRunner(
+                promptBuilder,
+                deterministicLlm,
+                new LlmRetryHelper(1, 0, 1.0, 0, 0),
+                new CitationParser(),
+                new CitationValidator(),
+                new CitationMetricsCalculator(),
+                new GenerationEvaluator(deterministicLlm, new LlmRetryHelper(1, 0, 1.0, 0, 0), tplLoader),
+                10
+        );
+
+        BenchmarkQueryDefinition q1 = new BenchmarkQueryDefinition(
+                "Q1", "How does Controller handle trigger CardProcessor charge?", "Workflow", "ablation-repo",
+                "RELATIONSHIP",
+                List.of(
+                        new RelevantChunkDefinition("src/main/java/com/acme/Controller.java", "handle", 3, 5, 3),
+                        new RelevantChunkDefinition("src/main/java/com/acme/PaymentService.java", "process", 3, 5, 3),
+                        new RelevantChunkDefinition("src/main/java/com/acme/CardProcessor.java", "charge", 3, 4, 2)
+                ),
+                "Controller.handle invokes PaymentService.process and CardProcessor.charge.",
+                List.of("src/main/java/com/acme/Controller.java")
+        );
+        q1.setExpectedEdges(List.of(
+                new ExpectedEdgeDefinition("Controller.handle", "CALLS", "PaymentService.process"),
+                new ExpectedEdgeDefinition("PaymentService.process", "INTERFACE_DISPATCH", "CardProcessor.charge")
+        ));
+        q1.setSourceRevision(pinnedRevision);
+
+        BenchmarkQueryDefinition qFail = new BenchmarkQueryDefinition(
+                "Q_FAIL", "Q_FAIL", "Negative", "ablation-repo",
+                "RELATIONSHIP", List.of(), null, List.of());
+
+        BenchmarkSuite suite = new BenchmarkSuite("ci-ablation", "Clean pinned checkout ablation", "1.0",
+                "ablation-repo", List.of(q1, qFail));
+        suite.setSourceRevision(pinnedRevision);
+
+        ArmInvariantConfig invariants = new ArmInvariantConfig(
+                "ablation-repo",
+                "idx-sha256-fixed",
+                "heuristic",
+                12,
+                5,      // shared prompt doc limit
+                6000,   // shared prompt size
+                500,    // shared reserve
+                repoDir.toString(),
+                pinnedRevision,
+                "det-embed-768",
+                "det-gen-model",
+                new JudgeSettings("det-judge-model", 0.0, true, AblationArm.sha256Hex("generation-judge.st")),
+                WarmColdState.COLD,
+                idxMeasure.indexTimeMs(),
+                idxMeasure.peakHeapBytes(),
+                true
+        );
+
+        AblationBenchmarkRunner runner = new AblationBenchmarkRunner(
+                armAwareRetrieval, new RetrievalEvaluator(), promptBuilder,
+                retrievalConfig, intentConfig, null, genRunner);
+
+        AblationSuiteReport report = runner.runStandardSuite(suite, invariants);
+
+        // Must run all 9 arms A2..A10
+        assertEquals(9, report.armResults().size());
+        Set<String> checksums = new HashSet<>();
+        ArmEvaluationResult a4 = null;
+        ArmEvaluationResult a9 = null;
+
+        for (ArmEvaluationResult res : report.armResults()) {
+            PinnedRunMetadata pin = res.pinnedMetadata();
+            assertEquals("heuristic", pin.rerankingStrategy());
+            assertEquals(12, pin.finalTopK());
+            assertEquals(5, pin.maxContextDocuments());
+            assertEquals(6000, pin.maxContextSize());
+            assertEquals(500, pin.reservedResponseSize());
+            assertEquals("idx-sha256-fixed", pin.indexedContentDigest());
+            assertEquals(pinnedRevision, pin.sourceRevision());
+            assertEquals("MATCHED", pin.revisionStatus(), "Clean pinned checkout must verify MATCHED");
+            assertEquals(WarmColdState.COLD, pin.warmColdState());
+            assertEquals("det-embed-768", pin.embeddingModel());
+            assertEquals("det-gen-model", pin.generationModel());
+            assertNotNull(pin.hardware());
+            assertTrue(checksums.add(pin.policyChecksum()), "Each distinct arm policy must produce a unique SHA-256 checksum");
+
+            ArmEvaluationMetrics m = res.metrics();
+            assertNotNull(m.recallAt5());
+            assertNotNull(m.recallAt10());
+            assertNotNull(m.recallAt20());
+            assertNotNull(m.mrr());
+            assertNotNull(m.ndcgAt10());
+            assertNotNull(m.suppliedSpanFraction());
+            assertNotNull(m.allEvidenceHitRate());
+            assertNotNull(m.contextPrecision());
+            assertNotNull(m.edgePrecision());
+            assertNotNull(m.edgeRecall());
+            assertEquals(1.0, m.faithfulness(), 0.0001);
+            assertEquals(1.0, m.citationPrecision(), 0.0001);
+            assertEquals(1.0, m.citationRecall(), 0.0001);
+            assertTrue(m.totalPromptTokens() > 0);
+            assertTrue(res.failuresAndFallbacks().failedQueries() == 1, "Q_FAIL timeout failure must be recorded");
+            assertEquals(1, res.failuresAndFallbacks().timeoutQueries());
+
+            if (res.arm() == AblationArm.A4) a4 = res;
+            if (res.arm() == AblationArm.A9) a9 = res;
+        }
+
+        assertNotNull(a4);
+        assertNotNull(a9);
+        assertTrue(a9.metrics().recallAt5() > a4.metrics().recallAt5(),
+                "Graph arm A9 must exceed non-graph A4 on Recall@5");
+        assertEquals(1.0, a9.metrics().suppliedSpanFraction(), 0.0001);
+        assertEquals(1.0, a9.metrics().allEvidenceHitRate(), 0.0001);
+        assertEquals(1.0, a9.metrics().edgeRecall(), 0.0001);
+        assertEquals(1.0, a9.metrics().edgePrecision(), 0.0001);
+        assertEquals(0.0, a4.metrics().edgeRecall(), 0.0001);
+
+        String markdown = report.formatMarkdownTable();
+        assertTrue(markdown.contains("| A2 |"));
+        assertTrue(markdown.contains("| A10 |"));
+    }
+
+    @Test
+    @DisplayName("Dirty git checkout withholds citation & faithfulness judging via revision-aware path")
+    void testDirtyCheckoutWithholdsCitationAndFaithfulness() throws Exception {
+        Path repoDir = tempDir.resolve("dirty-checkout");
+        Path pkg = repoDir.resolve("src/main/java/com/acme");
+        Files.createDirectories(pkg);
+        Path f = pkg.resolve("Foo.java");
+        Files.writeString(f, "package com.acme;\npublic class Foo {\n public void run() {}\n}\n", StandardCharsets.UTF_8);
+
+        String rev;
+        try (Git git = Git.init().setDirectory(repoDir.toFile()).call()) {
+            git.add().addFilepattern(".").call();
+            rev = git.commit().setMessage("init").setAuthor("CI", "ci@test").call().getId().getName();
+        }
+        // Dirty working tree after commit
+        Files.writeString(f, "package com.acme;\npublic class Foo {\n public void run() { /* dirty */ }\n}\n", StandardCharsets.UTF_8);
+
+        Document d = doc("d1", "src/main/java/com/acme/Foo.java", "Foo", "run", 2, 4, "public void run() {}", Map.of());
+        RetrievalService fixedSvc = mockService(d, "COHERENT", null);
+        LLMClient stubLlm = new LLMClient(null) {
+            @Override
+            public LLMResponse generateWithUsage(String prompt, ChatOptions options) {
+                if (prompt.contains("INLINE CITATIONS TO VERIFY")) {
+                    return new LLMResponse("{\"claims\":[{\"claim\":\"c\",\"verdict\":\"SUPPORTED\"}],\"relevancyRating\":5,\"correctnessRating\":5,\"citationVerdicts\":[]}", 10, 10, 5L, "j");
+                }
+                return new LLMResponse("Foo runs [cite: src/main/java/com/acme/Foo.java:2-4#run].", 10, 10, 5L, "g");
+            }
+        };
+
+        PromptBuilder pb = createPromptBuilder();
+        GenerationBenchmarkRunner genRunner = new GenerationBenchmarkRunner(
+                pb, stubLlm, new LlmRetryHelper(1, 0, 1.0, 0, 0),
+                new CitationParser(), new CitationValidator(), new CitationMetricsCalculator(),
+                new GenerationEvaluator(stubLlm, new LlmRetryHelper(1, 0, 1.0, 0, 0),
+                        new PromptTemplateLoader(new DefaultResourceLoader())),
+                10);
+
+        BenchmarkQueryDefinition q = new BenchmarkQueryDefinition(
+                "Q1", "Explain Foo.run", "Method", "ablation-repo", "METHOD",
+                List.of(new RelevantChunkDefinition("src/main/java/com/acme/Foo.java", "run", 2, 4, 3)),
+                "Foo runs.", List.of("src/main/java/com/acme/Foo.java"));
+        BenchmarkSuite suite = new BenchmarkSuite("dirty-check", "", "1.0", "ablation-repo", List.of(q));
+
+        ArmInvariantConfig invariants = new ArmInvariantConfig(
+                "ablation-repo", "idx-1", "heuristic", 5, 5, 4000, 200,
+                repoDir.toString(), rev, "embed", "gen",
+                new JudgeSettings("j", 0.0, true, "digest"),
+                WarmColdState.WARM, 12L, 1024L, true);
+
+        AblationBenchmarkRunner runner = new AblationBenchmarkRunner(
+                fixedSvc, new RetrievalEvaluator(), pb,
+                new RetrievalConfig(), new IntentRetrievalConfig(), null, genRunner);
+
+        AblationSuiteReport report = runner.runArms(suite, List.of(AblationArm.A9), invariants);
+        ArmEvaluationResult res = report.armResults().get(0);
+
+        assertEquals("DIRTY", res.pinnedMetadata().revisionStatus());
+        assertEquals(WarmColdState.WARM, res.pinnedMetadata().warmColdState());
+        assertNull(res.metrics().faithfulness(), "Faithfulness must not be reported when checkout is DIRTY");
+        assertNull(res.metrics().citationPrecision(), "Citation precision must be null when checkout is DIRTY");
+        assertNull(res.metrics().citationRecall(), "Citation recall must be null when checkout is DIRTY");
+        assertEquals(1, res.failuresAndFallbacks().skippedCitations());
+    }
+
+    @Test
+    @DisplayName("Signature-only evidence is credited ONLY for shown spans and excludes omitted signatures or omitted docs")
+    void testSignatureOnlyEvidenceOnlyCountsShownSpans() {
+        RetrievalEvaluator evaluator = new RetrievalEvaluator();
+
+        String shownClassText = """
+                public class Service {
+                    public void shownMethod(String arg);
+                    // ... 2 additional method signatures omitted from class summary
+                    // hiddenMethod() omitted
+                }
+                """;
+        Document sigChunkShown = doc("sig-1", "src/main/java/com/acme/Service.java", "Service", "Service",
+                1, 50, shownClassText, Map.of("signatureOnly", true));
+
+        Document sigChunkDifferentSpan = doc("sig-2", "src/main/java/com/acme/Service.java", "Service", "other",
+                60, 80, "public void outsideMethod();", Map.of("signatureOnly", true));
+
+        RelevantChunkDefinition gtShown = new RelevantChunkDefinition("src/main/java/com/acme/Service.java", "shownMethod", 10, 20, 2);
+        gtShown.setSignatureOnly(true);
+
+        RelevantChunkDefinition gtOmittedComment = new RelevantChunkDefinition("src/main/java/com/acme/Service.java", "hiddenMethod", 30, 40, 2);
+        gtOmittedComment.setSignatureOnly(true);
+
+        RelevantChunkDefinition gtOutOfSpan = new RelevantChunkDefinition("src/main/java/com/acme/Service.java", "outsideMethod", 5, 15, 2);
+        gtOutOfSpan.setSignatureOnly(true);
+
+        assertTrue(evaluator.matchesShownSpanSignatureOnly(sigChunkShown, gtShown),
+                "Shown signature inside overlapping span must be credited");
+        assertFalse(evaluator.matchesShownSpanSignatureOnly(sigChunkShown, gtOmittedComment),
+                "Omitted signature comment must NOT be credited as signature-only evidence");
+        assertFalse(evaluator.matchesShownSpanSignatureOnly(sigChunkDifferentSpan, gtOutOfSpan),
+                "Signature in non-overlapping [60-80] span must NOT satisfy [5-15]");
+
+        // Prompt-trimmed evaluation counts ONLY supplied documents (not omitted docs)
+        RetrievalEvaluator.SuppliedAndEdgeMetrics metrics = evaluator.evaluateSuppliedAndEdges(
+                List.of(sigChunkShown), List.of(gtShown, gtOmittedComment, gtOutOfSpan), List.of());
+        assertEquals(1.0 / 3.0, metrics.suppliedSpanFraction(), 1e-6);
+        assertEquals(1, metrics.signatureOnlyMatchedCount());
+    }
+
+    @Test
+    @DisplayName("Records dense, sparse, graph, and reranker fallback counts and runs deterministically without LLM inference")
+    void testFallbackCountsAndDeterministicNoInferenceMode() {
+        Document fallbackDoc = doc("df-1", "src/main/java/com/acme/A.java", "A", "m", 1, 5, "void m() {}",
+                Map.of(RetrievalConstants.METADATA_RETRIEVAL_STATUS, RetrievalConstants.STATUS_DEGRADED_SPARSE_UNAVAILABLE));
+
+        RetrievalService fallbackSvc = new RetrievalService() {
+            @Override
+            public RetrievalDiagnostics retrieveWithDiagnostics(String query, int topK, String repositoryId,
+                                                                ChatMode mode, RetrievalStrategy strategy,
+                                                                String rerankingStrategy) {
+                return new RetrievalDiagnostics(List.of(fallbackDoc), List.of(fallbackDoc), Map.of("vector", 1),
+                        QueryIntent.METHOD, strategy, rerankingStrategy, 6L, 4L, 1L,
+                        "heuristic", "ONNX session unavailable", 512, 1,
+                        "INCOHERENT", "Graph stale generation");
+            }
+            @Override public List<Document> retrieve(String query, int topK, String repositoryId, ChatMode mode, RetrievalStrategy strategy) { return List.of(); }
+            @Override public List<Document> retrieve(String query, int topK, String repositoryId, ChatMode mode) { return List.of(); }
+            @Override public List<Document> retrieve(String query, int topK, String repositoryId) { return List.of(); }
+            @Override public List<Document> retrieve(String query, int topK) { return List.of(); }
+            @Override public List<Document> retrieve(String query) { return List.of(); }
+        };
+
+        PromptBuilder pb = createPromptBuilder();
+        BenchmarkQueryDefinition q = new BenchmarkQueryDefinition(
+                "Q1", "Explain m", "Method", "ablation-repo", "METHOD",
+                List.of(new RelevantChunkDefinition("src/main/java/com/acme/A.java", "m", 1, 5, 3)),
+                null, List.of());
+        BenchmarkSuite suite = new BenchmarkSuite("fallback-ci", "", "1.0", "ablation-repo", List.of(q));
+
+        ArmInvariantConfig ciConfig = new ArmInvariantConfig(
+                "ablation-repo", "idx-ci", "cross-encoder", 5, 5, 4000, 200,
+                null, "rev-ci", "stub-embed", "none",
+                new JudgeSettings("none", 0.0, true, "none"),
+                WarmColdState.COLD, 5L, 2048L, false);
+
+        AblationBenchmarkRunner runner = new AblationBenchmarkRunner(
+                fallbackSvc, new RetrievalEvaluator(), pb,
+                new RetrievalConfig(), new IntentRetrievalConfig(), null, null);
+
+        AblationSuiteReport report = runner.runArms(suite, List.of(AblationArm.A9), ciConfig);
+        ArmEvaluationResult res = report.armResults().get(0);
+
+        assertEquals(0, res.failuresAndFallbacks().failedQueries());
+        assertEquals(1, res.failuresAndFallbacks().degradedSparseFallbacks());
+        assertEquals(1, res.failuresAndFallbacks().graphFallbacks());
+        assertEquals(1, res.failuresAndFallbacks().rerankerFallbacks());
+        assertEquals(3, res.failuresAndFallbacks().totalFallbacks());
+        assertNull(res.metrics().faithfulness(), "No live LLM inference when evaluateGeneration=false");
+        assertTrue(res.metrics().totalPromptTokens() > 0, "Deterministic prompt token estimate must still be populated");
+    }
+
+    private static RetrievalService mockService(Document d, String graphStatus, String fallbackReason) {
+        return new RetrievalService() {
+            @Override
+            public RetrievalDiagnostics retrieveWithDiagnostics(String query, int topK, String repositoryId,
+                                                                ChatMode mode, RetrievalStrategy strategy,
+                                                                String rerankingStrategy) {
+                return new RetrievalDiagnostics(List.of(d), List.of(d), Map.of("vector", 1),
+                        QueryIntent.METHOD, strategy, rerankingStrategy, 5L, 3L, 1L,
+                        rerankingStrategy, fallbackReason, 512, 1, graphStatus, null);
+            }
+            @Override public List<Document> retrieve(String query, int topK, String repositoryId, ChatMode mode, RetrievalStrategy strategy) { return List.of(); }
+            @Override public List<Document> retrieve(String query, int topK, String repositoryId, ChatMode mode) { return List.of(); }
+            @Override public List<Document> retrieve(String query, int topK, String repositoryId) { return List.of(); }
+            @Override public List<Document> retrieve(String query, int topK) { return List.of(); }
+            @Override public List<Document> retrieve(String query) { return List.of(); }
+        };
+    }
+}

@@ -135,8 +135,11 @@ public class RetrievalServiceImpl implements RetrievalService {
         // Step 2: Execute intent-specific retrieval strategy
         long candidateStartTime = System.currentTimeMillis();
         List<Document> rawDocuments;
+        com.shravan.jcode_intelligence.graph.CodeGraphService.GraphRetrievalOutcome graphOutcome = null;
         if (strategySelector != null) {
+            strategySelector.clearLastGraphOutcome();
             rawDocuments = strategySelector.retrieve(query, intent, repositoryId, effectiveStrategy);
+            graphOutcome = strategySelector.consumeLastGraphOutcome();
             log.info("Strategy '{}' with engine strategy '{}' retrieved {} raw document(s) for query: '{}'",
                     intent, effectiveStrategy, rawDocuments.size(), query);
         } else {
@@ -202,6 +205,11 @@ public class RetrievalServiceImpl implements RetrievalService {
                     ? rerankingStrategyName : "heuristic";
         }
 
+        String graphStatus = (graphOutcome != null && graphOutcome.coherence() != null)
+                ? graphOutcome.coherence().status() : null;
+        String graphFallbackReason = (graphOutcome != null && graphOutcome.coherence() != null && !graphOutcome.isUsable())
+                ? graphOutcome.coherence().reason() : null;
+
         // Step 4: Log retrieval analytics (Phase 10)
         logRetrievalAnalytics(query, intent, rawDocuments, ranked, duration, repositoryId, routeCounts, strategyResultName);
 
@@ -218,7 +226,9 @@ public class RetrievalServiceImpl implements RetrievalService {
                 actualRerankerName,
                 fallbackReason,
                 modelInputTokenLimit,
-                rerankedPrefix
+                rerankedPrefix,
+                graphStatus,
+                graphFallbackReason
         );
     }
 

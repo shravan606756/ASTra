@@ -4,6 +4,7 @@ import com.shravan.jcode_intelligence.dto.response.BenchmarkSummaryDTO;
 import com.shravan.jcode_intelligence.dto.response.QueryBenchmarkResultDTO;
 import com.shravan.jcode_intelligence.dto.response.QueryBenchmarkResultDTO.QueryQualityMetricsDTO;
 import com.shravan.jcode_intelligence.dto.response.QueryBenchmarkResultDTO.RetrievedChunkDTO;
+import com.shravan.jcode_intelligence.model.benchmark.ExpectedEdgeDefinition;
 import com.shravan.jcode_intelligence.model.benchmark.RelevantChunkDefinition;
 import org.springframework.ai.document.Document;
 import org.springframework.stereotype.Component;
@@ -155,10 +156,14 @@ public class RetrievalEvaluator {
         // Compute metrics
         metrics.setHitRateAt3(computeHitRate(relevanceGrades, 3));
         metrics.setHitRateAt5(computeHitRate(relevanceGrades, 5));
+        metrics.setHitRateAt10(computeHitRate(relevanceGrades, 10));
+        metrics.setHitRateAt20(computeHitRate(relevanceGrades, 20));
         metrics.setHitRateAt25(computeHitRate(relevanceGrades, 25));
 
         metrics.setRecallAt3(computeRecall(relevanceGrades, 3, totalRelevantGt, documents, groundTruths));
         metrics.setRecallAt5(computeRecall(relevanceGrades, 5, totalRelevantGt, documents, groundTruths));
+        metrics.setRecallAt10(computeRecall(relevanceGrades, 10, totalRelevantGt, documents, groundTruths));
+        metrics.setRecallAt20(computeRecall(relevanceGrades, 20, totalRelevantGt, documents, groundTruths));
         metrics.setRecallAt25(computeRecall(relevanceGrades, 25, totalRelevantGt, documents, groundTruths));
 
         metrics.setPrecisionAt3(computePrecision(relevanceGrades, 3));
@@ -170,12 +175,215 @@ public class RetrievalEvaluator {
 
         metrics.setNdcgAt3(computeNdcg(relevanceGrades, 3, groundTruths));
         metrics.setNdcgAt5(computeNdcg(relevanceGrades, 5, groundTruths));
+        metrics.setNdcgAt10(computeNdcg(relevanceGrades, 10, groundTruths));
         metrics.setNdcgAt25(computeNdcg(relevanceGrades, 25, groundTruths));
 
         metrics.setContextPrecision(computeContextPrecision(relevanceGrades));
         metrics.setContextRecall(totalRelevantGt > 0 ? (double) satisfiedRelevantGts.size() / totalRelevantGt : 0.0);
+        metrics.setAllEvidenceHit(totalRelevantGt > 0 && satisfiedRelevantGts.size() == totalRelevantGt ? 1.0 : 0.0);
 
         return metrics;
+    }
+
+    /**
+     * Evaluates post-trim supplied span coverage (counting signature-only evidence ONLY for shown spans)
+     * and code-graph edge precision &amp; recall against {@code expectedEdges}.
+     */
+    public SuppliedAndEdgeMetrics evaluateSuppliedAndEdges(List<Document> suppliedDocuments,
+                                                           List<RelevantChunkDefinition> groundTruths,
+                                                           List<ExpectedEdgeDefinition> expectedEdges) {
+        List<Document> shown = suppliedDocuments != null ? suppliedDocuments : List.of();
+        Double suppliedSpanFraction = null;
+        Double suppliedAllEvidenceHit = null;
+        int signatureOnlyMatches = 0;
+
+        if (groundTruths != null && !groundTruths.isEmpty()) {
+            List<RelevantChunkDefinition> required = groundTruths.stream()
+                    .filter(gt -> gt != null && gt.getRelevance() >= relevanceThreshold)
+                    .toList();
+            if (!required.isEmpty()) {
+                int matchedCount = 0;
+                for (RelevantChunkDefinition gt : required) {
+                    boolean matchedFull = false;
+                    boolean matchedSigOnly = false;
+                    for (Document doc : shown) {
+                        if (matchesShownDocument(doc, gt)) {
+                            if (isSignatureOnlyDoc(doc) || gt.isSignatureOnly()) {
+                                matchedSigOnly = true;
+                            } else {
+                                matchedFull = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (matchedFull) {
+                        matchedCount++;
+                    } else if (matchedSigOnly) {
+                        matchedCount++;
+                        signatureOnlyMatches++;
+                    }
+                }
+                suppliedSpanFraction = (double) matchedCount / required.size();
+                suppliedAllEvidenceHit = matchedCount == required.size() ? 1.0 : 0.0;
+            }
+        }
+
+        Double edgePrecision = null;
+        Double edgeRecall = null;
+        if (expectedEdges != null && !expectedEdges.isEmpty()) {
+            List<String> predictedTriplets = extractPredictedTriplets(shown);
+            int matchedExpected = 0;
+            for (ExpectedEdgeDefinition expected : expectedEdges) {
+                if (expected == null) {
+                    continue;
+                }
+                for (String triplet : predictedTriplets) {
+                    if (expected.matchesTriplet(triplet)) {
+                        matchedExpected++;
+                        break;
+                    }
+                }
+            }
+            int matchedPredicted = 0;
+            for (String triplet : predictedTriplets) {
+                for (ExpectedEdgeDefinition expected : expectedEdges) {
+                    if (expected != null && expected.matchesTriplet(triplet)) {
+                        matchedPredicted++;
+                        break;
+                    }
+                }
+            }
+            edgeRecall = (double) matchedExpected / expectedEdges.size();
+            edgePrecision = predictedTriplets.isEmpty() ? 0.0 : (double) matchedPredicted / predictedTriplets.size();
+        }
+
+        return new SuppliedAndEdgeMetrics(suppliedSpanFraction, suppliedAllEvidenceHit,
+                edgePrecision, edgeRecall, signatureOnlyMatches);
+    }
+
+    public record SuppliedAndEdgeMetrics(
+            Double suppliedSpanFraction,
+            Double suppliedAllEvidenceHit,
+            Double edgePrecision,
+            Double edgeRecall,
+            int signatureOnlyMatchedCount
+    ) {
+    }
+
+    /**
+     * Checks whether a shown document satisfies {@code gt}. For signature-only documents or
+     * signature-only ground truths, evidence is credited ONLY if the target symbol signature/declaration
+     * appears in non-omission lines of the shown document text and overlaps any shown line bounds.
+     */
+    public boolean matchesShownDocument(Document shownDoc, RelevantChunkDefinition gt) {
+        if (shownDoc == null || gt == null || shownDoc.getText() == null || shownDoc.getText().isBlank()) {
+            return false;
+        }
+        if (isSignatureOnlyDoc(shownDoc) || gt.isSignatureOnly()) {
+            return matchesShownSpanSignatureOnly(shownDoc, gt);
+        }
+        return matches(shownDoc, gt);
+    }
+
+    /**
+     * Strictly verifies signature-only evidence against the rendered/shown text and span of {@code shownDoc}.
+     * Never credits omitted summary signatures (e.g. {@code // ... additional method signatures omitted})
+     * or spans outside {@code [startLine, endLine]}.
+     */
+    public boolean matchesShownSpanSignatureOnly(Document shownDoc, RelevantChunkDefinition gt) {
+        if (shownDoc == null || gt == null || shownDoc.getText() == null || shownDoc.getText().isBlank()) {
+            return false;
+        }
+        Map<String, Object> meta = shownDoc.getMetadata();
+        if (meta == null) {
+            return false;
+        }
+        String rawGtPath = gt.getFilePath();
+        String rawDocPath = String.valueOf(meta.getOrDefault("filePath", ""));
+        if (rawGtPath != null && !rawGtPath.isBlank()) {
+            if (!pathsMatch(cleanPath(rawDocPath), cleanPath(rawGtPath))) {
+                return false;
+            }
+        }
+        if (gt.getStartLine() != null || gt.getEndLine() != null) {
+            Object docStartObj = meta.get("startLine");
+            Object docEndObj = meta.get("endLine");
+            if (docStartObj == null || docEndObj == null) {
+                return false;
+            }
+            try {
+                int docStart = Integer.parseInt(String.valueOf(docStartObj));
+                int docEnd = Integer.parseInt(String.valueOf(docEndObj));
+                if (!linesOverlap(docStart, docEnd, gt.getStartLine(), gt.getEndLine())) {
+                    return false;
+                }
+            } catch (NumberFormatException e) {
+                return false;
+            }
+        }
+        String gtSym = gt.getSymbol();
+        if (gtSym == null || gtSym.isBlank()) {
+            return rawGtPath != null && !rawGtPath.isBlank();
+        }
+        return shownTextContainsSymbolSignature(shownDoc.getText(), stripSignature(gtSym));
+    }
+
+    private static boolean isSignatureOnlyDoc(Document doc) {
+        if (doc == null || doc.getMetadata() == null) {
+            return false;
+        }
+        Map<String, Object> meta = doc.getMetadata();
+        Object sigOnly = meta.get("signatureOnly");
+        if (Boolean.TRUE.equals(sigOnly) || "true".equalsIgnoreCase(String.valueOf(sigOnly))) {
+            return true;
+        }
+        String type = String.valueOf(meta.getOrDefault("type", "")).toUpperCase(Locale.ROOT);
+        return "SIGNATURE".equals(type);
+    }
+
+    private static boolean shownTextContainsSymbolSignature(String shownText, String baseSymbol) {
+        if (shownText == null || shownText.isBlank() || baseSymbol == null || baseSymbol.isBlank()) {
+            return false;
+        }
+        String target = baseSymbol.toLowerCase(Locale.ROOT);
+        String[] lines = shownText.split("\\R");
+        for (String line : lines) {
+            String trimmed = line.trim();
+            if (trimmed.isEmpty() || trimmed.startsWith("//") && trimmed.contains("omitted")) {
+                continue;
+            }
+            if (trimmed.toLowerCase(Locale.ROOT).contains(target)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static List<String> extractPredictedTriplets(List<Document> docs) {
+        if (docs == null || docs.isEmpty()) {
+            return List.of();
+        }
+        Set<String> unique = new LinkedHashSet<>();
+        for (Document doc : docs) {
+            if (doc == null || doc.getMetadata() == null) {
+                continue;
+            }
+            Object raw = doc.getMetadata().get(RetrievalConstants.METADATA_GRAPH_TRIPLETS);
+            if (raw instanceof Collection<?> coll) {
+                for (Object o : coll) {
+                    if (o != null && !o.toString().isBlank()) {
+                        unique.add(o.toString().trim());
+                    }
+                }
+            } else if (raw instanceof String s && !s.isBlank()) {
+                for (String part : s.split("\\R")) {
+                    if (!part.isBlank()) {
+                        unique.add(part.trim());
+                    }
+                }
+            }
+        }
+        return List.copyOf(unique);
     }
 
     /**
@@ -271,12 +479,17 @@ public class RetrievalEvaluator {
         int groundTruthQueryCount = 0;
         int totalAnnotatedQueries = 0;
 
-        double sumHr3 = 0, sumHr5 = 0, sumHr25 = 0;
-        double sumRec3 = 0, sumRec5 = 0, sumRec25 = 0;
+        double sumHr3 = 0, sumHr5 = 0, sumHr10 = 0, sumHr20 = 0, sumHr25 = 0;
+        double sumRec3 = 0, sumRec5 = 0, sumRec10 = 0, sumRec20 = 0, sumRec25 = 0;
         double sumPrec3 = 0, sumPrec5 = 0, sumPrec25 = 0;
         double sumMrr = 0;
-        double sumNdcg3 = 0, sumNdcg5 = 0, sumNdcg25 = 0;
+        double sumNdcg3 = 0, sumNdcg5 = 0, sumNdcg10 = 0, sumNdcg25 = 0;
         double sumContextPrec = 0, sumContextRec = 0;
+        double sumAllEvidenceHit = 0;
+        double sumSuppliedSpanFrac = 0; int countSuppliedSpanFrac = 0;
+        double sumSuppliedAllEv = 0; int countSuppliedAllEv = 0;
+        double sumEdgePrec = 0; int countEdgePrec = 0;
+        double sumEdgeRec = 0; int countEdgeRec = 0;
 
         long sumTotalLatency = 0;
         long sumEmbeddingLatency = 0;
@@ -296,10 +509,14 @@ public class RetrievalEvaluator {
                     QueryQualityMetricsDTO qm = r.getQualityMetrics();
                     sumHr3 += qm.getHitRateAt3();
                     sumHr5 += qm.getHitRateAt5();
+                    sumHr10 += qm.getHitRateAt10();
+                    sumHr20 += qm.getHitRateAt20();
                     sumHr25 += qm.getHitRateAt25();
 
                     sumRec3 += qm.getRecallAt3();
                     sumRec5 += qm.getRecallAt5();
+                    sumRec10 += qm.getRecallAt10();
+                    sumRec20 += qm.getRecallAt20();
                     sumRec25 += qm.getRecallAt25();
 
                     sumPrec3 += qm.getPrecisionAt3();
@@ -310,10 +527,39 @@ public class RetrievalEvaluator {
 
                     sumNdcg3 += qm.getNdcgAt3();
                     sumNdcg5 += qm.getNdcgAt5();
+                    sumNdcg10 += qm.getNdcgAt10();
                     sumNdcg25 += qm.getNdcgAt25();
 
                     sumContextPrec += qm.getContextPrecision();
                     sumContextRec += qm.getContextRecall();
+                    sumAllEvidenceHit += qm.getAllEvidenceHit();
+
+                    if (qm.getSuppliedSpanFraction() != null) {
+                        sumSuppliedSpanFrac += qm.getSuppliedSpanFraction();
+                        countSuppliedSpanFrac++;
+                    }
+                    if (qm.getSuppliedAllEvidenceHit() != null) {
+                        sumSuppliedAllEv += qm.getSuppliedAllEvidenceHit();
+                        countSuppliedAllEv++;
+                    }
+                    if (qm.getEdgePrecision() != null) {
+                        sumEdgePrec += qm.getEdgePrecision();
+                        countEdgePrec++;
+                    }
+                    if (qm.getEdgeRecall() != null) {
+                        sumEdgeRec += qm.getEdgeRecall();
+                        countEdgeRec++;
+                    }
+                } else if (r.getQualityMetrics() != null) {
+                    QueryQualityMetricsDTO qm = r.getQualityMetrics();
+                    if (qm.getEdgePrecision() != null) {
+                        sumEdgePrec += qm.getEdgePrecision();
+                        countEdgePrec++;
+                    }
+                    if (qm.getEdgeRecall() != null) {
+                        sumEdgeRec += qm.getEdgeRecall();
+                        countEdgeRec++;
+                    }
                 }
             } else {
                 failureCount++;
@@ -342,10 +588,14 @@ public class RetrievalEvaluator {
                 int n = groundTruthQueryCount;
                 summary.setHitRateAt3(round(sumHr3 / n));
                 summary.setHitRateAt5(round(sumHr5 / n));
+                summary.setHitRateAt10(round(sumHr10 / n));
+                summary.setHitRateAt20(round(sumHr20 / n));
                 summary.setHitRateAt25(round(sumHr25 / n));
 
                 summary.setRecallAt3(round(sumRec3 / n));
                 summary.setRecallAt5(round(sumRec5 / n));
+                summary.setRecallAt10(round(sumRec10 / n));
+                summary.setRecallAt20(round(sumRec20 / n));
                 summary.setRecallAt25(round(sumRec25 / n));
 
                 summary.setPrecisionAt3(round(sumPrec3 / n));
@@ -356,13 +606,29 @@ public class RetrievalEvaluator {
 
                 summary.setNdcgAt3(round(sumNdcg3 / n));
                 summary.setNdcgAt5(round(sumNdcg5 / n));
+                summary.setNdcgAt10(round(sumNdcg10 / n));
                 summary.setNdcgAt25(round(sumNdcg25 / n));
 
                 summary.setContextPrecision(round(sumContextPrec / n));
                 summary.setContextRecall(round(sumContextRec / n));
+                summary.setAllEvidenceHitRate(round(sumAllEvidenceHit / n));
+                if (countSuppliedSpanFrac > 0) {
+                    summary.setSuppliedSpanFraction(round(sumSuppliedSpanFrac / countSuppliedSpanFrac));
+                }
+                if (countSuppliedAllEv > 0) {
+                    summary.setSuppliedAllEvidenceHitRate(round(sumSuppliedAllEv / countSuppliedAllEv));
+                }
+                summary.setEdgePrecision(countEdgePrec > 0 ? round(sumEdgePrec / countEdgePrec) : null);
+                summary.setEdgeRecall(countEdgeRec > 0 ? round(sumEdgeRec / countEdgeRec) : null);
             }
         } else {
             summary.setHasGroundTruth(false);
+            if (countEdgePrec > 0) {
+                summary.setEdgePrecision(round(sumEdgePrec / countEdgePrec));
+            }
+            if (countEdgeRec > 0) {
+                summary.setEdgeRecall(round(sumEdgeRec / countEdgeRec));
+            }
         }
 
         int nTotal = results.size();

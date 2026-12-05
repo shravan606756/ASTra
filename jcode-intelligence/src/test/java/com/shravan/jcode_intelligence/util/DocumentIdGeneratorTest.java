@@ -393,5 +393,29 @@ class DocumentIdGeneratorTest {
         assertEquals("execute()", DocumentIdGenerator.extractIdentityKeyFromSignature("public void execute()"));
         assertEquals("execute()", DocumentIdGenerator.extractIdentityKeyFromSignature("execute()"));
         assertEquals("execute()", DocumentIdGenerator.extractIdentityKeyFromSignature("public synchronized void execute() throws Exception"));
+        assertEquals("batch(List,String[])", DocumentIdGenerator.extractIdentityKeyFromSignature(
+                "public final <T extends Number> void batch(@NotNull List<@NonNull String> items, String @NotNull ... tags) throws IOException"));
+        assertEquals("nested(Map.Entry,int[][])", DocumentIdGenerator.extractIdentityKeyFromSignature(
+                "void nested(Map.Entry<String, Integer> entry, int[]... matrix)"));
+    }
+
+    @Test
+    @DisplayName("Windows and Linux checkout roots and path separators produce identical normalized paths and UUIDs")
+    void testCrossPlatformWindowsAndLinuxPathsYieldIdenticalIds() {
+        java.nio.file.Path winRoot = java.nio.file.Path.of("C:\\workspace\\repo-alpha");
+        java.nio.file.Path linuxRoot = java.nio.file.Path.of("/home/ci/workspace/repo-alpha");
+
+        String winNorm = DocumentIdGenerator.normalizeFilePath(
+                "C:\\workspace\\repo-alpha\\module-a\\src\\main\\java\\com\\example\\Worker.java", winRoot);
+        String linuxNorm = DocumentIdGenerator.normalizeFilePath(
+                "/home/ci/workspace/repo-alpha/module-a/src/main/java/com/example/Worker.java", linuxRoot);
+
+        assertEquals("module-a/src/main/java/com/example/Worker.java", winNorm);
+        assertEquals(linuxNorm, winNorm);
+
+        String chunkId = "com.example.Worker::CLASS::METHOD::run(java.util.List,java.lang.String[])";
+        String winUuid = DocumentIdGenerator.generateDeterministicId("repo-x", winNorm, chunkId, "run(java.util.List,java.lang.String[])", 10, 20, null, "body");
+        String linuxUuid = DocumentIdGenerator.generateDeterministicId("repo-x", linuxNorm, chunkId, "run(java.util.List,java.lang.String[])", 45, 55, null, "other body");
+        assertEquals(winUuid, linuxUuid);
     }
 }

@@ -366,7 +366,7 @@ public class HierarchicalChunkingTest {
 
             assertNotEquals(strFrag.getId(), intFrag.getId(),
                     "Fragment chunk IDs must differ between overloaded methods for fragment index " + i);
-            assertTrue(strFrag.getId().contains("process(String)"),
+            assertTrue(strFrag.getId().contains("process(java.lang.String)"),
                     "Chunk ID should incorporate String overload signature");
             assertTrue(intFrag.getId().contains("process(int)"), "Chunk ID should incorporate int overload signature");
 
@@ -421,8 +421,8 @@ public class HierarchicalChunkingTest {
                 .orElseThrow();
 
         assertNotEquals(ctor1.getId(), ctor2.getId(), "Overloaded constructors must have distinct chunk IDs");
-        assertTrue(ctor1.getId().contains("Calculator(String)"));
-        assertTrue(ctor2.getId().contains("Calculator(String,int)"));
+        assertTrue(ctor1.getId().contains("Calculator(java.lang.String)"));
+        assertTrue(ctor2.getId().contains("Calculator(java.lang.String,int)"));
     }
 
     @Test
@@ -470,7 +470,7 @@ public class HierarchicalChunkingTest {
         // Chunk IDs must match exactly
         assertEquals(methodBefore.getId(), methodAfter.getId(),
                 "Method chunk ID must be invariant to harmless edits in modifiers, throws clause, and parameter names");
-        assertEquals("com.example.service.OrderService::CLASS::METHOD::processOrder(int,String)", methodBefore.getId());
+        assertEquals("com.example.service.OrderService::CLASS::METHOD::processOrder(int,java.lang.String)", methodBefore.getId());
 
         // Document UUIDs must match exactly
         assertEquals(DocumentIdGenerator.generateDeterministicId(methodBefore),
@@ -485,7 +485,7 @@ public class HierarchicalChunkingTest {
 
         assertEquals(ctorBefore.getId(), ctorAfter.getId(),
                 "Constructor chunk ID must be invariant to harmless edits");
-        assertEquals("com.example.service.OrderService::CLASS::CONSTRUCTOR::OrderService(String,int)", ctorBefore.getId());
+        assertEquals("com.example.service.OrderService::CLASS::CONSTRUCTOR::OrderService(java.lang.String,int)", ctorBefore.getId());
         assertEquals(DocumentIdGenerator.generateDeterministicId(ctorBefore),
                 DocumentIdGenerator.generateDeterministicId(ctorAfter),
                 "Constructor document UUID must remain invariant to harmless edits");
@@ -1125,8 +1125,8 @@ public class HierarchicalChunkingTest {
                 DocumentIdGenerator.generateDeterministicId(ctors.get(1)),
                 "Constructor deterministic document IDs must differ"
         );
-        assertTrue(ctors.stream().anyMatch(c -> c.getId().contains("VarargsService(String)")));
-        assertTrue(ctors.stream().anyMatch(c -> c.getId().contains("VarargsService(String...)")));
+        assertTrue(ctors.stream().anyMatch(c -> c.getId().contains("VarargsService(java.lang.String)")));
+        assertTrue(ctors.stream().anyMatch(c -> c.getId().contains("VarargsService(java.lang.String[])")));
 
         List<CodeChunk> methods = chunks.stream().filter(c -> "METHOD".equals(c.getType())).toList();
         assertEquals(2, methods.size(), "Must have 2 method chunks");
@@ -1136,8 +1136,8 @@ public class HierarchicalChunkingTest {
                 DocumentIdGenerator.generateDeterministicId(methods.get(1)),
                 "Method deterministic document IDs must differ"
         );
-        assertTrue(methods.stream().anyMatch(c -> c.getId().contains("handle(String)")));
-        assertTrue(methods.stream().anyMatch(c -> c.getId().contains("handle(String...)")));
+        assertTrue(methods.stream().anyMatch(c -> c.getId().contains("handle(java.lang.String)")));
+        assertTrue(methods.stream().anyMatch(c -> c.getId().contains("handle(java.lang.String[])")));
     }
 
     // ═══════════════════════════════════════════════════════════
@@ -1166,7 +1166,7 @@ public class HierarchicalChunkingTest {
         assertEquals(2, ctors.size(), "Expected compact constructor and delegating no-arg constructor");
 
         CodeChunk compactCtor = ctors.stream()
-                .filter(c -> c.getId().contains("User(String,int)"))
+                .filter(c -> c.getId().contains("User(java.lang.String,int)"))
                 .findFirst().orElseThrow();
         CodeChunk noArgCtor = ctors.stream()
                 .filter(c -> c.getId().contains("User()"))
@@ -1178,7 +1178,7 @@ public class HierarchicalChunkingTest {
                 DocumentIdGenerator.generateDeterministicId(noArgCtor),
                 "Deterministic storage UUIDs must differ"
         );
-        assertEquals("User(String,int)", compactCtor.getSignature());
+        assertEquals("User(java.lang.String,int)", compactCtor.getSignature());
         assertEquals("User()", noArgCtor.getIdentityKey());
         assertTrue(noArgCtor.getSignature().contains("User()"));
     }

@@ -125,12 +125,8 @@ public class CodeGraphService {
             store.upsertStagedNodes(session, nodes);
 
             if (sourceFiles != null && !sourceFiles.isEmpty()) {
-                CodeGraphExtractor.ExtractionContext ctx =
-                        extractor.createContext(projectRoot, sourceFiles, repo, gen);
-                List<CodeGraphExtractor.FileObservations> observations = new ArrayList<>(sourceFiles.size());
-                for (Path file : sourceFiles) {
-                    observations.add(extractor.extractFromFile(ctx, file));
-                }
+                List<CodeGraphExtractor.FileObservations> observations =
+                        extractor.extractObservationsAll(projectRoot, sourceFiles, repo, gen);
                 List<GraphEdgeRecord> edges = extractor.resolveEdges(repo, gen, nodes, observations);
                 store.upsertStagedEdges(session, edges);
             }

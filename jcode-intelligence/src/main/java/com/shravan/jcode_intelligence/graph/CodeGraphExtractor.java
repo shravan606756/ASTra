@@ -2,7 +2,6 @@ package com.shravan.jcode_intelligence.graph;
 
 import com.github.javaparser.JavaParser;
 import com.github.javaparser.ParseResult;
-import com.github.javaparser.ParserConfiguration;
 import com.github.javaparser.ast.CompilationUnit;
 import com.github.javaparser.ast.Node;
 import com.github.javaparser.ast.body.*;
@@ -14,12 +13,9 @@ import com.github.javaparser.resolution.TypeSolver;
 import com.github.javaparser.resolution.declarations.*;
 import com.github.javaparser.resolution.types.ResolvedReferenceType;
 import com.github.javaparser.resolution.types.ResolvedType;
-import com.github.javaparser.symbolsolver.JavaSymbolSolver;
-import com.github.javaparser.symbolsolver.resolution.typesolvers.CombinedTypeSolver;
-import com.github.javaparser.symbolsolver.resolution.typesolvers.JavaParserTypeSolver;
-import com.github.javaparser.symbolsolver.resolution.typesolvers.ReflectionTypeSolver;
 import com.shravan.jcode_intelligence.model.ChunkType;
 import com.shravan.jcode_intelligence.parser.MetadataExtractor;
+import com.shravan.jcode_intelligence.parser.TypeSolverSupport;
 import com.shravan.jcode_intelligence.util.DocumentIdGenerator;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -33,8 +29,6 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.*;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 /**
  * Extracts generation-scoped code-graph nodes from converted {@link Document}s (reusing their
@@ -45,8 +39,6 @@ import java.util.regex.Pattern;
 public class CodeGraphExtractor {
 
     private static final Logger log = LoggerFactory.getLogger(CodeGraphExtractor.class);
-    private static final Pattern PACKAGE_DECL_PATTERN =
-            Pattern.compile("(?m)^\\s*package\\s+([a-zA-Z_][a-zA-Z0-9_.]*)\\s*;");
     private static final int MAX_SNIPPET_LENGTH = 240;
 
     private final MetadataExtractor metadataExtractor;
@@ -191,27 +183,42 @@ public class CodeGraphExtractor {
                                            List<Path> eligibleFiles,
                                            String repositoryId,
                                            String generationId) {
-        CombinedTypeSolver combined = new CombinedTypeSolver();
-        Set<Path> sourceRoots = inferSourceRoots(projectRoot, eligibleFiles);
-        for (Path root : sourceRoots) {
-            try {
-                if (Files.isDirectory(root)) {
-                    combined.add(new JavaParserTypeSolver(root));
-                }
-            } catch (Exception e) {
-                log.debug("Skipping JavaParserTypeSolver for {}: {}", root, e.getMessage());
-            }
-        }
-        try {
-            combined.add(new ReflectionTypeSolver(false));
-        } catch (Exception e) {
-            combined.add(new ReflectionTypeSolver(true));
-        }
+        Set<Path> sourceRoots = TypeSolverSupport.inferSourceRoots(projectRoot, eligibleFiles);
+        return createContextFromSourceRoots(projectRoot, sourceRoots, repositoryId, generationId);
+    }
 
-        ParserConfiguration config = new ParserConfiguration();
-        config.setLanguageLevel(ParserConfiguration.LanguageLevel.JAVA_21);
-        config.setSymbolResolver(new JavaSymbolSolver(combined));
-        return new ExtractionContext(projectRoot, new JavaParser(config), combined, repositoryId, generationId);
+    private ExtractionContext createContextFromSourceRoots(Path projectRoot,
+                                                           Set<Path> sourceRoots,
+                                                           String repositoryId,
+                                                           String generationId) {
+        TypeSolver solver = TypeSolverSupport.createTypeSolver(sourceRoots);
+        return new ExtractionContext(
+                projectRoot,
+                TypeSolverSupport.createJavaParser(solver),
+                solver,
+                repositoryId,
+                generationId);
+    }
+
+    /**
+     * Extracts per-file graph AST observations across {@code sourceFiles} in deterministic input
+     * order, parallelized across isolated per-worker parser/solver instances when beneficial.
+     */
+    public List<FileObservations> extractObservationsAll(Path projectRoot,
+                                                         List<Path> sourceFiles,
+                                                         String repositoryId,
+                                                         String generationId) {
+        if (sourceFiles == null || sourceFiles.isEmpty()) {
+            return List.of();
+        }
+        Set<Path> sourceRoots = TypeSolverSupport.inferSourceRoots(projectRoot, sourceFiles);
+        return TypeSolverSupport.mapFilesWithPerWorkerContext(
+                "code-graph-extraction",
+                repositoryId,
+                sourceFiles,
+                TypeSolverSupport.DEFAULT_MAX_WORKERS,
+                () -> createContextFromSourceRoots(projectRoot, sourceRoots, repositoryId, generationId),
+                this::extractFromFile);
     }
 
     public FileObservations extractFromFile(ExtractionContext ctx, Path file) {
@@ -574,9 +581,7 @@ public class CodeGraphExtractor {
             boolean isInterface = resolved.declaringType().isInterface();
             boolean isPrivate = isPrivateMethod(resolved);
             boolean isFinal = isFinalMethod(resolved);
-            boolean isOverloaded = hasOverloads(resolved.declaringType(), resolved.getName());
-
-            String scopeTypeFqn = resolveScopeFqn(scopeOpt.orElse(null));
+            boolean isOverloaded = false;
             GraphEdgeKind edgeKind = isStatic
                     ? GraphEdgeKind.STATIC_CALL
                     : (isInterface ? GraphEdgeKind.INTERFACE_DISPATCH : GraphEdgeKind.CALLS);
@@ -591,12 +596,14 @@ public class CodeGraphExtractor {
                 resolutionMode = "VAR";
             } else if (isInterface) {
                 resolutionMode = "INTERFACE_DISPATCH";
-            } else if (scopeTypeFqn != null && !scopeTypeFqn.equals(ownerFqn)) {
-                resolutionMode = "INHERITED";
-            } else if (isOverloaded) {
-                resolutionMode = "OVERLOAD";
             } else {
-                resolutionMode = "DIRECT";
+                String scopeTypeFqn = resolveScopeFqn(scopeOpt.orElse(null));
+                if (scopeTypeFqn != null && !scopeTypeFqn.equals(ownerFqn)) {
+                    resolutionMode = "INHERITED";
+                } else {
+                    isOverloaded = hasOverloads(resolved.declaringType(), resolved.getName());
+                    resolutionMode = isOverloaded ? "OVERLOAD" : "DIRECT";
+                }
             }
 
             out.add(new InvocationObservation(
@@ -1209,42 +1216,7 @@ public class CodeGraphExtractor {
     }
 
     private Set<Path> inferSourceRoots(Path projectRoot, List<Path> eligibleFiles) {
-        Set<Path> roots = new LinkedHashSet<>();
-        if (eligibleFiles != null) {
-            for (Path file : eligibleFiles) {
-                if (file == null) continue;
-                try {
-                    Path abs = file.toAbsolutePath().normalize();
-                    String content = Files.readString(abs);
-                    Matcher m = PACKAGE_DECL_PATTERN.matcher(content);
-                    if (m.find()) {
-                        String pkg = m.group(1);
-                        int depth = pkg.split("\\.").length + 1;
-                        Path candidate = abs;
-                        for (int i = 0; i < depth && candidate != null; i++) {
-                            candidate = candidate.getParent();
-                        }
-                        if (candidate != null) {
-                            roots.add(candidate);
-                        }
-                    } else if (abs.getParent() != null) {
-                        roots.add(abs.getParent());
-                    }
-                } catch (IOException ignored) {
-                }
-            }
-        }
-        if (projectRoot != null) {
-            Path absRoot = projectRoot.toAbsolutePath().normalize();
-            Path mainJava = absRoot.resolve("src").resolve("main").resolve("java");
-            Path testJava = absRoot.resolve("src").resolve("test").resolve("java");
-            if (Files.isDirectory(mainJava)) roots.add(mainJava);
-            if (Files.isDirectory(testJava)) roots.add(testJava);
-            if (roots.isEmpty() && Files.isDirectory(absRoot)) {
-                roots.add(absRoot);
-            }
-        }
-        return roots;
+        return TypeSolverSupport.inferSourceRoots(projectRoot, eligibleFiles);
     }
 
     private String buildSnippet(Node node) {

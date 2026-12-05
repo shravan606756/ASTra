@@ -1,0 +1,475 @@
+package com.shravan.jcode_intelligence.service;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.shravan.jcode_intelligence.config.IntentRetrievalConfig;
+import com.shravan.jcode_intelligence.config.RetrievalConfig;
+import com.shravan.jcode_intelligence.dto.request.ChatMode;
+import com.shravan.jcode_intelligence.graph.*;
+import com.shravan.jcode_intelligence.llm.PromptBuilder;
+import com.shravan.jcode_intelligence.llm.PromptContextResult;
+import com.shravan.jcode_intelligence.llm.PromptRouter;
+import com.shravan.jcode_intelligence.llm.PromptTemplateLoader;
+import com.shravan.jcode_intelligence.model.QueryIntent;
+import com.shravan.jcode_intelligence.model.RetrievalStrategy;
+import com.shravan.jcode_intelligence.service.impl.RetrievalServiceImpl;
+import com.shravan.jcode_intelligence.service.reranking.CrossEncoderReranker;
+import com.shravan.jcode_intelligence.sparse.fusion.ReciprocalRankFusion;
+import com.shravan.jcode_intelligence.sparse.mapper.LuceneDocumentMapper;
+import com.shravan.jcode_intelligence.sparse.query.LuceneQueryBuilder;
+import com.shravan.jcode_intelligence.sparse.store.LuceneGenerationStore;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.springframework.ai.document.Document;
+import org.springframework.ai.vectorstore.SearchRequest;
+import org.springframework.ai.vectorstore.VectorStore;
+import org.springframework.ai.vectorstore.filter.Filter;
+import org.springframework.core.io.DefaultResourceLoader;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.PreparedStatementSetter;
+import org.springframework.jdbc.core.RowMapper;
+
+import java.lang.reflect.Field;
+import java.nio.file.Path;
+import java.util.*;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.*;
+
+/**
+ * Verifies:
+ * - Graph disabled & empty-list equivalence with existing 2-list fusion & prompt behavior
+ * - 3-list RRF score & reranker compatibility
+ * - Stale generation & degraded branch handling
+ * - Single query embedding & single semantic batch invocation across hybrid+graph+rerank
+ * - Bounded graph & citation prompt rendering (20 docs, 16,000 rendered chars, tighter budgets,
+ *   headings, source labels, unsplit triplets, no omitted-as-supplied, and ARCHITECTURE mode)
+ */
+class GraphRetrievalFusionAndPromptTest {
+
+    @TempDir
+    Path tempDir;
+
+    private static Document doc(String id, String text, Map<String, Object> extraMeta) {
+        Map<String, Object> meta = new LinkedHashMap<>();
+        meta.put("repositoryId", "repo-1");
+        meta.put("type", "METHOD");
+        meta.put("className", "Service");
+        meta.put("elementName", id);
+        meta.put("filePath", "src/main/java/com/acme/" + id + ".java");
+        meta.put("startLine", 10);
+        meta.put("endLine", 25);
+        meta.put("chunkId", id);
+        if (extraMeta != null) {
+            meta.putAll(extraMeta);
+        }
+        return new Document(id, text, meta);
+    }
+
+    @Test
+    @DisplayName("Disabled graph and empty graph lists produce identical results to 2-list RRF and prompt behavior")
+    void testGraphDisabledAndEmptyListEquivalence() {
+        Document d1 = new Document("id-1", "void a() {}", Map.of("type", "METHOD", "chunkId", "id-1"));
+        Document d2 = new Document("id-2", "void b() {}", Map.of("type", "METHOD", "chunkId", "id-2"));
+        Document s1 = new Document("id-2", "void b() {}", Map.of("type", "METHOD", "chunkId", "id-2"));
+        Document s2 = new Document("id-3", "void c() {}", Map.of("type", "METHOD", "chunkId", "id-3"));
+        Document g1 = new Document("id-4", "void d() {}", Map.of("type", "METHOD", "chunkId", "id-4"));
+
+        RetrievalConfig enabledCfg = new RetrievalConfig();
+        enabledCfg.setGraphEnabled(true);
+        ReciprocalRankFusion enabledRrf = new ReciprocalRankFusion(enabledCfg);
+
+        List<Document> twoList = enabledRrf.fuse(List.of(d1, d2), List.of(s1, s2), QueryIntent.METHOD, 10);
+        List<Document> threeEmpty = enabledRrf.fuse(List.of(d1, d2), List.of(s1, s2), List.of(), QueryIntent.METHOD, 10);
+        List<Document> threeNull = enabledRrf.fuse(List.of(d1, d2), List.of(s1, s2), null, QueryIntent.METHOD, 10);
+
+        RetrievalConfig disabledCfg = new RetrievalConfig();
+        disabledCfg.setGraphEnabled(false);
+        ReciprocalRankFusion disabledRrf = new ReciprocalRankFusion(disabledCfg);
+        List<Document> threeDisabled = disabledRrf.fuse(List.of(d1, d2), List.of(s1, s2), List.of(g1), QueryIntent.METHOD, 10);
+
+        assertEquals(twoList.size(), threeEmpty.size());
+        assertEquals(twoList.size(), threeNull.size());
+        assertEquals(twoList.size(), threeDisabled.size());
+        for (int i = 0; i < twoList.size(); i++) {
+            assertEquals(twoList.get(i).getId(), threeEmpty.get(i).getId());
+            assertEquals(twoList.get(i).getScore(), threeEmpty.get(i).getScore());
+            assertEquals(twoList.get(i).getMetadata().get(RetrievalConstants.METADATA_FUSION_PROVENANCE),
+                    threeEmpty.get(i).getMetadata().get(RetrievalConstants.METADATA_FUSION_PROVENANCE));
+            assertEquals(twoList.get(i).getId(), threeDisabled.get(i).getId());
+            assertEquals(twoList.get(i).getScore(), threeDisabled.get(i).getScore());
+            assertEquals(twoList.get(i).getMetadata(), threeDisabled.get(i).getMetadata());
+        }
+
+        PromptBuilder pb = createPromptBuilder();
+        PromptContextResult pTwo = pb.buildPromptContext("Explain b", twoList, "repo-1", QueryIntent.METHOD);
+        PromptContextResult pEmpty = pb.buildPromptContext("Explain b", threeEmpty, "repo-1", QueryIntent.METHOD);
+        assertEquals(pTwo.promptText(), pEmpty.promptText());
+        assertEquals(pTwo.suppliedDocuments(), pEmpty.suppliedDocuments());
+        assertEquals(pTwo.omittedDocuments(), pEmpty.omittedDocuments());
+    }
+
+    @Test
+    @DisplayName("3-list RRF score, provenance, and RetrievalReranker score compatibility")
+    void testThreeListFusionScoreAndRerankerCompatibility() {
+        Document denseOnly = doc("d1", "void alpha() {}", Map.of());
+        Document overlapAllThree = doc("shared", "void shared() {}", Map.of());
+        Document graphOverlap = doc("shared", "void shared() {}", Map.of(
+                RetrievalConstants.METADATA_GRAPH_SCORE, 0.85,
+                RetrievalConstants.METADATA_GRAPH_HOP, 1,
+                RetrievalConstants.METADATA_GRAPH_TRIPLETS, List.of("Controller.entry -[CALLS]-> Service.shared")
+        ));
+        Document graphOnly = doc("g1", "void neighbor() {}", Map.of(
+                RetrievalConstants.METADATA_GRAPH_SCORE, 0.7225,
+                RetrievalConstants.METADATA_GRAPH_HOP, 2,
+                RetrievalConstants.METADATA_GRAPH_TRIPLETS, List.of(
+                        "Controller.entry -[CALLS]-> Service.shared",
+                        "Service.shared -[CALLS]-> Service.neighbor"
+                )
+        ));
+
+        RetrievalConfig cfg = new RetrievalConfig();
+        cfg.setGraphEnabled(true);
+        ReciprocalRankFusion rrf = new ReciprocalRankFusion(cfg);
+
+        List<Document> fused = rrf.fuse(
+                List.of(denseOnly, overlapAllThree),
+                List.of(overlapAllThree),
+                List.of(graphOverlap, graphOnly),
+                QueryIntent.RELATIONSHIP,
+                10
+        );
+
+        assertEquals(3, fused.size());
+        Document top = fused.get(0);
+        assertEquals("shared", top.getId());
+        assertEquals(RetrievalConstants.PROVENANCE_DENSE_SPARSE_AND_GRAPH,
+                top.getMetadata().get(RetrievalConstants.METADATA_FUSION_PROVENANCE));
+        assertNotNull(top.getMetadata().get(RetrievalConstants.METADATA_RRF_SCORE));
+        assertNotNull(top.getMetadata().get(RetrievalConstants.METADATA_GRAPH_RANK));
+        assertNotNull(top.getMetadata().get(RetrievalConstants.METADATA_GRAPH_TRIPLETS));
+        @SuppressWarnings("unchecked")
+        Set<String> routes = (Set<String>) top.getMetadata().get(RetrievalConstants.METADATA_RETRIEVAL_ROUTES);
+        assertTrue(routes.containsAll(Set.of(RetrievalConstants.ROUTE_VECTOR, RetrievalConstants.ROUTE_SPARSE, RetrievalConstants.ROUTE_GRAPH)));
+
+        Document gOnlyOut = fused.stream().filter(d -> "g1".equals(d.getId())).findFirst().orElseThrow();
+        assertEquals(RetrievalConstants.PROVENANCE_GRAPH_ONLY,
+                gOnlyOut.getMetadata().get(RetrievalConstants.METADATA_FUSION_PROVENANCE));
+
+        // Verify RetrievalReranker consumes RRF & graph scores smoothly
+        RetrievalReranker reranker = new RetrievalReranker(new IntentRetrievalConfig());
+        List<Document> reranked = reranker.rerankWithSymbols(fused, QueryIntent.RELATIONSHIP, "shared", List.of("shared"), 5);
+        assertEquals("shared", reranked.get(0).getId());
+        assertEquals(3, reranked.size());
+    }
+
+    @Test
+    @DisplayName("Stale generation, degraded branch behavior, single embedding, and single semantic batch")
+    void testStaleDegradedAndSingleEmbeddingSingleSemanticBatch() throws Exception {
+        RetrievalConfig retConfig = new RetrievalConfig();
+        retConfig.setSparseEnabled(true);
+        retConfig.setGraphEnabled(true);
+        retConfig.setIndexDir(tempDir.resolve("sparse-pipeline").toString());
+        LuceneGenerationStore lucene = new LuceneGenerationStore(retConfig, new LuceneDocumentMapper(), new LuceneQueryBuilder(retConfig));
+
+        String repo = "pipeline-repo";
+        var sparseSess = lucene.stageGeneration(repo);
+        String liveGen = sparseSess.getGenerationName();
+        Document seedDoc = doc("seed-1", "void entry() { service.work(); }", Map.of(
+                RetrievalConstants.METADATA_GENERATION_ID, liveGen,
+                "elementName", "entry",
+                "className", "Controller"
+        ));
+        sparseSess.writeDocuments(List.of(seedDoc));
+        lucene.publishGeneration(sparseSess);
+
+        Document graphNeighborDoc = doc("graph-1", "void work() {}", Map.of(
+                "elementName", "work",
+                "className", "Service"
+        ));
+
+        // 1. Stale generation graph outcome -> graceful fallback to dense+sparse without graph docs
+        CodeGraphService staleGraphService = mock(CodeGraphService.class);
+        when(staleGraphService.expandConnectedNodes(eq(repo), any(), any(), any(GraphTraversalOptions.class)))
+                .thenReturn(new CodeGraphService.GraphRetrievalOutcome(
+                        GraphCoherenceResult.mismatch("old-gen-0", liveGen, "Stale graph generation old-gen-0"),
+                        List.of(), List.of()));
+
+        AtomicInteger vectorSearchCalls = new AtomicInteger(0);
+        VectorStore countingVectorStore = new VectorStore() {
+            @Override public void add(List<Document> documents) {}
+            @Override public void delete(List<String> idList) {}
+            @Override public void delete(Filter.Expression filterExpression) {}
+            @Override public List<Document> similaritySearch(SearchRequest request) {
+                vectorSearchCalls.incrementAndGet();
+                return List.of(seedDoc);
+            }
+        };
+
+        JdbcTemplate neighborJdbc = new JdbcTemplate() {
+            @Override
+            public <T> List<T> query(String sql, PreparedStatementSetter pss, RowMapper<T> rowMapper) {
+                return List.of();
+            }
+        };
+
+        RetrievalStrategySelector staleSelector = new RetrievalStrategySelector(
+                countingVectorStore, neighborJdbc, new SymbolExtractor(), new IntentRetrievalConfig(),
+                new ArchitectureContextBuilder(neighborJdbc), new ObjectMapper(), null,
+                lucene, new ReciprocalRankFusion(retConfig), retConfig, null, null, null, staleGraphService);
+
+        List<Document> staleRes = staleSelector.retrieve("entry", QueryIntent.METHOD, repo, RetrievalStrategy.HYBRID);
+        assertEquals(1, vectorSearchCalls.get(), "Exactly one embedding/vector search call per query");
+        assertEquals("GENERATION_MISMATCH", staleSelector.getLastGraphOutcome(repo).coherence().status());
+        assertFalse(staleRes.isEmpty());
+        assertEquals("seed-1", staleRes.get(0).getId());
+
+        // 2. Degraded dense branch + coherent graph -> preserves STATUS_DEGRADED_DENSE_FAILED & still fuses graph
+        CodeGraphService coherentGraphService = mock(CodeGraphService.class);
+        GraphTraversalHit hit = new GraphTraversalHit(
+                "graph-1", 0.85, 1, null, List.of("Controller.entry -[CALLS]-> Service.work"));
+        when(coherentGraphService.expandConnectedNodes(eq(repo), any(), any(), any(GraphTraversalOptions.class)))
+                .thenReturn(new CodeGraphService.GraphRetrievalOutcome(
+                        GraphCoherenceResult.coherent("graph-gen-live", liveGen),
+                        List.of("graph-1"), List.of(hit)));
+
+        VectorStore failingVectorStore = mock(VectorStore.class);
+        when(failingVectorStore.similaritySearch(any(SearchRequest.class)))
+                .thenThrow(new RuntimeException("pgvector offline"));
+
+        JdbcTemplate workingJdbc = mock(JdbcTemplate.class);
+        when(workingJdbc.query(anyString(), any(Object[].class), any(RowMapper.class)))
+                .thenAnswer(inv -> List.of(graphNeighborDoc));
+        when(workingJdbc.query(anyString(), any(RowMapper.class), any()))
+                .thenReturn(List.of());
+
+        RetrievalStrategySelector degradedSelector = new RetrievalStrategySelector(
+                failingVectorStore, workingJdbc, new SymbolExtractor(), new IntentRetrievalConfig(),
+                new ArchitectureContextBuilder(workingJdbc), new ObjectMapper(), null,
+                lucene, new ReciprocalRankFusion(retConfig), retConfig, null, null, null, coherentGraphService);
+
+        List<Document> degradedRes = degradedSelector.retrieve("entry", QueryIntent.METHOD, repo, RetrievalStrategy.HYBRID);
+        assertTrue(degradedRes.stream().anyMatch(d -> "graph-1".equals(d.getId())));
+        assertEquals(RetrievalConstants.STATUS_DEGRADED_DENSE_FAILED,
+                degradedRes.get(0).getMetadata().get(RetrievalConstants.METADATA_RETRIEVAL_STATUS));
+
+        // 3. One embedding + one semantic batch end-to-end through RetrievalServiceImpl + CrossEncoderReranker
+        vectorSearchCalls.set(0);
+        AtomicInteger semanticBatchCalls = new AtomicInteger(0);
+        AtomicInteger semanticBatchSize = new AtomicInteger(0);
+        RetrievalReranker heuristicReranker = new RetrievalReranker(new IntentRetrievalConfig());
+        CrossEncoderReranker countingCrossEncoder = new CrossEncoderReranker(
+                heuristicReranker, true, "unused.onnx", "unused.json", 512, 10) {
+            @Override
+            protected synchronized boolean ensureInitialized() {
+                return true;
+            }
+
+            @Override
+            protected float[] scoreBatch(String query, List<Document> docs) {
+                semanticBatchCalls.incrementAndGet();
+                semanticBatchSize.set(docs.size());
+                float[] scores = new float[docs.size()];
+                for (int i = 0; i < docs.size(); i++) {
+                    scores[i] = 10.0f - i;
+                }
+                return scores;
+            }
+        };
+
+        RetrievalStrategySelector healthySelector = new RetrievalStrategySelector(
+                countingVectorStore, workingJdbc, new SymbolExtractor(), new IntentRetrievalConfig(),
+                new ArchitectureContextBuilder(workingJdbc), new ObjectMapper(), null,
+                lucene, new ReciprocalRankFusion(retConfig), retConfig, null, null, null, coherentGraphService);
+
+        RetrievalServiceImpl retrievalService = new RetrievalServiceImpl(
+                new QueryIntentClassifier(),
+                healthySelector,
+                heuristicReranker,
+                new SymbolExtractor(),
+                new IntentRetrievalConfig(),
+                retConfig,
+                List.of(heuristicReranker, countingCrossEncoder)
+        );
+
+        RetrievalService.RetrievalDiagnostics diag = retrievalService.retrieveWithDiagnostics(
+                "How does entry call work", 5, repo, ChatMode.EXPLAIN_METHOD, RetrievalStrategy.HYBRID, "cross-encoder");
+
+        assertEquals(1, vectorSearchCalls.get(), "Must embed query once");
+        assertEquals(1, semanticBatchCalls.get(), "Must run exactly one semantic cross-encoder batch");
+        assertTrue(semanticBatchSize.get() >= 2, "Semantic batch must contain both seed and graph documents");
+        assertEquals("COHERENT", diag.graphStatus());
+        assertEquals("cross-encoder", diag.actualReranker());
+        assertTrue(diag.documents().stream().anyMatch(d ->
+                d.getMetadata().containsKey(RetrievalConstants.METADATA_GRAPH_TRIPLETS)));
+
+        lucene.close();
+    }
+
+    @Test
+    @DisplayName("Graph prompts enforce <= 20 docs, <= 16,000 rendered chars, unsplit triplets, source labels, and omitted accuracy")
+    void testGraphPromptLimitsTripletsAndCitationsIncludingArchitectureMode() throws Exception {
+        PromptBuilder pb = createPromptBuilder();
+
+        // 1. 25 graph documents with > 16,000 chars total -> capped <= 20 docs AND rendered context <= 16,000 chars
+        List<Document> manyGraphDocs = new ArrayList<>();
+        for (int i = 0; i < 25; i++) {
+            String triplet = "Caller" + i + ".run -[CALLS]-> Target" + i + ".exec";
+            manyGraphDocs.add(doc("G" + i, "X".repeat(900), Map.of(
+                    "type", i == 0 ? "CLASS" : "METHOD",
+                    RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_GRAPH),
+                    RetrievalConstants.METADATA_GRAPH_SCORE, 0.9 - (i * 0.01),
+                    RetrievalConstants.METADATA_GRAPH_HOP, (i % 2) + 1,
+                    RetrievalConstants.METADATA_GRAPH_TRIPLETS, List.of(triplet)
+            )));
+        }
+
+        PromptContextResult defaultRes = pb.buildPromptContext(
+                "Explain call graph", manyGraphDocs, "repo-1", QueryIntent.RELATIONSHIP, true);
+
+        assertTrue(defaultRes.suppliedDocuments().size() <= 20, "Must enforce max 20 documents");
+        String renderedCtx = extractRenderedContext(defaultRes.promptText());
+        assertTrue(renderedCtx.length() <= 16_000, "Rendered context must be <= 16,000 chars, was " + renderedCtx.length());
+        assertTrue(renderedCtx.contains("=== RELEVANT CLASSES ===") || renderedCtx.contains("=== RELEVANT METHODS ==="));
+        assertTrue(renderedCtx.contains("=== CODE GRAPH RELATIONSHIPS ==="));
+        assertTrue(renderedCtx.contains("Source: src/main/java/com/acme/G0.java:10-25#G0"));
+        assertTrue(defaultRes.promptText().contains("[cite: path/File.java:start-end#Symbol]"));
+
+        // Ensure zero omitted docs or their exclusive triplets appear in supplied/rendered prompt
+        Set<Document> suppliedSet = Collections.newSetFromMap(new IdentityHashMap<>());
+        suppliedSet.addAll(defaultRes.suppliedDocuments());
+        for (Document omitted : defaultRes.omittedDocuments()) {
+            assertFalse(suppliedSet.contains(omitted), "Omitted document must not be reported as supplied");
+            assertFalse(renderedCtx.contains("Caller" + omitted.getId().substring(1) + ".run"),
+                    "Omitted document triplet must not leak into rendered context");
+        }
+        assertEquals(manyGraphDocs.size(), defaultRes.suppliedDocuments().size() + defaultRes.omittedDocuments().size());
+
+        // Every triplet line rendered under === CODE GRAPH RELATIONSHIPS === is complete (no mid-line split)
+        String[] lines = renderedCtx.split("\n");
+        for (String line : lines) {
+            if (line.startsWith("- Caller")) {
+                assertTrue(line.matches("- Caller\\d+\\.run -\\[CALLS\\]-> Target\\d+\\.exec"),
+                        "Triplet line must never be split: " + line);
+            }
+        }
+
+        // 2. Honor tighter configured limits and reservedResponseSize (e.g., maxDocs=5, maxContextSize=2500, reserve=500 -> 2000)
+        PromptBuilder tightPb = createPromptBuilder();
+        setField(tightPb, "maxContextDocuments", 5);
+        setField(tightPb, "maxContextSize", 2500);
+        setField(tightPb, "reservedResponseSize", 500);
+
+        PromptContextResult tightRes = tightPb.buildPromptContext(
+                "Explain flow", manyGraphDocs, "repo-1", QueryIntent.METHOD, false);
+        assertTrue(tightRes.suppliedDocuments().size() <= 5);
+        String tightCtx = extractRenderedContext(tightRes.promptText());
+        assertTrue(tightCtx.length() <= 2000, "Tighter budget (2500 - 500 = 2000) must be enforced, got " + tightCtx.length());
+        assertEquals(manyGraphDocs.size(), tightRes.suppliedDocuments().size() + tightRes.omittedDocuments().size());
+
+        // 3. Unsplit triplet check on tight budget when a single doc has many triplets exceeding budget
+        PromptBuilder tripletPb = createPromptBuilder();
+        setField(tripletPb, "maxContextSize", 1100);
+        setField(tripletPb, "reservedResponseSize", 200); // 900 budget
+        List<String> longTriplets = new ArrayList<>();
+        for (int i = 0; i < 20; i++) {
+            longTriplets.add("Node" + i + ".alpha -[CALLS]-> Node" + (i + 1) + ".beta");
+        }
+        Document heavyTripletDoc = doc("Heavy", "void heavy() {}", Map.of(
+                RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_GRAPH),
+                RetrievalConstants.METADATA_GRAPH_SCORE, 0.9,
+                RetrievalConstants.METADATA_GRAPH_TRIPLETS, longTriplets
+        ));
+        PromptContextResult heavyRes = tripletPb.buildPromptContext(
+                "Explain heavy", List.of(heavyTripletDoc), "repo-1", QueryIntent.METHOD, false);
+        String heavyCtx = extractRenderedContext(heavyRes.promptText());
+        assertTrue(heavyCtx.length() <= 900);
+        for (String line : heavyCtx.split("\n")) {
+            if (line.startsWith("- Node")) {
+                assertTrue(line.matches("- Node\\d+\\.alpha -\\[CALLS\\]-> Node\\d+\\.beta"),
+                        "Overflowed triplet list must stop cleanly on line boundary without splitting: " + line);
+            }
+        }
+
+        // 4. ARCHITECTURE mode with graph docs + citations + FIELD exclusion + strict char limit
+        List<Document> archDocs = new ArrayList<>();
+        archDocs.add(doc("PKG", "package summary", Map.of(
+                "type", "PACKAGE",
+                "packageName", "com.acme",
+                RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_GRAPH),
+                RetrievalConstants.METADATA_GRAPH_TRIPLETS, List.of("AppController.go -[CALLS]-> OrderService.place")
+        )));
+        archDocs.add(doc("FLD", "private int count;", Map.of(
+                "type", "FIELD",
+                "elementName", "count",
+                RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_GRAPH),
+                RetrievalConstants.METADATA_GRAPH_TRIPLETS, List.of("ExcludedField -[CALLS]-> NeverRendered")
+        )));
+        for (int i = 0; i < 10; i++) {
+            archDocs.add(doc("Cls" + i, "public class Cls" + i + " { " + "A".repeat(400) + " }", Map.of(
+                    "type", "CLASS",
+                    "className", "Cls" + i,
+                    RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_GRAPH),
+                    RetrievalConstants.METADATA_GRAPH_TRIPLETS, List.of("Cls" + i + ".init -[EXTENDS]-> BaseCls.init")
+            )));
+        }
+
+        PromptBuilder archPb = createPromptBuilder();
+        setField(archPb, "maxContextSize", 3200);
+        setField(archPb, "reservedResponseSize", 400); // 2800 rendered context budget
+        PromptContextResult archRes = archPb.buildPromptContext(
+                "Explain architecture", archDocs, "repo-1", ChatMode.ARCHITECTURE, true);
+
+        String archCtx = extractRenderedContext(archRes.promptText());
+        assertTrue(archCtx.length() <= 2800, "Architecture graph context must obey tight 2800-char limit, got " + archCtx.length());
+        assertTrue(archRes.promptText().contains("[cite: path/File.java:start-end#Symbol]"));
+        assertTrue(archCtx.contains("=== SOURCE LOCATIONS ==="));
+        assertTrue(archCtx.contains("=== CODE GRAPH RELATIONSHIPS ==="));
+        assertFalse(archCtx.contains("NeverRendered"), "Excluded FIELD triplets must never appear in architecture prompt");
+        assertTrue(archRes.suppliedDocuments().stream().noneMatch(d -> "FLD".equals(d.getId())));
+        assertTrue(archRes.omittedDocuments().stream().anyMatch(d -> "FLD".equals(d.getId())));
+        assertEquals(archDocs.size(), archRes.suppliedDocuments().size() + archRes.omittedDocuments().size());
+    }
+
+    private static String extractRenderedContext(String fullPrompt) {
+        int start = fullPrompt.indexOf("--- RETRIEVED JAVA CODE CONTEXT ---");
+        if (start >= 0) {
+            start = fullPrompt.indexOf('\n', start) + 1;
+        } else {
+            start = 0;
+        }
+        int end = fullPrompt.indexOf("--- END OF CONTEXT ---", start);
+        if (end < 0) {
+            return fullPrompt.substring(start).trim();
+        }
+        return fullPrompt.substring(start, end).trim();
+    }
+
+    private static PromptBuilder createPromptBuilder() {
+        PromptRouter router = new PromptRouter();
+        PromptTemplateLoader loader = new PromptTemplateLoader(new DefaultResourceLoader());
+        JdbcTemplate stubJdbc = new JdbcTemplate() {
+            @Override
+            @SuppressWarnings("unchecked")
+            public <T> T queryForObject(String sql, Class<T> requiredType, Object... args) {
+                return requiredType == Integer.class ? (T) Integer.valueOf(1) : null;
+            }
+
+            @Override
+            public <T> List<T> query(String sql, Object[] args, RowMapper<T> rowMapper) {
+                return List.of();
+            }
+        };
+        return new PromptBuilder(router, loader, new ArchitectureContextBuilder(stubJdbc), new ArchitectureAnalyzer());
+    }
+
+    private static void setField(Object target, String name, int val) throws Exception {
+        Field f = target.getClass().getDeclaredField(name);
+        f.setAccessible(true);
+        f.setInt(target, val);
+    }
+}

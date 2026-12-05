@@ -86,6 +86,8 @@ public class RetrievalConfig {
     @Value("${astra.retrieval.graph.enabled:true}")
     private boolean graphEnabled = true;
 
+    private final ThreadLocal<Boolean> graphEnabledThreadOverride = new ThreadLocal<>();
+
     @Value("${astra.retrieval.call-sites.enabled:true}")
     private boolean callSitesEnabled = true;
 
@@ -371,7 +373,20 @@ public class RetrievalConfig {
     }
 
     public boolean isGraphEnabled() {
-        return graphEnabled;
+        Boolean override = graphEnabledThreadOverride.get();
+        return override != null ? override : graphEnabled;
+    }
+
+    public Boolean getGraphEnabledOverride() {
+        return graphEnabledThreadOverride.get();
+    }
+
+    public void setGraphEnabledOverride(Boolean override) {
+        if (override == null) {
+            graphEnabledThreadOverride.remove();
+        } else {
+            graphEnabledThreadOverride.set(override);
+        }
     }
 
     public void setGraphEnabled(boolean graphEnabled) {

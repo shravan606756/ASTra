@@ -586,6 +586,9 @@ public class RetrievalStrategySelector {
             });
 
             case HYBRID -> {
+                final Boolean callerGraphOverride = (retrievalConfig != null)
+                        ? retrievalConfig.getGraphEnabledOverride()
+                        : null;
                 boolean sparseReady = isSparseGenerationReady(repositoryId);
                 CompletableFuture<BranchResult> denseFuture = CompletableFuture.supplyAsync(
                         () -> new BranchResult(performVectorSearch(query, rawTopK, repositoryId), false),
@@ -606,6 +609,13 @@ public class RetrievalStrategySelector {
                         : CompletableFuture.completedFuture(new BranchResult(List.of(), true));
 
                 yield denseFuture.thenCombine(sparseFuture, (denseRes, sparseRes) -> {
+                    Boolean previousWorkerOverride = (retrievalConfig != null)
+                            ? retrievalConfig.getGraphEnabledOverride()
+                            : null;
+                    if (retrievalConfig != null) {
+                        retrievalConfig.setGraphEnabledOverride(callerGraphOverride);
+                    }
+                    try {
                     List<Document> filteredDense = filterStaleRevisions(denseRes.documents(), repositoryId);
                     List<Document> filteredSparse = filterStaleRevisions(sparseRes.documents(), repositoryId);
 
@@ -659,6 +669,11 @@ public class RetrievalStrategySelector {
                             tagged.add(d.mutate().metadata(meta).build());
                         }
                         return tagged;
+                    }
+                    } finally {
+                        if (retrievalConfig != null) {
+                            retrievalConfig.setGraphEnabledOverride(previousWorkerOverride);
+                        }
                     }
                 });
             }

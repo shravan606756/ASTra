@@ -1,6 +1,7 @@
 package com.shravan.jcode_intelligence.service;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.shravan.jcode_intelligence.config.RetrievalConfig;
 import com.shravan.jcode_intelligence.dto.request.BenchmarkRequest;
 import com.shravan.jcode_intelligence.dto.request.ChatMode;
 import com.shravan.jcode_intelligence.dto.response.BenchmarkResponse;
@@ -531,6 +532,47 @@ class RetrievalBenchmarkTest {
             // Since retrieval returned 2 docs, retrievedChunks should be 2 <= topK
             assertEquals(2, qr.getRetrievedChunks().size());
         }
+    }
+
+    @Test
+    @DisplayName("Benchmark graphEnabled request flag overrides RetrievalConfig cleanly per run and restores prior state")
+    void testGraphEnabledOverrideScopedPerBenchmarkRun() {
+        RetrievalConfig rc = new RetrievalConfig();
+        rc.setGraphEnabled(true);
+
+        List<Boolean> observedGraphFlags = new ArrayList<>();
+        RetrievalServiceImpl capturingService = new RetrievalServiceImpl(null, null, null, null, null, rc, null) {
+            @Override
+            public RetrievalDiagnostics retrieveWithDiagnostics(String query, int topK, String repositoryId,
+                                                                ChatMode mode, RetrievalStrategy strategy,
+                                                                String rerankingStrategyName) {
+                observedGraphFlags.add(rc.isGraphEnabled());
+                return new RetrievalDiagnostics(List.of(), List.of(), Map.of(), QueryIntent.UNKNOWN,
+                        RetrievalStrategy.HYBRID, "heuristic", 1L, 0L, 0L);
+            }
+        };
+
+        RetrievalBenchmark benchmark = new RetrievalBenchmark(
+                capturingService, intentClassifier, datasetProvider, evaluator,
+                null, null, "target/benchmark-runs/", rc);
+
+        BenchmarkRequest nonGraphReq = new BenchmarkRequest("javaparser", List.of("How does parser work?"));
+        nonGraphReq.setRetrievalConfiguration("HYBRID_RRF");
+        nonGraphReq.setGraphEnabled(false);
+
+        BenchmarkResponse nonGraphResp = benchmark.runBenchmark(nonGraphReq);
+        assertEquals(Boolean.FALSE, nonGraphResp.getGraphEnabled());
+        assertEquals(List.of(false), observedGraphFlags);
+        assertTrue(rc.isGraphEnabled(), "Global RetrievalConfig.graphEnabled must remain unaffected after benchmark");
+
+        observedGraphFlags.clear();
+        BenchmarkRequest withGraphReq = new BenchmarkRequest("javaparser", List.of("How does parser work?"));
+        withGraphReq.setRetrievalConfiguration("HYBRID_RRF");
+        withGraphReq.setGraphEnabled(true);
+
+        BenchmarkResponse withGraphResp = benchmark.runBenchmark(withGraphReq);
+        assertEquals(Boolean.TRUE, withGraphResp.getGraphEnabled());
+        assertEquals(List.of(true), observedGraphFlags);
     }
 
     // ── Stub Retrieval Service ────────────────────────────────

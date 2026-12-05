@@ -229,7 +229,7 @@ public class CrossEncoderReranker implements RerankingStrategy, AutoCloseable {
     /**
      * Batch-scores query/chunk pairs using the ONNX session.
      */
-    private float[] scoreBatch(String query, List<Document> docs) throws Exception {
+    protected float[] scoreBatch(String query, List<Document> docs) throws Exception {
         int batchSize = docs.size();
         List<Encoding> encodings = new ArrayList<>(batchSize);
         int maxLen = 1;
@@ -347,7 +347,7 @@ public class CrossEncoderReranker implements RerankingStrategy, AutoCloseable {
     /**
      * Lazy, thread-safe initialization of the ONNX Runtime session and HuggingFace Tokenizer.
      */
-    private synchronized boolean ensureInitialized() {
+    protected synchronized boolean ensureInitialized() {
         if (initialized) {
             return !initFailed;
         }

@@ -49,6 +49,21 @@ public final class RetrievalConstants {
     public static final String ROUTE_CALL_SITE = "call_site";
 
     /**
+     * Route identifier for PostgreSQL code-graph traversal candidates.
+     */
+    public static final String ROUTE_GRAPH = "graph";
+
+    /**
+     * Metadata key recording code-graph coherence status.
+     */
+    public static final String METADATA_GRAPH_STATUS = "graphStatus";
+
+    /**
+     * Metadata key recording why a generation could not supply a coherent code graph.
+     */
+    public static final String METADATA_GRAPH_FALLBACK_REASON = "graphFallbackReason";
+
+    /**
      * Metadata key for dense rank (1-based) prior to fusion.
      */
     public static final String METADATA_DENSE_RANK = "dense_rank";
@@ -76,6 +91,30 @@ public final class RetrievalConstants {
     public static final String PROVENANCE_DENSE_AND_SPARSE = "DENSE_AND_SPARSE";
     public static final String PROVENANCE_DENSE_ONLY = "DENSE_ONLY";
     public static final String PROVENANCE_SPARSE_ONLY = "SPARSE_ONLY";
+    public static final String PROVENANCE_DENSE_SPARSE_AND_GRAPH = "DENSE_SPARSE_AND_GRAPH";
+    public static final String PROVENANCE_DENSE_AND_GRAPH = "DENSE_AND_GRAPH";
+    public static final String PROVENANCE_SPARSE_AND_GRAPH = "SPARSE_AND_GRAPH";
+    public static final String PROVENANCE_GRAPH_ONLY = "GRAPH_ONLY";
+
+    /**
+     * Metadata key for graph branch rank (1-based) prior to fusion.
+     */
+    public static final String METADATA_GRAPH_RANK = "graph_rank";
+
+    /**
+     * Metadata key for graph traversal path score.
+     */
+    public static final String METADATA_GRAPH_SCORE = "graph_score";
+
+    /**
+     * Metadata key for hop distance from the nearest retrieval seed in the code graph.
+     */
+    public static final String METADATA_GRAPH_HOP = "graphHop";
+
+    /**
+     * Metadata key carrying human-readable complete graph triplet lines for prompt context.
+     */
+    public static final String METADATA_GRAPH_TRIPLETS = "graphTriplets";
 
     /**
      * Metadata key for retrieval snapshot coherence and degradation status.

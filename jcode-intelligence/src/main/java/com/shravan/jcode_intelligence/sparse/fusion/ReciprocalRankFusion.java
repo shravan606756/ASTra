@@ -97,6 +97,198 @@ public class ReciprocalRankFusion {
     }
 
     /**
+     * Fuses dense, sparse, and graph candidate lists using intent-specific weights and configured k.
+     * When graph retrieval is disabled or {@code graphDocs} is null/empty, behaves identically to
+     * two-list {@link #fuse(List, List, QueryIntent, int)}.
+     */
+    public List<Document> fuse(List<Document> denseDocs, List<Document> sparseDocs, List<Document> graphDocs,
+                               QueryIntent intent, int limit) {
+        if (!config.isGraphEnabled() || graphDocs == null || graphDocs.isEmpty()) {
+            return fuse(denseDocs, sparseDocs, intent, limit);
+        }
+        double denseWeight = config.getDenseWeight(intent);
+        double sparseWeight = config.getSparseWeight(intent);
+        double graphWeight = config.getGraphWeight(intent);
+        return fuse(denseDocs, sparseDocs, graphDocs, denseWeight, sparseWeight, graphWeight, limit);
+    }
+
+    /**
+     * Fuses dense, sparse, and graph candidate lists using default weights and configured k.
+     * When graph retrieval is disabled or {@code graphDocs} is null/empty, behaves identically to
+     * two-list {@link #fuse(List, List, int)}.
+     */
+    public List<Document> fuse(List<Document> denseDocs, List<Document> sparseDocs, List<Document> graphDocs, int limit) {
+        if (!config.isGraphEnabled() || graphDocs == null || graphDocs.isEmpty()) {
+            return fuse(denseDocs, sparseDocs, limit);
+        }
+        return fuse(denseDocs, sparseDocs, graphDocs,
+                config.getDefaultDenseWeight(),
+                config.getDefaultSparseWeight(),
+                config.getDefaultGraphWeight(),
+                limit);
+    }
+
+    /**
+     * Core three-list RRF algorithm combining dense, sparse, and code-graph ranked lists.
+     * When graph retrieval is disabled, {@code graphWeight <= 0}, or {@code graphDocs} is null/empty,
+     * delegates strictly to two-list {@link #fuse(List, List, double, double, int)}.
+     */
+    public List<Document> fuse(List<Document> denseDocs, List<Document> sparseDocs, List<Document> graphDocs,
+                               double denseWeight, double sparseWeight, double graphWeight, int limit) {
+        if (!config.isGraphEnabled() || graphWeight <= 0.0 || graphDocs == null || graphDocs.isEmpty()) {
+            return fuse(denseDocs, sparseDocs, denseWeight, sparseWeight, limit);
+        }
+        if ((denseDocs == null || denseDocs.isEmpty())
+                && (sparseDocs == null || sparseDocs.isEmpty())
+                && graphDocs.isEmpty()) {
+            return Collections.emptyList();
+        }
+
+        int k = config.getRrfK();
+        Map<String, FusionCandidate> candidateMap = new LinkedHashMap<>();
+
+        if (denseDocs != null && denseWeight > 0.0) {
+            for (int i = 0; i < denseDocs.size(); i++) {
+                Document doc = denseDocs.get(i);
+                int rank = i + 1;
+                String id = getDocumentKey(doc);
+                FusionCandidate cand = candidateMap.computeIfAbsent(id, kId -> new FusionCandidate(id));
+                if (cand.denseRank == 0) {
+                    cand.score += denseWeight * (1.0 / (k + rank));
+                    cand.denseDocument = doc;
+                    cand.denseRank = rank;
+                }
+            }
+        }
+
+        if (sparseDocs != null && sparseWeight > 0.0) {
+            for (int i = 0; i < sparseDocs.size(); i++) {
+                Document doc = sparseDocs.get(i);
+                int rank = i + 1;
+                String id = getDocumentKey(doc);
+                FusionCandidate cand = candidateMap.computeIfAbsent(id, kId -> new FusionCandidate(id));
+                if (cand.sparseRank == 0) {
+                    cand.score += sparseWeight * (1.0 / (k + rank));
+                    cand.sparseDocument = doc;
+                    cand.sparseRank = rank;
+                }
+            }
+        }
+
+        for (int i = 0; i < graphDocs.size(); i++) {
+            Document doc = graphDocs.get(i);
+            int rank = i + 1;
+            String id = getDocumentKey(doc);
+            FusionCandidate cand = candidateMap.computeIfAbsent(id, kId -> new FusionCandidate(id));
+            if (cand.graphRank == 0) {
+                cand.score += graphWeight * (1.0 / (k + rank));
+                cand.graphDocument = doc;
+                cand.graphRank = rank;
+            }
+        }
+
+        List<FusionCandidate> sorted = new ArrayList<>(candidateMap.values());
+        sorted.sort((a, b) -> {
+            int cmp = Double.compare(b.score, a.score);
+            if (cmp != 0) {
+                return cmp;
+            }
+            return a.id.compareTo(b.id);
+        });
+
+        int maxAllowed = (config != null && config.getMaxCandidateDepth() > 0)
+                ? config.getMaxCandidateDepth()
+                : Integer.MAX_VALUE;
+        int targetLimit = (limit > 0) ? Math.min(limit, maxAllowed) : Math.min(sorted.size(), maxAllowed);
+        int max = Math.min(sorted.size(), targetLimit);
+        List<Document> result = new ArrayList<>(max);
+
+        for (int i = 0; i < max; i++) {
+            FusionCandidate cand = sorted.get(i);
+            Document canonical = cand.denseDocument != null
+                    ? cand.denseDocument
+                    : (cand.sparseDocument != null ? cand.sparseDocument : cand.graphDocument);
+
+            Map<String, Object> metadata = new LinkedHashMap<>(
+                    canonical.getMetadata() != null ? canonical.getMetadata() : Map.of());
+            metadata.put(RetrievalConstants.METADATA_RRF_SCORE, cand.score);
+            metadata.put("rrf_score", cand.score);
+            metadata.put("score", cand.score);
+            metadata.put(RetrievalConstants.METADATA_RRF_RANK, i + 1);
+            metadata.put("rrf_rank", i + 1);
+
+            if (cand.denseRank > 0) {
+                metadata.put(RetrievalConstants.METADATA_DENSE_RANK, cand.denseRank);
+                metadata.put("dense_rank", cand.denseRank);
+            }
+            if (cand.sparseRank > 0) {
+                metadata.put(RetrievalConstants.METADATA_SPARSE_RANK, cand.sparseRank);
+                metadata.put("sparse_rank", cand.sparseRank);
+            }
+            if (cand.graphRank > 0) {
+                metadata.put(RetrievalConstants.METADATA_GRAPH_RANK, cand.graphRank);
+                metadata.put("graph_rank", cand.graphRank);
+            }
+
+            String provenance = resolveProvenance(cand.denseRank > 0, cand.sparseRank > 0, cand.graphRank > 0);
+            metadata.put(RetrievalConstants.METADATA_FUSION_PROVENANCE, provenance);
+            metadata.put("fusion_provenance", provenance);
+
+            if (cand.denseDocument != null) {
+                Double ds = extractCandidateDenseScore(cand.denseDocument);
+                if (ds != null) {
+                    metadata.put(RetrievalConstants.METADATA_DENSE_SCORE, ds);
+                }
+            }
+            if (cand.sparseDocument != null) {
+                Double ss = extractCandidateSparseScore(cand.sparseDocument);
+                if (ss != null) {
+                    metadata.put(RetrievalConstants.METADATA_SPARSE_SCORE, ss);
+                    metadata.put("sparse_score", ss);
+                }
+            }
+            if (cand.graphDocument != null) {
+                Double gs = extractCandidateGraphScore(cand.graphDocument);
+                if (gs != null) {
+                    metadata.put(RetrievalConstants.METADATA_GRAPH_SCORE, gs);
+                    metadata.put("graph_score", gs);
+                }
+                Map<String, Object> gMeta = cand.graphDocument.getMetadata();
+                if (gMeta != null) {
+                    if (gMeta.containsKey(RetrievalConstants.METADATA_GRAPH_HOP)) {
+                        metadata.putIfAbsent(RetrievalConstants.METADATA_GRAPH_HOP, gMeta.get(RetrievalConstants.METADATA_GRAPH_HOP));
+                    }
+                    if (gMeta.containsKey(RetrievalConstants.METADATA_GRAPH_TRIPLETS)) {
+                        metadata.putIfAbsent(RetrievalConstants.METADATA_GRAPH_TRIPLETS, gMeta.get(RetrievalConstants.METADATA_GRAPH_TRIPLETS));
+                    }
+                }
+            }
+
+            Set<String> routes = collectExistingRoutes(metadata.get(RetrievalConstants.METADATA_RETRIEVAL_ROUTES));
+            if (cand.denseRank > 0) {
+                routes.add(RetrievalConstants.ROUTE_VECTOR);
+            }
+            if (cand.sparseRank > 0) {
+                routes.add(RetrievalConstants.ROUTE_SPARSE);
+            }
+            if (cand.graphRank > 0) {
+                routes.add(RetrievalConstants.ROUTE_GRAPH);
+            }
+            metadata.put(RetrievalConstants.METADATA_RETRIEVAL_ROUTES, routes);
+
+            result.add(canonical.mutate().metadata(metadata).score(cand.score).build());
+        }
+
+        log.debug("RRF fused {} dense, {} sparse, {} graph candidates into {} results (limit: {})",
+                denseDocs != null ? denseDocs.size() : 0,
+                sparseDocs != null ? sparseDocs.size() : 0,
+                graphDocs.size(),
+                result.size(), limit);
+
+        return result;
+    }
+
+    /**
      * Fuses dense and sparse candidate lists using default weights and configured k.
      *
      * @param denseDocs  ranked candidate documents from vector search
@@ -254,6 +446,57 @@ public class ReciprocalRankFusion {
         return result;
     }
 
+    private static String resolveProvenance(boolean hasDense, boolean hasSparse, boolean hasGraph) {
+        if (hasDense && hasSparse && hasGraph) {
+            return RetrievalConstants.PROVENANCE_DENSE_SPARSE_AND_GRAPH;
+        }
+        if (hasDense && hasSparse) {
+            return RetrievalConstants.PROVENANCE_DENSE_AND_SPARSE;
+        }
+        if (hasDense && hasGraph) {
+            return RetrievalConstants.PROVENANCE_DENSE_AND_GRAPH;
+        }
+        if (hasSparse && hasGraph) {
+            return RetrievalConstants.PROVENANCE_SPARSE_AND_GRAPH;
+        }
+        if (hasDense) {
+            return RetrievalConstants.PROVENANCE_DENSE_ONLY;
+        }
+        if (hasSparse) {
+            return RetrievalConstants.PROVENANCE_SPARSE_ONLY;
+        }
+        return RetrievalConstants.PROVENANCE_GRAPH_ONLY;
+    }
+
+    private static Set<String> collectExistingRoutes(Object existingRoutes) {
+        Set<String> routes = new LinkedHashSet<>();
+        if (existingRoutes instanceof Collection<?> coll) {
+            for (Object r : coll) {
+                if (r != null) routes.add(r.toString());
+            }
+        } else if (existingRoutes instanceof String s && !s.isBlank()) {
+            routes.add(s);
+        }
+        return routes;
+    }
+
+    private Double extractCandidateGraphScore(Document doc) {
+        if (doc == null) return null;
+        Map<String, Object> meta = doc.getMetadata();
+        if (meta != null) {
+            Object gs = meta.get(RetrievalConstants.METADATA_GRAPH_SCORE);
+            if (gs instanceof Number num) return num.doubleValue();
+            Object gs2 = meta.get("graph_score");
+            if (gs2 instanceof Number num) return num.doubleValue();
+        }
+        if (doc.getScore() != null) return doc.getScore();
+        if (meta != null) {
+            Object s = meta.get("score");
+            if (s instanceof Number num) return num.doubleValue();
+        }
+        return null;
+    }
+
     private Double extractCandidateDenseScore(Document doc) {
         if (doc == null) return null;
         Map<String, Object> meta = doc.getMetadata();
@@ -316,8 +559,10 @@ public class ReciprocalRankFusion {
         double score = 0.0;
         Document denseDocument = null;
         Document sparseDocument = null;
+        Document graphDocument = null;
         int denseRank = 0;
         int sparseRank = 0;
+        int graphRank = 0;
 
         FusionCandidate(String id) {
             this.id = id;

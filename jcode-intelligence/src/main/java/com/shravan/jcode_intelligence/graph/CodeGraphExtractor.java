@@ -1089,24 +1089,27 @@ public class CodeGraphExtractor {
             Map<ResolvedTypeParameterDeclaration, ResolvedType> ctorTypeParams =
                     extractTargetConstructorTypeParams(samUsage, fiRefType);
 
-            // Phase 1: strict invocation (no boxing/unboxing, no varargs)
+            // Phase 1: strict invocation (no boxing/unboxing, fixed arity including variadic array form)
             List<ResolvedConstructorDeclaration> strictMatches = findApplicableConstructors(
                     ctors, samParamTypes, ctorTypeParams, InvocationPhase.STRICT);
             if (!strictMatches.isEmpty()) {
-                return strictMatches.size() == 1 ? strictMatches.get(0) : null;
+                return selectMostSpecificConstructor(strictMatches, samParamTypes.size(), InvocationPhase.STRICT, ctorTypeParams);
             }
 
-            // Phase 2: loose invocation (boxing/unboxing allowed, no varargs)
+            // Phase 2: loose invocation (boxing/unboxing allowed, fixed arity including variadic array form)
             List<ResolvedConstructorDeclaration> looseMatches = findApplicableConstructors(
                     ctors, samParamTypes, ctorTypeParams, InvocationPhase.LOOSE);
             if (!looseMatches.isEmpty()) {
-                return looseMatches.size() == 1 ? looseMatches.get(0) : null;
+                return selectMostSpecificConstructor(looseMatches, samParamTypes.size(), InvocationPhase.LOOSE, ctorTypeParams);
             }
 
-            // Phase 3: variable-arity (varargs) invocation
+            // Phase 3: variable-arity (varargs component-wise expansion) invocation
             List<ResolvedConstructorDeclaration> varargsMatches = findApplicableConstructors(
                     ctors, samParamTypes, ctorTypeParams, InvocationPhase.VARARGS);
-            return varargsMatches.size() == 1 ? varargsMatches.get(0) : null;
+            if (!varargsMatches.isEmpty()) {
+                return selectMostSpecificConstructor(varargsMatches, samParamTypes.size(), InvocationPhase.VARARGS, ctorTypeParams);
+            }
+            return null;
         } catch (Exception | StackOverflowError e) {
             return null;
         }
@@ -1213,6 +1216,80 @@ public class CodeGraphExtractor {
         return applicable;
     }
 
+    private ResolvedConstructorDeclaration selectMostSpecificConstructor(
+            List<ResolvedConstructorDeclaration> applicable,
+            int argCount,
+            InvocationPhase phase,
+            Map<ResolvedTypeParameterDeclaration, ResolvedType> ctorTypeParams) {
+        if (applicable.isEmpty()) {
+            return null;
+        }
+        if (applicable.size() == 1) {
+            return applicable.get(0);
+        }
+        List<ResolvedConstructorDeclaration> maximal = new ArrayList<>();
+        for (ResolvedConstructorDeclaration candidate : applicable) {
+            boolean dominated = false;
+            for (ResolvedConstructorDeclaration other : applicable) {
+                if (candidate == other) {
+                    continue;
+                }
+                if (isAtLeastAsSpecific(other, candidate, argCount, phase, ctorTypeParams)
+                        && !isAtLeastAsSpecific(candidate, other, argCount, phase, ctorTypeParams)) {
+                    dominated = true;
+                    break;
+                }
+            }
+            if (!dominated) {
+                maximal.add(candidate);
+            }
+        }
+        return maximal.size() == 1 ? maximal.get(0) : null;
+    }
+
+    private boolean isAtLeastAsSpecific(
+            ResolvedConstructorDeclaration candidate,
+            ResolvedConstructorDeclaration other,
+            int argCount,
+            InvocationPhase phase,
+            Map<ResolvedTypeParameterDeclaration, ResolvedType> ctorTypeParams) {
+        if (phase != InvocationPhase.VARARGS) {
+            for (int i = 0; i < argCount; i++) {
+                ResolvedType tCand = substituteTypeParams(candidate.getParam(i).getType(), ctorTypeParams);
+                ResolvedType tOther = substituteTypeParams(other.getParam(i).getType(), ctorTypeParams);
+                if (!isParamCompatible(tOther, tCand, false)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        int candFixed = candidate.getNumberOfParams() - 1;
+        int otherFixed = other.getNumberOfParams() - 1;
+        int checkCount = Math.max(argCount, Math.max(candFixed, otherFixed) + 1);
+        for (int i = 0; i < checkCount; i++) {
+            ResolvedType tCand = effectiveVarargsParamTypeAt(candidate, i, ctorTypeParams);
+            ResolvedType tOther = effectiveVarargsParamTypeAt(other, i, ctorTypeParams);
+            if (!isParamCompatible(tOther, tCand, false)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static ResolvedType effectiveVarargsParamTypeAt(
+            ResolvedConstructorDeclaration ctor,
+            int index,
+            Map<ResolvedTypeParameterDeclaration, ResolvedType> ctorTypeParams) {
+        int lastIdx = ctor.getNumberOfParams() - 1;
+        if (index < lastIdx) {
+            return substituteTypeParams(ctor.getParam(index).getType(), ctorTypeParams);
+        }
+        ResolvedType varargType = substituteTypeParams(ctor.getParam(lastIdx).getType(), ctorTypeParams);
+        return varargType != null && varargType.isArray()
+                ? varargType.asArrayType().getComponentType()
+                : varargType;
+    }
+
     private boolean isConstructorApplicable(
             ResolvedConstructorDeclaration ctor,
             List<ResolvedType> argTypes,
@@ -1223,7 +1300,7 @@ public class CodeGraphExtractor {
         boolean hasVarargs = paramCount > 0 && isVariadicParam(ctor.getParam(paramCount - 1));
 
         if (phase != InvocationPhase.VARARGS) {
-            if (hasVarargs || paramCount != argCount) {
+            if (paramCount != argCount) {
                 return false;
             }
             boolean allowBoxing = (phase == InvocationPhase.LOOSE);
@@ -1250,9 +1327,6 @@ public class CodeGraphExtractor {
             }
         }
         ResolvedType varargParamType = substituteTypeParams(ctor.getParam(fixedCount).getType(), ctorTypeParams);
-        if (argCount == paramCount && isParamCompatible(varargParamType, argTypes.get(fixedCount), true)) {
-            return true;
-        }
         ResolvedType componentType = varargParamType.isArray()
                 ? varargParamType.asArrayType().getComponentType()
                 : varargParamType;

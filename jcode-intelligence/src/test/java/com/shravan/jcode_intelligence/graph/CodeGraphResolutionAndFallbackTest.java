@@ -615,6 +615,7 @@ class CodeGraphResolutionAndFallbackTest {
                 package com.acme;
                 import java.util.function.BiFunction;
                 import java.util.function.Function;
+                import java.util.function.IntFunction;
                 import java.util.function.Supplier;
                 public class Holder {
                     public Holder(String s) {}
@@ -625,6 +626,23 @@ class CodeGraphResolutionAndFallbackTest {
                     public static Function<Integer, Holder> byInteger() { return Holder::new; }
                     public static BiFunction<String, Integer, Holder> byVarargs() { return Holder::new; }
                     public static Supplier<Holder> noMatchingNullary() { return null; }
+
+                    public static class SpecificTargets {
+                        public SpecificTargets(Object o) {}
+                        public SpecificTargets(String s) {}
+                        public SpecificTargets(long l) {}
+                        public SpecificTargets(int i) {}
+
+                        public static Function<String, SpecificTargets> stringVsObject() { return SpecificTargets::new; }
+                        public static IntFunction<SpecificTargets> intVsLong() { return SpecificTargets::new; }
+                    }
+
+                    public static class ArrayTargets {
+                        public ArrayTargets(int[] ints) {}
+                        public ArrayTargets(String... varargs) {}
+
+                        public static Function<String[], ArrayTargets> arrayOnVarargs() { return ArrayTargets::new; }
+                    }
                 }
                 """);
 
@@ -660,6 +678,21 @@ class CodeGraphResolutionAndFallbackTest {
                                 && e.sourceChunkId().contains("byVarargs")
                                 && e.targetChunkId().contains("Holder(java.lang.String,int[])")),
                 "BiFunction<String, Integer, Holder> must match Holder(String, int...) varargs");
+        assertTrue(edges.stream().anyMatch(e ->
+                        e.edgeKind() == GraphEdgeKind.METHOD_REF
+                                && e.sourceChunkId().contains("stringVsObject")
+                                && e.targetChunkId().contains("SpecificTargets(java.lang.String)")),
+                "Function<String, SpecificTargets> must select most specific SpecificTargets(String) over SpecificTargets(Object)");
+        assertTrue(edges.stream().anyMatch(e ->
+                        e.edgeKind() == GraphEdgeKind.METHOD_REF
+                                && e.sourceChunkId().contains("intVsLong")
+                                && e.targetChunkId().contains("SpecificTargets(int)")),
+                "IntFunction<SpecificTargets> must select most specific SpecificTargets(int) over SpecificTargets(long)");
+        assertTrue(edges.stream().anyMatch(e ->
+                        e.edgeKind() == GraphEdgeKind.METHOD_REF
+                                && e.sourceChunkId().contains("arrayOnVarargs")
+                                && e.targetChunkId().contains("ArrayTargets(java.lang.String[])")),
+                "Function<String[], ArrayTargets> must match variadic ArrayTargets(String...) in fixed-arity array mode");
     }
 
     @Test

@@ -502,10 +502,19 @@ public class IndexingServiceImpl implements IndexingService {
             String graphGenId = (stagedSparseGenName != null)
                     ? stagedSparseGenName
                     : ((newCallSiteGenId != null) ? newCallSiteGenId : java.util.UUID.randomUUID().toString());
-            List<Path> graphSourceFiles = resolveSourceFilesForGraph(rootPath, eligibleFiles);
-            graphSession = codeGraphService.stageWholeRepository(
-                    safeRepoId, graphGenId, runJobId, stagedSparseGenName, null,
-                    rootPath, graphSourceFiles, documents);
+            List<Path> graphSourceFiles = null;
+            Throwable discoveryFailure = null;
+            try {
+                graphSourceFiles = resolveSourceFilesForGraph(rootPath, eligibleFiles);
+            } catch (Throwable t) {
+                discoveryFailure = t;
+            }
+            graphSession = (discoveryFailure != null)
+                    ? codeGraphService.failWholeRepositorySession(
+                            safeRepoId, graphGenId, runJobId, stagedSparseGenName, null, discoveryFailure)
+                    : codeGraphService.stageWholeRepository(
+                            safeRepoId, graphGenId, runJobId, stagedSparseGenName, null,
+                            rootPath, graphSourceFiles, documents);
         }
         boolean callSitePublished = false;
         boolean sparsePublished = false;
@@ -969,16 +978,12 @@ public class IndexingServiceImpl implements IndexingService {
         }
     }
 
-    private List<Path> resolveSourceFilesForGraph(Path rootPath, List<Path> eligibleFiles) {
+    private List<Path> resolveSourceFilesForGraph(Path rootPath, List<Path> eligibleFiles) throws IOException {
         if (eligibleFiles != null) {
             return eligibleFiles;
         }
         if (rootPath != null && java.nio.file.Files.exists(rootPath)) {
-            try {
-                return new JavaSourceDiscovery().discover(rootPath);
-            } catch (IOException e) {
-                log.debug("Failed to discover source files for code graph under {}: {}", rootPath, e.getMessage());
-            }
+            return new JavaSourceDiscovery().discover(rootPath);
         }
         return List.of();
     }

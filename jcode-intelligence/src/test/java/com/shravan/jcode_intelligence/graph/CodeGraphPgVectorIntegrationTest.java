@@ -63,6 +63,8 @@ class CodeGraphPgVectorIntegrationTest {
     @TempDir
     Path tempDir;
 
+    private JdbcTemplate adminJdbcTemplate;
+    private String testSchema;
     private JdbcTemplate jdbcTemplate;
     private DataSourceTransactionManager txManager;
     private PgVectorStore vectorStore;
@@ -117,16 +119,19 @@ class CodeGraphPgVectorIntegrationTest {
 
     @BeforeEach
     void setUp() {
-        DriverManagerDataSource ds = new DriverManagerDataSource(pgUrl(), pgUser(), pgPass());
+        testSchema = "astra_it_" + UUID.randomUUID().toString().replace("-", "");
+        DriverManagerDataSource adminDs = new DriverManagerDataSource(pgUrl(), pgUser(), pgPass());
+        adminJdbcTemplate = new JdbcTemplate(adminDs);
+        adminJdbcTemplate.execute("CREATE EXTENSION IF NOT EXISTS vector");
+        adminJdbcTemplate.execute("CREATE SCHEMA " + testSchema);
+
+        String baseUrl = pgUrl();
+        String sep = baseUrl.contains("?") ? "&" : "?";
+        String isolatedUrl = baseUrl + sep + "currentSchema=" + testSchema + ",public";
+        DriverManagerDataSource ds = new DriverManagerDataSource(isolatedUrl, pgUser(), pgPass());
         jdbcTemplate = new JdbcTemplate(ds);
         txManager = new DataSourceTransactionManager(ds);
 
-        jdbcTemplate.execute("CREATE EXTENSION IF NOT EXISTS vector");
-        jdbcTemplate.execute("DROP TABLE IF EXISTS code_graph_edges CASCADE");
-        jdbcTemplate.execute("DROP TABLE IF EXISTS code_graph_nodes CASCADE");
-        jdbcTemplate.execute("DROP TABLE IF EXISTS code_graph_generations CASCADE");
-        jdbcTemplate.execute("DROP TABLE IF EXISTS repository_statistics CASCADE");
-        jdbcTemplate.execute("DROP TABLE IF EXISTS vector_store CASCADE");
         jdbcTemplate.execute("""
                 CREATE TABLE vector_store (
                     id uuid PRIMARY KEY,
@@ -216,6 +221,9 @@ class CodeGraphPgVectorIntegrationTest {
         }
         if (luceneStore != null) {
             luceneStore.close();
+        }
+        if (adminJdbcTemplate != null && testSchema != null) {
+            adminJdbcTemplate.execute("DROP SCHEMA IF EXISTS " + testSchema + " CASCADE");
         }
     }
 

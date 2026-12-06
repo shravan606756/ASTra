@@ -441,6 +441,178 @@ class CodeGraphResolutionAndFallbackTest {
         assertEquals("N1", hits.get(0).nodeId());
     }
 
+    @Test
+    @DisplayName("Rejects cross-package package-private overrides, restricts fan-out to receiver subtypes, links generic overrides, and uses Pareto hop bounds")
+    void testVisibilityReceiverGenericOverridesAndParetoTraversal(@TempDir Path tmp) throws Exception {
+        Path root = tmp.resolve("graph-edge-rules");
+        writeJava(root, "src/main/java/p1/Base.java", """
+                package p1;
+                public class Base {
+                    void pkgMethod() {}
+                    public void run() {}
+                }
+                """);
+        writeJava(root, "src/main/java/p1/SubA.java", """
+                package p1;
+                public class SubA extends Base {
+                    void pkgMethod() {}
+                    @Override public void run() {}
+                }
+                """);
+        writeJava(root, "src/main/java/p2/SubB.java", """
+                package p2;
+                import p1.Base;
+                public class SubB extends Base {
+                    void pkgMethod() {}
+                    @Override public void run() {}
+                }
+                """);
+        writeJava(root, "src/main/java/p1/Handler.java", """
+                package p1;
+                public interface Handler<T> {
+                    void handle(T value);
+                }
+                """);
+        writeJava(root, "src/main/java/p1/StringHandler.java", """
+                package p1;
+                public class StringHandler implements Handler<String> {
+                    @Override public void handle(String value) {}
+                }
+                """);
+        writeJava(root, "src/main/java/p1/Client.java", """
+                package p1;
+                public class Client {
+                    public void invokeNarrow(SubA a, Base b, Handler<String> h) {
+                        a.run();
+                        b.run();
+                        h.handle("x");
+                    }
+                }
+                """);
+
+        MetadataExtractor me = new MetadataExtractor();
+        var estimator = new CharBasedBudgetEstimator(new ChunkingConfig());
+        ChunkGenerator cg = new ChunkGenerator(me, new ClassSummaryBuilder(), new MethodFragmenter(me, estimator), estimator);
+        JavaProjectParser jpp = new JavaProjectParser(new JavaParserConfig().javaParser(), new AstVisitor(cg));
+        List<Path> files = new JavaSourceDiscovery().discover(root);
+        List<CodeChunk> chunks = jpp.parse(root, files);
+        chunks.forEach(c -> c.setRepositoryId("r"));
+        List<Document> docs = new DocumentConverter().convert(chunks);
+
+        CodeGraphExtractor extractor = new CodeGraphExtractor(me);
+        List<GraphNodeRecord> nodes = extractor.toGraphNodes("r", "g1", docs);
+        List<CodeGraphExtractor.FileObservations> obs = extractor.extractObservationsAll(root, files, "r", "g1");
+        List<GraphEdgeRecord> edges = extractor.resolveEdges("r", "g1", nodes, obs);
+
+        // 1. Package-private cross-package override rejected, same-package accepted
+        assertTrue(edges.stream().anyMatch(e -> e.edgeKind() == GraphEdgeKind.OVERRIDES
+                && "p1.SubA::CLASS::METHOD::pkgMethod()".equals(e.sourceChunkId())),
+                () -> "Expected same-package OVERRIDES edge from SubA.pkgMethod in " + edges);
+        assertFalse(edges.stream().anyMatch(e -> e.edgeKind() == GraphEdgeKind.OVERRIDES
+                && "p2.SubB::CLASS::METHOD::pkgMethod()".equals(e.sourceChunkId())
+                && "p1.Base::CLASS::METHOD::pkgMethod()".equals(e.targetChunkId())));
+
+        // 2. Receiver SubA a.run() must NOT fan out to sibling p2.SubB.run(); Base b.run() DOES include p2.SubB.run()
+        assertFalse(edges.stream().anyMatch(e -> e.callLine() == 4
+                && "p2.SubB::CLASS::METHOD::run()".equals(e.targetChunkId())),
+                () -> "SubA-typed receiver must not fan out to sibling SubB in " + edges);
+        assertTrue(edges.stream().anyMatch(e -> e.callLine() == 5
+                && "p2.SubB::CLASS::METHOD::run()".equals(e.targetChunkId())),
+                () -> "Base-typed receiver must include B.run() fan-out in " + edges);
+
+        // 3. Generic substitution links StringHandler.handle(String) -> Handler<T>.handle(Object)
+        assertTrue(edges.stream().anyMatch(e -> e.edgeKind() == GraphEdgeKind.OVERRIDES
+                && "p1.StringHandler::CLASS::METHOD::handle(java.lang.String)".equals(e.sourceChunkId())
+                && "p1.Handler::INTERFACE::METHOD::handle(java.lang.Object)".equals(e.targetChunkId())),
+                () -> "Expected generic OVERRIDES edge StringHandler.handle -> Handler.handle in " + edges);
+
+        // 4. Pareto traversal: higher-score 2-hop path at B must NOT suppress lower-score 1-hop path at B that reaches C at hop 2
+        java.util.Map<String, GraphNodeRecord> nodeMap = new java.util.LinkedHashMap<>();
+        for (String id : List.of("A1", "A2", "B", "C")) {
+            nodeMap.put(id, new GraphNodeRecord(
+                    "r", "g1", id, id, id, null, "CLASS", "p", id, id, id, id, "F.java", 1, 5, null, List.of(), List.of("public")));
+        }
+        var eA1B = new GraphEdgeRecord("r", "g1", "e1", "A1", "B", GraphEdgeKind.CALLS, "DIRECT", "A1", "B", "F.java", 1, 1, "B", "m()", "", 1, 0.5);
+        var eA2H = new GraphEdgeRecord("r", "g1", "e2", "A2", "X", GraphEdgeKind.CALLS, "DIRECT", "A2", "X", "F.java", 2, 1, "X", "m()", "", 1, 1.0);
+        nodeMap.put("X", new GraphNodeRecord("r", "g1", "X", "X", "X", null, "CLASS", "p", "X", "X", "X", "X", "F.java", 1, 5, null, List.of(), List.of("public")));
+        var eXB = new GraphEdgeRecord("r", "g1", "e3", "X", "B", GraphEdgeKind.CALLS, "DIRECT", "X", "B", "F.java", 3, 1, "B", "m()", "", 1, 1.0);
+        var eBC = new GraphEdgeRecord("r", "g1", "e4", "B", "C", GraphEdgeKind.CALLS, "DIRECT", "B", "C", "F.java", 4, 1, "C", "m()", "", 1, 0.9);
+        java.util.Map<String, List<CodeGraphStore.IncidentEdge>> inc = java.util.Map.of(
+                "A1", List.of(new CodeGraphStore.IncidentEdge("B", eA1B)),
+                "A2", List.of(new CodeGraphStore.IncidentEdge("X", eA2H)),
+                "X", List.of(new CodeGraphStore.IncidentEdge("B", eXB)),
+                "B", List.of(new CodeGraphStore.IncidentEdge("C", eBC))
+        );
+        List<GraphTraversalHit> paretoHits = CodeGraphStore.runBoundedTraversal(
+                nodeMap, inc, java.util.Set.of("A1", "A2"),
+                new GraphTraversalOptions(2, 0.9, 0.1, 2, 10, 20, 20));
+        assertTrue(paretoHits.stream().anyMatch(h -> "C".equals(h.nodeId())),
+                "Lower-score 1-hop path A1->B must still expand to C even when A2->X->B arrived at B with higher score at hop 2");
+    }
+
+    @Test
+    @DisplayName("CodeGraphService enforces streaming budget, degrades on unreadable CURRENT pointer or live swap, and keeps incoherence marker best-effort")
+    void testCodeGraphServiceGuardsAndBestEffortMarkers(@TempDir Path tmp) throws Exception {
+        RetrievalConfig retCfg = new RetrievalConfig();
+        retCfg.setSparseEnabled(true);
+        retCfg.setGraphEnabled(true);
+        retCfg.setIndexDir(tmp.resolve("sparse-corrupt").toString());
+        var lucene = new com.shravan.jcode_intelligence.sparse.store.LuceneGenerationStore(
+                retCfg,
+                new com.shravan.jcode_intelligence.sparse.mapper.LuceneDocumentMapper(),
+                new com.shravan.jcode_intelligence.sparse.query.LuceneQueryBuilder(retCfg));
+
+        Path repoDir = tmp.resolve("sparse-corrupt").resolve("repo-corrupt");
+        java.nio.file.Files.createDirectories(repoDir);
+        java.nio.file.Files.writeString(repoDir.resolve("CURRENT"), "missing-gen-dir\n");
+
+        CodeGraphStore store = mock(CodeGraphStore.class);
+        when(store.beginStaging(anyString(), anyString(), anyString(), any(), any())).thenAnswer(inv ->
+                new GraphStagingSession(inv.getArgument(0), inv.getArgument(1), inv.getArgument(2),
+                        inv.getArgument(3), inv.getArgument(4), 1L));
+        doThrow(new RuntimeException("DB write denied")).when(store)
+                .recordIncoherentGeneration(anyString(), anyString(), any(), any(), any(), anyString(), org.mockito.ArgumentMatchers.anyLong());
+
+        CodeGraphService svc = new CodeGraphService(new CodeGraphExtractor(), store, lucene, retCfg);
+
+        // 1. Existing unreadable CURRENT pointer when sparse enabled -> degraded INCOHERENT (not null fallback)
+        CodeGraphService.GraphRetrievalOutcome corruptOutcome = svc.expandConnectedNodes(
+                "repo-corrupt", List.of("n1"), List.of(), GraphTraversalOptions.defaults());
+        assertFalse(corruptOutcome.isUsable());
+        assertEquals("INCOHERENT", corruptOutcome.coherence().status());
+
+        // 2. Post-traversal swap detected -> hits discarded cleanly
+        when(store.assessCoherence("repo-swap", null))
+                .thenReturn(GraphCoherenceResult.coherent("gen-1", "gen-1"))
+                .thenReturn(GraphCoherenceResult.coherent("gen-2", "gen-2"));
+        when(store.traverseGeneration(anyString(), anyString(), anyCollection(), anyCollection(), any(), anyBoolean()))
+                .thenReturn(List.of(new GraphTraversalHit("h1", 0.9, 1, null, List.of())));
+        CodeGraphService.GraphRetrievalOutcome swapOutcome = svc.expandConnectedNodes(
+                "repo-swap", List.of("s1"), List.of(), GraphTraversalOptions.defaults());
+        assertFalse(swapOutcome.isUsable());
+        assertEquals("GENERATION_MISMATCH", swapOutcome.coherence().status());
+        assertTrue(swapOutcome.hits().isEmpty());
+
+        // 3. Streaming memory budget overflow degrades & clears buffers, and recordIncoherentGeneration failure is best-effort
+        svc.setMaxStreamingNodes(1);
+        CodeGraphService.StreamingGraphSession sess = svc.startStreamingSession(
+                "repo-mem", "g-mem", "j-mem", null, null, tmp, List.of());
+        svc.stageStreamingDocumentsSlice(sess, List.of(
+                new Document("11111111-1111-1111-1111-111111111111", "a", Map.of("chunkId", "A")),
+                new Document("22222222-2222-2222-2222-222222222222", "b", Map.of("chunkId", "B"))));
+        assertFalse(sess.isCoherentSoFar(), "Exceeding streaming budget must degrade session");
+        assertDoesNotThrow(() -> svc.completeStreamingPublication(sess),
+                "Incoherence marker DB failure must not fail completion");
+
+        lucene.close();
+    }
+
+    private static void writeJava(Path root, String relativePath, String content) throws IOException {
+        Path file = root.resolve(relativePath);
+        java.nio.file.Files.createDirectories(file.getParent());
+        java.nio.file.Files.writeString(file, content, java.nio.charset.StandardCharsets.UTF_8);
+    }
+
     private static void assertEdgePresent(List<GraphEdgeRecord> edges, String targetChunkId, GraphEdgeKind kind) {
         assertTrue(edges.stream().anyMatch(e ->
                         targetChunkId.equals(e.targetChunkId()) && e.edgeKind() == kind),

@@ -1004,20 +1004,31 @@ public class RetrievalEvaluator {
         String baseMethod = stripSignature(docMethod);
         String baseClass = stripSignature(docClass);
 
-        // 1. Qualified GT symbol: ClassName#methodName or ClassName.methodName
-        if (gtSym.contains("#") || (gtSym.contains(".") && !gtSym.endsWith(".java"))) {
-            String delimiter = gtSym.contains("#") ? "#" : "\\.";
-            String[] parts = gtSym.split(delimiter);
-            if (parts.length == 2) {
-                String expectedClass = stripSignature(parts[0]);
-                String expectedMethod = stripSignature(parts[1]);
+        // 1. Qualified GT symbol: ClassName#methodName or ClassName.methodName (including qualified FQN prefixes)
+        int parenStart = gtSym.indexOf('(');
+        String qualifiedHead = parenStart >= 0 ? gtSym.substring(0, parenStart).trim() : gtSym;
+        if (qualifiedHead.contains("#") || (qualifiedHead.contains(".") && !qualifiedHead.endsWith(".java"))) {
+            int hashIdx = qualifiedHead.lastIndexOf('#');
+            int dotIdx = qualifiedHead.lastIndexOf('.');
+            int sepIdx = Math.max(hashIdx, dotIdx);
+            if (sepIdx > 0 && sepIdx < qualifiedHead.length() - 1) {
+                String expectedClass = stripSignature(qualifiedHead.substring(0, sepIdx));
+                String expectedMethod = stripSignature(qualifiedHead.substring(sepIdx + 1));
 
                 boolean classOk = expectedClass.equalsIgnoreCase(baseClass);
-                boolean methodOk = expectedMethod.equalsIgnoreCase(baseElem) || expectedMethod.equalsIgnoreCase(baseMethod);
-
-                if (classOk && methodOk) {
+                if (!classOk) {
+                    return null;
+                }
+                boolean methodOk = !expectedMethod.isBlank()
+                        && (expectedMethod.equalsIgnoreCase(baseElem) || expectedMethod.equalsIgnoreCase(baseMethod));
+                if (methodOk) {
                     return "QUALIFIED_METHOD_MATCH";
                 }
+                if (!expectedMethod.isBlank() && docElem != null
+                        && docElem.toLowerCase(Locale.ROOT).startsWith(expectedMethod.toLowerCase(Locale.ROOT) + "#")) {
+                    return "FRAGMENT_MATCH";
+                }
+                return null;
             }
         }
 

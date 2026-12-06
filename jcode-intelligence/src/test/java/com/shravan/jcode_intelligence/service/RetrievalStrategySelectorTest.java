@@ -1702,6 +1702,20 @@ class RetrievalStrategySelectorTest {
             singlePassSelector.retrieve("a", intent, repoId, RetrievalStrategy.SPARSE);
             org.mockito.Mockito.verify(mockGraph, org.mockito.Mockito.never()).expandConnectedNodes(
                     any(), any(), any(), any());
+
+            // HYBRID with nonpositive graphWeight for intent must also skip graph traversal & contributions
+            double prevWeight = retConfig.getGraphWeight(intent);
+            retConfig.setGraphWeight(intent, 0.0);
+            try {
+                org.mockito.Mockito.clearInvocations(mockGraph);
+                List<Document> zeroWeightOut = singlePassSelector.retrieve("a", intent, repoId, RetrievalStrategy.HYBRID);
+                org.mockito.Mockito.verify(mockGraph, org.mockito.Mockito.never()).expandConnectedNodes(
+                        any(), any(), any(), any());
+                assertFalse(zeroWeightOut.stream().anyMatch(d -> "B".equals(d.getId())),
+                        "Nonpositive graphWeight must not contribute graph neighbors for intent " + intent);
+            } finally {
+                retConfig.setGraphWeight(intent, prevWeight);
+            }
         }
         emptyLucene.close();
     }

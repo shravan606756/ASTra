@@ -543,6 +543,18 @@ class RetrievalEvaluatorTest {
                 "Context recall should be 0.0 when only sub-threshold ground truths match");
     }
 
+    @Test
+    @DisplayName("Qualified ground truth symbols reject owner class mismatches rather than falling back to unqualified matching")
+    void testQualifiedSymbolRejectsOwnerMismatch() {
+        assertEquals("QUALIFIED_METHOD_MATCH",
+                evaluator.checkSymbolMatch("work", "Service", "work", "METHOD", "Service.work"));
+        assertEquals("QUALIFIED_METHOD_MATCH",
+                evaluator.checkSymbolMatch("work", "Service", "work", "METHOD", "com.acme.Service.work(java.lang.String)"));
+        assertNull(evaluator.checkSymbolMatch("work", "Other", "work", "METHOD", "Service.work"),
+                "Qualified GT Service.work must NOT match element 'work' in unrelated class Other");
+        assertNull(evaluator.checkSymbolMatch("work", "Other", "work", "METHOD", "Service#work"));
+    }
+
     private Document createDocument(String filePath, String className, String elementName) {
         Map<String, Object> meta = new HashMap<>();
         meta.put("filePath", filePath);

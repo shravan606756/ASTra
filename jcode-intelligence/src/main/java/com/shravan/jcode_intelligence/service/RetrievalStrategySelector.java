@@ -661,7 +661,7 @@ public class RetrievalStrategySelector {
                             degradedCarrier[0] = RetrievalConstants.STATUS_DEGRADED_SPARSE_UNAVAILABLE;
                             degradedCarrier[1] = reason;
                         }
-                        List<Document> graphDocs = includeGraphExpansion
+                        List<Document> graphDocs = includeGraphExpansion && retrievalConfig.getGraphWeight(intent) > 0.0
                                 ? fetchGraphCandidates(query, filteredDense, repositoryId, rawTopK, queryGraphOutcome)
                                 : List.of();
                         boolean graphContributes = !graphDocs.isEmpty() && retrievalConfig.getGraphWeight(intent) > 0.0;
@@ -683,7 +683,7 @@ public class RetrievalStrategySelector {
                             degradedCarrier[0] = RetrievalConstants.STATUS_DEGRADED_DENSE_FAILED;
                             degradedCarrier[1] = reason;
                         }
-                        List<Document> graphDocs = includeGraphExpansion
+                        List<Document> graphDocs = includeGraphExpansion && retrievalConfig.getGraphWeight(intent) > 0.0
                                 ? fetchGraphCandidates(query, filteredSparse, repositoryId, rawTopK, queryGraphOutcome)
                                 : List.of();
                         boolean graphContributes = !graphDocs.isEmpty() && retrievalConfig.getGraphWeight(intent) > 0.0;
@@ -703,7 +703,7 @@ public class RetrievalStrategySelector {
                         return List.of();
                     } else {
                         List<Document> seedDocs = combineSeedDocs(filteredDense, filteredSparse);
-                        List<Document> graphDocs = includeGraphExpansion
+                        List<Document> graphDocs = includeGraphExpansion && retrievalConfig.getGraphWeight(intent) > 0.0
                                 ? fetchGraphCandidates(query, seedDocs, repositoryId, rawTopK, queryGraphOutcome)
                                 : List.of();
                         List<Document> fused = graphDocs.isEmpty()
@@ -1904,6 +1904,7 @@ public class RetrievalStrategySelector {
                                                     AtomicReference<CodeGraphService.GraphRetrievalOutcome> queryGraphOutcome) {
         if (resolveStrategy(strategy) != RetrievalStrategy.HYBRID
                 || !retrievalConfig.isGraphEnabled()
+                || retrievalConfig.getGraphWeight(intent) <= 0.0
                 || codeGraphService == null
                 || repositoryId == null
                 || repositoryId.isBlank()) {

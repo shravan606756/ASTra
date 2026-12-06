@@ -429,6 +429,16 @@ class AblationBenchmarkRunnerTest {
         assertNull(res.metrics().citationPrecision(), "Citation precision must be null when checkout is DIRTY");
         assertNull(res.metrics().citationRecall(), "Citation recall must be null when checkout is DIRTY");
         assertEquals(1, res.failuresAndFallbacks().skippedCitations());
+
+        var qr = res.queryResults().get(0);
+        assertNull(qr.getCitationValidation().getCitationCorrectness(),
+                "Per-query citationCorrectness must be withheld on DIRTY checkout");
+        assertNull(qr.getCitationValidation().getExpectedSourceRecall(),
+                "Per-query expectedSourceRecall must be withheld on DIRTY checkout");
+        assertNull(qr.getGenerationResult().getFaithfulness(),
+                "Per-query faithfulness must be withheld on DIRTY checkout");
+        assertNull(qr.getGenerationResult().getCitationPrecision(),
+                "Per-query citationPrecision must be withheld on DIRTY checkout");
     }
 
     @Test
@@ -522,6 +532,243 @@ class AblationBenchmarkRunnerTest {
         assertEquals(3, res.failuresAndFallbacks().totalFallbacks());
         assertNull(res.metrics().faithfulness(), "No live LLM inference when evaluateGeneration=false");
         assertTrue(res.metrics().totalPromptTokens() > 0, "Deterministic prompt token estimate must still be populated");
+    }
+
+    @Test
+    @DisplayName("Tracks explicit NOT_RUN fallback on graph-enabled null graphStatus separately from DISABLED and zero-match COHERENT")
+    void testGraphNotRunAccountingDistinctFromDisabledAndCoherentZeroMatch() {
+        Document plainDoc = doc("p1", "src/main/java/com/acme/A.java", "A", "m", 1, 5, "void m() {}", Map.of());
+        BenchmarkQueryDefinition q = new BenchmarkQueryDefinition(
+                "Q1", "Explain m", "Method", "ablation-repo", "METHOD",
+                List.of(new RelevantChunkDefinition("src/main/java/com/acme/A.java", "m", 1, 5, 3)),
+                null, List.of());
+        BenchmarkSuite suite = new BenchmarkSuite("graph-state", "", "1.0", "ablation-repo", List.of(q));
+        ArmInvariantConfig cfg = new ArmInvariantConfig(
+                "ablation-repo", "idx-1", "heuristic", 5, 5, 4000, 200,
+                null, "rev-1", "stub-embed", "none",
+                new JudgeSettings("none", 0.0, false, "none"),
+                WarmColdState.COLD, 1L, 1024L, false);
+
+        // 1. Graph-disabled arm (A4) with null graphStatus -> DISABLED, 0 graph fallbacks, 0 not-run
+        AblationBenchmarkRunner runnerNullStatus = new AblationBenchmarkRunner(
+                mockService(plainDoc, null, null), new RetrievalEvaluator(), createPromptBuilder(),
+                new RetrievalConfig(), new IntentRetrievalConfig(), null, null);
+        ArmEvaluationResult disabledRes = runnerNullStatus.runArms(suite, List.of(AblationArm.A4), cfg).armResults().get(0);
+        assertEquals("DISABLED", disabledRes.queryResults().get(0).getGraphStatus());
+        assertEquals(0, disabledRes.failuresAndFallbacks().graphFallbacks());
+        assertEquals(0, disabledRes.failuresAndFallbacks().graphNotRunCount());
+
+        // 2. Graph-enabled arm (A9) with null graphStatus -> NOT_RUN fallback counted explicitly
+        ArmEvaluationResult notRunRes = runnerNullStatus.runArms(suite, List.of(AblationArm.A9), cfg).armResults().get(0);
+        assertEquals("NOT_RUN", notRunRes.queryResults().get(0).getGraphStatus());
+        assertEquals(1, notRunRes.failuresAndFallbacks().graphFallbacks());
+        assertEquals(1, notRunRes.failuresAndFallbacks().graphNotRunCount());
+
+        // 3. Graph-enabled arm (A9) with COHERENT status and zero graph hits -> COHERENT, 0 graph fallbacks
+        AblationBenchmarkRunner runnerCoherent = new AblationBenchmarkRunner(
+                mockService(plainDoc, "COHERENT", null), new RetrievalEvaluator(), createPromptBuilder(),
+                new RetrievalConfig(), new IntentRetrievalConfig(), null, null);
+        ArmEvaluationResult coherentZeroMatch = runnerCoherent.runArms(suite, List.of(AblationArm.A9), cfg).armResults().get(0);
+        assertEquals("COHERENT", coherentZeroMatch.queryResults().get(0).getGraphStatus());
+        assertEquals(0, coherentZeroMatch.failuresAndFallbacks().graphFallbacks());
+        assertEquals(0, coherentZeroMatch.failuresAndFallbacks().graphNotRunCount());
+    }
+
+    @Test
+    @DisplayName("Benchmark applies uniform <=20 docs and <=16000 rendered char limit to non-graph & graph arms and derives delegate provenance")
+    void testUniformPromptLimitsAcrossArmsAndDelegateProvenance() throws Exception {
+        Path repoDir = tempDir.resolve("uniform-repo");
+        Files.createDirectories(repoDir.resolve("src/main/java/com/acme"));
+        Path f = repoDir.resolve("src/main/java/com/acme/Big.java");
+        Files.writeString(f, "package com.acme;\npublic class Big { public void m() {} }\n", StandardCharsets.UTF_8);
+        String rev;
+        try (Git git = Git.init().setDirectory(repoDir.toFile()).call()) {
+            git.add().addFilepattern(".").call();
+            rev = git.commit().setMessage("clean").setAuthor("CI", "ci@test").call().getId().getName();
+        }
+
+        List<Document> manyDocs = new ArrayList<>();
+        String body = "void m() { " + "x".repeat(600) + " }";
+        for (int i = 0; i < 25; i++) {
+            manyDocs.add(doc("doc-" + i, "src/main/java/com/acme/Big.java", "Big", "m" + i,
+                    1, 2, body, Map.of("generationId", "gen-uniform-1")));
+        }
+
+        RetrievalConfig rc = new RetrievalConfig();
+        RetrievalService svc = new RetrievalService() {
+            @Override
+            public RetrievalDiagnostics retrieveWithDiagnostics(String query, int topK, String repositoryId,
+                                                                ChatMode mode, RetrievalStrategy strategy,
+                                                                String rerankingStrategy) {
+                List<Document> docs = new ArrayList<>(25);
+                for (Document base : manyDocs) {
+                    if (rc.isGraphEnabled()) {
+                        Map<String, Object> m = new LinkedHashMap<>(base.getMetadata());
+                        m.put(RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_GRAPH));
+                        m.put(RetrievalConstants.METADATA_GRAPH_TRIPLETS, List.of("Big.a -[CALLS]-> Big.b"));
+                        docs.add(new Document(base.getId(), base.getText(), m));
+                    } else {
+                        docs.add(base);
+                    }
+                }
+                return new RetrievalDiagnostics(docs, docs, Map.of("vector", docs.size()),
+                        QueryIntent.METHOD, strategy, rerankingStrategy, 5L, 3L, 1L,
+                        rerankingStrategy, null, 512, docs.size(),
+                        rc.isGraphEnabled() ? "COHERENT" : null, null);
+            }
+            @Override public List<Document> retrieve(String q, int k, String r, ChatMode m, RetrievalStrategy s) { return List.of(); }
+            @Override public List<Document> retrieve(String q, int k, String r, ChatMode m) { return List.of(); }
+            @Override public List<Document> retrieve(String q, int k, String r) { return List.of(); }
+            @Override public List<Document> retrieve(String q, int k) { return List.of(); }
+            @Override public List<Document> retrieve(String q) { return List.of(); }
+        };
+
+        PromptBuilder pb = createPromptBuilder();
+        LLMClient llm = new LLMClient(null) {
+            @Override
+            public LLMResponse generateWithUsage(String prompt, ChatOptions options) {
+                if (prompt.contains("INLINE CITATIONS TO VERIFY")) {
+                    return new LLMResponse("{\"claims\":[],\"relevancyRating\":5,\"correctnessRating\":5,\"citationVerdicts\":[]}",
+                            10, 10, 2L, "actual-judge-model");
+                }
+                return new LLMResponse("Ok [cite: src/main/java/com/acme/Big.java:1-2#m].",
+                        10, 10, 2L, "actual-gen-model");
+            }
+        };
+        GenerationEvaluator genEval = new GenerationEvaluator(
+                llm, new LlmRetryHelper(1, 0, 1.0, 0, 0), new PromptTemplateLoader(new DefaultResourceLoader()));
+        GenerationBenchmarkRunner genRunner = new GenerationBenchmarkRunner(
+                pb, llm, new LlmRetryHelper(1, 0, 1.0, 0, 0),
+                new CitationParser(), new CitationValidator(), new CitationMetricsCalculator(), genEval, 10);
+
+        // Configure deliberately higher caller limits (30 docs, 25000 chars) to verify uniform clamping to (20, 18000)
+        ArmInvariantConfig invariants = new ArmInvariantConfig(
+                "ablation-repo", "caller-placeholder", "heuristic", 25, 30, 25_000, 2_000,
+                repoDir.toString(), rev, "caller-embed", "caller-gen",
+                new JudgeSettings("caller-judge", 0.9, false, "caller-digest"),
+                WarmColdState.COLD, 1L, 1024L, true);
+
+        BenchmarkSuite suite = new BenchmarkSuite("uniform", "", "1.0", "ablation-repo",
+                List.of(new BenchmarkQueryDefinition("Q1", "Explain Big", "Method", "ablation-repo",
+                        "METHOD", List.of(), "ok", List.of())));
+        suite.setSourceRevision(rev);
+
+        AblationBenchmarkRunner runner = new AblationBenchmarkRunner(
+                svc, new RetrievalEvaluator(), pb, rc, new IntentRetrievalConfig(), null, genRunner,
+                null, "actual-embed-model");
+
+        AblationSuiteReport report = runner.runArms(suite, List.of(AblationArm.A4, AblationArm.A9), invariants);
+
+        // Both report invariants and per-arm metadata must record effective clamped limits & active delegate provenance
+        assertEquals(20, report.invariants().maxContextDocuments());
+        assertEquals(18_000, report.invariants().maxContextSize());
+        assertEquals(2_000, report.invariants().reservedResponseSize());
+        assertNotEquals("caller-placeholder", report.invariants().indexedContentDigest());
+
+        for (ArmEvaluationResult ar : report.armResults()) {
+            assertEquals(20, ar.pinnedMetadata().maxContextDocuments());
+            assertEquals(18_000, ar.pinnedMetadata().maxContextSize());
+            assertEquals("actual-embed-model", ar.pinnedMetadata().embeddingModel());
+            assertEquals("actual-gen-model", ar.pinnedMetadata().generationModel());
+            assertEquals("actual-judge-model", ar.pinnedMetadata().judgeSettings().judgeModel());
+            assertEquals(genEval.getTemperature(), ar.pinnedMetadata().judgeSettings().temperature(), 1e-6);
+            assertEquals(genEval.getJudgeTemplateDigest(), ar.pinnedMetadata().judgeSettings().judgeTemplateDigest());
+            assertEquals(report.invariants().indexedContentDigest(), ar.pinnedMetadata().indexedContentDigest());
+            assertTrue(ar.metrics().suppliedSpanFraction() == null || ar.metrics().suppliedSpanFraction() >= 0.0);
+        }
+
+        // Normal non-graph PromptBuilder outside benchmark keeps its non-graph caller behavior when limits > 20
+        pb.setMaxContextDocuments(25);
+        pb.setMaxContextSize(40_000);
+        pb.setReservedResponseSize(0);
+        assertEquals(25, pb.buildPromptContext("Explain", manyDocs, "ablation-repo", QueryIntent.METHOD, false)
+                .suppliedDocuments().size());
+    }
+
+    @Test
+    @DisplayName("Rejects suite when indexed generation changes between arms and withholds scores when expected revision is blank")
+    void testRejectsGenerationDriftAndWithholdsUnpinnedBlankRevisionScores() throws Exception {
+        Path repoDir = tempDir.resolve("unpinned-clean");
+        Files.createDirectories(repoDir.resolve("src/main/java/com/acme"));
+        Files.writeString(repoDir.resolve("src/main/java/com/acme/A.java"),
+                "package com.acme;\npublic class A { public void run() {} }\n", StandardCharsets.UTF_8);
+        try (Git git = Git.init().setDirectory(repoDir.toFile()).call()) {
+            git.add().addFilepattern(".").call();
+            git.commit().setMessage("init").setAuthor("CI", "ci@test").call();
+        }
+
+        RetrievalConfig rc = new RetrievalConfig();
+        Document gen1Doc = doc("g1", "src/main/java/com/acme/A.java", "A", "run", 1, 2, "void run() {}",
+                Map.of("generationId", "gen-1"));
+        Document gen2Doc = doc("g2", "src/main/java/com/acme/A.java", "A", "run", 1, 2, "void run() {}",
+                Map.of("generationId", "gen-2"));
+
+        RetrievalService driftingSvc = new RetrievalService() {
+            @Override
+            public RetrievalDiagnostics retrieveWithDiagnostics(String query, int topK, String repositoryId,
+                                                                ChatMode mode, RetrievalStrategy strategy,
+                                                                String rerankingStrategy) {
+                Document chosen = rc.isGraphEnabled() ? gen2Doc : gen1Doc;
+                return new RetrievalDiagnostics(List.of(chosen), List.of(chosen), Map.of("vector", 1),
+                        QueryIntent.METHOD, strategy, rerankingStrategy, 1L, 1L, 0L,
+                        rerankingStrategy, null, 512, 1, rc.isGraphEnabled() ? "COHERENT" : null, null);
+            }
+            @Override public List<Document> retrieve(String q, int k, String r, ChatMode m, RetrievalStrategy s) { return List.of(); }
+            @Override public List<Document> retrieve(String q, int k, String r, ChatMode m) { return List.of(); }
+            @Override public List<Document> retrieve(String q, int k, String r) { return List.of(); }
+            @Override public List<Document> retrieve(String q, int k) { return List.of(); }
+            @Override public List<Document> retrieve(String q) { return List.of(); }
+        };
+
+        PromptBuilder pb = createPromptBuilder();
+        BenchmarkSuite suite = new BenchmarkSuite("unpinned-suite", "", "1.0", "ablation-repo",
+                List.of(new BenchmarkQueryDefinition("Q1", "Explain run", "Method", "ablation-repo",
+                        "METHOD", List.of(), "ok", List.of("src/main/java/com/acme/A.java"))));
+
+        ArmInvariantConfig driftCfg = new ArmInvariantConfig(
+                "ablation-repo", "idx", "heuristic", 5, 5, 4000, 200,
+                null, null, "e", "g", new JudgeSettings("j", 0.0, true, "d"),
+                WarmColdState.COLD, 1L, 1024L, false);
+        AblationBenchmarkRunner driftRunner = new AblationBenchmarkRunner(
+                driftingSvc, new RetrievalEvaluator(), pb, rc, new IntentRetrievalConfig(), null, null);
+        assertThrows(IllegalStateException.class,
+                () -> driftRunner.runArms(suite, List.of(AblationArm.A4, AblationArm.A9), driftCfg),
+                "Suite must fail when indexed generation changes between arms");
+
+        // Blank expected revision on clean checkout must NOT publish MATCHED scores
+        LLMClient stubLlm = new LLMClient(null) {
+            @Override
+            public LLMResponse generateWithUsage(String prompt, ChatOptions options) {
+                if (prompt.contains("INLINE CITATIONS TO VERIFY")) {
+                    return new LLMResponse("{\"claims\":[{\"claim\":\"c\",\"verdict\":\"SUPPORTED\"}],\"relevancyRating\":5,\"correctnessRating\":5,\"citationVerdicts\":[]}", 10, 10, 2L, "j");
+                }
+                return new LLMResponse("Runs [cite: src/main/java/com/acme/A.java:1-2#run].", 10, 10, 2L, "g");
+            }
+        };
+        GenerationBenchmarkRunner genRunner = new GenerationBenchmarkRunner(
+                pb, stubLlm, new LlmRetryHelper(1, 0, 1.0, 0, 0),
+                new CitationParser(), new CitationValidator(), new CitationMetricsCalculator(),
+                new GenerationEvaluator(stubLlm, new LlmRetryHelper(1, 0, 1.0, 0, 0),
+                        new PromptTemplateLoader(new DefaultResourceLoader())),
+                10);
+        ArmInvariantConfig blankRevCfg = new ArmInvariantConfig(
+                "ablation-repo", "idx", "heuristic", 5, 5, 4000, 200,
+                repoDir.toString(), "   ", "e", "g", new JudgeSettings("j", 0.0, true, "d"),
+                WarmColdState.COLD, 1L, 1024L, true);
+        AblationBenchmarkRunner unpinnedRunner = new AblationBenchmarkRunner(
+                mockService(gen1Doc, "COHERENT", null), new RetrievalEvaluator(), pb,
+                new RetrievalConfig(), new IntentRetrievalConfig(), null, genRunner);
+
+        ArmEvaluationResult unpinnedRes = unpinnedRunner.runArms(suite, List.of(AblationArm.A9), blankRevCfg).armResults().get(0);
+        assertEquals("UNPINNED", unpinnedRes.pinnedMetadata().revisionStatus());
+        assertNull(unpinnedRes.metrics().faithfulness());
+        assertNull(unpinnedRes.metrics().citationPrecision());
+        assertNull(unpinnedRes.metrics().citationRecall());
+        var qr = unpinnedRes.queryResults().get(0);
+        assertEquals("UNPINNED", qr.getCitationValidation().getRevisionStatus());
+        assertNull(qr.getCitationValidation().getCitationCorrectness());
+        assertNull(qr.getGenerationResult().getFaithfulness());
+        assertNull(qr.getGenerationResult().getCitationPrecision());
     }
 
     private static RetrievalService mockService(Document d, String graphStatus, String fallbackReason) {

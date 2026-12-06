@@ -110,8 +110,23 @@ public final class AblationReport {
             int degradedSparseFallbacks,
             int graphFallbacks,
             int rerankerFallbacks,
-            int skippedCitations
+            int skippedCitations,
+            int graphNotRunCount
     ) {
+        public FailureAndFallbackCounts(
+                int failedQueries,
+                int timeoutQueries,
+                int failedGenerations,
+                int degradedDenseFallbacks,
+                int degradedSparseFallbacks,
+                int graphFallbacks,
+                int rerankerFallbacks,
+                int skippedCitations
+        ) {
+            this(failedQueries, timeoutQueries, failedGenerations, degradedDenseFallbacks,
+                    degradedSparseFallbacks, graphFallbacks, rerankerFallbacks, skippedCitations, 0);
+        }
+
         public int totalFallbacks() {
             return degradedDenseFallbacks + degradedSparseFallbacks + graphFallbacks + rerankerFallbacks;
         }

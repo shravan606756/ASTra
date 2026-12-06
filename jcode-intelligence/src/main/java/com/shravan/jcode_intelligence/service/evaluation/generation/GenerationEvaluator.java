@@ -17,6 +17,7 @@ import org.springframework.stereotype.Component;
 
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.*;
 
 /**
@@ -62,6 +63,30 @@ public class GenerationEvaluator {
             PromptTemplateLoader templateLoader
     ) {
         this(llmClient, retryHelper, templateLoader, new CitationParser(), new ObjectMapper());
+    }
+
+    public LLMClient getLlmClient() {
+        return llmClient;
+    }
+
+    public double getTemperature() {
+        return temperature;
+    }
+
+    public String getJudgeTemplateDigest() {
+        String template = loadJudgeTemplate();
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] hash = md.digest(template.getBytes(StandardCharsets.UTF_8));
+            StringBuilder hex = new StringBuilder(hash.length * 2);
+            for (byte b : hash) {
+                hex.append(Character.forDigit((b >> 4) & 0xF, 16));
+                hex.append(Character.forDigit(b & 0xF, 16));
+            }
+            return hex.toString();
+        } catch (Exception e) {
+            return "";
+        }
     }
 
     /**
@@ -144,7 +169,8 @@ public class GenerationEvaluator {
                     resolvedCitations,
                     deterministicVerdicts,
                     hasReference,
-                    response.latencyMs()
+                    response.latencyMs(),
+                    response.model()
             );
 
         } catch (Exception e) {
@@ -262,7 +288,8 @@ public class GenerationEvaluator {
             List<ResolvedCitationInfo> resolvedCitations,
             List<CitationVerdict> deterministicVerdicts,
             boolean hasReferenceAnswer,
-            Long latencyMs
+            Long latencyMs,
+            String judgeModel
     ) {
         try {
             String json = rawResponseText.trim();
@@ -392,7 +419,8 @@ public class GenerationEvaluator {
                     supportedCount,
                     claimVerdicts,
                     allCitationVerdicts,
-                    latencyMs
+                    latencyMs,
+                    judgeModel
             );
         } catch (Exception e) {
             log.error("Failed to parse judge JSON response: {}", e.getMessage());

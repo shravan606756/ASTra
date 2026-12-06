@@ -12,6 +12,8 @@ import com.shravan.jcode_intelligence.dto.response.QueryBenchmarkResultDTO.Query
 import com.shravan.jcode_intelligence.dto.response.QueryBenchmarkResultDTO.QueryQualityMetricsDTO;
 import com.shravan.jcode_intelligence.dto.response.QueryBenchmarkResultDTO.RetrievedChunkDTO;
 import com.shravan.jcode_intelligence.graph.CodeGraphStore;
+import com.shravan.jcode_intelligence.graph.GraphGenerationRecord;
+import com.shravan.jcode_intelligence.llm.LLMClient;
 import com.shravan.jcode_intelligence.llm.PromptBuilder;
 import com.shravan.jcode_intelligence.llm.PromptContextResult;
 import com.shravan.jcode_intelligence.model.QueryIntent;
@@ -23,6 +25,8 @@ import com.shravan.jcode_intelligence.service.RetrievalEvaluator;
 import com.shravan.jcode_intelligence.service.RetrievalService;
 import com.shravan.jcode_intelligence.service.evaluation.ablation.AblationReport.*;
 import com.shravan.jcode_intelligence.service.evaluation.generation.GenerationBenchmarkRunner;
+import com.shravan.jcode_intelligence.service.evaluation.generation.GenerationEvaluator;
+import com.shravan.jcode_intelligence.sparse.store.LuceneGenerationStore;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.ai.document.Document;
@@ -31,6 +35,8 @@ import java.lang.management.ManagementFactory;
 import java.lang.management.MemoryPoolMXBean;
 import java.lang.management.MemoryType;
 import java.lang.management.MemoryUsage;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.*;
 
 /**
@@ -56,6 +62,8 @@ public class AblationBenchmarkRunner {
     private final IntentRetrievalConfig intentConfig;
     private final CodeGraphStore codeGraphStore;
     private final GenerationBenchmarkRunner generationBenchmarkRunner;
+    private final LuceneGenerationStore luceneGenerationStore;
+    private final String configuredEmbeddingModel;
 
     public AblationBenchmarkRunner(
             RetrievalService retrievalService,
@@ -66,6 +74,21 @@ public class AblationBenchmarkRunner {
             CodeGraphStore codeGraphStore,
             GenerationBenchmarkRunner generationBenchmarkRunner
     ) {
+        this(retrievalService, evaluator, promptBuilder, retrievalConfig, intentConfig,
+                codeGraphStore, generationBenchmarkRunner, null, null);
+    }
+
+    public AblationBenchmarkRunner(
+            RetrievalService retrievalService,
+            RetrievalEvaluator evaluator,
+            PromptBuilder promptBuilder,
+            RetrievalConfig retrievalConfig,
+            IntentRetrievalConfig intentConfig,
+            CodeGraphStore codeGraphStore,
+            GenerationBenchmarkRunner generationBenchmarkRunner,
+            LuceneGenerationStore luceneGenerationStore,
+            String configuredEmbeddingModel
+    ) {
         this.retrievalService = Objects.requireNonNull(retrievalService, "retrievalService must not be null");
         this.evaluator = evaluator != null ? evaluator : new RetrievalEvaluator();
         this.promptBuilder = Objects.requireNonNull(promptBuilder, "promptBuilder must not be null");
@@ -73,6 +96,10 @@ public class AblationBenchmarkRunner {
         this.intentConfig = intentConfig != null ? intentConfig : new IntentRetrievalConfig();
         this.codeGraphStore = codeGraphStore;
         this.generationBenchmarkRunner = generationBenchmarkRunner;
+        this.luceneGenerationStore = luceneGenerationStore;
+        this.configuredEmbeddingModel = (configuredEmbeddingModel != null && !configuredEmbeddingModel.isBlank())
+                ? configuredEmbeddingModel.trim()
+                : null;
     }
 
     /**
@@ -116,34 +143,114 @@ public class AblationBenchmarkRunner {
         HardwareFingerprint hardware = HardwareFingerprint.captureCurrent();
         List<ArmEvaluationResult> armResults = new ArrayList<>(arms.size());
 
+        int effectiveMaxDocs = Math.min(PromptBuilder.GRAPH_MAX_CONTEXT_DOCUMENTS, invariants.maxContextDocuments());
+        int effectiveCharBudget = Math.min(PromptBuilder.GRAPH_MAX_RENDERED_CONTEXT_CHARS,
+                Math.max(0, invariants.maxContextSize() - invariants.reservedResponseSize()));
+        int effectiveMaxContextSize = Math.min(invariants.maxContextSize(),
+                effectiveCharBudget + invariants.reservedResponseSize());
+
+        ArmInvariantConfig baseEffectiveInvariants = new ArmInvariantConfig(
+                invariants.repositoryId(),
+                invariants.indexedContentDigest(),
+                invariants.rerankingStrategy(),
+                invariants.finalTopK(),
+                effectiveMaxDocs,
+                effectiveMaxContextSize,
+                invariants.reservedResponseSize(),
+                invariants.sourceRoot(),
+                invariants.sourceRevision(),
+                firstNonBlank(configuredEmbeddingModel, invariants.embeddingModel()),
+                invariants.generationModel(),
+                invariants.judgeSettings(),
+                invariants.warmColdState(),
+                invariants.indexTimeMs(),
+                invariants.peakHeapBytes(),
+                invariants.evaluateGeneration()
+        );
+
+        StorePublicationState initialStorePub = captureStorePublication(invariants.repositoryId());
+        Set<String> baselineDocGenerations = null;
+        String effectiveSuiteDigest = baseEffectiveInvariants.indexedContentDigest();
+
         // Snapshot caller configuration so shared beans are always cleanly restored
         ConfigSnapshot origSnapshot = ConfigSnapshot.capture(retrievalConfig, intentConfig, promptBuilder);
         try {
-            // Pin prompt limits once across ALL arms A2..A10
-            promptBuilder.setMaxContextDocuments(invariants.maxContextDocuments());
-            promptBuilder.setMaxContextSize(invariants.maxContextSize());
+            // Pin uniform rendered prompt limits across ALL arms A2..A10 (<=20 docs, <=16,000 rendered chars)
+            promptBuilder.setMaxContextDocuments(effectiveMaxDocs);
+            promptBuilder.setMaxContextSize(effectiveMaxContextSize);
             promptBuilder.setReservedResponseSize(invariants.reservedResponseSize());
+            promptBuilder.setBenchmarkUniformBudgetOverride(Boolean.TRUE);
 
             for (AblationArm arm : arms) {
-                armResults.add(runSingleArm(suite, queries, arm, invariants, hardware));
+                SingleArmOutcome outcome = runSingleArm(
+                        suite, queries, arm, baseEffectiveInvariants, hardware, initialStorePub, baselineDocGenerations);
+                if (baselineDocGenerations == null) {
+                    baselineDocGenerations = outcome.observedDocGenerations();
+                    if (initialStorePub.hasObservedData() || !baselineDocGenerations.isEmpty()) {
+                        effectiveSuiteDigest = computePublicationDigest(
+                                invariants.repositoryId(), initialStorePub, baselineDocGenerations);
+                    }
+                }
+                ArmEvaluationResult armRes = outcome.result();
+                if (!Objects.equals(effectiveSuiteDigest, armRes.pinnedMetadata().indexedContentDigest())) {
+                    PinnedRunMetadata p = armRes.pinnedMetadata();
+                    armRes = new ArmEvaluationResult(
+                            armRes.arm(),
+                            new PinnedRunMetadata(
+                                    p.armId(), p.armDescription(), p.policyChecksum(),
+                                    effectiveSuiteDigest, p.rerankingStrategy(), p.finalTopK(),
+                                    p.maxContextDocuments(), p.maxContextSize(), p.reservedResponseSize(),
+                                    p.embeddingModel(), p.generationModel(), p.judgeSettings(),
+                                    p.sourceRevision(), p.revisionStatus(), p.hardware(),
+                                    p.warmColdState(), p.indexTimeMs(), p.peakHeapBytes()),
+                            armRes.metrics(),
+                            armRes.failuresAndFallbacks(),
+                            armRes.queryResults());
+                }
+                armResults.add(armRes);
             }
         } finally {
             origSnapshot.restore(retrievalConfig, intentConfig, promptBuilder);
         }
 
+        PinnedRunMetadata firstPinned = !armResults.isEmpty() ? armResults.get(0).pinnedMetadata() : null;
+        ArmInvariantConfig finalReportInvariants = new ArmInvariantConfig(
+                baseEffectiveInvariants.repositoryId(),
+                effectiveSuiteDigest,
+                baseEffectiveInvariants.rerankingStrategy(),
+                baseEffectiveInvariants.finalTopK(),
+                effectiveMaxDocs,
+                effectiveMaxContextSize,
+                baseEffectiveInvariants.reservedResponseSize(),
+                baseEffectiveInvariants.sourceRoot(),
+                baseEffectiveInvariants.sourceRevision(),
+                firstPinned != null ? firstPinned.embeddingModel() : baseEffectiveInvariants.embeddingModel(),
+                firstPinned != null ? firstPinned.generationModel() : baseEffectiveInvariants.generationModel(),
+                firstPinned != null && firstPinned.judgeSettings() != null
+                        ? firstPinned.judgeSettings() : baseEffectiveInvariants.judgeSettings(),
+                baseEffectiveInvariants.warmColdState(),
+                baseEffectiveInvariants.indexTimeMs(),
+                baseEffectiveInvariants.peakHeapBytes(),
+                baseEffectiveInvariants.evaluateGeneration()
+        );
+
         return new AblationSuiteReport(
                 suite.getSuiteName() != null ? suite.getSuiteName() : "ablation",
                 invariants.repositoryId(),
-                invariants,
+                finalReportInvariants,
                 armResults
         );
     }
 
-    private ArmEvaluationResult runSingleArm(BenchmarkSuite suite,
-                                             List<BenchmarkQueryDefinition> queries,
-                                             AblationArm arm,
-                                             ArmInvariantConfig invariants,
-                                             HardwareFingerprint hardware) {
+    private record SingleArmOutcome(ArmEvaluationResult result, Set<String> observedDocGenerations) {}
+
+    private SingleArmOutcome runSingleArm(BenchmarkSuite suite,
+                                          List<BenchmarkQueryDefinition> queries,
+                                          AblationArm arm,
+                                          ArmInvariantConfig invariants,
+                                          HardwareFingerprint hardware,
+                                          StorePublicationState initialStorePub,
+                                          Set<String> expectedDocGenerations) {
         arm.applyTo(retrievalConfig, intentConfig);
         String repoId = invariants.repositoryId();
         String policyChecksum = arm.computePolicyChecksum(retrievalConfig, intentConfig, invariants);
@@ -174,10 +281,12 @@ public class AblationBenchmarkRunner {
         int degradedDenseFallbacks = 0;
         int degradedSparseFallbacks = 0;
         int graphFallbacks = 0;
+        int graphNotRunCount = 0;
         int rerankerFallbacks = 0;
         long totalEstimatedPromptTokens = 0L;
         int totalSigOnlyMatches = 0;
         int retrievalDepth = Math.max(invariants.finalTopK(), 20);
+        Set<String> observedDocGenerations = new TreeSet<>();
 
         long armStart = System.currentTimeMillis();
         for (BenchmarkQueryDefinition bq : queries) {
@@ -197,17 +306,33 @@ public class AblationBenchmarkRunner {
 
                 long qLatency = Math.max(diag.durationMs(), System.currentTimeMillis() - qStart);
                 List<Document> rankedDocs = diag.documents() != null ? diag.documents() : List.of();
+                List<Document> rawDocs = diag.rawDocuments() != null ? diag.rawDocuments() : List.of();
+                collectGenerationIds(rankedDocs, observedDocGenerations);
+                collectGenerationIds(rawDocs, observedDocGenerations);
+                if (observedDocGenerations.size() > 1) {
+                    throw new IllegalStateException("Mixed indexed generations observed during arm "
+                            + arm.getArmId() + " for repository '" + repoId + "': " + observedDocGenerations);
+                }
                 QueryIntent intent = diag.intent() != null ? diag.intent() : QueryIntent.UNKNOWN;
 
-                // Track fallback counts accurately
+                // Track fallback counts accurately (graphStatus == null on graph-enabled arm is NOT_RUN fallback)
                 if (diag.fallbackReason() != null
                         || (!invariants.rerankingStrategy().equalsIgnoreCase(diag.actualReranker())
                         && "cross-encoder".equalsIgnoreCase(invariants.rerankingStrategy()))) {
                     rerankerFallbacks++;
                 }
-                if (arm.isGraphEnabled() && diag.graphStatus() != null
-                        && !"COHERENT".equalsIgnoreCase(diag.graphStatus())) {
+                String effectiveQueryGraphStatus;
+                if (!arm.isGraphEnabled()) {
+                    effectiveQueryGraphStatus = "DISABLED";
+                } else if (diag.graphStatus() == null || diag.graphStatus().isBlank()) {
                     graphFallbacks++;
+                    graphNotRunCount++;
+                    effectiveQueryGraphStatus = "NOT_RUN";
+                } else if (!"COHERENT".equalsIgnoreCase(diag.graphStatus().trim())) {
+                    graphFallbacks++;
+                    effectiveQueryGraphStatus = diag.graphStatus().trim().toUpperCase(Locale.ROOT);
+                } else {
+                    effectiveQueryGraphStatus = "COHERENT";
                 }
                 if (hasRouteStatus(rankedDocs, RetrievalConstants.STATUS_DEGRADED_DENSE_FAILED)) {
                     degradedDenseFallbacks++;
@@ -228,8 +353,8 @@ public class AblationBenchmarkRunner {
                 int topKLimit = Math.min(invariants.finalTopK(), rankedDocs.size());
                 List<Document> finalTopKDocs = new ArrayList<>(rankedDocs.subList(0, topKLimit));
 
-                // Build prompt under pinned PromptBuilder limits and evaluate supplied span coverage + edges
-                PromptContextResult promptResult = promptBuilder.buildPromptContext(
+                // Build prompt under uniform benchmark limits (<=20 docs, <=16,000 rendered chars)
+                PromptContextResult promptResult = promptBuilder.buildBenchmarkPromptContext(
                         bq.getQuery(), finalTopKDocs, repoId, intent, true);
                 List<Document> suppliedDocs = promptResult.suppliedDocuments();
 
@@ -270,6 +395,7 @@ public class AblationBenchmarkRunner {
                 );
                 resDto.setHasGroundTruth(hasGroundTruth);
                 resDto.setPromptTokens(estPromptTokens);
+                resDto.setGraphStatus(effectiveQueryGraphStatus);
                 queryResults.add(resDto);
 
                 if (invariants.evaluateGeneration() && generationBenchmarkRunner != null) {
@@ -301,11 +427,31 @@ public class AblationBenchmarkRunner {
         }
 
         long armDurationMs = System.currentTimeMillis() - armStart;
+
+        StorePublicationState afterArmPub = captureStorePublication(repoId);
+        if (!afterArmPub.equals(initialStorePub)) {
+            throw new IllegalStateException("Indexed publication changed during arm " + arm.getArmId()
+                    + " for repository '" + repoId + "': expected=" + initialStorePub + ", observed=" + afterArmPub);
+        }
+        if (expectedDocGenerations != null && !expectedDocGenerations.equals(observedDocGenerations)) {
+            throw new IllegalStateException("Indexed document generation changed during arm " + arm.getArmId()
+                    + " for repository '" + repoId + "': expected=" + expectedDocGenerations
+                    + ", observed=" + observedDocGenerations);
+        }
+        String armContentDigest = (initialStorePub.hasObservedData() || !observedDocGenerations.isEmpty())
+                ? computePublicationDigest(repoId, afterArmPub, observedDocGenerations)
+                : invariants.indexedContentDigest();
+
         BenchmarkSummaryDTO summary = evaluator.aggregateSummary(queryResults, armDurationMs, timeoutCount);
 
         // Optional revision-aware generation, faithfulness, and citation judging
         BenchmarkGenerationSummaryDTO genSummary = null;
         int skippedCitations = 0;
+        boolean hasPinnedRoot = invariants.sourceRoot() != null && !invariants.sourceRoot().isBlank();
+        boolean sawEvaluatedQuery = false;
+        boolean allEvaluatedQueriesVerified = hasPinnedRoot;
+        boolean sawUnpinnedRevision = false;
+
         if (invariants.evaluateGeneration() && generationBenchmarkRunner != null && !retainedForGen.isEmpty()) {
             BenchmarkRequest genReq = new BenchmarkRequest(
                     repoId, suite.getSuiteName(), invariants.finalTopK(), arm.getStrategy().name(), false);
@@ -318,10 +464,54 @@ public class AblationBenchmarkRunner {
                     retainedForGen, genReq, suite.getSourceRevision());
             summary.setGenerationSummary(genSummary);
 
+            Map<String, BenchmarkQueryDefinition> queryById = new HashMap<>(queries.size());
+            for (BenchmarkQueryDefinition bq : queries) {
+                queryById.put(bq.getQueryId(), bq);
+            }
+
             for (QueryBenchmarkResultDTO r : queryResults) {
                 CitationValidationDTO cv = r.getCitationValidation();
-                if (cv != null && cv.getTotalCitations() > 0 && !"MATCHED".equalsIgnoreCase(cv.getRevisionStatus())) {
-                    skippedCitations++;
+                var gen = r.getGenerationResult();
+                if (cv == null && gen == null) {
+                    continue;
+                }
+                sawEvaluatedQuery = true;
+                BenchmarkQueryDefinition bq = queryById.get(r.getQueryId());
+                String effectiveExpectedRevision = firstNonBlank(
+                        invariants.sourceRevision(),
+                        bq != null ? bq.getSourceRevision() : null,
+                        suite.getSourceRevision());
+                boolean hasNonBlankExpectedRevision = effectiveExpectedRevision != null;
+                boolean cvMatched = cv != null && "MATCHED".equalsIgnoreCase(cv.getRevisionStatus());
+                boolean queryVerifiedClean = hasPinnedRoot && hasNonBlankExpectedRevision && cvMatched;
+
+                if (!queryVerifiedClean) {
+                    allEvaluatedQueriesVerified = false;
+                    if (!hasNonBlankExpectedRevision) {
+                        sawUnpinnedRevision = true;
+                    }
+                    if (cv != null) {
+                        if ((!hasNonBlankExpectedRevision || !hasPinnedRoot)
+                                && "MATCHED".equalsIgnoreCase(cv.getRevisionStatus())) {
+                            cv.setRevisionStatus("UNPINNED");
+                        }
+                        cv.setCitationCorrectness(null);
+                        cv.setExpectedSourceRecall(null);
+                        cv.setVerdicts(List.of());
+                        if (cv.getTotalCitations() > 0) {
+                            skippedCitations++;
+                        }
+                    }
+                    if (gen != null) {
+                        gen.setFaithfulness(null);
+                        gen.setUngroundedClaims(null);
+                        gen.setTotalClaims(null);
+                        gen.setRelevancy(null);
+                        gen.setCorrectness(null);
+                        gen.setCitationPrecision(null);
+                        gen.setClaimVerdicts(List.of());
+                        gen.setCitationVerdicts(List.of());
+                    }
                 }
             }
         }
@@ -331,14 +521,18 @@ public class AblationBenchmarkRunner {
         Double citationRecall = null;
         String revisionStatus = genSummary != null ? genSummary.getRevisionStatus() : null;
         if (genSummary != null) {
-            boolean hasPinnedRoot = invariants.sourceRoot() != null && !invariants.sourceRoot().isBlank();
-            boolean cleanPinned = "MATCHED".equalsIgnoreCase(genSummary.getRevisionStatus());
-            if (cleanPinned || !hasPinnedRoot) {
+            boolean armVerifiedClean = hasPinnedRoot && sawEvaluatedQuery && allEvaluatedQueriesVerified
+                    && "MATCHED".equalsIgnoreCase(genSummary.getRevisionStatus());
+            if (armVerifiedClean) {
+                revisionStatus = "MATCHED";
                 faithfulness = genSummary.getAverageFaithfulness();
                 citationPrecision = genSummary.getAverageCitationCorrectness() != null
                         ? genSummary.getAverageCitationCorrectness()
                         : genSummary.getAverageCitationPrecision();
                 citationRecall = genSummary.getAverageExpectedSourceRecall();
+            } else if ((sawUnpinnedRevision || !hasPinnedRoot)
+                    && (revisionStatus == null || "MATCHED".equalsIgnoreCase(revisionStatus))) {
+                revisionStatus = "UNPINNED";
             }
         }
 
@@ -349,19 +543,46 @@ public class AblationBenchmarkRunner {
                 ? genSummary.getAveragePromptTokens()
                 : (!queryResults.isEmpty() ? (double) finalPromptTokens / queryResults.size() : 0.0);
 
+        // Derive provenance from active delegates and GenerationEvaluator template
+        LLMClient genLlm = generationBenchmarkRunner != null ? generationBenchmarkRunner.getLlmClient() : null;
+        GenerationEvaluator evalDelegate = generationBenchmarkRunner != null
+                ? generationBenchmarkRunner.getGenerationEvaluator() : null;
+        LLMClient evalLlm = evalDelegate != null ? evalDelegate.getLlmClient() : null;
+
+        String effectiveEmbeddingModel = firstNonBlank(configuredEmbeddingModel, invariants.embeddingModel());
+        String effectiveGenerationModel = firstNonBlank(
+                genSummary != null ? genSummary.getObservedGenerationModel() : null,
+                genLlm != null ? genLlm.getConfiguredModelName() : null,
+                invariants.generationModel());
+        JudgeSettings callerJudge = invariants.judgeSettings();
+        String effectiveJudgeModel = firstNonBlank(
+                genSummary != null ? genSummary.getObservedJudgeModel() : null,
+                evalLlm != null ? evalLlm.getConfiguredModelName() : null,
+                callerJudge != null ? callerJudge.judgeModel() : null);
+        double effectiveJudgeTemp = evalDelegate != null
+                ? evalDelegate.getTemperature()
+                : (callerJudge != null ? callerJudge.temperature() : 0.0);
+        boolean effectiveRevAware = (invariants.evaluateGeneration() && generationBenchmarkRunner != null)
+                || (callerJudge != null && callerJudge.revisionAwareCitationValidation());
+        String effectiveTemplateDigest = firstNonBlank(
+                evalDelegate != null ? evalDelegate.getJudgeTemplateDigest() : null,
+                callerJudge != null ? callerJudge.judgeTemplateDigest() : null);
+        JudgeSettings effectiveJudgeSettings = new JudgeSettings(
+                effectiveJudgeModel, effectiveJudgeTemp, effectiveRevAware, effectiveTemplateDigest);
+
         PinnedRunMetadata pinned = new PinnedRunMetadata(
                 arm.getArmId(),
                 arm.getDescription(),
                 policyChecksum,
-                invariants.indexedContentDigest(),
+                armContentDigest,
                 invariants.rerankingStrategy(),
                 invariants.finalTopK(),
                 invariants.maxContextDocuments(),
                 invariants.maxContextSize(),
                 invariants.reservedResponseSize(),
-                invariants.embeddingModel(),
-                invariants.generationModel(),
-                invariants.judgeSettings(),
+                effectiveEmbeddingModel,
+                effectiveGenerationModel,
+                effectiveJudgeSettings,
                 invariants.sourceRevision(),
                 revisionStatus,
                 hardware,
@@ -378,7 +599,8 @@ public class AblationBenchmarkRunner {
                 degradedSparseFallbacks,
                 graphFallbacks,
                 rerankerFallbacks,
-                skippedCitations
+                skippedCitations,
+                graphNotRunCount
         );
 
         ArmEvaluationMetrics metrics = new ArmEvaluationMetrics(
@@ -405,7 +627,106 @@ public class AblationBenchmarkRunner {
                 totalSigOnlyMatches
         );
 
-        return new ArmEvaluationResult(arm, pinned, metrics, ff, queryResults);
+        return new SingleArmOutcome(
+                new ArmEvaluationResult(arm, pinned, metrics, ff, queryResults),
+                observedDocGenerations);
+    }
+
+    private record StorePublicationState(
+            String sparseGenId,
+            String graphGenId,
+            long graphSeq,
+            String graphSparseGenId,
+            int graphNodes,
+            int graphEdges
+    ) {
+        boolean hasObservedData() {
+            return sparseGenId != null || graphGenId != null;
+        }
+    }
+
+    private StorePublicationState captureStorePublication(String repositoryId) {
+        String sparseGen = null;
+        if (luceneGenerationStore != null && LuceneGenerationStore.isValidRepositoryId(repositoryId)) {
+            sparseGen = luceneGenerationStore.getCurrentGeneration(repositoryId).orElse(null);
+        }
+        String graphGen = null;
+        long graphSeq = 0L;
+        String graphSparseGen = null;
+        int graphNodes = 0;
+        int graphEdges = 0;
+        if (codeGraphStore != null) {
+            Optional<GraphGenerationRecord> active = codeGraphStore.getActiveGeneration(repositoryId);
+            if (active.isPresent()) {
+                GraphGenerationRecord rec = active.get();
+                graphGen = rec.generationId();
+                graphSeq = rec.generationSeq();
+                graphSparseGen = rec.sparseGenerationId();
+                graphNodes = rec.nodeCount();
+                graphEdges = rec.edgeCount();
+            }
+        }
+        return new StorePublicationState(sparseGen, graphGen, graphSeq, graphSparseGen, graphNodes, graphEdges);
+    }
+
+    private static void collectGenerationIds(List<Document> docs, Set<String> out) {
+        if (docs == null || docs.isEmpty()) {
+            return;
+        }
+        for (Document doc : docs) {
+            if (doc == null || doc.getMetadata() == null) {
+                continue;
+            }
+            Object gen = doc.getMetadata().get(RetrievalConstants.METADATA_GENERATION_ID);
+            if (gen == null) {
+                gen = doc.getMetadata().get("generationId");
+            }
+            if (gen != null) {
+                String s = gen.toString().trim();
+                if (!s.isBlank()) {
+                    out.add(s);
+                }
+            }
+        }
+    }
+
+    private static String computePublicationDigest(String repositoryId,
+                                                   StorePublicationState storePub,
+                                                   Set<String> docGenerations) {
+        String payload = String.join("|",
+                repositoryId != null ? repositoryId : "",
+                Objects.toString(storePub.sparseGenId(), ""),
+                Objects.toString(storePub.graphGenId(), ""),
+                String.valueOf(storePub.graphSeq()),
+                Objects.toString(storePub.graphSparseGenId(), ""),
+                String.valueOf(storePub.graphNodes()),
+                String.valueOf(storePub.graphEdges()),
+                String.join(",", docGenerations != null ? docGenerations : Set.of())
+        );
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] hash = md.digest(payload.getBytes(StandardCharsets.UTF_8));
+            StringBuilder hex = new StringBuilder(hash.length * 2);
+            for (byte b : hash) {
+                hex.append(Character.forDigit((b >> 4) & 0xF, 16));
+                hex.append(Character.forDigit(b & 0xF, 16));
+            }
+            return hex.toString();
+        } catch (Exception e) {
+            return Integer.toHexString(payload.hashCode());
+        }
+    }
+
+    private static String firstNonBlank(String... values) {
+        if (values == null) {
+            return null;
+        }
+        for (String v : values) {
+            if (v != null && !v.isBlank()) {
+                return v.trim();
+            }
+        }
+        return null;
     }
 
     private static boolean hasRouteStatus(List<Document> docs, String status) {
@@ -476,7 +797,8 @@ public class AblationBenchmarkRunner {
             boolean parentEnrichmentEnabled,
             int maxContextDocuments,
             int maxContextSize,
-            int reservedResponseSize
+            int reservedResponseSize,
+            Boolean benchmarkUniformBudgetOverride
     ) {
         static ConfigSnapshot capture(RetrievalConfig rc, IntentRetrievalConfig ic, PromptBuilder pb) {
             return new ConfigSnapshot(
@@ -488,7 +810,8 @@ public class AblationBenchmarkRunner {
                     ic.isParentEnrichmentEnabled(),
                     pb.getMaxContextDocuments(),
                     pb.getMaxContextSize(),
-                    pb.getReservedResponseSize()
+                    pb.getReservedResponseSize(),
+                    pb.getBenchmarkUniformBudgetOverride()
             );
         }
 
@@ -502,6 +825,7 @@ public class AblationBenchmarkRunner {
             pb.setMaxContextDocuments(maxContextDocuments);
             pb.setMaxContextSize(maxContextSize);
             pb.setReservedResponseSize(reservedResponseSize);
+            pb.setBenchmarkUniformBudgetOverride(benchmarkUniformBudgetOverride);
         }
     }
 }

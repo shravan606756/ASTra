@@ -36,6 +36,8 @@ public class BenchmarkGenerationSummaryDTO {
     private int totalCitationsValidSyntax;
     private int totalCitationsStructurallyValid;
     private String revisionStatus;
+    private String observedGenerationModel;
+    private String observedJudgeModel;
 
     public BenchmarkGenerationSummaryDTO() {
     }
@@ -222,5 +224,21 @@ public class BenchmarkGenerationSummaryDTO {
 
     public void setAveragePromptTokens(Double averagePromptTokens) {
         this.averagePromptTokens = averagePromptTokens;
+    }
+
+    public String getObservedGenerationModel() {
+        return observedGenerationModel;
+    }
+
+    public void setObservedGenerationModel(String observedGenerationModel) {
+        this.observedGenerationModel = observedGenerationModel;
+    }
+
+    public String getObservedJudgeModel() {
+        return observedJudgeModel;
+    }
+
+    public void setObservedJudgeModel(String observedJudgeModel) {
+        this.observedJudgeModel = observedJudgeModel;
     }
 }

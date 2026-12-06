@@ -20,6 +20,7 @@ public class QueryBenchmarkResultDTO {
     private boolean hasGroundTruth = true;
     private String status; // "SUCCESS" or "FAILED"
     private String errorMessage;
+    private String graphStatus;
     private List<RetrievedChunkDTO> retrievedChunks = new ArrayList<>();
     private QueryQualityMetricsDTO qualityMetrics;
     private QueryOperationalMetricsDTO operationalMetrics;
@@ -221,6 +222,14 @@ public class QueryBenchmarkResultDTO {
 
     public void setUnmatchedGroundTruths(List<RelevantChunkDefinition> unmatchedGroundTruths) {
         this.unmatchedGroundTruths = unmatchedGroundTruths;
+    }
+
+    public String getGraphStatus() {
+        return graphStatus;
+    }
+
+    public void setGraphStatus(String graphStatus) {
+        this.graphStatus = graphStatus;
     }
 
     // ── Nested DTOs ──────────────────────────────────────────

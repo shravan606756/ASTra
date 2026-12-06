@@ -87,6 +87,14 @@ public class GenerationBenchmarkRunner {
         this.batchSize = Math.max(1, batchSize);
     }
 
+    public LLMClient getLlmClient() {
+        return llmClient;
+    }
+
+    public GenerationEvaluator getGenerationEvaluator() {
+        return generationEvaluator;
+    }
+
     public GenerationBenchmarkRunner(
             PromptBuilder promptBuilder,
             LLMClient llmClient,
@@ -127,6 +135,8 @@ public class GenerationBenchmarkRunner {
                 totalQueries, batchCount, batchSize);
 
         String sourceRoot = (request != null) ? request.getSourceRoot() : null;
+        String observedGenModel = null;
+        String observedJudgeModel = null;
 
         for (int b = 0; b < batches.size(); b++) {
             List<RetainedBenchmarkQuery> batch = batches.get(b);
@@ -136,20 +146,36 @@ public class GenerationBenchmarkRunner {
                 BenchmarkQueryDefinition bq = retained.queryDefinition();
                 String effectiveRevision = resolveEffectiveRevision(request, bq, suiteSourceRevision);
 
-                evaluateSingleGeneration(retained, sourceRoot, effectiveRevision);
+                ObservedModels models = evaluateSingleGeneration(retained, sourceRoot, effectiveRevision);
+                if (observedGenModel == null && models.generationModel() != null && !models.generationModel().isBlank()) {
+                    observedGenModel = models.generationModel().trim();
+                }
+                if (observedJudgeModel == null && models.judgeModel() != null && !models.judgeModel().isBlank()) {
+                    observedJudgeModel = models.judgeModel().trim();
+                }
             }
         }
 
-        return aggregateGenerationSummary(retainedQueries, batchCount, sourceRoot, suiteSourceRevision);
+        BenchmarkGenerationSummaryDTO summary = aggregateGenerationSummary(retainedQueries, batchCount, sourceRoot, suiteSourceRevision);
+        summary.setObservedGenerationModel(observedGenModel != null ? observedGenModel
+                : (llmClient != null ? llmClient.getConfiguredModelName() : null));
+        summary.setObservedJudgeModel(observedJudgeModel != null ? observedJudgeModel
+                : (generationEvaluator != null && generationEvaluator.getLlmClient() != null
+                ? generationEvaluator.getLlmClient().getConfiguredModelName() : null));
+        return summary;
     }
 
-    private void evaluateSingleGeneration(
+    private record ObservedModels(String generationModel, String judgeModel) {}
+
+    private ObservedModels evaluateSingleGeneration(
             RetainedBenchmarkQuery retained,
             String sourceRoot,
             String effectiveRevision
     ) {
         BenchmarkQueryDefinition bq = retained.queryDefinition();
         QueryBenchmarkResultDTO resultDto = retained.resultDto();
+        String observedGenModel = null;
+        String observedJudgeModel = null;
 
         try {
             // 1. Build prompt context with inline citation instructions
@@ -173,6 +199,7 @@ public class GenerationBenchmarkRunner {
             }
 
             String answerText = genResponse.text();
+            observedGenModel = genResponse.model();
             Long genLatency = genResponse.latencyMs();
             Integer pTokens = genResponse.promptTokens();
             Integer cTokens = genResponse.completionTokens();
@@ -218,6 +245,7 @@ public class GenerationBenchmarkRunner {
             GenerationEvaluationResult evalResult = generationEvaluator.evaluate(
                     bq.getQuery(), promptText, answerText, bq.getReferenceAnswer(), suppliedDocuments
             );
+            observedJudgeModel = evalResult.judgeModel();
 
             resultDto.setJudgeLatencyMs(evalResult.judgeLatencyMs());
 
@@ -246,6 +274,7 @@ public class GenerationBenchmarkRunner {
             QueryGenerationResultDTO genDto = new QueryGenerationResultDTO("FAILED", e.getMessage());
             resultDto.setGenerationResult(genDto);
         }
+        return new ObservedModels(observedGenModel, observedJudgeModel);
     }
 
     private BenchmarkGenerationSummaryDTO aggregateGenerationSummary(

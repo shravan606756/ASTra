@@ -444,4 +444,204 @@ class RetrievalRerankerTest {
         assertEquals(3, result.size());
         assertEquals("dClass", result.get(0).getId(), "Exact class chunk with both element and class match must rank #1");
     }
+
+    @Test
+    @DisplayName("(a) High un-fused graph_score never compresses RRF consensus range or outranks RRF consensus docs")
+    void testGraphScoreNeverCompressesRrfRangeOrOutranksConsensus() {
+        config.setWRetrieval(10.0);
+        config.setWCompleteness(2.0);
+
+        Document rrfTop = new Document("rrfTop", "top consensus", Map.of(
+                "type", "METHOD",
+                "elementName", "alpha",
+                RetrievalConstants.METADATA_RRF_SCORE, 0.023,
+                RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_DENSE_AND_SPARSE));
+
+        // Has lower RRF score plus full metadata completeness (would overtake rrfTop if RRF spread is compressed by graph_score=0.85)
+        Document rrfSecond = new Document("rrfSecond", "second consensus", Map.of(
+                "type", "METHOD",
+                "elementName", "beta",
+                "javadoc", "full javadoc",
+                "signature", "void beta()",
+                "relationships", Map.of("calls", List.of("x")),
+                RetrievalConstants.METADATA_RRF_SCORE, 0.016,
+                RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_DENSE_AND_SPARSE));
+
+        Document graphNeighbor = new Document("graphOnly", "peripheral neighbor", Map.of(
+                "type", "METHOD",
+                "elementName", "unrelatedHelper",
+                RetrievalConstants.METADATA_GRAPH_SCORE, 0.85,
+                RetrievalConstants.METADATA_GRAPH_HOP, 1,
+                RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_GRAPH)));
+
+        List<Document> ranked = reranker.rerank(
+                List.of(graphNeighbor, rrfSecond, rrfTop),
+                QueryIntent.METHOD, "targetMethod", 3);
+
+        assertEquals(List.of("rrfTop", "rrfSecond", "graphOnly"),
+                ranked.stream().map(Document::getId).toList(),
+                "RRF spread must stay uncompressed and un-fused graph_score=0.85 must stay below both DENSE_AND_SPARSE consensus hits");
+    }
+
+    @Test
+    @DisplayName("(b) Mixed RRF, dense, sparse, graph, and unscored SQL channels preserve monotonic intra-channel ordering")
+    void testMixedChannelsPreserveMonotonicOrderAndNeutralSqlFloor() {
+        config.setWRetrieval(10.0);
+        config.setWCompleteness(0.0);
+        config.setNeutralRetrievalScore(0.5);
+
+        Document rrfHigh = new Document("rrfHigh", "c", Map.of(
+                "type", "METHOD", RetrievalConstants.METADATA_RRF_SCORE, 0.024,
+                RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_DENSE_AND_SPARSE));
+        Document rrfLow = new Document("rrfLow", "c", Map.of(
+                "type", "METHOD", RetrievalConstants.METADATA_RRF_SCORE, 0.012,
+                RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_DENSE_AND_SPARSE));
+
+        Document denseHigh = new Document("denseHigh", "c", Map.of(
+                "type", "METHOD", RetrievalConstants.METADATA_DENSE_SCORE, 0.92));
+        Document denseLow = new Document("denseLow", "c", Map.of(
+                "type", "METHOD", RetrievalConstants.METADATA_DENSE_SCORE, 0.55));
+
+        Document sparseHigh = new Document("sparseHigh", "c", Map.of(
+                "type", "METHOD", RetrievalConstants.METADATA_SPARSE_SCORE, 14.5));
+        Document sparseLow = new Document("sparseLow", "c", Map.of(
+                "type", "METHOD", RetrievalConstants.METADATA_SPARSE_SCORE, 3.2));
+
+        Document sqlUnscored = new Document("sqlUnscored", "c", Map.of(
+                "type", "METHOD",
+                RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_METADATA)));
+
+        Document graphHigh = new Document("graphHigh", "c", Map.of(
+                "type", "METHOD", RetrievalConstants.METADATA_GRAPH_SCORE, 0.90,
+                RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_GRAPH)));
+        Document graphLow = new Document("graphLow", "c", Map.of(
+                "type", "METHOD", RetrievalConstants.METADATA_GRAPH_SCORE, 0.40,
+                RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_GRAPH)));
+
+        List<Document> ranked = reranker.rerank(
+                List.of(graphLow, sparseLow, denseLow, rrfLow, sqlUnscored, graphHigh, sparseHigh, denseHigh, rrfHigh),
+                QueryIntent.METHOD, null, 10);
+
+        List<String> ids = ranked.stream().map(Document::getId).toList();
+        assertTrue(ids.indexOf("rrfHigh") < ids.indexOf("rrfLow"), "Higher RRF score must rank ahead of lower RRF score");
+        assertTrue(ids.indexOf("denseHigh") < ids.indexOf("denseLow"), "Higher dense score must rank ahead of lower dense score");
+        assertTrue(ids.indexOf("sparseHigh") < ids.indexOf("sparseLow"), "Higher sparse score must rank ahead of lower sparse score");
+        assertTrue(ids.indexOf("graphHigh") < ids.indexOf("graphLow"), "Higher graph score must rank ahead of lower graph score");
+        assertTrue(ids.indexOf("sqlUnscored") < ids.indexOf("graphHigh"),
+                "Unscored SQL metadata match (neutral 0.5) must rank ahead of peripheral un-fused graph match (<=0.35)");
+        assertTrue(ids.indexOf("rrfLow") < ids.indexOf("graphHigh"),
+                "Lower-ranked DENSE_AND_SPARSE consensus hit must stay ahead of un-fused graph_score=0.90 neighbor");
+    }
+
+    @Test
+    @DisplayName("(c) Diversity with maxSiblingChunks=2 and finalTopK=50 never drops primary target-class chunks behind peripheral graph neighbors")
+    void testDiversityLargeTopKPreservesTargetClassChunksOverPeripheralGraphNeighbors() {
+        config.setDiversityEnabled(true);
+        config.setMaxSiblingChunks(2);
+        config.setNeutralRetrievalScore(0.5);
+
+        List<Document> candidates = new ArrayList<>();
+        // 6 overloaded/sibling target-class chunks matching primary class "OrderService"
+        for (int i = 1; i <= 6; i++) {
+            candidates.add(new Document("target-" + i, "void process(Arg" + i + ") {}", Map.of(
+                    "type", "METHOD",
+                    "packageName", "com.acme.orders",
+                    "className", "OrderService",
+                    "elementName", "process",
+                    "filePath", "src/main/java/com/acme/orders/OrderService.java",
+                    RetrievalConstants.METADATA_RRF_SCORE, 0.022 - (i * 0.0005),
+                    RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_DENSE_AND_SPARSE,
+                    RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_VECTOR, RetrievalConstants.ROUTE_SPARSE))));
+        }
+
+        // 8 distinct non-target primary dense/sparse docs
+        for (int i = 1; i <= 8; i++) {
+            candidates.add(new Document("primary-" + i, "void helper" + i + "() {}", Map.of(
+                    "type", "METHOD",
+                    "packageName", "com.acme.util" + i,
+                    "className", "Util" + i,
+                    "elementName", "helper" + i,
+                    RetrievalConstants.METADATA_DENSE_SCORE, 0.85 - (i * 0.02),
+                    RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_VECTOR))));
+        }
+
+        // 45 peripheral graph-only neighbors (enough so total candidates = 59 > finalTopK = 50)
+        // Mix both un-fused GRAPH_SCORE docs and 3-list RRF GRAPH_ONLY docs
+        for (int i = 1; i <= 45; i++) {
+            Map<String, Object> meta = new HashMap<>();
+            meta.put("type", "METHOD");
+            meta.put("packageName", "com.acme.peripheral" + i);
+            meta.put("className", "Peripheral" + i);
+            meta.put("elementName", "extra" + i);
+            meta.put(RetrievalConstants.METADATA_GRAPH_SCORE, 0.90 - (i * 0.01));
+            meta.put(RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_GRAPH));
+            if (i % 2 == 0) {
+                meta.put(RetrievalConstants.METADATA_RRF_SCORE, 0.006 - (i * 0.00005));
+                meta.put(RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_GRAPH_ONLY);
+            }
+            candidates.add(new Document("graph-" + i, "void extra" + i + "() {}", meta));
+        }
+
+        List<Document> top50 = reranker.rerankWithSymbols(
+                candidates, QueryIntent.METHOD, "OrderService", List.of("OrderService"), 50);
+
+        assertEquals(50, top50.size());
+        for (int i = 1; i <= 6; i++) {
+            String targetId = "target-" + i;
+            assertTrue(top50.stream().anyMatch(d -> targetId.equals(d.getId())),
+                    "Primary target-class chunk " + targetId + " must not be displaced out of top-50 by peripheral graph neighbors");
+        }
+
+        // Also check RESERVED_SLOT parent policy does not displace deferred target-class chunks
+        config.setParentSlotStrategy("RESERVED_SLOT");
+        config.setMaxParentSlots(1);
+        List<Document> reservedTop50 = reranker.rerankWithSymbols(
+                candidates, QueryIntent.METHOD, "OrderService", List.of("OrderService"), 50);
+        assertEquals(50, reservedTop50.size());
+        for (int i = 1; i <= 6; i++) {
+            String targetId = "target-" + i;
+            assertTrue(reservedTop50.stream().anyMatch(d -> targetId.equals(d.getId())),
+                    "Under RESERVED_SLOT, primary target-class chunk " + targetId + " must remain in top-50");
+        }
+
+        config.setParentSlotStrategy("PREPEND");
+        config.setDiversityEnabled(false);
+    }
+
+    @Test
+    @DisplayName("(d) Handles empty metadata, non-finite values, zero-span pools, and deterministic tie-breaking")
+    void testZeroSpanEmptyMetadataNonFiniteAndDeterministicTies() {
+        config.setDiversityEnabled(true);
+        config.setMaxSiblingChunks(1);
+
+        // Documents with empty metadata + zero-span identical RRF scores + non-finite score fallback
+        Document a = new Document("doc-a", "a", Map.of(
+                RetrievalConstants.METADATA_RRF_SCORE, 0.016));
+        Document b = new Document("doc-b", "b", Map.of(
+                RetrievalConstants.METADATA_RRF_SCORE, 0.016));
+        Document cEmpty = new Document("doc-c", "c", Map.of());
+        Document dNaN = new Document("doc-d", "d", Map.of(
+                RetrievalConstants.METADATA_DENSE_SCORE, Double.NaN));
+
+        // Encounter order must break ties deterministically even with zero-span RRF pool and empty/NaN metadata
+        List<Document> result = reranker.rerank(
+                Arrays.asList(null, a, b, cEmpty, dNaN), QueryIntent.METHOD, null, 4);
+        assertEquals(4, result.size());
+        assertEquals("doc-a", result.get(0).getId());
+        assertEquals("doc-b", result.get(1).getId());
+        // cEmpty and dNaN must keep distinct sibling keys (not collapse into ":::") and stay in encounter order
+        assertEquals("doc-c", result.get(2).getId());
+        assertEquals("doc-d", result.get(3).getId());
+
+        // Single zero-span graph candidate + empty metadata docs must remain finite and deterministic
+        Document gSingle = new Document("doc-g", "g", Map.of(RetrievalConstants.METADATA_GRAPH_SCORE, 0.7));
+        List<Document> singleGraphResult = reranker.rerank(
+                List.of(cEmpty, gSingle), QueryIntent.METHOD, null, 2);
+        assertEquals(List.of("doc-c", "doc-g"), singleGraphResult.stream().map(Document::getId).toList());
+
+        assertTrue(reranker.rerank(List.of(a), QueryIntent.METHOD, null, 0).isEmpty());
+        assertTrue(reranker.rerank(List.of(a), QueryIntent.METHOD, null, -5).isEmpty());
+
+        config.setDiversityEnabled(false);
+    }
 }

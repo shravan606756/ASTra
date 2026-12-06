@@ -137,9 +137,11 @@ public class RetrievalServiceImpl implements RetrievalService {
         List<Document> rawDocuments;
         com.shravan.jcode_intelligence.graph.CodeGraphService.GraphRetrievalOutcome graphOutcome = null;
         if (strategySelector != null) {
-            strategySelector.clearLastGraphOutcome();
-            rawDocuments = strategySelector.retrieve(query, intent, repositoryId, effectiveStrategy);
-            graphOutcome = strategySelector.consumeLastGraphOutcome();
+            RetrievalStrategySelector.RetrievalOutcome selectorOutcome =
+                    strategySelector.retrieveWithOutcome(query, intent, repositoryId, effectiveStrategy);
+            rawDocuments = selectorOutcome != null && selectorOutcome.documents() != null
+                    ? selectorOutcome.documents() : List.of();
+            graphOutcome = selectorOutcome != null ? selectorOutcome.graphOutcome() : null;
             log.info("Strategy '{}' with engine strategy '{}' retrieved {} raw document(s) for query: '{}'",
                     intent, effectiveStrategy, rawDocuments.size(), query);
         } else {

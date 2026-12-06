@@ -29,6 +29,7 @@ import org.springframework.stereotype.Component;
 
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -76,7 +77,6 @@ public class RetrievalStrategySelector {
     private final CodeGraphService codeGraphService;
     private final String targetTableName;
     private final ThreadLocal<CodeGraphService.GraphRetrievalOutcome> lastGraphOutcome = new ThreadLocal<>();
-    private final ConcurrentMap<String, CodeGraphService.GraphRetrievalOutcome> lastGraphOutcomeByRepo = new ConcurrentHashMap<>();
 
     @Autowired
     public RetrievalStrategySelector(VectorStore vectorStore,
@@ -255,21 +255,43 @@ public class RetrievalStrategySelector {
      * @param strategy     retrieval strategy (DENSE, SPARSE, HYBRID; nullable to use default)
      * @return raw retrieved documents (not yet reranked)
      */
+    public record RetrievalOutcome(
+            List<Document> documents,
+            CodeGraphService.GraphRetrievalOutcome graphOutcome
+    ) {}
+
     public List<Document> retrieve(String query, QueryIntent intent, String repositoryId, RetrievalStrategy strategy) {
+        RetrievalOutcome outcome = retrieveWithOutcome(query, intent, repositoryId, strategy);
+        if (outcome.graphOutcome() != null) {
+            lastGraphOutcome.set(outcome.graphOutcome());
+        } else {
+            lastGraphOutcome.remove();
+        }
+        return outcome.documents();
+    }
+
+    /**
+     * Executes retrieval for a single query and returns both retrieved documents and that query's
+     * isolated {@link CodeGraphService.GraphRetrievalOutcome} without sharing state across concurrent queries.
+     */
+    public RetrievalOutcome retrieveWithOutcome(
+            String query, QueryIntent intent, String repositoryId, RetrievalStrategy strategy) {
         int rawTopK = config.getRawTopK(intent);
         RetrievalStrategy effectiveStrategy = resolveStrategy(strategy);
+        AtomicReference<CodeGraphService.GraphRetrievalOutcome> queryGraphOutcome = new AtomicReference<>();
 
-        return switch (intent) {
-            case METHOD -> retrieveForMethod(query, rawTopK, repositoryId, effectiveStrategy);
-            case CLASS -> retrieveForClass(query, rawTopK, repositoryId, effectiveStrategy);
-            case PACKAGE -> retrieveForPackage(query, rawTopK, repositoryId, effectiveStrategy);
-            case ARCHITECTURE -> retrieveForArchitecture(query, rawTopK, repositoryId, effectiveStrategy);
-            case WORKFLOW -> retrieveForWorkflow(query, rawTopK, repositoryId, effectiveStrategy);
-            case RELATIONSHIP -> retrieveForRelationship(query, rawTopK, repositoryId, effectiveStrategy);
-            case SEARCH -> retrieveForSearch(query, rawTopK, repositoryId, effectiveStrategy);
-            case DESIGN -> retrieveForDesign(query, rawTopK, repositoryId, effectiveStrategy);
-            case UNKNOWN -> retrieveForUnknown(query, rawTopK, repositoryId, effectiveStrategy);
+        List<Document> docs = switch (intent) {
+            case METHOD -> retrieveForMethod(query, rawTopK, repositoryId, effectiveStrategy, queryGraphOutcome);
+            case CLASS -> retrieveForClass(query, rawTopK, repositoryId, effectiveStrategy, queryGraphOutcome);
+            case PACKAGE -> retrieveForPackage(query, rawTopK, repositoryId, effectiveStrategy, queryGraphOutcome);
+            case ARCHITECTURE -> retrieveForArchitecture(query, rawTopK, repositoryId, effectiveStrategy, queryGraphOutcome);
+            case WORKFLOW -> retrieveForWorkflow(query, rawTopK, repositoryId, effectiveStrategy, queryGraphOutcome);
+            case RELATIONSHIP -> retrieveForRelationship(query, rawTopK, repositoryId, effectiveStrategy, queryGraphOutcome);
+            case SEARCH -> retrieveForSearch(query, rawTopK, repositoryId, effectiveStrategy, queryGraphOutcome);
+            case DESIGN -> retrieveForDesign(query, rawTopK, repositoryId, effectiveStrategy, queryGraphOutcome);
+            case UNKNOWN -> retrieveForUnknown(query, rawTopK, repositoryId, effectiveStrategy, queryGraphOutcome);
         };
+        return new RetrievalOutcome(docs, queryGraphOutcome.get());
     }
 
     /**
@@ -382,7 +404,7 @@ public class RetrievalStrategySelector {
         // 3. Fusion branch
         long rrfStart = System.currentTimeMillis();
         List<Document> graphCandidates = (effectiveStrategy == RetrievalStrategy.HYBRID && retrievalConfig.isGraphEnabled())
-                ? fetchGraphCandidates(query, combineSeedDocs(denseCandidates, sparseCandidates), repositoryId, candidateDepth)
+                ? fetchGraphCandidates(query, combineSeedDocs(denseCandidates, sparseCandidates), repositoryId, candidateDepth, null)
                 : List.of();
         List<Document> rrfCandidates;
         if (effectiveStrategy == RetrievalStrategy.DENSE) {
@@ -566,6 +588,13 @@ public class RetrievalStrategySelector {
      */
     public CompletableFuture<List<Document>> fetchCandidatesAsync(
             String query, int rawTopK, String repositoryId, RetrievalStrategy strategy, QueryIntent intent) {
+        return fetchCandidatesAsync(query, rawTopK, repositoryId, strategy, intent, true, null, null);
+    }
+
+    private CompletableFuture<List<Document>> fetchCandidatesAsync(
+            String query, int rawTopK, String repositoryId, RetrievalStrategy strategy, QueryIntent intent,
+            boolean includeGraphExpansion, String[] degradedCarrier,
+            AtomicReference<CodeGraphService.GraphRetrievalOutcome> queryGraphOutcome) {
         RetrievalStrategy effectiveStrategy = resolveStrategy(strategy);
 
         return switch (effectiveStrategy) {
@@ -627,7 +656,14 @@ public class RetrievalStrategySelector {
 
                     if (sparseFailed && !denseFailed) {
                         log.warn("Sparse index unready or failed for repository '{}'; reporting degraded dense-only retrieval", repositoryId);
-                        List<Document> graphDocs = fetchGraphCandidates(query, filteredDense, repositoryId, rawTopK);
+                        String reason = "Sparse index generation is unavailable or unready for repository " + repositoryId;
+                        if (degradedCarrier != null && degradedCarrier.length >= 2) {
+                            degradedCarrier[0] = RetrievalConstants.STATUS_DEGRADED_SPARSE_UNAVAILABLE;
+                            degradedCarrier[1] = reason;
+                        }
+                        List<Document> graphDocs = includeGraphExpansion
+                                ? fetchGraphCandidates(query, filteredDense, repositoryId, rawTopK, queryGraphOutcome)
+                                : List.of();
                         boolean graphContributes = !graphDocs.isEmpty() && retrievalConfig.getGraphWeight(intent) > 0.0;
                         List<Document> base = graphContributes
                                 ? rrf.fuse(filteredDense, List.of(), graphDocs, intent, rawTopK)
@@ -636,13 +672,20 @@ public class RetrievalStrategySelector {
                         for (Document d : base) {
                             Map<String, Object> meta = new LinkedHashMap<>(d.getMetadata() != null ? d.getMetadata() : Map.of());
                             meta.put(RetrievalConstants.METADATA_RETRIEVAL_STATUS, RetrievalConstants.STATUS_DEGRADED_SPARSE_UNAVAILABLE);
-                            meta.put(RetrievalConstants.METADATA_DEGRADED_REASON, "Sparse index generation is unavailable or unready for repository " + repositoryId);
+                            meta.put(RetrievalConstants.METADATA_DEGRADED_REASON, reason);
                             degraded.add(d.mutate().metadata(meta).build());
                         }
                         return degraded;
                     } else if (denseFailed && !sparseFailed) {
                         log.warn("Dense search failed for repository '{}'; reporting degraded sparse-only retrieval", repositoryId);
-                        List<Document> graphDocs = fetchGraphCandidates(query, filteredSparse, repositoryId, rawTopK);
+                        String reason = "Dense vector branch failed for repository " + repositoryId;
+                        if (degradedCarrier != null && degradedCarrier.length >= 2) {
+                            degradedCarrier[0] = RetrievalConstants.STATUS_DEGRADED_DENSE_FAILED;
+                            degradedCarrier[1] = reason;
+                        }
+                        List<Document> graphDocs = includeGraphExpansion
+                                ? fetchGraphCandidates(query, filteredSparse, repositoryId, rawTopK, queryGraphOutcome)
+                                : List.of();
                         boolean graphContributes = !graphDocs.isEmpty() && retrievalConfig.getGraphWeight(intent) > 0.0;
                         List<Document> base = graphContributes
                                 ? rrf.fuse(List.of(), filteredSparse, graphDocs, intent, rawTopK)
@@ -651,7 +694,7 @@ public class RetrievalStrategySelector {
                         for (Document d : base) {
                             Map<String, Object> meta = new LinkedHashMap<>(d.getMetadata() != null ? d.getMetadata() : Map.of());
                             meta.put(RetrievalConstants.METADATA_RETRIEVAL_STATUS, RetrievalConstants.STATUS_DEGRADED_DENSE_FAILED);
-                            meta.put(RetrievalConstants.METADATA_DEGRADED_REASON, "Dense vector branch failed for repository " + repositoryId);
+                            meta.put(RetrievalConstants.METADATA_DEGRADED_REASON, reason);
                             degraded.add(d.mutate().metadata(meta).build());
                         }
                         return degraded;
@@ -660,7 +703,9 @@ public class RetrievalStrategySelector {
                         return List.of();
                     } else {
                         List<Document> seedDocs = combineSeedDocs(filteredDense, filteredSparse);
-                        List<Document> graphDocs = fetchGraphCandidates(query, seedDocs, repositoryId, rawTopK);
+                        List<Document> graphDocs = includeGraphExpansion
+                                ? fetchGraphCandidates(query, seedDocs, repositoryId, rawTopK, queryGraphOutcome)
+                                : List.of();
                         List<Document> fused = graphDocs.isEmpty()
                                 ? rrf.fuse(filteredDense, filteredSparse, intent, rawTopK)
                                 : rrf.fuse(filteredDense, filteredSparse, graphDocs, intent, rawTopK);
@@ -731,8 +776,14 @@ public class RetrievalStrategySelector {
      */
     public List<Document> fetchCandidates(
             String query, int rawTopK, String repositoryId, RetrievalStrategy strategy, QueryIntent intent) {
+        return fetchCandidates(query, rawTopK, repositoryId, strategy, intent, null);
+    }
+
+    private List<Document> fetchCandidates(
+            String query, int rawTopK, String repositoryId, RetrievalStrategy strategy, QueryIntent intent,
+            AtomicReference<CodeGraphService.GraphRetrievalOutcome> queryGraphOutcome) {
         try {
-            return fetchCandidatesAsync(query, rawTopK, repositoryId, strategy, intent).join();
+            return fetchCandidatesAsync(query, rawTopK, repositoryId, strategy, intent, true, null, queryGraphOutcome).join();
         } catch (Exception e) {
             log.warn("Candidate retrieval failed for query '{}': {}", query, e.getMessage());
             return List.of();
@@ -774,7 +825,8 @@ public class RetrievalStrategySelector {
      * 2. Strategy-aware candidate search (concurrent with symbol lookup)
      * 3. Enrich with parent class summaries
      */
-    private List<Document> retrieveForMethod(String query, int rawTopK, String repositoryId, RetrievalStrategy strategy) {
+    private List<Document> retrieveForMethod(String query, int rawTopK, String repositoryId, RetrievalStrategy strategy,
+                                             AtomicReference<CodeGraphService.GraphRetrievalOutcome> queryGraphOutcome) {
         Optional<String> symbol = symbolExtractor.extract(query);
 
         CompletableFuture<List<Document>> metadataFuture = CompletableFuture.supplyAsync(
@@ -786,8 +838,9 @@ public class RetrievalStrategySelector {
                 retrievalExecutor
         );
 
+        String[] degradedCarrier = new String[2];
         CompletableFuture<List<Document>> candidateFuture = fetchCandidatesAsync(
-                query, rawTopK, repositoryId, strategy, QueryIntent.METHOD);
+                query, rawTopK, repositoryId, strategy, QueryIntent.METHOD, false, degradedCarrier, queryGraphOutcome);
 
         List<Document> results = new ArrayList<>();
         try {
@@ -801,7 +854,8 @@ public class RetrievalStrategySelector {
             log.warn("Concurrent candidate search failed in METHOD strategy: {}", e.getMessage());
         }
 
-        return enrichWithParentContext(enrichWithGraphContext(query, deduplicate(results), repositoryId, Math.max(rawTopK, 10)), repositoryId);
+        List<Document> branchSeeds = deduplicate(results);
+        return enrichWithParentContext(enrichWithGraphContext(query, branchSeeds, repositoryId, Math.max(rawTopK, 10), QueryIntent.METHOD, strategy, degradedCarrier, queryGraphOutcome), repositoryId);
     }
 
     /**
@@ -810,7 +864,8 @@ public class RetrievalStrategySelector {
      * 2. Strategy-aware candidate search (concurrent with class lookup chain)
      * 3. Enrich with parent context
      */
-    private List<Document> retrieveForClass(String query, int rawTopK, String repositoryId, RetrievalStrategy strategy) {
+    private List<Document> retrieveForClass(String query, int rawTopK, String repositoryId, RetrievalStrategy strategy,
+                                            AtomicReference<CodeGraphService.GraphRetrievalOutcome> queryGraphOutcome) {
         Optional<String> symbol = symbolExtractor.extract(query);
 
         CompletableFuture<List<Document>> metadataFuture = CompletableFuture.supplyAsync(
@@ -834,8 +889,9 @@ public class RetrievalStrategySelector {
                 retrievalExecutor
         );
 
+        String[] degradedCarrier = new String[2];
         CompletableFuture<List<Document>> candidateFuture = fetchCandidatesAsync(
-                query, rawTopK, repositoryId, strategy, QueryIntent.CLASS);
+                query, rawTopK, repositoryId, strategy, QueryIntent.CLASS, false, degradedCarrier, queryGraphOutcome);
 
         List<Document> results = new ArrayList<>();
         try {
@@ -849,7 +905,8 @@ public class RetrievalStrategySelector {
             log.warn("Concurrent candidate search failed in CLASS strategy: {}", e.getMessage());
         }
 
-        return enrichWithParentContext(enrichWithGraphContext(query, deduplicate(results), repositoryId, Math.max(rawTopK, 10)), repositoryId);
+        List<Document> branchSeeds = deduplicate(results);
+        return enrichWithParentContext(enrichWithGraphContext(query, branchSeeds, repositoryId, Math.max(rawTopK, 10), QueryIntent.CLASS, strategy, degradedCarrier, queryGraphOutcome), repositoryId);
     }
 
     /**
@@ -857,7 +914,8 @@ public class RetrievalStrategySelector {
      * Combines structural package and class elements with strategy-selected candidates
      * according to the effective strategy (DENSE, SPARSE, or HYBRID).
      */
-    private List<Document> retrieveForPackage(String query, int rawTopK, String repositoryId, RetrievalStrategy strategy) {
+    private List<Document> retrieveForPackage(String query, int rawTopK, String repositoryId, RetrievalStrategy strategy,
+                                              AtomicReference<CodeGraphService.GraphRetrievalOutcome> queryGraphOutcome) {
         CompletableFuture<List<Document>> structuralFuture = CompletableFuture.supplyAsync(
                 () -> {
                     List<Document> structural = new ArrayList<>();
@@ -876,7 +934,7 @@ public class RetrievalStrategySelector {
         );
 
         CompletableFuture<List<Document>> candidateFuture = (query != null && !query.isBlank())
-                ? fetchCandidatesAsync(query, rawTopK, repositoryId, strategy, QueryIntent.PACKAGE)
+                ? fetchCandidatesAsync(query, rawTopK, repositoryId, strategy, QueryIntent.PACKAGE, true, null, queryGraphOutcome)
                 : CompletableFuture.completedFuture(List.of());
 
         List<Document> results = new ArrayList<>();
@@ -904,7 +962,8 @@ public class RetrievalStrategySelector {
      * Uses ArchitectureContextBuilder to extract all packages, component roles,
      * architectural interfaces, orchestration methods, and dependency graph.
      */
-    private List<Document> retrieveForArchitecture(String query, int rawTopK, String repositoryId, RetrievalStrategy strategy) {
+    private List<Document> retrieveForArchitecture(String query, int rawTopK, String repositoryId, RetrievalStrategy strategy,
+                                                   AtomicReference<CodeGraphService.GraphRetrievalOutcome> queryGraphOutcome) {
         com.shravan.jcode_intelligence.model.ArchitectureContext context =
                 architectureContextBuilder.buildContext(repositoryId);
 
@@ -915,7 +974,7 @@ public class RetrievalStrategySelector {
             int candidateDepth = (config != null)
                     ? config.getEffectiveCandidateDepth(QueryIntent.ARCHITECTURE, rawTopK)
                     : Math.min(rawTopK, 5);
-            List<Document> candidateDocs = fetchCandidates(query, candidateDepth, repositoryId, strategy, QueryIntent.ARCHITECTURE);
+            List<Document> candidateDocs = fetchCandidates(query, candidateDepth, repositoryId, strategy, QueryIntent.ARCHITECTURE, queryGraphOutcome);
             for (Document cdoc : candidateDocs) {
                 String type = String.valueOf(cdoc.getMetadata().getOrDefault("type", ""));
                 if (!"FIELD".equalsIgnoreCase(type)) { // Zero fields!
@@ -932,7 +991,8 @@ public class RetrievalStrategySelector {
      * Connects multiple components for end-to-end flow explanation.
      * Executes metadata lookups and candidate search concurrently across all detected symbols.
      */
-    private List<Document> retrieveForWorkflow(String query, int rawTopK, String repositoryId, RetrievalStrategy strategy) {
+    private List<Document> retrieveForWorkflow(String query, int rawTopK, String repositoryId, RetrievalStrategy strategy,
+                                               AtomicReference<CodeGraphService.GraphRetrievalOutcome> queryGraphOutcome) {
         List<String> symbols = symbolExtractor.extractAll(query);
 
         CompletableFuture<List<Document>> metadataFuture = CompletableFuture.supplyAsync(
@@ -948,8 +1008,9 @@ public class RetrievalStrategySelector {
                 retrievalExecutor
         );
 
+        String[] degradedCarrier = new String[2];
         CompletableFuture<List<Document>> candidateFuture = fetchCandidatesAsync(
-                query, rawTopK, repositoryId, strategy, QueryIntent.WORKFLOW);
+                query, rawTopK, repositoryId, strategy, QueryIntent.WORKFLOW, false, degradedCarrier, queryGraphOutcome);
 
         List<Document> results = new ArrayList<>();
         try {
@@ -963,7 +1024,8 @@ public class RetrievalStrategySelector {
             log.warn("Concurrent candidate search failed in WORKFLOW strategy: {}", e.getMessage());
         }
 
-        return enrichWithParentContext(enrichWithGraphContext(query, deduplicate(results), repositoryId, Math.max(rawTopK, 10)), repositoryId);
+        List<Document> branchSeeds = deduplicate(results);
+        return enrichWithParentContext(enrichWithGraphContext(query, branchSeeds, repositoryId, Math.max(rawTopK, 10), QueryIntent.WORKFLOW, strategy, degradedCarrier, queryGraphOutcome), repositoryId);
     }
 
     /**
@@ -971,7 +1033,8 @@ public class RetrievalStrategySelector {
      * Focus on metadata relationships across multiple interacting symbols.
      * Executes metadata lookups and candidate search concurrently.
      */
-    private List<Document> retrieveForRelationship(String query, int rawTopK, String repositoryId, RetrievalStrategy strategy) {
+    private List<Document> retrieveForRelationship(String query, int rawTopK, String repositoryId, RetrievalStrategy strategy,
+                                                   AtomicReference<CodeGraphService.GraphRetrievalOutcome> queryGraphOutcome) {
         List<String> symbols = symbolExtractor.extractAll(query);
 
         CompletableFuture<List<Document>> callSiteFuture = CompletableFuture.supplyAsync(
@@ -992,8 +1055,9 @@ public class RetrievalStrategySelector {
                 retrievalExecutor
         );
 
+        String[] degradedCarrier = new String[2];
         CompletableFuture<List<Document>> candidateFuture = fetchCandidatesAsync(
-                query, rawTopK, repositoryId, strategy, QueryIntent.RELATIONSHIP);
+                query, rawTopK, repositoryId, strategy, QueryIntent.RELATIONSHIP, false, degradedCarrier, queryGraphOutcome);
 
         List<Document> results = new ArrayList<>();
         try {
@@ -1012,7 +1076,8 @@ public class RetrievalStrategySelector {
             log.warn("Concurrent candidate search failed in RELATIONSHIP strategy: {}", e.getMessage());
         }
 
-        return enrichWithParentContext(enrichWithGraphContext(query, deduplicate(results), repositoryId, Math.max(rawTopK, 15)), repositoryId);
+        List<Document> branchSeeds = deduplicate(results);
+        return enrichWithParentContext(enrichWithGraphContext(query, branchSeeds, repositoryId, Math.max(rawTopK, 15), QueryIntent.RELATIONSHIP, strategy, degradedCarrier, queryGraphOutcome), repositoryId);
     }
 
     private List<Document> lookupCallSiteCallerChunks(String query,
@@ -1114,7 +1179,8 @@ public class RetrievalStrategySelector {
      * 2. Signature partial match (ILIKE)
      * 3. Strategy-aware candidate search as fallback
      */
-    private List<Document> retrieveForSearch(String query, int rawTopK, String repositoryId, RetrievalStrategy strategy) {
+    private List<Document> retrieveForSearch(String query, int rawTopK, String repositoryId, RetrievalStrategy strategy,
+                                             AtomicReference<CodeGraphService.GraphRetrievalOutcome> queryGraphOutcome) {
         List<Document> results = new ArrayList<>();
 
         Optional<String> symbol = symbolExtractor.extract(query);
@@ -1134,7 +1200,7 @@ public class RetrievalStrategySelector {
 
         // 3. Candidate fallback
         if (results.isEmpty()) {
-            List<Document> candidateDocs = fetchCandidates(query, rawTopK, repositoryId, strategy, QueryIntent.SEARCH);
+            List<Document> candidateDocs = fetchCandidates(query, rawTopK, repositoryId, strategy, QueryIntent.SEARCH, queryGraphOutcome);
             results.addAll(candidateDocs);
         }
 
@@ -1144,7 +1210,8 @@ public class RetrievalStrategySelector {
     /**
      * DESIGN: CLASS + PACKAGE + INTERFACE. Avoids FIELD chunks.
      */
-    private List<Document> retrieveForDesign(String query, int rawTopK, String repositoryId, RetrievalStrategy strategy) {
+    private List<Document> retrieveForDesign(String query, int rawTopK, String repositoryId, RetrievalStrategy strategy,
+                                             AtomicReference<CodeGraphService.GraphRetrievalOutcome> queryGraphOutcome) {
         List<Document> results = new ArrayList<>();
 
         // 1. Package summaries
@@ -1160,7 +1227,7 @@ public class RetrievalStrategySelector {
         }
 
         // 4. Candidate search
-        List<Document> candidateDocs = fetchCandidates(query, rawTopK, repositoryId, strategy, QueryIntent.DESIGN);
+        List<Document> candidateDocs = fetchCandidates(query, rawTopK, repositoryId, strategy, QueryIntent.DESIGN, queryGraphOutcome);
         results.addAll(candidateDocs);
 
         return deduplicate(results);
@@ -1170,7 +1237,8 @@ public class RetrievalStrategySelector {
      * UNKNOWN: Generic hybrid retrieval (metadata + candidate search).
      * Executes metadata lookup and candidate search concurrently.
      */
-    private List<Document> retrieveForUnknown(String query, int rawTopK, String repositoryId, RetrievalStrategy strategy) {
+    private List<Document> retrieveForUnknown(String query, int rawTopK, String repositoryId, RetrievalStrategy strategy,
+                                              AtomicReference<CodeGraphService.GraphRetrievalOutcome> queryGraphOutcome) {
         Optional<String> symbol = symbolExtractor.extract(query);
 
         CompletableFuture<List<Document>> metadataFuture = CompletableFuture.supplyAsync(
@@ -1187,7 +1255,7 @@ public class RetrievalStrategySelector {
         );
 
         CompletableFuture<List<Document>> candidateFuture = fetchCandidatesAsync(
-                query, rawTopK, repositoryId, strategy, QueryIntent.UNKNOWN);
+                query, rawTopK, repositoryId, strategy, QueryIntent.UNKNOWN, true, null, queryGraphOutcome);
 
         List<Document> results = new ArrayList<>();
         try {
@@ -1661,10 +1729,16 @@ public class RetrievalStrategySelector {
     }
 
     public CodeGraphService.GraphRetrievalOutcome getLastGraphOutcome(String repositoryId) {
-        if (repositoryId == null || repositoryId.isBlank()) {
-            return lastGraphOutcome.get();
+        return lastGraphOutcome.get();
+    }
+
+    private void recordGraphOutcome(AtomicReference<CodeGraphService.GraphRetrievalOutcome> queryGraphOutcome,
+                                    CodeGraphService.GraphRetrievalOutcome outcome) {
+        if (queryGraphOutcome != null) {
+            queryGraphOutcome.set(outcome);
+        } else {
+            lastGraphOutcome.set(outcome);
         }
-        return lastGraphOutcomeByRepo.get(repositoryId.trim());
     }
 
     private static List<Document> combineSeedDocs(List<Document> denseDocs, List<Document> sparseDocs) {
@@ -1699,7 +1773,8 @@ public class RetrievalStrategySelector {
     private List<Document> fetchGraphCandidates(String query,
                                                 List<Document> seedDocs,
                                                 String repositoryId,
-                                                int maxGraphDocs) {
+                                                int maxGraphDocs,
+                                                AtomicReference<CodeGraphService.GraphRetrievalOutcome> queryGraphOutcome) {
         if (!retrievalConfig.isGraphEnabled()
                 || codeGraphService == null
                 || repositoryId == null
@@ -1713,18 +1788,22 @@ public class RetrievalStrategySelector {
 
         CodeGraphService.GraphRetrievalOutcome outcome = codeGraphService.expandConnectedNodes(
                 repositoryId, seedNodeIds, querySymbols, buildGraphTraversalOptions(maxGraphDocs));
-        lastGraphOutcome.set(outcome);
-        lastGraphOutcomeByRepo.put(repositoryId.trim(), outcome);
+        recordGraphOutcome(queryGraphOutcome, outcome);
 
         if (!outcome.isUsable()) {
             return List.of();
         }
-        return hydrateGraphHits(repositoryId, outcome.hits(), Set.of());
+        String genId = outcome.coherence() != null ? outcome.coherence().activeGenerationId() : null;
+        String expGenId = outcome.coherence() != null ? outcome.coherence().expectedGenerationId() : null;
+        return hydrateGraphHits(repositoryId, genId, expGenId, outcome.hits(), Set.of(), queryGraphOutcome);
     }
 
     private List<Document> hydrateGraphHits(String repositoryId,
+                                            String generationId,
+                                            String expectedGenerationId,
                                             List<GraphTraversalHit> hits,
-                                            Set<String> excludeIds) {
+                                            Set<String> excludeIds,
+                                            AtomicReference<CodeGraphService.GraphRetrievalOutcome> queryGraphOutcome) {
         if (hits == null || hits.isEmpty() || jdbcTemplate == null) {
             return List.of();
         }
@@ -1740,10 +1819,19 @@ public class RetrievalStrategySelector {
         }
         List<Document> fetched;
         try {
-            String sql = "SELECT id::text AS id, content, metadata FROM " + targetTableName
-                    + " WHERE id::text = ANY (?) AND metadata->>'repositoryId' = ?";
+            String repo = repositoryId.trim();
             String[] idArray = hitById.keySet().toArray(new String[0]);
-            fetched = executeQuery(sql, new Object[]{idArray, repositoryId.trim()}, RetrievalConstants.ROUTE_GRAPH);
+            if (generationId != null && !generationId.isBlank()) {
+                String sql = "SELECT id::text AS id, content, metadata FROM " + targetTableName
+                        + " WHERE id::text = ANY (?) AND metadata->>'repositoryId' = ?"
+                        + " AND EXISTS (SELECT 1 FROM code_graph_nodes n WHERE n.repository_id = ?"
+                        + " AND n.generation_id = ? AND n.node_id = " + targetTableName + ".id::text)";
+                fetched = executeQuery(sql, new Object[]{idArray, repo, repo, generationId.trim()}, RetrievalConstants.ROUTE_GRAPH);
+            } else {
+                String sql = "SELECT id::text AS id, content, metadata FROM " + targetTableName
+                        + " WHERE id::text = ANY (?) AND metadata->>'repositoryId' = ?";
+                fetched = executeQuery(sql, new Object[]{idArray, repo}, RetrievalConstants.ROUTE_GRAPH);
+            }
         } catch (Exception e) {
             log.warn("Graph neighbor vector_store lookup failed for '{}': {}; serving existing retrieval path",
                     repositoryId, e.getMessage());
@@ -1752,18 +1840,27 @@ public class RetrievalStrategySelector {
                             "Graph neighbor document lookup failed: " + e.getMessage()),
                     List.of(),
                     List.of());
-            lastGraphOutcome.set(failed);
-            lastGraphOutcomeByRepo.put(repositoryId.trim(), failed);
+            recordGraphOutcome(queryGraphOutcome, failed);
             return List.of();
         }
         if (fetched == null || fetched.isEmpty()) {
             return List.of();
         }
+        String requiredGen = (expectedGenerationId != null && !expectedGenerationId.isBlank())
+                ? expectedGenerationId.trim()
+                : (generationId != null && !generationId.isBlank() ? generationId.trim() : null);
         Map<String, Document> docById = new HashMap<>();
         for (Document doc : fetched) {
-            if (doc != null && doc.getId() != null) {
-                docById.putIfAbsent(doc.getId(), doc);
+            if (doc == null || doc.getId() == null) {
+                continue;
             }
+            Object docGenObj = doc.getMetadata() != null
+                    ? doc.getMetadata().get(RetrievalConstants.METADATA_GENERATION_ID) : null;
+            if (requiredGen != null && docGenObj != null && !docGenObj.toString().isBlank()
+                    && !requiredGen.equals(docGenObj.toString().trim())) {
+                continue;
+            }
+            docById.putIfAbsent(doc.getId(), doc);
         }
         List<Document> ordered = new ArrayList<>(hitById.size());
         for (GraphTraversalHit hit : hitById.values()) {
@@ -1779,7 +1876,7 @@ public class RetrievalStrategySelector {
             if (!hit.triplets().isEmpty()) {
                 meta.put(RetrievalConstants.METADATA_GRAPH_TRIPLETS, hit.triplets());
             }
-            ordered.add(doc.mutate().metadata(meta).score(hit.score()).build());
+            ordered.add(doc.mutate().metadata(meta).score(null).build());
         }
         return ordered;
     }
@@ -1800,23 +1897,26 @@ public class RetrievalStrategySelector {
     private List<Document> enrichWithGraphContext(String query,
                                                     List<Document> currentDocs,
                                                     String repositoryId,
-                                                    int maxGraphDocs) {
-        if (!retrievalConfig.isGraphEnabled()
+                                                    int maxGraphDocs,
+                                                    QueryIntent intent,
+                                                    RetrievalStrategy strategy,
+                                                    String[] degradedCarrier,
+                                                    AtomicReference<CodeGraphService.GraphRetrievalOutcome> queryGraphOutcome) {
+        if (resolveStrategy(strategy) != RetrievalStrategy.HYBRID
+                || !retrievalConfig.isGraphEnabled()
                 || codeGraphService == null
                 || repositoryId == null
                 || repositoryId.isBlank()) {
-            return currentDocs;
+            return propagateDegradedMetadataIfPresent(currentDocs, currentDocs, degradedCarrier);
         }
         List<String> seedNodeIds = extractSeedIds(currentDocs);
-        Set<String> existingIds = new HashSet<>(seedNodeIds);
         List<String> querySymbols = (symbolExtractor != null && query != null)
                 ? symbolExtractor.extractAll(query)
                 : List.of();
 
         CodeGraphService.GraphRetrievalOutcome outcome = codeGraphService.expandConnectedNodes(
                 repositoryId, seedNodeIds, querySymbols, buildGraphTraversalOptions(maxGraphDocs));
-        lastGraphOutcome.set(outcome);
-        lastGraphOutcomeByRepo.put(repositoryId.trim(), outcome);
+        recordGraphOutcome(queryGraphOutcome, outcome);
 
         if (!outcome.isUsable()) {
             String status = outcome.coherence() != null ? outcome.coherence().status() : "UNAVAILABLE";
@@ -1828,7 +1928,7 @@ public class RetrievalStrategySelector {
                 log.debug("[CODE-GRAPH SKIP] Repository '{}' has no active graph ({}): {}; serving existing retrieval path",
                         repositoryId, status, reason);
             }
-            return currentDocs;
+            return propagateDegradedMetadataIfPresent(currentDocs, currentDocs, degradedCarrier);
         }
 
         List<GraphTraversalHit> hits = outcome.hits();
@@ -1843,16 +1943,62 @@ public class RetrievalStrategySelector {
             hits = synth;
         }
 
-        List<Document> graphDocs = hydrateGraphHits(repositoryId, hits, existingIds);
+        String genId = outcome.coherence() != null ? outcome.coherence().activeGenerationId() : null;
+        String expGenId = outcome.coherence() != null ? outcome.coherence().expectedGenerationId() : null;
+        List<Document> graphDocs = hydrateGraphHits(repositoryId, genId, expGenId, hits, Set.of(), queryGraphOutcome);
         if (graphDocs.isEmpty()) {
-            return currentDocs;
+            return propagateDegradedMetadataIfPresent(currentDocs, currentDocs, degradedCarrier);
         }
-        List<Document> combined = new ArrayList<>((currentDocs != null ? currentDocs.size() : 0) + graphDocs.size());
-        if (currentDocs != null) {
-            combined.addAll(currentDocs);
+        List<Document> seeds = currentDocs != null ? currentDocs : List.of();
+        int fusionLimit = Math.max(seeds.size() + graphDocs.size(), Math.max(maxGraphDocs, 10));
+        List<Document> resultDocs;
+        if (rrf != null && retrievalConfig.getGraphWeight(intent) > 0.0) {
+            List<Document> fused = rrf.fuse(seeds, List.of(), graphDocs, intent, fusionLimit);
+            resultDocs = propagateDegradedMetadataIfPresent(seeds, fused, degradedCarrier);
+        } else {
+            List<Document> combined = new ArrayList<>(seeds.size() + graphDocs.size());
+            combined.addAll(seeds);
+            combined.addAll(graphDocs);
+            resultDocs = propagateDegradedMetadataIfPresent(seeds, deduplicate(combined), degradedCarrier);
         }
-        combined.addAll(graphDocs);
-        return deduplicate(combined);
+        return deduplicate(resultDocs);
+    }
+
+    private List<Document> propagateDegradedMetadataIfPresent(List<Document> seeds,
+                                                              List<Document> targetDocs,
+                                                              String[] degradedCarrier) {
+        if (targetDocs == null || targetDocs.isEmpty()) {
+            return targetDocs;
+        }
+        String degradedStatus = (degradedCarrier != null && degradedCarrier.length >= 1) ? degradedCarrier[0] : null;
+        String degradedReason = (degradedCarrier != null && degradedCarrier.length >= 2) ? degradedCarrier[1] : null;
+        if (degradedStatus == null && seeds != null) {
+            for (Document seed : seeds) {
+                if (seed == null || seed.getMetadata() == null) {
+                    continue;
+                }
+                Object st = seed.getMetadata().get(RetrievalConstants.METADATA_RETRIEVAL_STATUS);
+                if (st != null && st.toString().toUpperCase(Locale.ROOT).startsWith("DEGRADED")) {
+                    degradedStatus = st.toString();
+                    Object rsn = seed.getMetadata().get(RetrievalConstants.METADATA_DEGRADED_REASON);
+                    degradedReason = rsn != null ? rsn.toString() : null;
+                    break;
+                }
+            }
+        }
+        if (degradedStatus == null) {
+            return targetDocs;
+        }
+        List<Document> tagged = new ArrayList<>(targetDocs.size());
+        for (Document doc : targetDocs) {
+            Map<String, Object> meta = new LinkedHashMap<>(doc.getMetadata() != null ? doc.getMetadata() : Map.of());
+            meta.put(RetrievalConstants.METADATA_RETRIEVAL_STATUS, degradedStatus);
+            if (degradedReason != null) {
+                meta.put(RetrievalConstants.METADATA_DEGRADED_REASON, degradedReason);
+            }
+            tagged.add(doc.mutate().metadata(meta).build());
+        }
+        return tagged;
     }
 
     // ── Context Enrichment ────────────────────────────────────
@@ -2157,6 +2303,15 @@ public class RetrievalStrategySelector {
         }
         mergedMeta.put(RetrievalConstants.METADATA_RETRIEVAL_ROUTES, unionRoutes);
 
+        boolean sameDocId = survivor.getId() != null && survivor.getId().equals(duplicate.getId());
+        if (sameDocId) {
+            Set<String> unionTriplets = new LinkedHashSet<>(extractGraphTriplets(survivor.getMetadata()));
+            unionTriplets.addAll(extractGraphTriplets(duplicate.getMetadata()));
+            if (!unionTriplets.isEmpty()) {
+                mergedMeta.put(RetrievalConstants.METADATA_GRAPH_TRIPLETS, List.copyOf(unionTriplets));
+            }
+        }
+
         Double effectiveScore = (maxFused != null) ? maxFused :
                 ((maxDense != null) ? maxDense :
                 ((maxSparse != null) ? maxSparse : base.getScore()));
@@ -2190,6 +2345,11 @@ public class RetrievalStrategySelector {
         }
         // If document only came from sparse route with sparse_score and not vector route, not dense
         if (meta != null && meta.containsKey("sparse_score") && !extractRoutes(meta).contains(RetrievalConstants.ROUTE_VECTOR)) {
+            return null;
+        }
+        // Never treat graph-only traversal score as a dense cosine score
+        if (meta != null && (meta.containsKey(RetrievalConstants.METADATA_GRAPH_SCORE) || meta.containsKey("graph_score"))
+                && !extractRoutes(meta).contains(RetrievalConstants.ROUTE_VECTOR)) {
             return null;
         }
         if (doc.getScore() != null) {
@@ -2306,5 +2466,22 @@ public class RetrievalStrategySelector {
         String memberKey = !sig.isBlank() ? sig : elem;
 
         return String.format("%s:%s:%s:%s:%s:%s", repoId, canonicalPath, startLine, endLine, type, memberKey);
+    }
+
+    private static List<String> extractGraphTriplets(Map<String, Object> metadata) {
+        if (metadata == null) {
+            return List.of();
+        }
+        Object raw = metadata.get(RetrievalConstants.METADATA_GRAPH_TRIPLETS);
+        if (!(raw instanceof Collection<?> coll) || coll.isEmpty()) {
+            return List.of();
+        }
+        List<String> out = new ArrayList<>(coll.size());
+        for (Object item : coll) {
+            if (item != null && !item.toString().isBlank()) {
+                out.add(item.toString().trim());
+            }
+        }
+        return out;
     }
 }

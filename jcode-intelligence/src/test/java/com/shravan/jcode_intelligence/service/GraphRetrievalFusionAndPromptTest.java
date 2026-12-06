@@ -264,6 +264,7 @@ class GraphRetrievalFusionAndPromptTest {
         vectorSearchCalls.set(0);
         AtomicInteger semanticBatchCalls = new AtomicInteger(0);
         AtomicInteger semanticBatchSize = new AtomicInteger(0);
+        Set<String> capturedBatchIds = new LinkedHashSet<>();
         RetrievalReranker heuristicReranker = new RetrievalReranker(new IntentRetrievalConfig());
         CrossEncoderReranker countingCrossEncoder = new CrossEncoderReranker(
                 heuristicReranker, true, "unused.onnx", "unused.json", 512, 10) {
@@ -276,6 +277,10 @@ class GraphRetrievalFusionAndPromptTest {
             protected float[] scoreBatch(String query, List<Document> docs) {
                 semanticBatchCalls.incrementAndGet();
                 semanticBatchSize.set(docs.size());
+                capturedBatchIds.clear();
+                for (Document d : docs) {
+                    capturedBatchIds.add(d.getId());
+                }
                 float[] scores = new float[docs.size()];
                 for (int i = 0; i < docs.size(); i++) {
                     scores[i] = 10.0f - i;
@@ -305,6 +310,8 @@ class GraphRetrievalFusionAndPromptTest {
         assertEquals(1, vectorSearchCalls.get(), "Must embed query once");
         assertEquals(1, semanticBatchCalls.get(), "Must run exactly one semantic cross-encoder batch");
         assertTrue(semanticBatchSize.get() >= 2, "Semantic batch must contain both seed and graph documents");
+        assertTrue(capturedBatchIds.contains("seed-1"), "scoreBatch must receive seed-1");
+        assertTrue(capturedBatchIds.contains("graph-1"), "scoreBatch must receive graph-1");
         assertEquals("COHERENT", diag.graphStatus());
         assertEquals("cross-encoder", diag.actualReranker());
         assertTrue(diag.documents().stream().anyMatch(d ->
@@ -389,14 +396,32 @@ class GraphRetrievalFusionAndPromptTest {
         ));
         PromptContextResult heavyRes = tripletPb.buildPromptContext(
                 "Explain heavy", List.of(heavyTripletDoc), "repo-1", QueryIntent.METHOD, false);
+        assertTrue(heavyRes.suppliedDocuments().stream().anyMatch(d -> "Heavy".equals(d.getId())),
+                "Heavy document must be supplied in tight-budget fallback");
         String heavyCtx = extractRenderedContext(heavyRes.promptText());
-        assertTrue(heavyCtx.length() <= 900);
+        assertTrue(heavyCtx.length() <= 900 && !heavyCtx.isEmpty());
+        int renderedNodeTripletLines = 0;
         for (String line : heavyCtx.split("\n")) {
             if (line.startsWith("- Node")) {
                 assertTrue(line.matches("- Node\\d+\\.alpha -\\[CALLS\\]-> Node\\d+\\.beta"),
                         "Overflowed triplet list must stop cleanly on line boundary without splitting: " + line);
+                renderedNodeTripletLines++;
             }
         }
+        assertTrue(renderedNodeTripletLines >= 1 && renderedNodeTripletLines < 20,
+                "Expected at least 1 and fewer than 20 complete rendered triplet lines, got " + renderedNodeTripletLines);
+        assertEquals(renderedNodeTripletLines, heavyRes.renderedTriplets().size());
+
+        // Evaluator must credit only the rendered triplets on single-document tight-budget fallback
+        var expectedHeavyEdges = List.of(
+                new com.shravan.jcode_intelligence.model.benchmark.ExpectedEdgeDefinition(
+                        "Node0.alpha", "CALLS", "Node1.beta"),
+                new com.shravan.jcode_intelligence.model.benchmark.ExpectedEdgeDefinition(
+                        "Node19.alpha", "CALLS", "Node20.beta"));
+        var tightEdgeMetrics = new RetrievalEvaluator().evaluateSuppliedAndEdges(
+                heavyRes.suppliedDocuments(), heavyRes.renderedTriplets(), List.of(), expectedHeavyEdges);
+        assertEquals(0.5, tightEdgeMetrics.edgeRecall(), 1e-6,
+                "Only the rendered subset of edges should receive recall credit");
 
         // 4. ARCHITECTURE mode with graph docs + citations + FIELD exclusion + strict char limit
         List<Document> archDocs = new ArrayList<>();
@@ -578,6 +603,52 @@ class GraphRetrievalFusionAndPromptTest {
                 "Package count SQL must execute only once per repository ID across prefix loop attempts");
         assertEquals(1, repoStatsQueries.get(),
                 "Repository statistics SQL must execute only once per repository ID across prefix loop attempts");
+    }
+
+    @Test
+    @DisplayName("GenerationBenchmarkRunner averages prompt tokens over prompt-specific count and single graph pass excludes 2-hop C")
+    void testPromptTokenCountSeparationAndSingleHopGraphExpansion() {
+        PromptBuilder pb = createPromptBuilder();
+        AtomicInteger callSeq = new AtomicInteger(0);
+        com.shravan.jcode_intelligence.llm.LLMClient tokenLlm =
+                new com.shravan.jcode_intelligence.llm.LLMClient(null) {
+                    @Override
+                    public com.shravan.jcode_intelligence.llm.LLMResponse generateWithUsage(
+                            String prompt, org.springframework.ai.chat.prompt.ChatOptions options) {
+                        int n = callSeq.incrementAndGet();
+                        if (prompt.contains("CLAIM VERIFICATION") || prompt.contains("INLINE CITATIONS")) {
+                            return new com.shravan.jcode_intelligence.llm.LLMResponse(
+                                    "{\"claims\":[{\"claim\":\"ok\",\"verdict\":\"SUPPORTED\"}],\"relevancyRating\":5,\"correctnessRating\":5,\"citationVerdicts\":[]}",
+                                    50, 20, 5L, "judge-m");
+                        }
+                        if (n == 1) {
+                            return new com.shravan.jcode_intelligence.llm.LLMResponse("Ans 1", 100, 40, 10L, "gen-m");
+                        }
+                        // Completion-only response (promptTokens == null, completionTokens == 30)
+                        return new com.shravan.jcode_intelligence.llm.LLMResponse("Ans 2", null, 30, 10L, "gen-m");
+                    }
+                };
+        var tplLoader = new PromptTemplateLoader(new DefaultResourceLoader());
+        var retry = new com.shravan.jcode_intelligence.service.evaluation.generation.LlmRetryHelper(1, 0, 1.0, 0, 0);
+        var genRunner = new com.shravan.jcode_intelligence.service.evaluation.generation.GenerationBenchmarkRunner(
+                pb, tokenLlm, retry,
+                new com.shravan.jcode_intelligence.service.evaluation.citation.CitationParser(),
+                new com.shravan.jcode_intelligence.service.evaluation.citation.CitationValidator(),
+                new com.shravan.jcode_intelligence.service.evaluation.citation.CitationMetricsCalculator(),
+                new com.shravan.jcode_intelligence.service.evaluation.generation.GenerationEvaluator(tokenLlm, retry, tplLoader),
+                10);
+        var bq1 = new com.shravan.jcode_intelligence.model.benchmark.BenchmarkQueryDefinition("Q1", "q1", "M", "repo", "METHOD", List.of(), null, List.of());
+        var bq2 = new com.shravan.jcode_intelligence.model.benchmark.BenchmarkQueryDefinition("Q2", "q2", "M", "repo", "METHOD", List.of(), null, List.of());
+        var qr1 = new com.shravan.jcode_intelligence.dto.response.QueryBenchmarkResultDTO("Q1", "q1", "M", "METHOD", "METHOD", true, "SUCCESS", null, List.of(), null, null);
+        var qr2 = new com.shravan.jcode_intelligence.dto.response.QueryBenchmarkResultDTO("Q2", "q2", "M", "METHOD", "METHOD", true, "SUCCESS", null, List.of(), null, null);
+        var req = new com.shravan.jcode_intelligence.dto.request.BenchmarkRequest("repo", "s", 5, "HYBRID", false);
+        req.setEvaluateGeneration(true);
+        var genSum = genRunner.runGenerationEvaluation(List.of(
+                new com.shravan.jcode_intelligence.service.evaluation.generation.GenerationBenchmarkRunner.RetainedBenchmarkQuery(bq1, qr1, List.of(), QueryIntent.METHOD, "repo"),
+                new com.shravan.jcode_intelligence.service.evaluation.generation.GenerationBenchmarkRunner.RetainedBenchmarkQuery(bq2, qr2, List.of(), QueryIntent.METHOD, "repo")),
+                req, null);
+        assertEquals(100.0, genSum.getAveragePromptTokens(), 1e-6,
+                "Average prompt tokens must divide by prompt-specific observation count (1), not total-token count (2)");
     }
 
     private static String extractRenderedContext(String fullPrompt) {

@@ -1634,6 +1634,166 @@ class RetrievalStrategySelectorTest {
         emptyLucene.close();
     }
 
+    @Test
+    @DisplayName("Single-pass graph expansion preserves hop-1 B while excluding hop-2 C and keeps distinct doc ID triplets isolated")
+    void testSinglePassGraphExpansionAndTripletIsolation() {
+        String repoId = "repo-single-pass";
+        RetrievalConfig retConfig = new RetrievalConfig();
+        retConfig.setSparseEnabled(true);
+        retConfig.setGraphEnabled(true);
+        retConfig.setGraphMaxHops(1);
+        retConfig.setIndexDir(tempDir.resolve("sparse-single-pass").toString());
+        LuceneGenerationStore emptyLucene = new LuceneGenerationStore(
+                retConfig, new LuceneDocumentMapper(), new LuceneQueryBuilder(retConfig));
+
+        Document seedA = Document.builder().id("A").text("void a() { b(); }").metadata(Map.of(
+                "repositoryId", repoId, "type", "METHOD", "chunkId", "C_A", "filePath", "A.java", "startLine", 1, "endLine", 3))
+                .score(0.95).build();
+        Document hop1B = Document.builder().id("B").text("void b() { c(); }").metadata(Map.of(
+                "repositoryId", repoId, "type", "METHOD", "chunkId", "C_B", "filePath", "B.java", "startLine", 1, "endLine", 3))
+                .build();
+        Document dupDifferentId = Document.builder().id("A_OTHER").text("void a() { b(); }").metadata(Map.of(
+                "repositoryId", repoId, "type", "METHOD", "chunkId", "C_A", "filePath", "A.java", "startLine", 1, "endLine", 3,
+                RetrievalConstants.METADATA_GRAPH_TRIPLETS, List.of("B.b -[CALLS]-> C.c")))
+                .build();
+
+        testVectorStore.defaultSearchResults = List.of(seedA, dupDifferentId);
+        JdbcTemplate jdbc = new TestJdbcTemplate() {
+            @Override
+            @SuppressWarnings("unchecked")
+            public <T> List<T> query(String sql, Object[] args, RowMapper<T> rowMapper) {
+                if (sql != null && sql.contains("WHERE id::text = ANY (?)")) {
+                    return (List<T>) List.of(hop1B);
+                }
+                return super.query(sql, args, rowMapper);
+            }
+        };
+
+        com.shravan.jcode_intelligence.graph.CodeGraphService mockGraph =
+                mock(com.shravan.jcode_intelligence.graph.CodeGraphService.class);
+        when(mockGraph.expandConnectedNodes(
+                org.mockito.ArgumentMatchers.eq(repoId), any(), any(),
+                any(com.shravan.jcode_intelligence.graph.GraphTraversalOptions.class)))
+                .thenReturn(new com.shravan.jcode_intelligence.graph.CodeGraphService.GraphRetrievalOutcome(
+                        com.shravan.jcode_intelligence.graph.GraphCoherenceResult.coherent("gen1", "gen1"),
+                        List.of("B"),
+                        List.of(new com.shravan.jcode_intelligence.graph.GraphTraversalHit(
+                                "B", 0.85, 1, null, List.of("A.a -[CALLS]-> B.b")))));
+
+        RetrievalStrategySelector singlePassSelector = new RetrievalStrategySelector(
+                testVectorStore, jdbc, symbolExtractor, config, archBuilder,
+                new ObjectMapper(), Runnable::run, emptyLucene, new ReciprocalRankFusion(retConfig),
+                retConfig, null, null, null, mockGraph);
+
+        for (QueryIntent intent : List.of(QueryIntent.METHOD, QueryIntent.CLASS, QueryIntent.WORKFLOW, QueryIntent.RELATIONSHIP)) {
+            org.mockito.Mockito.clearInvocations(mockGraph);
+            List<Document> out = singlePassSelector.retrieve("a", intent, repoId, RetrievalStrategy.HYBRID);
+            org.mockito.Mockito.verify(mockGraph, org.mockito.Mockito.times(1)).expandConnectedNodes(
+                    org.mockito.ArgumentMatchers.eq(repoId), any(), any(), any());
+            assertTrue(out.stream().anyMatch(d -> "B".equals(d.getId())),
+                    "1-hop neighbor B must be preserved for intent " + intent);
+            Document survivedA = out.stream().filter(d -> "A".equals(d.getId())).findFirst().orElseThrow();
+            assertNull(survivedA.getMetadata().get(RetrievalConstants.METADATA_GRAPH_TRIPLETS),
+                    "mergeDuplicate must not transfer graphTriplets from distinct doc IDs sharing a dedup key");
+
+            // DENSE and SPARSE must never run graph enrichment even when graphEnabled=true
+            org.mockito.Mockito.clearInvocations(mockGraph);
+            singlePassSelector.retrieve("a", intent, repoId, RetrievalStrategy.DENSE);
+            singlePassSelector.retrieve("a", intent, repoId, RetrievalStrategy.SPARSE);
+            org.mockito.Mockito.verify(mockGraph, org.mockito.Mockito.never()).expandConnectedNodes(
+                    any(), any(), any(), any());
+        }
+        emptyLucene.close();
+    }
+
+    @Test
+    @DisplayName("Concurrent same-repo queries keep per-query GraphRetrievalOutcome and hydration failure isolated")
+    void testConcurrentSameRepoGraphOutcomesAreIsolated() throws Exception {
+        String repoId = "repo-concurrent";
+        RetrievalConfig retConfig = new RetrievalConfig();
+        retConfig.setSparseEnabled(false);
+        retConfig.setGraphEnabled(true);
+        retConfig.setIndexDir(tempDir.resolve("sparse-concurrent").toString());
+        LuceneGenerationStore emptyLucene = new LuceneGenerationStore(
+                retConfig, new LuceneDocumentMapper(), new LuceneQueryBuilder(retConfig));
+
+        Document seedDoc = Document.builder().id("seed-1").text("void entry() {}").metadata(Map.of(
+                "repositoryId", repoId, "type", "METHOD", "chunkId", "C1", "filePath", "App.java", "startLine", 1, "endLine", 2))
+                .score(0.95).build();
+        Document okGraphDoc = Document.builder().id("ok-node").text("void ok() {}").metadata(Map.of(
+                "repositoryId", repoId, "type", "METHOD", "chunkId", "C2", "filePath", "Ok.java", "startLine", 1, "endLine", 2))
+                .build();
+
+        testVectorStore.defaultSearchResults = List.of(seedDoc);
+
+        java.util.concurrent.CountDownLatch bothExpanded = new java.util.concurrent.CountDownLatch(2);
+        java.util.concurrent.CountDownLatch hydrationGate = new java.util.concurrent.CountDownLatch(1);
+
+        JdbcTemplate jdbc = new TestJdbcTemplate() {
+            @Override
+            @SuppressWarnings("unchecked")
+            public <T> List<T> query(String sql, Object[] args, RowMapper<T> rowMapper) {
+                if (sql != null && sql.contains("WHERE id::text = ANY (?)")) {
+                    String[] ids = (String[]) args[0];
+                    if (ids.length > 0 && "fail-node".equals(ids[0])) {
+                        throw new RuntimeException("simulated hydration db failure");
+                    }
+                    return (List<T>) List.of(okGraphDoc);
+                }
+                return super.query(sql, args, rowMapper);
+            }
+        };
+
+        com.shravan.jcode_intelligence.graph.CodeGraphService mockGraph =
+                mock(com.shravan.jcode_intelligence.graph.CodeGraphService.class);
+        when(mockGraph.expandConnectedNodes(
+                org.mockito.ArgumentMatchers.eq(repoId), any(), any(),
+                any(com.shravan.jcode_intelligence.graph.GraphTraversalOptions.class)))
+                .thenAnswer(inv -> {
+                    @SuppressWarnings("unchecked")
+                    List<String> syms = inv.getArgument(2);
+                    boolean isFailQuery = syms != null && syms.stream().anyMatch(s -> s.contains("failQuery"));
+                    bothExpanded.countDown();
+                    assertTrue(hydrationGate.await(5, java.util.concurrent.TimeUnit.SECONDS));
+                    String targetId = isFailQuery ? "fail-node" : "ok-node";
+                    return new com.shravan.jcode_intelligence.graph.CodeGraphService.GraphRetrievalOutcome(
+                            com.shravan.jcode_intelligence.graph.GraphCoherenceResult.coherent("gen1", "gen1"),
+                            List.of(targetId),
+                            List.of(new com.shravan.jcode_intelligence.graph.GraphTraversalHit(
+                                    targetId, 0.9, 1, null, List.of())));
+                });
+
+        java.util.concurrent.ExecutorService retrievalPool = java.util.concurrent.Executors.newFixedThreadPool(4);
+        RetrievalStrategySelector concurrentSelector = new RetrievalStrategySelector(
+                testVectorStore, jdbc, symbolExtractor, config, archBuilder,
+                new ObjectMapper(), retrievalPool, emptyLucene, new ReciprocalRankFusion(retConfig),
+                retConfig, null, null, null, mockGraph);
+
+        java.util.concurrent.ExecutorService callers = java.util.concurrent.Executors.newFixedThreadPool(2);
+        try {
+            var okFuture = callers.submit(() -> concurrentSelector.retrieveWithOutcome(
+                    "okQuery", QueryIntent.METHOD, repoId, RetrievalStrategy.HYBRID));
+            var failFuture = callers.submit(() -> concurrentSelector.retrieveWithOutcome(
+                    "failQuery", QueryIntent.METHOD, repoId, RetrievalStrategy.HYBRID));
+
+            assertTrue(bothExpanded.await(5, java.util.concurrent.TimeUnit.SECONDS));
+            hydrationGate.countDown();
+
+            var okOutcome = okFuture.get(5, java.util.concurrent.TimeUnit.SECONDS);
+            var failOutcome = failFuture.get(5, java.util.concurrent.TimeUnit.SECONDS);
+
+            assertEquals("COHERENT", okOutcome.graphOutcome().coherence().status());
+            assertTrue(okOutcome.documents().stream().anyMatch(d -> "ok-node".equals(d.getId())));
+
+            assertEquals("FAILED", failOutcome.graphOutcome().coherence().status());
+            assertTrue(failOutcome.graphOutcome().coherence().reason().contains("simulated hydration db failure"));
+        } finally {
+            callers.shutdownNow();
+            retrievalPool.shutdownNow();
+            emptyLucene.close();
+        }
+    }
+
     // ── Test doubles ──────────────────────────────────────────
 
     private static class RetrievalStrategyStrategyWrapper extends RetrievalStrategySelector {

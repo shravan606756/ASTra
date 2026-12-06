@@ -1057,36 +1057,339 @@ public class CodeGraphExtractor {
     private ResolvedConstructorDeclaration disambiguateConstructorRef(
             MethodReferenceExpr ref,
             List<ResolvedConstructorDeclaration> ctors) {
+        if (ctors == null || ctors.isEmpty()) {
+            return null;
+        }
         try {
             ResolvedType refType = ref.calculateResolvedType();
             if (!refType.isReferenceType()) {
                 return null;
             }
-            ResolvedReferenceTypeDeclaration fiDecl = refType.asReferenceType().getTypeDeclaration().orElse(null);
+            ResolvedReferenceType fiRefType = refType.asReferenceType();
+            ResolvedReferenceTypeDeclaration fiDecl = fiRefType.getTypeDeclaration().orElse(null);
             if (fiDecl == null || !fiDecl.isInterface()) {
                 return null;
             }
-            List<ResolvedMethodDeclaration> abstractMethods = fiDecl.getAllMethods().stream()
-                    .map(com.github.javaparser.resolution.MethodUsage::getDeclaration)
-                    .filter(m -> {
+            List<com.github.javaparser.resolution.MethodUsage> abstractUsages = fiDecl.getAllMethods().stream()
+                    .filter(usage -> {
                         try {
+                            ResolvedMethodDeclaration m = usage.getDeclaration();
                             return m.isAbstract() && !"java.lang.Object".equals(safeQualifiedTypeName(m.declaringType()));
                         } catch (Exception e) {
                             return false;
                         }
                     })
                     .toList();
-            if (abstractMethods.size() != 1) {
+            if (abstractUsages.size() != 1) {
                 return null;
             }
-            int samArity = abstractMethods.get(0).getNumberOfParams();
-            List<ResolvedConstructorDeclaration> byArity = ctors.stream()
-                    .filter(c -> c.getNumberOfParams() == samArity)
-                    .toList();
-            return byArity.size() == 1 ? byArity.get(0) : null;
+            com.github.javaparser.resolution.MethodUsage samUsage = abstractUsages.get(0);
+            ResolvedMethodDeclaration samDecl = samUsage.getDeclaration();
+            List<ResolvedType> samParamTypes = resolveFunctionalParamTypes(fiRefType, samUsage, samDecl);
+            Map<ResolvedTypeParameterDeclaration, ResolvedType> ctorTypeParams =
+                    extractTargetConstructorTypeParams(samUsage, fiRefType);
+
+            // Phase 1: strict invocation (no boxing/unboxing, no varargs)
+            List<ResolvedConstructorDeclaration> strictMatches = findApplicableConstructors(
+                    ctors, samParamTypes, ctorTypeParams, InvocationPhase.STRICT);
+            if (!strictMatches.isEmpty()) {
+                return strictMatches.size() == 1 ? strictMatches.get(0) : null;
+            }
+
+            // Phase 2: loose invocation (boxing/unboxing allowed, no varargs)
+            List<ResolvedConstructorDeclaration> looseMatches = findApplicableConstructors(
+                    ctors, samParamTypes, ctorTypeParams, InvocationPhase.LOOSE);
+            if (!looseMatches.isEmpty()) {
+                return looseMatches.size() == 1 ? looseMatches.get(0) : null;
+            }
+
+            // Phase 3: variable-arity (varargs) invocation
+            List<ResolvedConstructorDeclaration> varargsMatches = findApplicableConstructors(
+                    ctors, samParamTypes, ctorTypeParams, InvocationPhase.VARARGS);
+            return varargsMatches.size() == 1 ? varargsMatches.get(0) : null;
         } catch (Exception | StackOverflowError e) {
             return null;
         }
+    }
+
+    private enum InvocationPhase {
+        STRICT,
+        LOOSE,
+        VARARGS
+    }
+
+    private static List<ResolvedType> resolveFunctionalParamTypes(
+            ResolvedReferenceType fiRefType,
+            com.github.javaparser.resolution.MethodUsage samUsage,
+            ResolvedMethodDeclaration samDecl) {
+        Map<ResolvedTypeParameterDeclaration, ResolvedType> fiMap = new LinkedHashMap<>();
+        try {
+            ResolvedReferenceTypeDeclaration fiDecl = fiRefType.getTypeDeclaration().orElse(null);
+            if (fiDecl != null) {
+                List<ResolvedTypeParameterDeclaration> declParams = fiDecl.getTypeParameters();
+                List<ResolvedType> typeArgs = fiRefType.typeParametersValues();
+                int bound = Math.min(declParams.size(), typeArgs.size());
+                for (int i = 0; i < bound; i++) {
+                    fiMap.put(declParams.get(i), typeArgs.get(i));
+                }
+            }
+        } catch (Exception ignored) {
+        }
+
+        int count = samDecl.getNumberOfParams();
+        List<ResolvedType> resolvedParams = new ArrayList<>(count);
+        List<ResolvedType> usageParams = samUsage.getParamTypes();
+        for (int i = 0; i < count; i++) {
+            ResolvedType raw = (usageParams != null && i < usageParams.size())
+                    ? usageParams.get(i)
+                    : samDecl.getParam(i).getType();
+            resolvedParams.add(substituteTypeParams(raw, fiMap));
+        }
+        return resolvedParams;
+    }
+
+    private static Map<ResolvedTypeParameterDeclaration, ResolvedType> extractTargetConstructorTypeParams(
+            com.github.javaparser.resolution.MethodUsage samUsage,
+            ResolvedReferenceType fiRefType) {
+        Map<ResolvedTypeParameterDeclaration, ResolvedType> fiMap = new LinkedHashMap<>();
+        try {
+            ResolvedReferenceTypeDeclaration fiDecl = fiRefType.getTypeDeclaration().orElse(null);
+            if (fiDecl != null) {
+                List<ResolvedTypeParameterDeclaration> declParams = fiDecl.getTypeParameters();
+                List<ResolvedType> typeArgs = fiRefType.typeParametersValues();
+                int bound = Math.min(declParams.size(), typeArgs.size());
+                for (int i = 0; i < bound; i++) {
+                    fiMap.put(declParams.get(i), typeArgs.get(i));
+                }
+            }
+            ResolvedType returnType = substituteTypeParams(samUsage.returnType(), fiMap);
+            if (returnType != null && returnType.isReferenceType()) {
+                ResolvedReferenceType refRet = returnType.asReferenceType();
+                ResolvedReferenceTypeDeclaration retDecl = refRet.getTypeDeclaration().orElse(null);
+                if (retDecl != null) {
+                    Map<ResolvedTypeParameterDeclaration, ResolvedType> retMap = new LinkedHashMap<>();
+                    List<ResolvedTypeParameterDeclaration> declParams = retDecl.getTypeParameters();
+                    List<ResolvedType> typeArgs = refRet.typeParametersValues();
+                    int bound = Math.min(declParams.size(), typeArgs.size());
+                    for (int i = 0; i < bound; i++) {
+                        retMap.put(declParams.get(i), typeArgs.get(i));
+                    }
+                    return retMap;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return Map.of();
+    }
+
+    private static ResolvedType substituteTypeParams(
+            ResolvedType type,
+            Map<ResolvedTypeParameterDeclaration, ResolvedType> mapping) {
+        if (type == null || mapping == null || mapping.isEmpty()) {
+            return type;
+        }
+        try {
+            ResolvedType current = type;
+            for (Map.Entry<ResolvedTypeParameterDeclaration, ResolvedType> entry : mapping.entrySet()) {
+                current = current.replaceTypeVariables(entry.getKey(), entry.getValue());
+            }
+            return current;
+        } catch (Exception ignored) {
+            return type;
+        }
+    }
+
+    private List<ResolvedConstructorDeclaration> findApplicableConstructors(
+            List<ResolvedConstructorDeclaration> ctors,
+            List<ResolvedType> argTypes,
+            Map<ResolvedTypeParameterDeclaration, ResolvedType> ctorTypeParams,
+            InvocationPhase phase) {
+        List<ResolvedConstructorDeclaration> applicable = new ArrayList<>();
+        for (ResolvedConstructorDeclaration ctor : ctors) {
+            if (isConstructorApplicable(ctor, argTypes, ctorTypeParams, phase)) {
+                applicable.add(ctor);
+            }
+        }
+        return applicable;
+    }
+
+    private boolean isConstructorApplicable(
+            ResolvedConstructorDeclaration ctor,
+            List<ResolvedType> argTypes,
+            Map<ResolvedTypeParameterDeclaration, ResolvedType> ctorTypeParams,
+            InvocationPhase phase) {
+        int paramCount = ctor.getNumberOfParams();
+        int argCount = argTypes.size();
+        boolean hasVarargs = paramCount > 0 && isVariadicParam(ctor.getParam(paramCount - 1));
+
+        if (phase != InvocationPhase.VARARGS) {
+            if (hasVarargs || paramCount != argCount) {
+                return false;
+            }
+            boolean allowBoxing = (phase == InvocationPhase.LOOSE);
+            for (int i = 0; i < paramCount; i++) {
+                ResolvedType formal = substituteTypeParams(ctor.getParam(i).getType(), ctorTypeParams);
+                if (!isParamCompatible(formal, argTypes.get(i), allowBoxing)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        if (!hasVarargs) {
+            return false;
+        }
+        int fixedCount = paramCount - 1;
+        if (argCount < fixedCount) {
+            return false;
+        }
+        for (int i = 0; i < fixedCount; i++) {
+            ResolvedType formal = substituteTypeParams(ctor.getParam(i).getType(), ctorTypeParams);
+            if (!isParamCompatible(formal, argTypes.get(i), true)) {
+                return false;
+            }
+        }
+        ResolvedType varargParamType = substituteTypeParams(ctor.getParam(fixedCount).getType(), ctorTypeParams);
+        if (argCount == paramCount && isParamCompatible(varargParamType, argTypes.get(fixedCount), true)) {
+            return true;
+        }
+        ResolvedType componentType = varargParamType.isArray()
+                ? varargParamType.asArrayType().getComponentType()
+                : varargParamType;
+        for (int i = fixedCount; i < argCount; i++) {
+            if (!isParamCompatible(componentType, argTypes.get(i), true)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean isVariadicParam(ResolvedParameterDeclaration param) {
+        try {
+            return param.isVariadic();
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private static boolean isParamCompatible(ResolvedType formal, ResolvedType actual, boolean allowBoxing) {
+        if (formal == null || actual == null) {
+            return false;
+        }
+        try {
+            if (formal.isPrimitive() && actual.isPrimitive()) {
+                return isPrimitiveWideningCompatible(actual.asPrimitive(), formal.asPrimitive());
+            }
+            if (formal.isPrimitive() != actual.isPrimitive()) {
+                if (!allowBoxing) {
+                    return false;
+                }
+                if (actual.isPrimitive()) {
+                    ResolvedType boxed = boxPrimitive(actual.asPrimitive(), formal);
+                    return boxed != null && isReferenceCompatible(formal, boxed);
+                }
+                com.github.javaparser.resolution.types.ResolvedPrimitiveType unboxed = unboxReference(actual);
+                return unboxed != null && isPrimitiveWideningCompatible(unboxed, formal.asPrimitive());
+            }
+            return isReferenceCompatible(formal, actual);
+        } catch (Exception | StackOverflowError e) {
+            return false;
+        }
+    }
+
+    private static boolean isReferenceCompatible(ResolvedType formal, ResolvedType actual) {
+        if (formal.isTypeVariable()) {
+            List<ResolvedTypeParameterDeclaration.Bound> bounds = formal.asTypeVariable().asTypeParameter().getBounds();
+            if (bounds == null || bounds.isEmpty()) {
+                return true;
+            }
+            for (ResolvedTypeParameterDeclaration.Bound b : bounds) {
+                if (!b.getType().isAssignableBy(actual)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if (formal.isAssignableBy(actual)) {
+            return true;
+        }
+        if (formal.isReferenceType() && actual.isReferenceType()) {
+            String fFqn = formal.asReferenceType().getQualifiedName();
+            String aFqn = actual.asReferenceType().getQualifiedName();
+            return "java.lang.Object".equals(fFqn) || Objects.equals(fFqn, aFqn);
+        }
+        return false;
+    }
+
+    private static ResolvedType boxPrimitive(
+            com.github.javaparser.resolution.types.ResolvedPrimitiveType prim,
+            ResolvedType hintFormal) {
+        if (hintFormal == null || !hintFormal.isReferenceType()) {
+            return null;
+        }
+        String boxFqn = switch (prim) {
+            case BOOLEAN -> "java.lang.Boolean";
+            case BYTE -> "java.lang.Byte";
+            case SHORT -> "java.lang.Short";
+            case CHAR -> "java.lang.Character";
+            case INT -> "java.lang.Integer";
+            case LONG -> "java.lang.Long";
+            case FLOAT -> "java.lang.Float";
+            case DOUBLE -> "java.lang.Double";
+        };
+        String fFqn = hintFormal.asReferenceType().getQualifiedName();
+        if (boxFqn.equals(fFqn) || "java.lang.Object".equals(fFqn)
+                || "java.io.Serializable".equals(fFqn) || "java.lang.Comparable".equals(fFqn)) {
+            return hintFormal;
+        }
+        if ("java.lang.Number".equals(fFqn) && prim != com.github.javaparser.resolution.types.ResolvedPrimitiveType.BOOLEAN
+                && prim != com.github.javaparser.resolution.types.ResolvedPrimitiveType.CHAR) {
+            return hintFormal;
+        }
+        return null;
+    }
+
+    private static com.github.javaparser.resolution.types.ResolvedPrimitiveType unboxReference(ResolvedType actual) {
+        if (!actual.isReferenceType()) {
+            return null;
+        }
+        return switch (actual.asReferenceType().getQualifiedName()) {
+            case "java.lang.Boolean" -> com.github.javaparser.resolution.types.ResolvedPrimitiveType.BOOLEAN;
+            case "java.lang.Byte" -> com.github.javaparser.resolution.types.ResolvedPrimitiveType.BYTE;
+            case "java.lang.Short" -> com.github.javaparser.resolution.types.ResolvedPrimitiveType.SHORT;
+            case "java.lang.Character" -> com.github.javaparser.resolution.types.ResolvedPrimitiveType.CHAR;
+            case "java.lang.Integer" -> com.github.javaparser.resolution.types.ResolvedPrimitiveType.INT;
+            case "java.lang.Long" -> com.github.javaparser.resolution.types.ResolvedPrimitiveType.LONG;
+            case "java.lang.Float" -> com.github.javaparser.resolution.types.ResolvedPrimitiveType.FLOAT;
+            case "java.lang.Double" -> com.github.javaparser.resolution.types.ResolvedPrimitiveType.DOUBLE;
+            default -> null;
+        };
+    }
+
+    private static boolean isPrimitiveWideningCompatible(
+            com.github.javaparser.resolution.types.ResolvedPrimitiveType from,
+            com.github.javaparser.resolution.types.ResolvedPrimitiveType to) {
+        if (from == to) {
+            return true;
+        }
+        return switch (from) {
+            case BYTE -> to == com.github.javaparser.resolution.types.ResolvedPrimitiveType.SHORT
+                    || to == com.github.javaparser.resolution.types.ResolvedPrimitiveType.INT
+                    || to == com.github.javaparser.resolution.types.ResolvedPrimitiveType.LONG
+                    || to == com.github.javaparser.resolution.types.ResolvedPrimitiveType.FLOAT
+                    || to == com.github.javaparser.resolution.types.ResolvedPrimitiveType.DOUBLE;
+            case SHORT, CHAR -> to == com.github.javaparser.resolution.types.ResolvedPrimitiveType.INT
+                    || to == com.github.javaparser.resolution.types.ResolvedPrimitiveType.LONG
+                    || to == com.github.javaparser.resolution.types.ResolvedPrimitiveType.FLOAT
+                    || to == com.github.javaparser.resolution.types.ResolvedPrimitiveType.DOUBLE;
+            case INT -> to == com.github.javaparser.resolution.types.ResolvedPrimitiveType.LONG
+                    || to == com.github.javaparser.resolution.types.ResolvedPrimitiveType.FLOAT
+                    || to == com.github.javaparser.resolution.types.ResolvedPrimitiveType.DOUBLE;
+            case LONG -> to == com.github.javaparser.resolution.types.ResolvedPrimitiveType.FLOAT
+                    || to == com.github.javaparser.resolution.types.ResolvedPrimitiveType.DOUBLE;
+            case FLOAT -> to == com.github.javaparser.resolution.types.ResolvedPrimitiveType.DOUBLE;
+            default -> false;
+        };
     }
 
     // ── Erased Parameter & Type Resolution Helpers ────────────
@@ -1523,10 +1826,10 @@ public class CodeGraphExtractor {
         if (node == null) {
             return false;
         }
-        if (normInvPath == null || normInvPath.isBlank()) {
-            return true;
-        }
         String nodePath = DocumentIdGenerator.normalizeFilePath(node.filePath());
+        if (normInvPath == null || normInvPath.isBlank()) {
+            return nodePath == null || nodePath.isBlank();
+        }
         return normInvPath.equals(nodePath);
     }
 

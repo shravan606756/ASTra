@@ -613,6 +613,10 @@ public class CodeGraphService {
 
             List<String> neighborIds = hits.stream().map(GraphTraversalHit::nodeId).toList();
             return new GraphRetrievalOutcome(rechecked, neighborIds, hits);
+        } catch (CodeGraphStore.GenerationUnavailableException unavailableEx) {
+            GraphCoherenceResult unavailable = GraphCoherenceResult.unavailable(unavailableEx.getMessage());
+            log.info("[CODE-GRAPH UNAVAILABLE] {}; serving existing retrieval path", unavailable.reason());
+            return new GraphRetrievalOutcome(unavailable, List.of(), List.of());
         } catch (Exception e) {
             GraphCoherenceResult failed = GraphCoherenceResult.failed(
                     "Code graph neighbor query failed for '" + repositoryId + "': " + e.getMessage());

@@ -693,9 +693,9 @@ class CodeGraphPgVectorIntegrationTest {
         jdbcTemplate.execute("ANALYZE code_graph_nodes");
         jdbcTemplate.execute("ANALYZE code_graph_edges");
 
-        List<String> adjPlan = jdbcTemplate.query(
+        List<String> adjPlanJson = jdbcTemplate.query(
                 """
-                EXPLAIN (FORMAT TEXT)
+                EXPLAIN (FORMAT JSON)
                 SELECT * FROM code_graph_edges
                 WHERE repository_id = ?
                   AND generation_id = ?
@@ -712,13 +712,10 @@ class CodeGraphPgVectorIntegrationTest {
                 },
                 (rs, rowNum) -> rs.getString(1)
         );
-        String adjPlanText = String.join("\n", adjPlan);
-        boolean usesEndpointIndex = adjPlanText.contains("idx_code_graph_edges_source")
-                || adjPlanText.contains("idx_code_graph_edges_target")
-                || (adjPlanText.contains("Index Cond:")
-                    && (adjPlanText.contains("source_node_id") || adjPlanText.contains("target_node_id")));
-        assertTrue(usesEndpointIndex,
-                "Adjacency query must use endpoint index or source/target Index Cond, got:\n" + adjPlanText);
+        String adjPlanRawJson = String.join("\n", adjPlanJson);
+        com.fasterxml.jackson.databind.JsonNode rootPlan = assertDoesNotThrow(() -> new ObjectMapper().readTree(adjPlanRawJson));
+        assertTrue(hasEndpointIndexCond(rootPlan),
+                "Adjacency query index scan must filter on source_node_id or target_node_id in Index Cond, got:\n" + adjPlanRawJson);
 
         List<String> nodePlan = jdbcTemplate.query(
                 """
@@ -1095,6 +1092,35 @@ class CodeGraphPgVectorIntegrationTest {
                 return true;
             }
             cursor = cursor.getCause();
+        }
+        return false;
+    }
+
+    private static boolean hasEndpointIndexCond(com.fasterxml.jackson.databind.JsonNode node) {
+        if (node == null) {
+            return false;
+        }
+        if (node.isArray()) {
+            for (var el : node) {
+                if (hasEndpointIndexCond(el)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (node.isObject()) {
+            if (node.has("Plan") && hasEndpointIndexCond(node.get("Plan"))) {
+                return true;
+            }
+            String nodeType = node.has("Node Type") ? node.get("Node Type").asText("") : "";
+            String indexCond = node.has("Index Cond") ? node.get("Index Cond").asText("") : "";
+            if ((nodeType.contains("Index Scan") || nodeType.contains("Index Only Scan"))
+                    && (indexCond.contains("source_node_id") || indexCond.contains("target_node_id"))) {
+                return true;
+            }
+            if (node.has("Plans") && hasEndpointIndexCond(node.get("Plans"))) {
+                return true;
+            }
         }
         return false;
     }

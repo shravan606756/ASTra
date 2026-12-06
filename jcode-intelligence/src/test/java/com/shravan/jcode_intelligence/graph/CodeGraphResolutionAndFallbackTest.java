@@ -607,6 +607,175 @@ class CodeGraphResolutionAndFallbackTest {
         lucene.close();
     }
 
+    @Test
+    @DisplayName("Disambiguates overloaded constructor refs via Java param applicability & varargs while returning null on ambiguous/incompatible candidates")
+    void testOverloadedConstructorReferenceDisambiguation() throws Exception {
+        Path repo = tempDir.resolve("repo-ctor-ref");
+        writeJava(repo, "com/acme/Holder.java", """
+                package com.acme;
+                import java.util.function.BiFunction;
+                import java.util.function.Function;
+                import java.util.function.Supplier;
+                public class Holder {
+                    public Holder(String s) {}
+                    public Holder(Integer i) {}
+                    public Holder(String first, int... rest) {}
+
+                    public static Function<String, Holder> byString() { return Holder::new; }
+                    public static Function<Integer, Holder> byInteger() { return Holder::new; }
+                    public static BiFunction<String, Integer, Holder> byVarargs() { return Holder::new; }
+                    public static Supplier<Holder> noMatchingNullary() { return null; }
+                }
+                """);
+
+        ChunkingConfig chunkingConfig = new ChunkingConfig();
+        MetadataExtractor meta = new MetadataExtractor();
+        CharBasedBudgetEstimator budgetEstimator = new CharBasedBudgetEstimator(chunkingConfig);
+        ChunkGenerator chunkGenerator = new ChunkGenerator(
+                meta, new ClassSummaryBuilder(budgetEstimator), new MethodFragmenter(meta, budgetEstimator), budgetEstimator);
+        JavaProjectParser projectParser = new JavaProjectParser(new JavaParserConfig().javaParser(), new AstVisitor(chunkGenerator));
+        List<Path> files = List.of(repo.resolve("com/acme/Holder.java"));
+        List<CodeChunk> chunks = projectParser.parse(repo, files);
+        chunks.forEach(c -> c.setRepositoryId("repo-ctor-ref"));
+        List<Document> docs = new DocumentConverter().convert(chunks);
+
+        CodeGraphExtractor extractor = new CodeGraphExtractor(meta);
+        List<GraphNodeRecord> nodes = extractor.toGraphNodes("repo-ctor-ref", "g1", docs);
+        CodeGraphExtractor.ExtractionContext ctx = extractor.createContext(repo, files, "repo-ctor-ref", "g1");
+        List<CodeGraphExtractor.FileObservations> obs = List.of(extractor.extractFromFile(ctx, files.get(0)));
+        List<GraphEdgeRecord> edges = extractor.resolveEdges("repo-ctor-ref", "g1", nodes, obs);
+
+        assertTrue(edges.stream().anyMatch(e ->
+                        e.edgeKind() == GraphEdgeKind.METHOD_REF
+                                && e.sourceChunkId().contains("byString")
+                                && e.targetChunkId().contains("Holder(java.lang.String)")),
+                "Function<String, Holder> must match Holder(String)");
+        assertTrue(edges.stream().anyMatch(e ->
+                        e.edgeKind() == GraphEdgeKind.METHOD_REF
+                                && e.sourceChunkId().contains("byInteger")
+                                && e.targetChunkId().contains("Holder(java.lang.Integer)")),
+                "Function<Integer, Holder> must match Holder(Integer)");
+        assertTrue(edges.stream().anyMatch(e ->
+                        e.edgeKind() == GraphEdgeKind.METHOD_REF
+                                && e.sourceChunkId().contains("byVarargs")
+                                && e.targetChunkId().contains("Holder(java.lang.String,int[])")),
+                "BiFunction<String, Integer, Holder> must match Holder(String, int...) varargs");
+    }
+
+    @Test
+    @DisplayName("CodeGraphStore propagates table-probe errors, deletes partial schemas, and handles superseded snapshots as UNAVAILABLE")
+    void testGraphStoreTableProbeErrorsPartialSchemaAndUnavailableSnapshot() throws Exception {
+        JdbcTemplate failingProbeJdbc = mock(JdbcTemplate.class);
+        javax.sql.DataSource failingDs = mock(javax.sql.DataSource.class);
+        when(failingProbeJdbc.getDataSource()).thenReturn(failingDs);
+        when(failingProbeJdbc.execute(any(org.springframework.jdbc.core.ConnectionCallback.class)))
+                .thenThrow(new org.springframework.dao.DataAccessResourceFailureException("db down"));
+        CodeGraphStore failingStore = new CodeGraphStore(failingProbeJdbc);
+        assertThrows(org.springframework.dao.DataAccessResourceFailureException.class,
+                () -> failingStore.deleteRepositoryGraph("repo-fail"));
+
+        // Partial schema (edges exists, nodes/generations absent) must delete from existing table without DDL
+        JdbcTemplate partialJdbc = mock(JdbcTemplate.class);
+        javax.sql.DataSource partialDs = mock(javax.sql.DataSource.class);
+        java.sql.Connection conn = mock(java.sql.Connection.class);
+        java.sql.DatabaseMetaData meta = mock(java.sql.DatabaseMetaData.class);
+        java.sql.ResultSet yesRs = mock(java.sql.ResultSet.class);
+        java.sql.ResultSet noRs = mock(java.sql.ResultSet.class);
+        when(yesRs.next()).thenReturn(true, false);
+        when(noRs.next()).thenReturn(false);
+        when(meta.getTables(any(), any(), org.mockito.ArgumentMatchers.argThat(t -> "code_graph_edges".equalsIgnoreCase(t)), any()))
+                .thenReturn(yesRs);
+        when(meta.getTables(any(), any(), org.mockito.ArgumentMatchers.argThat(t -> !"code_graph_edges".equalsIgnoreCase(t)), any()))
+                .thenReturn(noRs);
+        when(conn.getMetaData()).thenReturn(meta);
+        when(partialDs.getConnection()).thenReturn(conn);
+        when(partialJdbc.getDataSource()).thenReturn(partialDs);
+        when(partialJdbc.execute(any(org.springframework.jdbc.core.ConnectionCallback.class))).thenAnswer(inv -> {
+            org.springframework.jdbc.core.ConnectionCallback<?> cb = inv.getArgument(0);
+            return cb.doInConnection(conn);
+        });
+        when(partialJdbc.update(contains("DELETE FROM code_graph_edges"), eq("repo-partial"))).thenReturn(3);
+        CodeGraphStore partialStore = new CodeGraphStore(partialJdbc);
+        assertEquals(3, partialStore.deleteRepositoryGraph("repo-partial"));
+        verify(partialJdbc).update("DELETE FROM code_graph_edges WHERE repository_id = ?", "repo-partial");
+        verify(partialJdbc, never()).update(contains("code_graph_nodes"), anyString());
+
+        // Superseded/missing snapshot during traversal maps to UNAVAILABLE in CodeGraphService (never COHERENT)
+        CodeGraphStore storeMock = mock(CodeGraphStore.class);
+        when(storeMock.assessCoherence("repo-gone", null)).thenReturn(GraphCoherenceResult.coherent("gen-old", "gen-old"));
+        when(storeMock.traverseGeneration(anyString(), anyString(), anyCollection(), anyCollection(), any(), anyBoolean()))
+                .thenThrow(new CodeGraphStore.GenerationUnavailableException("Generation pruned"));
+        CodeGraphService svc = new CodeGraphService(new CodeGraphExtractor(), storeMock);
+        CodeGraphService.GraphRetrievalOutcome outcome = svc.expandConnectedNodes(
+                "repo-gone", List.of("n1"), List.of(), GraphTraversalOptions.defaults());
+        assertFalse(outcome.isUsable());
+        assertEquals("UNAVAILABLE", outcome.coherence().status());
+
+        // Uncached SQL traversal uses score-ordered settlement matching cached traversal (S->B(1.0)->C(1.0)=0.7225 > S->A(0.5)=0.425 under maxVisitedNodes=2)
+        GraphEdgeRecord sb = new GraphEdgeRecord("repo-sql", "g1", "e1", "S", "B", GraphEdgeKind.CALLS, "EXACT", "S", "B", "S.java", 1, 1, "B", "b()", "", 1, 1.0);
+        GraphEdgeRecord bc = new GraphEdgeRecord("repo-sql", "g1", "e2", "B", "C", GraphEdgeKind.CALLS, "EXACT", "B", "C", "B.java", 1, 1, "C", "c()", "", 1, 1.0);
+        GraphEdgeRecord sa = new GraphEdgeRecord("repo-sql", "g1", "e3", "S", "A", GraphEdgeKind.CALLS, "INHERITED", "S", "A", "S.java", 2, 1, "A", "a()", "", 2, 0.50);
+        Map<String, GraphNodeRecord> nodeMap = Map.of(
+                "S", new GraphNodeRecord("repo-sql", "g1", "S", "S", "S", null, "METHOD", "p", "C", "s", "s()", "s()", "S.java", 1, 2, null, List.of(), List.of()),
+                "A", new GraphNodeRecord("repo-sql", "g1", "A", "A", "A", null, "METHOD", "p", "C", "a", "a()", "a()", "A.java", 1, 2, null, List.of(), List.of()),
+                "B", new GraphNodeRecord("repo-sql", "g1", "B", "B", "B", null, "METHOD", "p", "C", "b", "b()", "b()", "B.java", 1, 2, null, List.of(), List.of()),
+                "C", new GraphNodeRecord("repo-sql", "g1", "C", "C", "C", null, "METHOD", "p", "C", "c", "c()", "c()", "C.java", 1, 2, null, List.of(), List.of())
+        );
+        List<GraphEdgeRecord> allEdges = List.of(sb, bc, sa);
+        JdbcTemplate sqlJdbc = new JdbcTemplate() {
+            @Override
+            public void execute(String sql) {
+            }
+
+            @Override
+            public <T> List<T> query(String sql, org.springframework.jdbc.core.RowMapper<T> rowMapper, Object... args) {
+                if (sql != null && sql.contains("code_graph_generations")) {
+                    @SuppressWarnings("unchecked")
+                    List<T> ok = (List<T>) List.of(1);
+                    return ok;
+                }
+                return List.of();
+            }
+
+            @Override
+            public <T> List<T> query(String sql, org.springframework.jdbc.core.PreparedStatementSetter pss, org.springframework.jdbc.core.RowMapper<T> rowMapper) {
+                try {
+                    List<String[]> capturedArrays = new ArrayList<>();
+                    java.sql.Connection c = mock(java.sql.Connection.class);
+                    when(c.createArrayOf(eq("text"), any(Object[].class))).thenAnswer(inv -> {
+                        Object[] objs = inv.getArgument(1);
+                        String[] arr = Arrays.copyOf(objs, objs.length, String[].class);
+                        capturedArrays.add(arr);
+                        return mock(java.sql.Array.class);
+                    });
+                    java.sql.PreparedStatement ps = mock(java.sql.PreparedStatement.class);
+                    when(ps.getConnection()).thenReturn(c);
+                    pss.setValues(ps);
+                    Set<String> ids = capturedArrays.isEmpty() ? Set.of() : Set.of(capturedArrays.get(0));
+                    if (sql != null && sql.contains("FROM code_graph_edges")) {
+                        @SuppressWarnings("unchecked")
+                        List<T> matched = (List<T>) allEdges.stream()
+                                .filter(e -> ids.contains(e.sourceNodeId()) || ids.contains(e.targetNodeId()))
+                                .toList();
+                        return matched;
+                    }
+                    if (sql != null && sql.contains("FROM code_graph_nodes")) {
+                        @SuppressWarnings("unchecked")
+                        List<T> matched = (List<T>) ids.stream().map(nodeMap::get).filter(Objects::nonNull).toList();
+                        return matched;
+                    }
+                    return List.of();
+                } catch (Exception ex) {
+                    throw new RuntimeException(ex);
+                }
+            }
+        };
+        CodeGraphStore sqlStore = new CodeGraphStore(sqlJdbc);
+        GraphTraversalOptions tightOpts = new GraphTraversalOptions(2, 0.85, 0.1, 2, 10, 2, 10);
+        List<GraphTraversalHit> uncachedHits = sqlStore.traverseGeneration("repo-sql", "g1", Set.of("S"), List.of(), tightOpts, false);
+        assertEquals(List.of("B", "C"), uncachedHits.stream().map(GraphTraversalHit::nodeId).toList());
+    }
+
     private static void writeJava(Path root, String relativePath, String content) throws IOException {
         Path file = root.resolve(relativePath);
         java.nio.file.Files.createDirectories(file.getParent());

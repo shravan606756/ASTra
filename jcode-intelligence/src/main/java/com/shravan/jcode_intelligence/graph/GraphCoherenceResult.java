@@ -33,4 +33,8 @@ public record GraphCoherenceResult(
     public static GraphCoherenceResult failed(String reason) {
         return new GraphCoherenceResult(false, "FAILED", reason, null, null);
     }
+
+    public static GraphCoherenceResult skippedByIntent(String reason) {
+        return new GraphCoherenceResult(false, "SKIPPED_BY_INTENT", reason, null, null);
+    }
 }

@@ -348,6 +348,7 @@ class CodeGraphResolutionAndFallbackTest {
         JdbcTemplate jdbcTemplate = mock(JdbcTemplate.class);
         RetrievalConfig retrievalConfig = new RetrievalConfig();
         retrievalConfig.setStrategy(RetrievalStrategy.HYBRID);
+        retrievalConfig.setGraphWeight(QueryIntent.METHOD, 0.4);
         IntentRetrievalConfig intentConfig = new IntentRetrievalConfig();
 
         RetrievalStrategySelector selector = new RetrievalStrategySelector(
@@ -807,6 +808,172 @@ class CodeGraphResolutionAndFallbackTest {
         GraphTraversalOptions tightOpts = new GraphTraversalOptions(2, 0.85, 0.1, 2, 10, 2, 10);
         List<GraphTraversalHit> uncachedHits = sqlStore.traverseGeneration("repo-sql", "g1", Set.of("S"), List.of(), tightOpts, false);
         assertEquals(List.of("B", "C"), uncachedHits.stream().map(GraphTraversalHit::nodeId).toList());
+    }
+
+    @Test
+    @DisplayName("(b)(c) Single-flight getOrLoadSnapshot coalesces concurrent cold loads, enforces epoch fencing, and cold fallback matches warm cache")
+    void testSnapshotSingleFlightCoalescingFencingAndColdFallbackParity() throws Exception {
+        String repo = "repo-coalesce";
+        String gen = "gen-1";
+        List<GraphNodeRecord> nodes = List.of(
+                new GraphNodeRecord(repo, gen, "S", "S", "S", null, "CLASS", "p", "S", "S", "S", "S", "S.java", 1, 5, null, List.of(), List.of()),
+                new GraphNodeRecord(repo, gen, "B", "B", "B", null, "METHOD", "p", "C", "b", "b()", "b()", "B.java", 1, 5, null, List.of(), List.of()),
+                new GraphNodeRecord(repo, gen, "C", "C", "C", null, "METHOD", "p", "C", "c", "c()", "c()", "C.java", 1, 5, null, List.of(), List.of())
+        );
+        List<GraphEdgeRecord> edges = List.of(
+                new GraphEdgeRecord(repo, gen, "e1", "S", "B", GraphEdgeKind.CALLS, "EXACT", "S", "B", "S.java", 2, 1, "C", "b()", "", 1, 1.0),
+                new GraphEdgeRecord(repo, gen, "e2", "B", "C", GraphEdgeKind.CALLS, "EXACT", "B", "C", "B.java", 2, 1, "C", "c()", "", 1, 1.0)
+        );
+        Map<String, GraphNodeRecord> nodeMap = Map.of("S", nodes.get(0), "B", nodes.get(1), "C", nodes.get(2));
+
+        java.util.concurrent.atomic.AtomicInteger fullNodeScanCount = new java.util.concurrent.atomic.AtomicInteger(0);
+        java.util.concurrent.atomic.AtomicInteger fullEdgeScanCount = new java.util.concurrent.atomic.AtomicInteger(0);
+        java.util.concurrent.CountDownLatch inLoadGate = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch loadStarted = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicBoolean throwOnNodeScan = new java.util.concurrent.atomic.AtomicBoolean(false);
+        java.util.concurrent.atomic.AtomicBoolean gateEnabled = new java.util.concurrent.atomic.AtomicBoolean(true);
+
+        JdbcTemplate mockJdbc = new JdbcTemplate() {
+            @Override public void execute(String sql) {}
+
+            @Override
+            @SuppressWarnings("unchecked")
+            public <T> List<T> query(String sql, org.springframework.jdbc.core.RowMapper<T> rowMapper, Object... args) {
+                if (sql != null && sql.contains("code_graph_generations")) {
+                    return (List<T>) List.of(1);
+                }
+                if (sql != null && sql.contains("FROM code_graph_nodes")) {
+                    fullNodeScanCount.incrementAndGet();
+                    loadStarted.countDown();
+                    if (gateEnabled.get()) {
+                        try {
+                            assertTrue(inLoadGate.await(5, java.util.concurrent.TimeUnit.SECONDS));
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                    if (throwOnNodeScan.get()) {
+                        throw new RuntimeException("Simulated SQL failure during snapshot load");
+                    }
+                    return (List<T>) nodes;
+                }
+                if (sql != null && sql.contains("FROM code_graph_edges")) {
+                    fullEdgeScanCount.incrementAndGet();
+                    return (List<T>) edges;
+                }
+                return List.of();
+            }
+
+            @Override
+            @SuppressWarnings("unchecked")
+            public <T> List<T> query(String sql, org.springframework.jdbc.core.PreparedStatementSetter pss,
+                                     org.springframework.jdbc.core.RowMapper<T> rowMapper) {
+                try {
+                    List<String[]> captured = new ArrayList<>();
+                    java.sql.Connection c = mock(java.sql.Connection.class);
+                    when(c.createArrayOf(eq("text"), any(Object[].class))).thenAnswer(inv -> {
+                        Object[] objs = inv.getArgument(1);
+                        captured.add(Arrays.copyOf(objs, objs.length, String[].class));
+                        return mock(java.sql.Array.class);
+                    });
+                    java.sql.PreparedStatement ps = mock(java.sql.PreparedStatement.class);
+                    when(ps.getConnection()).thenReturn(c);
+                    pss.setValues(ps);
+                    Set<String> ids = captured.isEmpty() ? Set.of() : Set.of(captured.get(0));
+                    if (sql != null && sql.contains("FROM code_graph_edges")) {
+                        return (List<T>) edges.stream()
+                                .filter(e -> ids.contains(e.sourceNodeId()) || ids.contains(e.targetNodeId()))
+                                .toList();
+                    }
+                    if (sql != null && sql.contains("FROM code_graph_nodes")) {
+                        return (List<T>) ids.stream().map(nodeMap::get).filter(Objects::nonNull).toList();
+                    }
+                    return List.of();
+                } catch (Exception ex) {
+                    throw new RuntimeException(ex);
+                }
+            }
+        };
+
+        CodeGraphStore store = new CodeGraphStore(mockJdbc);
+        store.initializeSchema();
+
+        // 1. Concurrent cold-start getOrLoadSnapshot calls coalesce into a single DB scan
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(4);
+        try {
+            List<java.util.concurrent.Future<CodeGraphStore.GenerationGraphSnapshot>> futures = new ArrayList<>();
+            for (int i = 0; i < 4; i++) {
+                futures.add(pool.submit(() -> store.getOrLoadSnapshot(repo, gen)));
+            }
+            assertTrue(loadStarted.await(5, java.util.concurrent.TimeUnit.SECONDS));
+            Thread.sleep(50); // allow remaining 3 threads to join the same in-flight load
+            inLoadGate.countDown();
+
+            CodeGraphStore.GenerationGraphSnapshot first = futures.get(0).get(5, java.util.concurrent.TimeUnit.SECONDS);
+            for (var f : futures) {
+                assertSame(first, f.get(5, java.util.concurrent.TimeUnit.SECONDS),
+                        "All coalesced callers must receive the same snapshot instance");
+            }
+            assertEquals(1, fullNodeScanCount.get(), "Coalesced concurrent load must run node SELECT * once");
+            assertEquals(1, fullEdgeScanCount.get(), "Coalesced concurrent load must run edge SELECT * once");
+
+            // 2. Evicting/superseding mid-load fences ALL coalesced callers with GenerationUnavailableException
+            store.clearCache();
+            fullNodeScanCount.set(0);
+            java.util.concurrent.CountDownLatch fenceLoadStarted = new java.util.concurrent.CountDownLatch(1);
+            java.util.concurrent.CountDownLatch fenceRelease = new java.util.concurrent.CountDownLatch(1);
+            CodeGraphStore fencedStore = new CodeGraphStore(new JdbcTemplate() {
+                @Override public void execute(String sql) {}
+                @Override
+                @SuppressWarnings("unchecked")
+                public <T> List<T> query(String sql, org.springframework.jdbc.core.RowMapper<T> rm, Object... args) {
+                    if (sql != null && sql.contains("code_graph_generations")) return (List<T>) List.of(1);
+                    if (sql != null && sql.contains("FROM code_graph_nodes")) {
+                        fenceLoadStarted.countDown();
+                        try { assertTrue(fenceRelease.await(5, java.util.concurrent.TimeUnit.SECONDS)); } catch (InterruptedException ignored) {}
+                        return (List<T>) nodes;
+                    }
+                    if (sql != null && sql.contains("FROM code_graph_edges")) return (List<T>) edges;
+                    return List.of();
+                }
+            });
+            fencedStore.initializeSchema();
+            var f1 = pool.submit(() -> fencedStore.getOrLoadSnapshot(repo, gen));
+            var f2 = pool.submit(() -> fencedStore.getOrLoadSnapshot(repo, gen));
+            assertTrue(fenceLoadStarted.await(5, java.util.concurrent.TimeUnit.SECONDS));
+            Thread.sleep(50);
+            fencedStore.evictCache(repo); // bumps repoCacheEpochs mid-load
+            fenceRelease.countDown();
+
+            for (var f : List.of(f1, f2)) {
+                var ex = assertThrows(java.util.concurrent.ExecutionException.class,
+                        () -> f.get(5, java.util.concurrent.TimeUnit.SECONDS));
+                assertInstanceOf(CodeGraphStore.GenerationUnavailableException.class, ex.getCause());
+            }
+
+            // 3. Cold traverseGeneration(..., true) serves via indexed SQL cleanly even if async warming fails,
+            //    and matches warm snapshot traversal identically once warmed.
+            store.clearCache();
+            gateEnabled.set(false);
+            throwOnNodeScan.set(true);
+            GraphTraversalOptions opts = new GraphTraversalOptions(2, 0.85, 0.1, 2, 10, 10, 10);
+            List<GraphTraversalHit> coldHitsDuringSqlFailure = store.traverseGeneration(
+                    repo, gen, Set.of("S"), List.of(), opts, true);
+            assertEquals(List.of("B", "C"), coldHitsDuringSqlFailure.stream().map(GraphTraversalHit::nodeId).toList());
+            store.warmSnapshotAsync(repo, gen).get(5, java.util.concurrent.TimeUnit.SECONDS);
+
+            // Allow warming to succeed now and verify warm snapshot matches cold SQL fallback bit-for-bit
+            throwOnNodeScan.set(false);
+            store.warmSnapshotAsync(repo, gen).get(5, java.util.concurrent.TimeUnit.SECONDS);
+            List<GraphTraversalHit> warmHits = store.traverseGeneration(
+                    repo, gen, Set.of("S"), List.of(), opts, true);
+            assertEquals(coldHitsDuringSqlFailure, warmHits,
+                    "Warm cached snapshot traversal must match cold indexed SQL fallback identically");
+            store.shutdownSnapshotWarmer();
+            fencedStore.shutdownSnapshotWarmer();
+        } finally {
+            pool.shutdownNow();
+        }
     }
 
     private static void writeJava(Path root, String relativePath, String content) throws IOException {

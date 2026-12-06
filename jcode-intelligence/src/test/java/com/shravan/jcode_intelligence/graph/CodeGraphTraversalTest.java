@@ -177,7 +177,11 @@ class CodeGraphTraversalTest {
         // maxFanoutPerNode = 5 restricts HUB to top 5 distinct neighbors (N00..N04)
         assertEquals(List.of("N00", "N01", "N02", "N03", "N04"),
                 hits.stream().map(GraphTraversalHit::nodeId).toList());
-        assertEquals(0.85, hits.get(0).score(), 1e-6, "Parallel best weight (1.0) must win over 0.30 duplicate");
+        // HUB has 40 distinct tier-filtered neighbors -> hub dampening sqrt(8 / 40) applies deterministically
+        double expectedTopScore = 0.85 * Math.sqrt(8.0 / 40.0);
+        assertEquals(expectedTopScore, hits.get(0).score(), 1e-6,
+                "Parallel best weight (1.0) must win over 0.30 duplicate with hub dampening");
+        assertTrue(hits.get(0).score() > 0.30 * 0.85 * Math.sqrt(8.0 / 40.0));
 
         // Now raise maxFanoutPerNode=40, bind maxVisitedNodes=3
         GraphTraversalOptions visitedBounded = new GraphTraversalOptions(1, 0.85, 0.1, 2, 40, 3, 20);
@@ -248,5 +252,284 @@ class CodeGraphTraversalTest {
         GraphTraversalOptions tier3Opts = new GraphTraversalOptions(2, 0.85, 0.25, 3, 32, 200, 20);
         List<GraphTraversalHit> tier3Hits = traverse(nodes, edges, Set.of("S"), tier3Opts);
         assertEquals(List.of("T1", "T3", "T2"), tier3Hits.stream().map(GraphTraversalHit::nodeId).toList());
+    }
+
+    @Test
+    @DisplayName("(a) Directional weighting + hub dampening suppress reverse EXTENDS/CALLS flood on AST hubs while preserving direct outgoing callees")
+    void testDirectionalWeightingAndHubDampeningOnAstHubs() {
+        Map<String, GraphNodeRecord> nodes = new HashMap<>();
+        nodes.put("ASTNode", new GraphNodeRecord(REPO, GEN, "ASTNode", "ASTNode::CLASS", "ASTNode::L", null,
+                "CLASS", "com.ast", "ASTNode", "ASTNode", "ASTNode", "ASTNode",
+                "ASTNode.java", 1, 50, null, List.of(), List.of("public")));
+        nodes.put("DomainSvc", node("DomainSvc", "DomainSvc", "run"));
+        nodes.put("DomainRepo", node("DomainRepo", "DomainRepo", "save"));
+        nodes.put("Printable", new GraphNodeRecord(REPO, GEN, "Printable", "Printable::IFACE", "Printable::L", null,
+                "INTERFACE", "com.ast", "Printable", "Printable", "Printable", "Printable",
+                "Printable.java", 1, 10, null, List.of(), List.of("public")));
+
+        List<GraphEdgeRecord> edges = new ArrayList<>();
+        // Outgoing direct edges from ASTNode (IMPLEMENTS) and DomainSvc (CALLS)
+        edges.add(edge("e-impl", "ASTNode", "Printable", GraphEdgeKind.IMPLEMENTS, "EXACT", 1, 0.95));
+        edges.add(edge("e-svc", "DomainSvc", "DomainRepo", GraphEdgeKind.CALLS, "EXACT", 1, 1.0));
+
+        // 20 incoming Sub_i -[EXTENDS]-> ASTNode edges + 10 incoming Caller_j -[CALLS]-> ASTNode edges
+        for (int i = 0; i < 20; i++) {
+            String subId = String.format("Sub%02d", i);
+            nodes.put(subId, new GraphNodeRecord(REPO, GEN, subId, subId + "::C", subId + "::L", null,
+                    "CLASS", "com.ast", subId, subId, subId, subId,
+                    subId + ".java", 1, 10, "ASTNode", List.of(), List.of("public")));
+            edges.add(edge("e-ext-" + i, subId, "ASTNode", GraphEdgeKind.EXTENDS, "EXACT", 1, 0.95));
+        }
+        for (int j = 0; j < 10; j++) {
+            String callerId = String.format("Caller%02d", j);
+            nodes.put(callerId, node(callerId, callerId, "call" + j));
+            edges.add(edge("e-call-" + j, callerId, "ASTNode", GraphEdgeKind.CALLS, "EXACT", 1, 1.0));
+        }
+
+        // Single-seed ASTNode: reverse EXTENDS subtypes (0.95*0.35*sqrt(8/31)*0.85 = 0.143 < 0.20)
+        // and reverse CALLS callers (1.0*0.55*sqrt(8/31)*0.85 = 0.237) are strongly dampened below OUTGOING IMPLEMENTS
+        GraphTraversalOptions opts = new GraphTraversalOptions(1, 0.85, 0.20, 2, 10, 20, 10);
+        List<GraphTraversalHit> hubHits = traverse(nodes, edges, Set.of("ASTNode"), opts);
+        assertFalse(hubHits.isEmpty());
+        assertEquals("Printable", hubHits.get(0).nodeId(),
+                "Outgoing edge from ASTNode must outrank all reverse EXTENDS/CALLS edges");
+        assertTrue(hubHits.stream().noneMatch(h -> h.nodeId().startsWith("Sub")),
+                "Reverse EXTENDS subclasses on 31-degree ASTNode hub must be dampened below threshold");
+
+        // Multi-seed {ASTNode, DomainSvc}: focused DomainSvc -> DomainRepo must beat hub neighbors
+        List<GraphTraversalHit> multiHits = traverse(nodes, edges, Set.of("ASTNode", "DomainSvc"), opts);
+        assertEquals("DomainRepo", multiHits.get(0).nodeId(),
+                "Focused DomainSvc -> DomainRepo callee must outrank ASTNode hub neighbors");
+        assertEquals(0.85, multiHits.get(0).score(), 1e-6,
+                "Low-degree DomainSvc (deg=1 <= pivot) must not be dampened");
+    }
+
+    @Test
+    @DisplayName("(b) Symbol seed resolution selects type declarations instead of flooding all fields/methods of hub classes")
+    void testSymbolSeedResolutionAvoidsFieldAndHelperFlooding() {
+        List<GraphNodeRecord> nodes = new ArrayList<>();
+        nodes.add(new GraphNodeRecord(REPO, GEN, "cls-node", "com.ast.Node::CLASS", "L_CLS", null,
+                "CLASS", "com.ast", "Node", "Node", "Node", "Node",
+                "Node.java", 1, 200, null, List.of(), List.of("public")));
+        for (int i = 0; i < 10; i++) {
+            nodes.add(new GraphNodeRecord(REPO, GEN, "fld-" + i, "com.ast.Node::FIELD::f" + i, "L_F" + i, "cls-node",
+                    "FIELD", "com.ast", "Node", "f" + i, "f" + i, "f" + i,
+                    "Node.java", 10 + i, 10 + i, null, List.of(), List.of("private")));
+            nodes.add(new GraphNodeRecord(REPO, GEN, "mtd-" + i, "com.ast.Node::METHOD::m" + i, "L_M" + i, "cls-node",
+                    "METHOD", "com.ast", "Node", "m" + i, "m" + i + "()", "m" + i + "()",
+                    "Node.java", 30 + i, 35 + i, null, List.of(), List.of("public")));
+        }
+
+        // Resolving symbol "Node" must match ONLY cls-node, leaving Node's methods available as graph targets
+        Set<String> resolved = CodeGraphStore.selectSymbolSeedNodeIds(nodes, List.of("Node"));
+        assertEquals(Set.of("cls-node"), resolved,
+                "Type query must resolve only the CLASS node, not flood seeds with every member matching className=Node");
+
+        // Resolving explicit method elementName still selects that method directly
+        Set<String> methodResolved = CodeGraphStore.selectSymbolSeedNodeIds(nodes, List.of("m3"));
+        assertEquals(Set.of("mtd-3"), methodResolved);
+
+        // Fallback when only non-FIELD members exist without a CLASS declaration node
+        List<GraphNodeRecord> noClassNodes = nodes.stream().filter(n -> !"cls-node".equals(n.nodeId())).toList();
+        Set<String> fallbackResolved = CodeGraphStore.selectSymbolSeedNodeIds(noClassNodes, List.of("Node"));
+        assertEquals(10, fallbackResolved.size());
+        assertTrue(fallbackResolved.stream().noneMatch(id -> id.startsWith("fld-")),
+                "Fallback must still exclude FIELD nodes");
+
+        // RetrievalStrategySelector.extractSeedIds deduplicates and filters FIELD docs
+        List<org.springframework.ai.document.Document> mixedDocs = List.of(
+                org.springframework.ai.document.Document.builder().id("f1").text("int x;").metadata(Map.of("type", "FIELD")).build(),
+                org.springframework.ai.document.Document.builder().id("c1").text("class Node").metadata(Map.of("type", "CLASS")).build(),
+                org.springframework.ai.document.Document.builder().id("m1").text("void run()").metadata(Map.of("type", "METHOD")).build(),
+                org.springframework.ai.document.Document.builder().id("c1").text("class Node dup").metadata(Map.of("type", "CLASS")).build()
+        );
+        assertEquals(List.of("c1", "m1"),
+                com.shravan.jcode_intelligence.service.RetrievalStrategySelector.extractSeedIds(mixedDocs));
+
+        // Falls back to FIELD IDs only when zero non-FIELD documents exist
+        List<org.springframework.ai.document.Document> fieldOnlyDocs = List.of(
+                org.springframework.ai.document.Document.builder().id("f1").text("int x;").metadata(Map.of("type", "FIELD")).build()
+        );
+        assertEquals(List.of("f1"),
+                com.shravan.jcode_intelligence.service.RetrievalStrategySelector.extractSeedIds(fieldOnlyDocs));
+    }
+
+    @Test
+    @DisplayName("(c)(d) Cached and uncached SQL traversals agree identically with dominance pruning, tier-filtered degrees, hubs, and boundary cases")
+    void testCachedVsUncachedParityAndBoundariesWithTierFilteredDegree() {
+        List<GraphNodeRecord> allNodes = new ArrayList<>();
+        allNodes.add(new GraphNodeRecord(REPO, GEN, "Hub", "Hub::CLASS", "Hub::L", null,
+                "CLASS", "com.acme", "Hub", "Hub", "Hub", "Hub",
+                "Hub.java", 1, 50, null, List.of(), List.of("public")));
+        allNodes.add(node("A1", "Hub", "a1"));
+        allNodes.add(node("A2", "Other", "a2"));
+        allNodes.add(node("X", "Mid", "x"));
+        allNodes.add(node("B", "Target", "b"));
+        allNodes.add(node("C", "Deep", "c"));
+        allNodes.add(node("Caller", "Caller", "callHub"));
+        for (int i = 0; i < 12; i++) {
+            String subId = String.format("Tier2Sub%02d", i);
+            allNodes.add(new GraphNodeRecord(REPO, GEN, subId, subId + "::C", subId + "::L", null,
+                    "CLASS", "com.acme", subId, subId, subId, subId,
+                    subId + ".java", 1, 10, "Hub", List.of(), List.of("public")));
+        }
+        for (int i = 0; i < 15; i++) {
+            String t3Id = String.format("Tier3Only%02d", i);
+            allNodes.add(node(t3Id, t3Id, "t3"));
+        }
+
+        List<GraphEdgeRecord> allEdges = new ArrayList<>();
+        allEdges.add(edge("e-hub-hub-self", "Hub", "Hub", GraphEdgeKind.CALLS, "EXACT", 1, 1.0)); // self-loop ignored
+        allEdges.add(edge("e-hub-a2", "Hub", "A2", GraphEdgeKind.CALLS, "EXACT", 1, 1.0));
+        allEdges.add(edge("e-hub-b-weak", "Hub", "B", GraphEdgeKind.CALLS, "EXACT", 2, 0.45));
+        allEdges.add(edge("e-a2-x", "A2", "X", GraphEdgeKind.CALLS, "EXACT", 1, 1.0));
+        allEdges.add(edge("e-x-b", "X", "B", GraphEdgeKind.CALLS, "EXACT", 1, 1.0));
+        allEdges.add(edge("e-b-c", "B", "C", GraphEdgeKind.CALLS, "EXACT", 1, 1.0));
+        allEdges.add(edge("e-caller-hub", "Caller", "Hub", GraphEdgeKind.CALLS, "EXACT", 1, 1.0));
+        for (int i = 0; i < 12; i++) {
+            String subId = String.format("Tier2Sub%02d", i);
+            allEdges.add(edge("e-t2-" + i, subId, "Hub", GraphEdgeKind.EXTENDS, "EXACT", 2, 0.95));
+        }
+        for (int i = 0; i < 15; i++) {
+            String t3Id = String.format("Tier3Only%02d", i);
+            allEdges.add(edge("e-t3-" + i, "Hub", t3Id, GraphEdgeKind.CALLS, "HEURISTIC", 3, 0.90));
+        }
+
+        Map<String, GraphNodeRecord> nodeById = new HashMap<>();
+        allNodes.forEach(n -> nodeById.put(n.nodeId(), n));
+
+        org.springframework.jdbc.core.JdbcTemplate jdbc = mockParityJdbcTemplate(allNodes, allEdges, nodeById);
+        CodeGraphStore store = new CodeGraphStore(jdbc);
+
+        List<GraphTraversalOptions> variants = List.of(
+                new GraphTraversalOptions(1, 0.85, 0.10, 2, 32, 200, 20), // maxHops=1
+                new GraphTraversalOptions(2, 0.85, 0.10, 2, 32, 200, 20), // maxTier=2 (Tier 3 excluded from degree too)
+                new GraphTraversalOptions(2, 0.85, 0.10, 3, 32, 200, 20), // maxTier=3 (Tier 3 changes Hub degree from 15->30)
+                new GraphTraversalOptions(2, 0.85, 0.10, 2, 3, 4, 4)      // tight fanout, visited, and candidate caps
+        );
+
+        for (GraphTraversalOptions opts : variants) {
+            store.clearCache();
+            List<GraphTraversalHit> cached = store.traverseGeneration(
+                    REPO, GEN, Set.of(), List.of("Hub"), opts, true);
+            List<GraphTraversalHit> uncached = store.traverseGeneration(
+                    REPO, GEN, Set.of(), List.of("Hub"), opts, false);
+
+            assertEquals(cached, uncached, "Cached and uncached SQL traversal must match identically for " + opts);
+            assertFalse(cached.isEmpty());
+            assertTrue(cached.stream().noneMatch(h -> "Hub".equals(h.nodeId())), "Seed/self-loop must not appear in hits");
+            assertEquals("A2", cached.get(0).nodeId(), "Direct outgoing A2 must lead over incoming Caller & Tier2Sub nodes");
+        }
+
+        // Empty seeds/symbols boundary in both cached and uncached paths
+        assertTrue(store.traverseGeneration(REPO, GEN, Set.of(), List.of(), variants.get(0), true).isEmpty());
+        assertTrue(store.traverseGeneration(REPO, GEN, Set.of(), List.of(), variants.get(0), false).isEmpty());
+        assertTrue(store.traverseGeneration(REPO, GEN, Set.of(), List.of("MissingSymbol"), variants.get(0), true).isEmpty());
+        assertTrue(store.traverseGeneration(REPO, GEN, Set.of(), List.of("MissingSymbol"), variants.get(0), false).isEmpty());
+    }
+
+    @SuppressWarnings("unchecked")
+    private static org.springframework.jdbc.core.JdbcTemplate mockParityJdbcTemplate(
+            List<GraphNodeRecord> allNodes,
+            List<GraphEdgeRecord> allEdges,
+            Map<String, GraphNodeRecord> nodeById) {
+        return new org.springframework.jdbc.core.JdbcTemplate() {
+            @Override
+            public void execute(String sql) {}
+
+            @Override
+            public <T> List<T> query(String sql, org.springframework.jdbc.core.RowMapper<T> rowMapper, Object... args) {
+                if (sql != null && sql.contains("code_graph_generations")) {
+                    return (List<T>) List.of(1);
+                }
+                if (sql != null && sql.contains("FROM code_graph_nodes")) {
+                    List<GraphNodeRecord> sorted = new ArrayList<>(allNodes);
+                    sorted.sort(Comparator.comparing(GraphNodeRecord::chunkId).thenComparing(GraphNodeRecord::nodeId));
+                    return (List<T>) sorted;
+                }
+                if (sql != null && sql.contains("FROM code_graph_edges")) {
+                    List<GraphEdgeRecord> sorted = new ArrayList<>(allEdges);
+                    sorted.sort(Comparator.comparing(GraphEdgeRecord::sourceNodeId)
+                            .thenComparing(GraphEdgeRecord::targetNodeId)
+                            .thenComparing(e -> e.edgeKind().name())
+                            .thenComparingInt(GraphEdgeRecord::callLine)
+                            .thenComparingInt(GraphEdgeRecord::callColumn)
+                            .thenComparing(GraphEdgeRecord::edgeId));
+                    return (List<T>) sorted;
+                }
+                return List.of();
+            }
+
+            @Override
+            public <T> List<T> query(String sql, org.springframework.jdbc.core.PreparedStatementSetter pss,
+                                     org.springframework.jdbc.core.RowMapper<T> rowMapper) {
+                try {
+                    List<Object> params = new ArrayList<>();
+                    java.sql.Connection c = org.mockito.Mockito.mock(java.sql.Connection.class);
+                    org.mockito.Mockito.when(c.createArrayOf(org.mockito.ArgumentMatchers.eq("text"),
+                            org.mockito.ArgumentMatchers.any(Object[].class))).thenAnswer(inv -> {
+                        Object[] objs = inv.getArgument(1);
+                        return new MockSqlArray(Arrays.copyOf(objs, objs.length, String[].class));
+                    });
+                    java.sql.PreparedStatement ps = org.mockito.Mockito.mock(java.sql.PreparedStatement.class);
+                    org.mockito.Mockito.when(ps.getConnection()).thenReturn(c);
+                    org.mockito.Mockito.doAnswer(inv -> { params.add(inv.getArgument(1)); return null; })
+                            .when(ps).setInt(org.mockito.ArgumentMatchers.anyInt(), org.mockito.ArgumentMatchers.anyInt());
+                    org.mockito.Mockito.doAnswer(inv -> { params.add(inv.getArgument(1)); return null; })
+                            .when(ps).setString(org.mockito.ArgumentMatchers.anyInt(), org.mockito.ArgumentMatchers.anyString());
+                    org.mockito.Mockito.doAnswer(inv -> { params.add(inv.getArgument(1)); return null; })
+                            .when(ps).setArray(org.mockito.ArgumentMatchers.anyInt(), org.mockito.ArgumentMatchers.any());
+                    pss.setValues(ps);
+
+                    if (sql != null && sql.contains("AND edge_tier <= ?")) {
+                        int maxTier = params.stream().filter(p -> p instanceof Integer).map(Integer.class::cast).findFirst().orElse(2);
+                        Set<String> ids = new HashSet<>();
+                        params.stream().filter(p -> p instanceof MockSqlArray).map(MockSqlArray.class::cast)
+                                .forEach(a -> ids.addAll(Arrays.asList(a.values)));
+                        List<GraphEdgeRecord> matched = allEdges.stream()
+                                .filter(e -> e.edgeTier() <= maxTier
+                                        && (ids.contains(e.sourceNodeId()) || ids.contains(e.targetNodeId())))
+                                .sorted(Comparator.comparingDouble(GraphEdgeRecord::edgeWeight).reversed()
+                                        .thenComparingInt(GraphEdgeRecord::edgeTier)
+                                        .thenComparing(e -> e.edgeKind().name())
+                                        .thenComparing(GraphEdgeRecord::edgeId))
+                                .toList();
+                        return (List<T>) matched;
+                    }
+                    if (sql != null && sql.contains("node_id = ANY (?)")) {
+                        Set<String> ids = new HashSet<>();
+                        params.stream().filter(p -> p instanceof MockSqlArray).map(MockSqlArray.class::cast)
+                                .forEach(a -> ids.addAll(Arrays.asList(a.values)));
+                        return (List<T>) ids.stream().map(nodeById::get).filter(Objects::nonNull).toList();
+                    }
+                    if (sql != null && sql.contains("element_name = ANY (?)")) {
+                        Set<String> syms = new HashSet<>();
+                        params.stream().filter(p -> p instanceof MockSqlArray).map(MockSqlArray.class::cast)
+                                .forEach(a -> syms.addAll(Arrays.asList(a.values)));
+                        return (List<T>) allNodes.stream()
+                                .filter(n -> syms.contains(n.elementName()) || syms.contains(n.className()) || syms.contains(n.chunkId()))
+                                .sorted(Comparator.comparing(GraphNodeRecord::chunkId).thenComparing(GraphNodeRecord::nodeId))
+                                .toList();
+                    }
+                    return List.of();
+                } catch (Exception ex) {
+                    throw new RuntimeException(ex);
+                }
+            }
+        };
+    }
+
+    private record MockSqlArray(String[] values) implements java.sql.Array {
+        @Override public String getBaseTypeName() { return "text"; }
+        @Override public int getBaseType() { return java.sql.Types.VARCHAR; }
+        @Override public Object getArray() { return values; }
+        @Override public Object getArray(Map<String, Class<?>> map) { return values; }
+        @Override public Object getArray(long index, int count) { return values; }
+        @Override public Object getArray(long index, int count, Map<String, Class<?>> map) { return values; }
+        @Override public java.sql.ResultSet getResultSet() { return null; }
+        @Override public java.sql.ResultSet getResultSet(Map<String, Class<?>> map) { return null; }
+        @Override public java.sql.ResultSet getResultSet(long index, int count) { return null; }
+        @Override public java.sql.ResultSet getResultSet(long index, int count, Map<String, Class<?>> map) { return null; }
+        @Override public void free() {}
     }
 }

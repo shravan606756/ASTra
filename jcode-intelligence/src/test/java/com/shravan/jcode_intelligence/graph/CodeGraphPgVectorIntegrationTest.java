@@ -544,7 +544,7 @@ class CodeGraphPgVectorIntegrationTest {
                 "Graph construction aborted before publication due to AST resolution failure");
 
         RetrievalService.RetrievalDiagnostics diag = retrievalService.retrieveWithDiagnostics(
-                "CheckoutCoordinator pay", 5, "repo-incoherent-live", ChatMode.EXPLAIN_METHOD, RetrievalStrategy.HYBRID);
+                "CheckoutCoordinator pay", 5, "repo-incoherent-live", ChatMode.WORKFLOW, RetrievalStrategy.HYBRID);
         assertEquals("INCOHERENT", diag.graphStatus());
         assertNotNull(diag.graphFallbackReason());
         assertTrue(diag.graphFallbackReason().contains("AST resolution failure"));
@@ -621,11 +621,14 @@ class CodeGraphPgVectorIntegrationTest {
                 new GraphTraversalOptions(1, 0.85, 0.25, 2, 100, 500, 100)  // 1-hop vs 2-hop
         );
 
-        // Cold cache load on variant 0 -> 2 SQL round-trips (nodes + edges); second+ calls -> 0 SQL round-trips!
+        // Cold cache traversal falls back immediately via bounded indexed SQL while async warming runs;
+        // explicit getOrLoadSnapshot coalesces cold snapshot load once, then subsequent calls use 0 SQL round-trips!
         countingStore.clearCache();
         sqlRoundTrips.set(0);
         List<GraphTraversalHit> coldCacheHits = countingStore.traverseGeneration(repo, gen, Set.of("S"), List.of(), optionVariants.get(0), true);
-        assertEquals(2, sqlRoundTrips.get(), "Cold snapshot cache load must take exactly 2 SQL queries (nodes + edges)");
+        assertTrue(sqlRoundTrips.get() <= 5, "Cold traversal SQL + background warming must remain bounded");
+        countingStore.warmSnapshotAsync(repo, gen).join();
+        assertNotNull(countingStore.getOrLoadSnapshot(repo, gen));
 
         sqlRoundTrips.set(0);
         GraphCoherenceResult coh = countingStore.assessCoherence(repo, gen);
@@ -644,6 +647,8 @@ class CodeGraphPgVectorIntegrationTest {
 
             assertEquals(sqlHits, cachedHits, "SQL and uncapped cache must agree identically for options " + opts);
         }
+        assertEquals(countingStore.traverseGeneration(repo, gen, Set.of("S"), List.of(), optionVariants.get(0), true),
+                coldCacheHits, "Cold indexed SQL fallback must agree identically with warm snapshot traversal");
         assertFalse(coldCacheHits.isEmpty());
     }
 
@@ -734,6 +739,29 @@ class CodeGraphPgVectorIntegrationTest {
         String nodePlanText = String.join("\n", nodePlan);
         assertTrue(nodePlanText.contains("Index Scan") || nodePlanText.contains("Bitmap Index Scan"),
                 "Node batch lookup must use PK/index scan, got:\n" + nodePlanText);
+
+        // Verify native UUID PK lookup on vector_store uses PK index scan rather than sequential scan
+        List<String> vsPlan = jdbcTemplate.query(
+                """
+                EXPLAIN (FORMAT TEXT)
+                SELECT id::text AS id, content, metadata FROM public.vector_store
+                WHERE id = ANY (?::uuid[]) AND metadata->>'repositoryId' = ?
+                  AND EXISTS (SELECT 1 FROM code_graph_nodes n WHERE n.repository_id = ?
+                    AND n.generation_id = ? AND n.node_id = public.vector_store.id::text)
+                """,
+                new Object[]{
+                        new String[]{UUID.randomUUID().toString()},
+                        targetRepo,
+                        targetRepo,
+                        targetGen
+                },
+                (rs, rowNum) -> rs.getString(1)
+        );
+        String vsPlanText = String.join("\n", vsPlan);
+        assertTrue(vsPlanText.contains("Index Scan") || vsPlanText.contains("Bitmap Index Scan"),
+                "Graph hydration vector_store PK lookup must use UUID index scan, got:\n" + vsPlanText);
+        assertFalse(vsPlanText.contains("Seq Scan on vector_store"),
+                "Graph hydration vector_store PK lookup must not sequentially scan vector_store, got:\n" + vsPlanText);
 
         // Reproduce why ORDER BY / LIMIT on the recursive UNION cannot implement the proposed beam in PG16:
         // 1) Directly attaching ORDER BY / LIMIT to a recursive UNION raises a PostgreSQL SQL feature-not-supported error
@@ -834,7 +862,7 @@ class CodeGraphPgVectorIntegrationTest {
 
             // 4. Verify superseded legacy v2 dense IDs & superseded graph generations are purged within this repo
             Integer staleLeftover = jdbcTemplate.queryForObject(
-                    "SELECT COUNT(*) FROM public.vector_store WHERE id::text = ?", Integer.class, staleLegacyId);
+                    "SELECT COUNT(*) FROM public.vector_store WHERE id = ?::uuid", Integer.class, staleLegacyId);
             assertEquals(0, staleLeftover, "Superseded v2 dense row must be purged after reindex of " + repo);
             Integer activeGenCount = jdbcTemplate.queryForObject(
                     "SELECT COUNT(*) FROM code_graph_generations WHERE repository_id = ?", Integer.class, repo);
@@ -844,14 +872,14 @@ class CodeGraphPgVectorIntegrationTest {
             retrievalConfig.setGraphEnabled(true);
             codeGraphStore.clearCache();
             RetrievalService.RetrievalDiagnostics enabledDiag = retrievalService.retrieveWithDiagnostics(
-                    "CheckoutCoordinator run SafeHandler handle", 8, repo, ChatMode.EXPLAIN_METHOD, RetrievalStrategy.HYBRID);
+                    "CheckoutCoordinator run SafeHandler handle", 8, repo, ChatMode.WORKFLOW, RetrievalStrategy.HYBRID);
             assertEquals("COHERENT", enabledDiag.graphStatus());
             assertFalse(enabledDiag.documents().isEmpty());
 
             // 6. Disable graph reads WITHOUT reindexing -> graph reads suppressed seamlessly, then re-enable
             retrievalConfig.setGraphEnabled(false);
             RetrievalService.RetrievalDiagnostics disabledDiag = retrievalService.retrieveWithDiagnostics(
-                    "CheckoutCoordinator run SafeHandler handle", 8, repo, ChatMode.EXPLAIN_METHOD, RetrievalStrategy.HYBRID);
+                    "CheckoutCoordinator run SafeHandler handle", 8, repo, ChatMode.WORKFLOW, RetrievalStrategy.HYBRID);
             boolean anyGraphRoute = disabledDiag.documents().stream().anyMatch(d -> {
                 Object routes = d.getMetadata().get(RetrievalConstants.METADATA_RETRIEVAL_ROUTES);
                 return routes instanceof Collection<?> c && c.contains(RetrievalConstants.ROUTE_GRAPH);
@@ -861,7 +889,7 @@ class CodeGraphPgVectorIntegrationTest {
 
             retrievalConfig.setGraphEnabled(true);
             RetrievalService.RetrievalDiagnostics reEnabledDiag = retrievalService.retrieveWithDiagnostics(
-                    "CheckoutCoordinator run SafeHandler handle", 8, repo, ChatMode.EXPLAIN_METHOD, RetrievalStrategy.HYBRID);
+                    "CheckoutCoordinator run SafeHandler handle", 8, repo, ChatMode.WORKFLOW, RetrievalStrategy.HYBRID);
             assertEquals("COHERENT", reEnabledDiag.graphStatus(), "Re-enabling graph reads without reindex restores COHERENT graph");
 
             // 7. Exercise a failed migration / dangling generation without admitting mixed graph generations

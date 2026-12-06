@@ -1,6 +1,7 @@
 package com.shravan.jcode_intelligence.graph;
 
 import jakarta.annotation.PostConstruct;
+import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -15,7 +16,12 @@ import javax.sql.DataSource;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.*;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -154,6 +160,10 @@ public class CodeGraphStore {
             """
     );
 
+    private static final double INCOMING_HIERARCHY_MULTIPLIER = 0.35;
+    private static final double INCOMING_CALL_MULTIPLIER = 0.55;
+    private static final int HUB_DEGREE_PIVOT = 8;
+
     private final JdbcTemplate jdbcTemplate;
     private final TransactionTemplate transactionTemplate;
     public static final class GenerationUnavailableException extends RuntimeException {
@@ -165,8 +175,19 @@ public class CodeGraphStore {
     private final AtomicBoolean schemaInitialized = new AtomicBoolean(false);
     private final Object schemaLock = new Object();
     private final Map<GenerationCacheKey, GenerationGraphSnapshot> snapshotCache = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<GenerationCacheKey, InFlightSnapshotLoad> inFlightSnapshotLoads = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, AtomicLong> repoCacheEpochs = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Object> repoCacheLocks = new ConcurrentHashMap<>();
+    private final ExecutorService snapshotWarmExecutor = Executors.newFixedThreadPool(2, r -> {
+        Thread t = new Thread(r, "code-graph-snapshot-warmer");
+        t.setDaemon(true);
+        return t;
+    });
+
+    @PreDestroy
+    public void shutdownSnapshotWarmer() {
+        snapshotWarmExecutor.shutdownNow();
+    }
 
     @Autowired
     public CodeGraphStore(
@@ -598,6 +619,7 @@ public class CodeGraphStore {
 
         session.markPublished();
         evictCache(session.getRepositoryId());
+        warmSnapshotAsync(session.getRepositoryId(), session.getGenerationId());
     }
 
     /**
@@ -1166,15 +1188,21 @@ public class CodeGraphStore {
         }
 
         if (useCache) {
-            GenerationGraphSnapshot snapshot = getOrLoadSnapshot(repo, gen);
-            Set<String> resolvedSeeds = new LinkedHashSet<>(explicitSeeds);
-            if (!syms.isEmpty()) {
-                resolvedSeeds.addAll(snapshot.resolveSymbolNodeIds(syms));
+            GenerationCacheKey key = new GenerationCacheKey(repo, gen);
+            GenerationGraphSnapshot snapshot = snapshotCache.get(key);
+            if (snapshot != null) {
+                Set<String> resolvedSeeds = new LinkedHashSet<>(explicitSeeds);
+                if (!syms.isEmpty()) {
+                    resolvedSeeds.addAll(snapshot.resolveSymbolNodeIds(syms));
+                }
+                if (resolvedSeeds.isEmpty()) {
+                    return List.of();
+                }
+                return runBoundedTraversal(snapshot.nodesById(), snapshot.incidentEdgesByNode(), resolvedSeeds, effective);
             }
-            if (resolvedSeeds.isEmpty()) {
-                return List.of();
-            }
-            return runBoundedTraversal(snapshot.nodesById(), snapshot.incidentEdgesByNode(), resolvedSeeds, effective);
+            // Cold cache: warm snapshot asynchronously in the background and serve immediately via bounded indexed SQL
+            warmSnapshotAsync(repo, gen);
+            return traverseGenerationUncachedSql(repo, gen, explicitSeeds, syms, effective);
         }
 
         return traverseGenerationUncachedSql(repo, gen, explicitSeeds, syms, effective);
@@ -1188,6 +1216,7 @@ public class CodeGraphStore {
         synchronized (repoCacheLock(repo)) {
             cacheEpochCounter(repo).incrementAndGet();
             snapshotCache.keySet().removeIf(k -> k.repositoryId().equals(repo));
+            inFlightSnapshotLoads.keySet().removeIf(k -> k.repositoryId().equals(repo));
         }
     }
 
@@ -1196,6 +1225,7 @@ public class CodeGraphStore {
             epoch.incrementAndGet();
         }
         snapshotCache.clear();
+        inFlightSnapshotLoads.clear();
     }
 
     private Object repoCacheLock(String repo) {
@@ -1219,79 +1249,163 @@ public class CodeGraphStore {
         return !activeRows.isEmpty();
     }
 
-    private GenerationGraphSnapshot getOrLoadSnapshot(String repo, String gen) {
+    /**
+     * Triggers best-effort asynchronous snapshot warming for an active generation, coalescing concurrent callers
+     * and never failing callers on SQL or supersession errors.
+     */
+    CompletableFuture<Void> warmSnapshotAsync(String repo, String gen) {
+        if (repo == null || repo.isBlank() || gen == null || gen.isBlank() || jdbcTemplate == null) {
+            return CompletableFuture.completedFuture(null);
+        }
+        String cleanRepo = repo.trim();
+        String cleanGen = gen.trim();
+        GenerationCacheKey key = new GenerationCacheKey(cleanRepo, cleanGen);
+        if (snapshotCache.containsKey(key)) {
+            return CompletableFuture.completedFuture(null);
+        }
+        return CompletableFuture.runAsync(() -> {
+            try {
+                getOrLoadSnapshot(cleanRepo, cleanGen);
+            } catch (GenerationUnavailableException e) {
+                log.debug("Skipping async snapshot warming for '{}'@{} ({})", cleanRepo, cleanGen, e.getMessage());
+            } catch (Exception e) {
+                log.warn("Best-effort async snapshot warming failed for '{}'@{} ({}); queries will use indexed SQL",
+                        cleanRepo, cleanGen, e.getMessage());
+            }
+        }, snapshotWarmExecutor);
+    }
+
+    GenerationGraphSnapshot getOrLoadSnapshot(String repo, String gen) {
         GenerationCacheKey key = new GenerationCacheKey(repo, gen);
         GenerationGraphSnapshot cached = snapshotCache.get(key);
         if (cached != null) {
             return cached;
         }
         ensureSchema();
-        long epochBefore = cacheEpochCounter(repo).get();
 
-        record LoadedGraphData(boolean generationActive, List<GraphNodeRecord> nodes, List<GraphEdgeRecord> edges) {}
-        LoadedGraphData loaded = inRepeatableRead(() -> {
-            if (!isGenerationCurrentlyActive(repo, gen)) {
-                return new LoadedGraphData(false, List.of(), List.of());
-            }
-            List<GraphNodeRecord> nodes = jdbcTemplate.query(
-                    """
-                    SELECT * FROM code_graph_nodes
-                    WHERE repository_id = ? AND generation_id = ?
-                    ORDER BY chunk_id ASC, node_id ASC
-                    """,
-                    this::mapNodeRow,
-                    repo, gen
-            );
-            List<GraphEdgeRecord> edges = jdbcTemplate.query(
-                    """
-                    SELECT * FROM code_graph_edges
-                    WHERE repository_id = ? AND generation_id = ?
-                    ORDER BY source_node_id ASC, target_node_id ASC, edge_kind ASC, call_line ASC, call_column ASC, edge_id ASC
-                    """,
-                    this::mapEdgeRow,
-                    repo, gen
-            );
-            return new LoadedGraphData(true, nodes, edges);
-        });
-
-        if (!loaded.generationActive()) {
-            throw new GenerationUnavailableException(
-                    "Code graph generation '" + gen + "' for repository '" + repo + "' is no longer active");
-        }
-
-        Map<String, GraphNodeRecord> nodesById = new HashMap<>(Math.max(16, loaded.nodes().size() * 2));
-        for (GraphNodeRecord node : loaded.nodes()) {
-            if (node != null && node.nodeId() != null) {
-                nodesById.put(node.nodeId(), node);
-            }
-        }
-        Map<String, List<IncidentEdge>> incidentEdges = new HashMap<>();
-        for (GraphEdgeRecord edge : loaded.edges()) {
-            if (edge == null || edge.sourceNodeId() == null || edge.targetNodeId() == null) {
-                continue;
-            }
-            if (edge.sourceNodeId().equals(edge.targetNodeId())) {
-                continue;
-            }
-            incidentEdges.computeIfAbsent(edge.sourceNodeId(), k -> new ArrayList<>())
-                    .add(new IncidentEdge(edge.targetNodeId(), edge));
-            incidentEdges.computeIfAbsent(edge.targetNodeId(), k -> new ArrayList<>())
-                    .add(new IncidentEdge(edge.sourceNodeId(), edge));
-        }
-
-        GenerationGraphSnapshot snapshot = new GenerationGraphSnapshot(
-                Collections.unmodifiableMap(nodesById),
-                freezeIncidentLists(incidentEdges)
-        );
-        // Atomically insert into snapshotCache only if this generation was not superseded/evicted during loading
+        InFlightSnapshotLoad holder;
+        boolean isLeader = false;
         synchronized (repoCacheLock(repo)) {
-            if (cacheEpochCounter(repo).get() == epochBefore && isGenerationCurrentlyActive(repo, gen)) {
-                GenerationGraphSnapshot existing = snapshotCache.putIfAbsent(key, snapshot);
-                return existing != null ? existing : snapshot;
+            cached = snapshotCache.get(key);
+            if (cached != null) {
+                return cached;
+            }
+            long currentEpoch = cacheEpochCounter(repo).get();
+            InFlightSnapshotLoad existing = inFlightSnapshotLoads.get(key);
+            if (existing != null && existing.epoch() == currentEpoch && !existing.future().isDone()) {
+                holder = existing;
+            } else {
+                holder = new InFlightSnapshotLoad(currentEpoch, new CompletableFuture<>());
+                inFlightSnapshotLoads.put(key, holder);
+                isLeader = true;
             }
         }
-        throw new GenerationUnavailableException(
-                "Code graph generation '" + gen + "' for repository '" + repo + "' was superseded during snapshot load");
+
+        if (isLeader) {
+            loadSnapshotSingleFlight(repo, gen, key, holder);
+        }
+        return joinSnapshotFuture(holder.future());
+    }
+
+    private void loadSnapshotSingleFlight(String repo,
+                                          String gen,
+                                          GenerationCacheKey key,
+                                          InFlightSnapshotLoad holder) {
+        try {
+            record LoadedGraphData(boolean generationActive, List<GraphNodeRecord> nodes, List<GraphEdgeRecord> edges) {}
+            LoadedGraphData loaded = inRepeatableRead(() -> {
+                if (!isGenerationCurrentlyActive(repo, gen)) {
+                    return new LoadedGraphData(false, List.of(), List.of());
+                }
+                List<GraphNodeRecord> nodes = jdbcTemplate.query(
+                        """
+                        SELECT * FROM code_graph_nodes
+                        WHERE repository_id = ? AND generation_id = ?
+                        ORDER BY chunk_id ASC, node_id ASC
+                        """,
+                        this::mapNodeRow,
+                        repo, gen
+                );
+                List<GraphEdgeRecord> edges = jdbcTemplate.query(
+                        """
+                        SELECT * FROM code_graph_edges
+                        WHERE repository_id = ? AND generation_id = ?
+                        ORDER BY source_node_id ASC, target_node_id ASC, edge_kind ASC, call_line ASC, call_column ASC, edge_id ASC
+                        """,
+                        this::mapEdgeRow,
+                        repo, gen
+                );
+                return new LoadedGraphData(true, nodes, edges);
+            });
+
+            if (!loaded.generationActive()) {
+                throw new GenerationUnavailableException(
+                        "Code graph generation '" + gen + "' for repository '" + repo + "' is no longer active");
+            }
+
+            Map<String, GraphNodeRecord> nodesById = new HashMap<>(Math.max(16, loaded.nodes().size() * 2));
+            for (GraphNodeRecord node : loaded.nodes()) {
+                if (node != null && node.nodeId() != null) {
+                    nodesById.put(node.nodeId(), node);
+                }
+            }
+            Map<String, List<IncidentEdge>> incidentEdges = new HashMap<>();
+            for (GraphEdgeRecord edge : loaded.edges()) {
+                if (edge == null || edge.sourceNodeId() == null || edge.targetNodeId() == null) {
+                    continue;
+                }
+                if (edge.sourceNodeId().equals(edge.targetNodeId())) {
+                    continue;
+                }
+                incidentEdges.computeIfAbsent(edge.sourceNodeId(), k -> new ArrayList<>())
+                        .add(new IncidentEdge(edge.targetNodeId(), edge, EdgeDirection.OUTGOING));
+                incidentEdges.computeIfAbsent(edge.targetNodeId(), k -> new ArrayList<>())
+                        .add(new IncidentEdge(edge.sourceNodeId(), edge, EdgeDirection.INCOMING));
+            }
+
+            GenerationGraphSnapshot snapshot = new GenerationGraphSnapshot(
+                    Collections.unmodifiableMap(nodesById),
+                    freezeIncidentLists(incidentEdges)
+            );
+            // Atomically insert into snapshotCache only if this generation was not superseded/evicted during loading
+            GenerationGraphSnapshot winner;
+            synchronized (repoCacheLock(repo)) {
+                inFlightSnapshotLoads.remove(key, holder);
+                if (cacheEpochCounter(repo).get() == holder.epoch() && isGenerationCurrentlyActive(repo, gen)) {
+                    GenerationGraphSnapshot existing = snapshotCache.putIfAbsent(key, snapshot);
+                    winner = existing != null ? existing : snapshot;
+                } else {
+                    GenerationUnavailableException fenced = new GenerationUnavailableException(
+                            "Code graph generation '" + gen + "' for repository '" + repo + "' was superseded during snapshot load");
+                    holder.future().completeExceptionally(fenced);
+                    return;
+                }
+            }
+            holder.future().complete(winner);
+        } catch (Throwable t) {
+            synchronized (repoCacheLock(repo)) {
+                inFlightSnapshotLoads.remove(key, holder);
+            }
+            holder.future().completeExceptionally(t);
+        }
+    }
+
+    private static GenerationGraphSnapshot joinSnapshotFuture(CompletableFuture<GenerationGraphSnapshot> future) {
+        try {
+            return future.get();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Interrupted while loading code graph snapshot", e);
+        } catch (ExecutionException e) {
+            Throwable cause = e.getCause();
+            if (cause instanceof RuntimeException re) {
+                throw re;
+            }
+            if (cause instanceof Error err) {
+                throw err;
+            }
+            throw new CompletionException(cause);
+        }
     }
 
     private <T> T inRepeatableRead(java.util.function.Supplier<T> action) {
@@ -1317,11 +1431,12 @@ public class CodeGraphStore {
         Set<String> resolvedSeeds = new LinkedHashSet<>(explicitSeeds);
         if (!syms.isEmpty()) {
             String[] symArray = syms.toArray(new String[0]);
-            List<String> matchedBySymbol = jdbcTemplate.query(
+            List<GraphNodeRecord> matchedNodes = jdbcTemplate.query(
                     """
-                    SELECT node_id FROM code_graph_nodes
+                    SELECT * FROM code_graph_nodes
                     WHERE repository_id = ? AND generation_id = ?
                       AND (element_name = ANY (?) OR class_name = ANY (?) OR chunk_id = ANY (?))
+                    ORDER BY chunk_id ASC, node_id ASC
                     """,
                     ps -> {
                         ps.setString(1, repo);
@@ -1331,9 +1446,9 @@ public class CodeGraphStore {
                         ps.setArray(4, arr);
                         ps.setArray(5, arr);
                     },
-                    (rs, rowNum) -> rs.getString(1)
+                    this::mapNodeRow
             );
-            resolvedSeeds.addAll(matchedBySymbol);
+            resolvedSeeds.addAll(selectSymbolSeedNodeIds(matchedNodes, syms));
         }
         if (resolvedSeeds.isEmpty()) {
             return List.of();
@@ -1404,12 +1519,13 @@ public class CodeGraphStore {
                 continue;
             }
 
+            List<IncidentEdge> rawNodeEdges = incidentEdges.getOrDefault(current.nodeId(), List.of());
+            int sourceDegree = countTierFilteredDistinctNeighbors(rawNodeEdges, options);
             List<IncidentEdge> topFanout = selectTopFanoutEdges(
-                    incidentEdges.getOrDefault(current.nodeId(), List.of()),
-                    options, resolvedSeeds, current.pathNodeIds());
+                    rawNodeEdges, options, resolvedSeeds, current.pathNodeIds(), sourceDegree);
             for (IncidentEdge incident : topFanout) {
                 String neighborId = incident.neighborNodeId();
-                double effectiveWeight = clampWeight(incident.edge().edgeWeight());
+                double effectiveWeight = computeEffectiveEdgeWeight(incident, sourceDegree);
                 double nextScore = current.score() * effectiveWeight * options.hopDecay();
                 if (nextScore + 1e-12 < options.minScoreThreshold()) {
                     continue;
@@ -1507,15 +1623,15 @@ public class CodeGraphStore {
                 continue;
             }
             if (batch.contains(edge.sourceNodeId())) {
-                if (seenIncidentKeys.add(edge.sourceNodeId() + "|" + edge.edgeId() + "|" + edge.targetNodeId())) {
+                if (seenIncidentKeys.add(edge.sourceNodeId() + "|" + edge.edgeId() + "|" + edge.targetNodeId() + "|OUT")) {
                     incidentEdges.computeIfAbsent(edge.sourceNodeId(), k -> new ArrayList<>())
-                            .add(new IncidentEdge(edge.targetNodeId(), edge));
+                            .add(new IncidentEdge(edge.targetNodeId(), edge, EdgeDirection.OUTGOING));
                 }
             }
             if (batch.contains(edge.targetNodeId())) {
-                if (seenIncidentKeys.add(edge.targetNodeId() + "|" + edge.edgeId() + "|" + edge.sourceNodeId())) {
+                if (seenIncidentKeys.add(edge.targetNodeId() + "|" + edge.edgeId() + "|" + edge.sourceNodeId() + "|IN")) {
                     incidentEdges.computeIfAbsent(edge.targetNodeId(), k -> new ArrayList<>())
-                            .add(new IncidentEdge(edge.sourceNodeId(), edge));
+                            .add(new IncidentEdge(edge.sourceNodeId(), edge, EdgeDirection.INCOMING));
                 }
             }
         }
@@ -1579,12 +1695,13 @@ public class CodeGraphStore {
                 continue;
             }
 
+            List<IncidentEdge> rawNodeEdges = incidentEdgesByNode.getOrDefault(current.nodeId(), List.of());
+            int sourceDegree = countTierFilteredDistinctNeighbors(rawNodeEdges, options);
             List<IncidentEdge> topFanout = selectTopFanoutEdges(
-                    incidentEdgesByNode.getOrDefault(current.nodeId(), List.of()),
-                    options, resolvedSeeds, current.pathNodeIds());
+                    rawNodeEdges, options, resolvedSeeds, current.pathNodeIds(), sourceDegree);
             for (IncidentEdge incident : topFanout) {
                 String neighborId = incident.neighborNodeId();
-                double effectiveWeight = clampWeight(incident.edge().edgeWeight());
+                double effectiveWeight = computeEffectiveEdgeWeight(incident, sourceDegree);
                 double nextScore = current.score() * effectiveWeight * options.hopDecay();
                 if (nextScore + 1e-12 < options.minScoreThreshold()) {
                     continue;
@@ -1638,13 +1755,15 @@ public class CodeGraphStore {
     private static List<IncidentEdge> selectTopFanoutEdges(List<IncidentEdge> rawEdges,
                                                             GraphTraversalOptions options,
                                                             Set<String> resolvedSeeds,
-                                                            Set<String> pathNodeIds) {
+                                                            Set<String> pathNodeIds,
+                                                            int sourceDegree) {
         if (rawEdges == null || rawEdges.isEmpty()) {
             return List.of();
         }
         Comparator<IncidentEdge> edgeOrder = Comparator
-                .comparingDouble((IncidentEdge ie) -> clampWeight(ie.edge().edgeWeight())).reversed()
+                .comparingDouble((IncidentEdge ie) -> computeEffectiveEdgeWeight(ie, sourceDegree)).reversed()
                 .thenComparingInt(ie -> ie.edge().edgeTier())
+                .thenComparing(ie -> ie.direction() != null ? ie.direction().ordinal() : 0)
                 .thenComparing(ie -> ie.edge().edgeKind().name())
                 .thenComparing(IncidentEdge::neighborNodeId)
                 .thenComparing(ie -> ie.edge().edgeId());
@@ -1654,12 +1773,15 @@ public class CodeGraphStore {
             if (ie == null || ie.edge() == null) {
                 continue;
             }
+            if (ie.edge().sourceNodeId() != null && ie.edge().sourceNodeId().equals(ie.edge().targetNodeId())) {
+                continue;
+            }
             String neighborId = ie.neighborNodeId();
             if ((resolvedSeeds != null && resolvedSeeds.contains(neighborId))
                     || (pathNodeIds != null && pathNodeIds.contains(neighborId))) {
                 continue;
             }
-            if (ie.edge().edgeTier() <= options.maxTier() && ie.edge().edgeWeight() > 0.0) {
+            if (ie.edge().edgeTier() <= options.maxTier() && computeEffectiveEdgeWeight(ie, sourceDegree) > 0.0) {
                 filtered.add(ie);
             }
         }
@@ -1677,6 +1799,48 @@ public class CodeGraphStore {
             }
         }
         return List.copyOf(bestPerNeighbor.values());
+    }
+
+    static int countTierFilteredDistinctNeighbors(List<IncidentEdge> rawEdges, GraphTraversalOptions options) {
+        if (rawEdges == null || rawEdges.isEmpty()) {
+            return 0;
+        }
+        Set<String> distinctNeighbors = new HashSet<>();
+        for (IncidentEdge ie : rawEdges) {
+            if (ie == null || ie.edge() == null || ie.neighborNodeId() == null) {
+                continue;
+            }
+            if (ie.edge().sourceNodeId() != null && ie.edge().sourceNodeId().equals(ie.edge().targetNodeId())) {
+                continue;
+            }
+            if (ie.edge().edgeTier() <= options.maxTier() && ie.edge().edgeWeight() > 0.0) {
+                distinctNeighbors.add(ie.neighborNodeId());
+            }
+        }
+        return distinctNeighbors.size();
+    }
+
+    static double computeEffectiveEdgeWeight(IncidentEdge incident, int sourceDegree) {
+        if (incident == null || incident.edge() == null) {
+            return 0.0;
+        }
+        double base = clampWeight(incident.edge().edgeWeight());
+        if (base <= 0.0) {
+            return 0.0;
+        }
+        double dirMultiplier = 1.0;
+        if (incident.direction() == EdgeDirection.INCOMING) {
+            GraphEdgeKind kind = incident.edge().edgeKind();
+            if (kind == GraphEdgeKind.EXTENDS || kind == GraphEdgeKind.IMPLEMENTS || kind == GraphEdgeKind.OVERRIDES) {
+                dirMultiplier = INCOMING_HIERARCHY_MULTIPLIER;
+            } else {
+                dirMultiplier = INCOMING_CALL_MULTIPLIER;
+            }
+        }
+        double hubMultiplier = (sourceDegree > HUB_DEGREE_PIVOT)
+                ? Math.sqrt((double) HUB_DEGREE_PIVOT / sourceDegree)
+                : 1.0;
+        return clampWeight(base * dirMultiplier * hubMultiplier);
     }
 
     private static TraversalState getRecordedState(Map<String, NavigableMap<Integer, TraversalState>> bestStatesByNode,
@@ -1983,6 +2147,9 @@ public class CodeGraphStore {
     private record GenerationCacheKey(String repositoryId, String generationId) {
     }
 
+    private record InFlightSnapshotLoad(long epoch, CompletableFuture<GenerationGraphSnapshot> future) {
+    }
+
     static final class GenerationGraphSnapshot {
         private final Map<String, GraphNodeRecord> nodesById;
         private final Map<String, List<IncidentEdge>> incidentEdgesByNode;
@@ -2002,23 +2169,101 @@ public class CodeGraphStore {
         }
 
         Set<String> resolveSymbolNodeIds(Collection<String> symbols) {
-            if (symbols == null || symbols.isEmpty()) {
-                return Set.of();
-            }
-            Set<String> symSet = new HashSet<>(symbols);
-            Set<String> matched = new LinkedHashSet<>();
-            for (GraphNodeRecord node : nodesById.values()) {
-                if ((node.elementName() != null && symSet.contains(node.elementName()))
-                        || (node.className() != null && symSet.contains(node.className()))
-                        || (node.chunkId() != null && symSet.contains(node.chunkId()))) {
-                    matched.add(node.nodeId());
-                }
-            }
-            return matched;
+            return selectSymbolSeedNodeIds(nodesById.values(), symbols);
         }
     }
 
-    record IncidentEdge(String neighborNodeId, GraphEdgeRecord edge) {
+    /**
+     * Resolves symbol names to seed node IDs deterministically without flooding hub classes:
+     * matches exact {@code chunkId}, exact {@code elementName}, or {@code className} on type declarations
+     * (CLASS/INTERFACE/ENUM/RECORD/ANNOTATION), falling back to non-FIELD members only if a symbol has
+     * no primary/type declaration match.
+     */
+    static Set<String> selectSymbolSeedNodeIds(Collection<GraphNodeRecord> nodes, Collection<String> symbols) {
+        if (nodes == null || nodes.isEmpty() || symbols == null || symbols.isEmpty()) {
+            return Set.of();
+        }
+        List<GraphNodeRecord> sortedNodes = new ArrayList<>();
+        for (GraphNodeRecord n : nodes) {
+            if (n != null && n.nodeId() != null) {
+                sortedNodes.add(n);
+            }
+        }
+        sortedNodes.sort(Comparator
+                .comparing((GraphNodeRecord n) -> n.chunkId() != null ? n.chunkId() : "")
+                .thenComparing(GraphNodeRecord::nodeId));
+
+        Set<String> symSet = new LinkedHashSet<>();
+        for (String s : symbols) {
+            if (s != null && !s.isBlank()) {
+                symSet.add(s.trim());
+            }
+        }
+        Set<String> matched = new LinkedHashSet<>();
+        Set<String> matchedSymbols = new HashSet<>();
+
+        for (GraphNodeRecord node : sortedNodes) {
+            boolean directChunk = node.chunkId() != null && symSet.contains(node.chunkId());
+            boolean directElement = node.elementName() != null && symSet.contains(node.elementName());
+            boolean typeClassMatch = isTypeDeclarationNode(node.nodeType())
+                    && node.className() != null && symSet.contains(node.className());
+            if (directChunk || directElement || typeClassMatch) {
+                matched.add(node.nodeId());
+                if (directChunk) matchedSymbols.add(node.chunkId());
+                if (directElement) matchedSymbols.add(node.elementName());
+                if (typeClassMatch) matchedSymbols.add(node.className());
+            }
+        }
+
+        // Only if a symbol had no type declaration or direct element/chunk match (e.g. method-only test graph),
+        // fall back to non-FIELD members carrying that className.
+        if (matchedSymbols.size() < symSet.size()) {
+            for (GraphNodeRecord node : sortedNodes) {
+                if (isFieldNode(node.nodeType())) {
+                    continue;
+                }
+                String cls = node.className();
+                if (cls != null && symSet.contains(cls) && !matchedSymbols.contains(cls)) {
+                    matched.add(node.nodeId());
+                }
+            }
+        }
+        return Collections.unmodifiableSet(matched);
+    }
+
+    private static boolean isTypeDeclarationNode(String nodeType) {
+        if (nodeType == null || nodeType.isBlank()) {
+            return false;
+        }
+        String upper = nodeType.trim().toUpperCase(Locale.ROOT);
+        return "CLASS".equals(upper)
+                || "INTERFACE".equals(upper)
+                || "ENUM".equals(upper)
+                || "RECORD".equals(upper)
+                || "ANNOTATION".equals(upper);
+    }
+
+    private static boolean isFieldNode(String nodeType) {
+        return nodeType != null && "FIELD".equalsIgnoreCase(nodeType.trim());
+    }
+
+    enum EdgeDirection {
+        OUTGOING,
+        INCOMING
+    }
+
+    record IncidentEdge(String neighborNodeId, GraphEdgeRecord edge, EdgeDirection direction) {
+        IncidentEdge(String neighborNodeId, GraphEdgeRecord edge) {
+            this(neighborNodeId, edge, deriveDirection(neighborNodeId, edge));
+        }
+
+        private static EdgeDirection deriveDirection(String neighborNodeId, GraphEdgeRecord edge) {
+            if (edge != null && neighborNodeId != null && neighborNodeId.equals(edge.sourceNodeId())
+                    && !neighborNodeId.equals(edge.targetNodeId())) {
+                return EdgeDirection.INCOMING;
+            }
+            return EdgeDirection.OUTGOING;
+        }
     }
 
     private record TraversalState(

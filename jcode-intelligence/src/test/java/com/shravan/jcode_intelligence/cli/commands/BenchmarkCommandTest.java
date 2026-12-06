@@ -549,6 +549,15 @@ class BenchmarkCommandTest {
         assertEquals(CommandResult.SUCCESS, cmdYes.execute(List.of()));
         assertEquals("HYBRID_RRF", captured.get().getRetrievalConfiguration());
         assertEquals(Boolean.TRUE, captured.get().getGraphEnabled());
+
+        // Blank Enter selection: leaves graphEnabled null so server configuration applies
+        String inputServerDefault = String.join("\n", "javaparser", "1", "", "HYBRID_RRF", "", "") + "\n";
+        BenchmarkCommand cmdDefault = new BenchmarkCommand(mockClient, context, consoleUI,
+                new Scanner(new ByteArrayInputStream(inputServerDefault.getBytes(StandardCharsets.UTF_8))));
+        assertEquals(CommandResult.SUCCESS, cmdDefault.execute(List.of()));
+        assertEquals("HYBRID_RRF", captured.get().getRetrievalConfiguration());
+        assertNull(captured.get().getGraphEnabled(),
+                "Blank answer to interactive Graph RAG prompt must leave graphEnabled unset for server default");
     }
 
     @Test

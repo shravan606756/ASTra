@@ -241,11 +241,11 @@ public class BenchmarkCommand implements Command {
             }
 
             if (!graphFlagPassed && supportsGraphToggle(retrievalStrategy)) {
-                String graphChoice = prompt("Use Graph RAG (Code Graph expansion)? [Y/n]: ");
-                if ("n".equalsIgnoreCase(graphChoice) || "no".equalsIgnoreCase(graphChoice)) {
-                    graphEnabled = Boolean.FALSE;
-                } else {
+                String graphChoice = prompt("Use Graph RAG (Code Graph expansion)? [y/n/Enter=server default]: ");
+                if ("y".equalsIgnoreCase(graphChoice) || "yes".equalsIgnoreCase(graphChoice)) {
                     graphEnabled = Boolean.TRUE;
+                } else if ("n".equalsIgnoreCase(graphChoice) || "no".equalsIgnoreCase(graphChoice)) {
+                    graphEnabled = Boolean.FALSE;
                 }
             }
 

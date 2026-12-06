@@ -864,6 +864,61 @@ class AblationBenchmarkRunnerTest {
         double decayedWeakScore = 1.0 * weakEdge.edgeWeight() * rc1.getGraphHopDecay();
         assertTrue(decayedWeakScore >= 0.15,
                 "Default-weight Tier 3 1-hop score (" + decayedWeakScore + ") passes shared benchmark threshold 0.15");
+
+        // 5. Store publication query failure still lets graph-disabled arm A3 run and marks publication UNAVAILABLE; zero-recall arm allowed while mismatch fails; mixed generations fail fast
+        com.shravan.jcode_intelligence.graph.CodeGraphStore failingGraphStore =
+                org.mockito.Mockito.mock(com.shravan.jcode_intelligence.graph.CodeGraphStore.class);
+        org.mockito.Mockito.when(failingGraphStore.getActiveGeneration("ablation-repo"))
+                .thenThrow(new RuntimeException("graph db unavailable"));
+        RetrievalService zeroDocForA3 = new RetrievalService() {
+            @Override
+            public RetrievalDiagnostics retrieveWithDiagnostics(String query, int topK, String repositoryId,
+                                                                ChatMode mode, RetrievalStrategy strategy,
+                                                                String rerankingStrategy) {
+                List<Document> docs = (strategy == RetrievalStrategy.SPARSE) ? List.of() : List.of(docA);
+                return new RetrievalDiagnostics(docs, docs, Map.of("vector", docs.size()),
+                        QueryIntent.METHOD, strategy, rerankingStrategy, 5L, 3L, 1L,
+                        rerankingStrategy, null, 512, docs.size(), null, null);
+            }
+            @Override public List<Document> retrieve(String query, int topK, String repositoryId, ChatMode mode, RetrievalStrategy strategy) { return List.of(); }
+            @Override public List<Document> retrieve(String query, int topK, String repositoryId, ChatMode mode) { return List.of(); }
+            @Override public List<Document> retrieve(String query, int topK, String repositoryId) { return List.of(); }
+            @Override public List<Document> retrieve(String query, int topK) { return List.of(); }
+            @Override public List<Document> retrieve(String query) { return List.of(); }
+        };
+        AblationBenchmarkRunner unavailStoreRunner = new AblationBenchmarkRunner(
+                zeroDocForA3, new RetrievalEvaluator(), pb, rc1, ic, failingGraphStore, null);
+        AblationSuiteReport a3Report = unavailStoreRunner.runArms(
+                suite, List.of(AblationArm.A2, AblationArm.A3), retOnlyCfg);
+        assertEquals(2, a3Report.armResults().size());
+        assertTrue(a3Report.invariants().indexedContentDigest().startsWith("UNAVAILABLE:"));
+        assertTrue(a3Report.tier3ComparisonStatus().contains("UNAVAILABLE"));
+        assertEquals(a3Report.invariants().indexedContentDigest(),
+                a3Report.armResults().get(1).pinnedMetadata().indexedContentDigest());
+
+        // Mixed generations observed across docs inside a query must abort arm instead of swallowing as query failure
+        Document docOtherGen = Document.builder().id("doc-other").text("void other() {}")
+                .metadata(Map.of("filePath", "src/Other.java", "generationId", "g2")).build();
+        AblationBenchmarkRunner mixedGenRunner = new AblationBenchmarkRunner(
+                new RetrievalService() {
+                    int calls = 0;
+                    @Override
+                    public RetrievalDiagnostics retrieveWithDiagnostics(String query, int topK, String repositoryId,
+                                                                        ChatMode mode, RetrievalStrategy strategy,
+                                                                        String rerankingStrategy) {
+                        Document pick = (calls++ == 0) ? docA : docOtherGen;
+                        return new RetrievalDiagnostics(List.of(pick), List.of(pick), Map.of(),
+                                QueryIntent.METHOD, strategy, rerankingStrategy, 1L, 0L, 0L);
+                    }
+                    @Override public List<Document> retrieve(String query, int topK, String repositoryId, ChatMode mode, RetrievalStrategy strategy) { return List.of(); }
+                    @Override public List<Document> retrieve(String query, int topK, String repositoryId, ChatMode mode) { return List.of(); }
+                    @Override public List<Document> retrieve(String query, int topK, String repositoryId) { return List.of(); }
+                    @Override public List<Document> retrieve(String query, int topK) { return List.of(); }
+                    @Override public List<Document> retrieve(String query) { return List.of(); }
+                },
+                new RetrievalEvaluator(), pb, rc1, ic, mockStore, null);
+        assertThrows(IllegalStateException.class,
+                () -> mixedGenRunner.runArms(suite, List.of(AblationArm.A2), retOnlyCfg));
     }
 
     private static RetrievalService mockService(Document d, String graphStatus, String fallbackReason) {

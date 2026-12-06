@@ -175,15 +175,51 @@ public class AblationBenchmarkRunner {
 
         StorePublicationState initialStorePub = captureStorePublication(invariants.repositoryId());
         Set<String> baselineDocGenerations = null;
-        String effectiveSuiteDigest = baseEffectiveInvariants.indexedContentDigest();
+        String resolvedPreRunDigest;
+        if (initialStorePub.hasObservedData()) {
+            resolvedPreRunDigest = computePublicationDigest(invariants.repositoryId(), initialStorePub, Set.of());
+        } else if (initialStorePub.isAnyStoreUnavailable()) {
+            resolvedPreRunDigest = "UNAVAILABLE:" + computePublicationDigest(invariants.repositoryId(), initialStorePub, Set.of());
+        } else {
+            resolvedPreRunDigest = baseEffectiveInvariants.indexedContentDigest();
+        }
+
+        ArmInvariantConfig preRunInvariants = new ArmInvariantConfig(
+                baseEffectiveInvariants.repositoryId(),
+                resolvedPreRunDigest,
+                baseEffectiveInvariants.rerankingStrategy(),
+                baseEffectiveInvariants.finalTopK(),
+                effectiveMaxDocs,
+                effectiveMaxContextSize,
+                baseEffectiveInvariants.reservedResponseSize(),
+                baseEffectiveInvariants.sourceRoot(),
+                baseEffectiveInvariants.sourceRevision(),
+                baseEffectiveInvariants.embeddingModel(),
+                baseEffectiveInvariants.generationModel(),
+                baseEffectiveInvariants.judgeSettings(),
+                baseEffectiveInvariants.warmColdState(),
+                baseEffectiveInvariants.indexTimeMs(),
+                baseEffectiveInvariants.peakHeapBytes(),
+                baseEffectiveInvariants.evaluateGeneration()
+        );
+        String effectiveSuiteDigest = resolvedPreRunDigest;
 
         String tier3ComparisonStatus = null;
-        if (arms.contains(AblationArm.A10) && codeGraphStore != null && initialStorePub.graphGenId() != null) {
-            int tier3Edges = codeGraphStore.countEdgesByTier(
-                    invariants.repositoryId(), initialStorePub.graphGenId(), 3);
-            tier3ComparisonStatus = tier3Edges > 0
-                    ? "AVAILABLE (" + tier3Edges + " Tier 3 edge(s) in pinned index)"
-                    : "UNAVAILABLE (no Tier 3 edges in pinned index)";
+        if (initialStorePub.graphStoreUnavailable()) {
+            tier3ComparisonStatus = "UNAVAILABLE (graph store publication check failed: "
+                    + initialStorePub.publicationError() + ")";
+        } else if (arms.contains(AblationArm.A10) && codeGraphStore != null && initialStorePub.graphGenId() != null) {
+            try {
+                int tier3Edges = codeGraphStore.countEdgesByTier(
+                        invariants.repositoryId(), initialStorePub.graphGenId(), 3);
+                tier3ComparisonStatus = tier3Edges > 0
+                        ? "AVAILABLE (" + tier3Edges + " Tier 3 edge(s) in pinned index)"
+                        : "UNAVAILABLE (no Tier 3 edges in pinned index)";
+            } catch (Exception e) {
+                log.warn("Failed to count Tier 3 edges for repository '{}': {}",
+                        invariants.repositoryId(), e.getMessage());
+                tier3ComparisonStatus = "UNAVAILABLE (Tier 3 edge check failed: " + e.getMessage() + ")";
+            }
         }
 
         // Snapshot caller configuration so shared beans are always cleanly restored
@@ -204,7 +240,7 @@ public class AblationBenchmarkRunner {
             for (AblationArm arm : arms) {
                 arm.applyTo(retrievalConfig, intentConfig);
                 retrievalConfig.setGraphMinScoreThreshold(sharedMinScoreThreshold);
-                String policyChecksum = arm.computePolicyChecksum(retrievalConfig, intentConfig, baseEffectiveInvariants);
+                String policyChecksum = arm.computePolicyChecksum(retrievalConfig, intentConfig, preRunInvariants);
                 accumulators.add(new ArmExecutionAccumulator(arm, policyChecksum, queries.size()));
 
                 if (baseEffectiveInvariants.warmColdState() == WarmColdState.COLD && codeGraphStore != null) {
@@ -248,26 +284,67 @@ public class AblationBenchmarkRunner {
             }
 
             StorePublicationState afterRunPub = captureStorePublication(repoId);
-            if (!afterRunPub.equals(initialStorePub)) {
+            if (!afterRunPub.sameObservedPublication(initialStorePub)) {
                 throw new IllegalStateException("Indexed publication changed during ablation run for repository '"
                         + repoId + "': expected=" + initialStorePub + ", observed=" + afterRunPub);
             }
 
+            Set<String> pinnedStoreGenerations = initialStorePub.pinnedGenerationIds();
             for (ArmExecutionAccumulator acc : accumulators) {
-                if (baselineDocGenerations == null) {
-                    baselineDocGenerations = acc.observedDocGenerations;
-                    if (initialStorePub.hasObservedData() || !baselineDocGenerations.isEmpty()) {
-                        effectiveSuiteDigest = computePublicationDigest(
-                                repoId, initialStorePub, baselineDocGenerations);
-                    }
-                } else if (!baselineDocGenerations.equals(acc.observedDocGenerations)) {
-                    throw new IllegalStateException("Indexed document generation changed during arm " + acc.arm.getArmId()
-                            + " for repository '" + repoId + "': expected=" + baselineDocGenerations
-                            + ", observed=" + acc.observedDocGenerations);
+                if (acc.observedDocGenerations.size() > 1) {
+                    throw new IllegalStateException("Mixed indexed generations observed during arm "
+                            + acc.arm.getArmId() + " for repository '" + repoId + "': " + acc.observedDocGenerations);
                 }
+                if (!acc.observedDocGenerations.isEmpty()) {
+                    if (!pinnedStoreGenerations.isEmpty()) {
+                        if (!pinnedStoreGenerations.containsAll(acc.observedDocGenerations)) {
+                            throw new IllegalStateException("Indexed document generation mismatch during arm "
+                                    + acc.arm.getArmId() + " for repository '" + repoId + "': pinned="
+                                    + pinnedStoreGenerations + ", observed=" + acc.observedDocGenerations);
+                        }
+                    } else if (baselineDocGenerations == null) {
+                        baselineDocGenerations = new TreeSet<>(acc.observedDocGenerations);
+                    } else if (!baselineDocGenerations.equals(acc.observedDocGenerations)) {
+                        throw new IllegalStateException("Indexed document generation changed during arm "
+                                + acc.arm.getArmId() + " for repository '" + repoId + "': expected="
+                                + baselineDocGenerations + ", observed=" + acc.observedDocGenerations);
+                    }
+                }
+            }
+
+            if (!initialStorePub.hasObservedData()
+                    && !initialStorePub.isAnyStoreUnavailable()
+                    && baselineDocGenerations != null
+                    && !baselineDocGenerations.isEmpty()) {
+                effectiveSuiteDigest = computePublicationDigest(repoId, initialStorePub, baselineDocGenerations);
+            }
+
+            ArmInvariantConfig finalDigestInvariants = new ArmInvariantConfig(
+                    preRunInvariants.repositoryId(),
+                    effectiveSuiteDigest,
+                    preRunInvariants.rerankingStrategy(),
+                    preRunInvariants.finalTopK(),
+                    effectiveMaxDocs,
+                    effectiveMaxContextSize,
+                    preRunInvariants.reservedResponseSize(),
+                    preRunInvariants.sourceRoot(),
+                    preRunInvariants.sourceRevision(),
+                    preRunInvariants.embeddingModel(),
+                    preRunInvariants.generationModel(),
+                    preRunInvariants.judgeSettings(),
+                    preRunInvariants.warmColdState(),
+                    preRunInvariants.indexTimeMs(),
+                    preRunInvariants.peakHeapBytes(),
+                    preRunInvariants.evaluateGeneration()
+            );
+
+            for (ArmExecutionAccumulator acc : accumulators) {
+                acc.arm.applyTo(retrievalConfig, intentConfig);
+                retrievalConfig.setGraphMinScoreThreshold(sharedMinScoreThreshold);
+                String alignedChecksum = acc.arm.computePolicyChecksum(retrievalConfig, intentConfig, finalDigestInvariants);
                 ArmEvaluationResult armRes = finalizeArmResult(
-                        suite, queries, acc, baseEffectiveInvariants, hardware,
-                        initialStorePub, afterRunPub, effectiveSuiteDigest);
+                        suite, queries, acc, finalDigestInvariants, hardware,
+                        initialStorePub, afterRunPub, effectiveSuiteDigest, alignedChecksum);
                 armResults.add(armRes);
             }
         } finally {
@@ -328,6 +405,12 @@ public class AblationBenchmarkRunner {
         }
     }
 
+    private static final class GenerationInvariantException extends RuntimeException {
+        GenerationInvariantException(String message) {
+            super(message);
+        }
+    }
+
     private long executeSingleQueryForArm(BenchmarkQueryDefinition bq,
                                         ArmExecutionAccumulator acc,
                                         ArmInvariantConfig invariants,
@@ -355,7 +438,7 @@ public class AblationBenchmarkRunner {
             collectGenerationIds(rankedDocs, acc.observedDocGenerations);
             collectGenerationIds(rawDocs, acc.observedDocGenerations);
             if (acc.observedDocGenerations.size() > 1) {
-                throw new IllegalStateException("Mixed indexed generations observed during arm "
+                throw new GenerationInvariantException("Mixed indexed generations observed during arm "
                         + arm.getArmId() + " for repository '" + repoId + "': " + acc.observedDocGenerations);
             }
             QueryIntent intent = diag.intent() != null ? diag.intent() : QueryIntent.UNKNOWN;
@@ -448,6 +531,8 @@ public class AblationBenchmarkRunner {
                         bq, resDto, finalTopKDocs, intent, repoId));
             }
             return qLatency;
+        } catch (GenerationInvariantException gie) {
+            throw gie;
         } catch (Exception ex) {
             long qLatency = Math.max(0L, System.currentTimeMillis() - qStart);
             acc.totalElapsedMs += qLatency;
@@ -481,14 +566,13 @@ public class AblationBenchmarkRunner {
                                                 HardwareFingerprint hardware,
                                                 StorePublicationState initialStorePub,
                                                 StorePublicationState afterArmPub,
-                                                String effectiveSuiteDigest) {
+                                                String effectiveSuiteDigest,
+                                                String policyChecksum) {
         AblationArm arm = acc.arm;
         String repoId = invariants.repositoryId();
         List<QueryBenchmarkResultDTO> queryResults = acc.queryResults;
 
-        String armContentDigest = (initialStorePub.hasObservedData() || !acc.observedDocGenerations.isEmpty())
-                ? computePublicationDigest(repoId, afterArmPub, acc.observedDocGenerations)
-                : effectiveSuiteDigest;
+        String armContentDigest = effectiveSuiteDigest;
 
         BenchmarkSummaryDTO summary = evaluator.aggregateSummary(queryResults, acc.totalElapsedMs, acc.timeoutCount);
 
@@ -621,7 +705,7 @@ public class AblationBenchmarkRunner {
         PinnedRunMetadata pinned = new PinnedRunMetadata(
                 arm.getArmId(),
                 arm.getDescription(),
-                acc.policyChecksum,
+                policyChecksum != null ? policyChecksum : acc.policyChecksum,
                 armContentDigest,
                 invariants.rerankingStrategy(),
                 invariants.finalTopK(),
@@ -685,35 +769,93 @@ public class AblationBenchmarkRunner {
             long graphSeq,
             String graphSparseGenId,
             int graphNodes,
-            int graphEdges
+            int graphEdges,
+            boolean sparseStoreUnavailable,
+            boolean graphStoreUnavailable,
+            String publicationError
     ) {
         boolean hasObservedData() {
             return sparseGenId != null || graphGenId != null;
+        }
+
+        boolean isAnyStoreUnavailable() {
+            return sparseStoreUnavailable || graphStoreUnavailable;
+        }
+
+        Set<String> pinnedGenerationIds() {
+            Set<String> ids = new TreeSet<>();
+            if (sparseGenId != null && !sparseGenId.isBlank()) {
+                ids.add(sparseGenId.trim());
+            }
+            if (graphSparseGenId != null && !graphSparseGenId.isBlank()) {
+                ids.add(graphSparseGenId.trim());
+            }
+            if (graphGenId != null && !graphGenId.isBlank()) {
+                ids.add(graphGenId.trim());
+            }
+            return ids;
+        }
+
+        boolean sameObservedPublication(StorePublicationState other) {
+            if (other == null) {
+                return false;
+            }
+            return Objects.equals(sparseGenId, other.sparseGenId)
+                    && Objects.equals(graphGenId, other.graphGenId)
+                    && graphSeq == other.graphSeq
+                    && Objects.equals(graphSparseGenId, other.graphSparseGenId)
+                    && graphNodes == other.graphNodes
+                    && graphEdges == other.graphEdges
+                    && sparseStoreUnavailable == other.sparseStoreUnavailable
+                    && graphStoreUnavailable == other.graphStoreUnavailable;
         }
     }
 
     private StorePublicationState captureStorePublication(String repositoryId) {
         String sparseGen = null;
+        boolean sparseUnavailable = false;
+        StringBuilder errBuf = new StringBuilder();
         if (luceneGenerationStore != null && LuceneGenerationStore.isValidRepositoryId(repositoryId)) {
-            sparseGen = luceneGenerationStore.getCurrentGeneration(repositoryId).orElse(null);
+            try {
+                sparseGen = luceneGenerationStore.getCurrentGeneration(repositoryId).orElse(null);
+            } catch (Exception e) {
+                sparseUnavailable = true;
+                errBuf.append("sparse=").append(e.getMessage());
+                log.warn("Failed to query active sparse generation for repository '{}': {}",
+                        repositoryId, e.getMessage());
+            }
         }
         String graphGen = null;
         long graphSeq = 0L;
         String graphSparseGen = null;
         int graphNodes = 0;
         int graphEdges = 0;
+        boolean graphUnavailable = false;
         if (codeGraphStore != null) {
-            Optional<GraphGenerationRecord> active = codeGraphStore.getActiveGeneration(repositoryId);
-            if (active.isPresent()) {
-                GraphGenerationRecord rec = active.get();
-                graphGen = rec.generationId();
-                graphSeq = rec.generationSeq();
-                graphSparseGen = rec.sparseGenerationId();
-                graphNodes = rec.nodeCount();
-                graphEdges = rec.edgeCount();
+            try {
+                Optional<GraphGenerationRecord> active = codeGraphStore.getActiveGeneration(repositoryId);
+                if (active.isPresent()) {
+                    GraphGenerationRecord rec = active.get();
+                    graphGen = rec.generationId();
+                    graphSeq = rec.generationSeq();
+                    graphSparseGen = rec.sparseGenerationId();
+                    graphNodes = rec.nodeCount();
+                    graphEdges = rec.edgeCount();
+                }
+            } catch (Exception e) {
+                graphUnavailable = true;
+                if (!errBuf.isEmpty()) {
+                    errBuf.append("; ");
+                }
+                errBuf.append("graph=").append(e.getMessage());
+                log.warn("Failed to query active code graph generation for repository '{}': {}",
+                        repositoryId, e.getMessage());
             }
         }
-        return new StorePublicationState(sparseGen, graphGen, graphSeq, graphSparseGen, graphNodes, graphEdges);
+        String errorText = !errBuf.isEmpty() ? errBuf.toString() : null;
+        return new StorePublicationState(
+                sparseGen, graphGen, graphSeq, graphSparseGen, graphNodes, graphEdges,
+                sparseUnavailable, graphUnavailable, errorText);
     }
 
     private static void collectGenerationIds(List<Document> docs, Set<String> out) {

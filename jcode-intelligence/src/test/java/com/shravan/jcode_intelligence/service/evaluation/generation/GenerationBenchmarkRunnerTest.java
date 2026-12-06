@@ -25,6 +25,7 @@ import org.springframework.core.io.DefaultResourceLoader;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -513,5 +514,51 @@ class GenerationBenchmarkRunnerTest {
         assertNotNull(qr.getGenerationResult());
         assertEquals("FAILED", qr.getGenerationResult().getStatus());
         assertNotNull(qr.getGenerationResult().getFailureReason());
+    }
+
+    @Test
+    @DisplayName("Tracks distinct observed generation and judge models across queries and surfaces mixed provenance")
+    void testMixedModelProvenanceTrackingAcrossQueries() {
+        AtomicInteger callSeq = new AtomicInteger();
+        LLMClient mixedLlm = new LLMClient(null) {
+            @Override
+            public LLMResponse generateWithUsage(String prompt, ChatOptions options) {
+                int idx = callSeq.getAndIncrement();
+                if (idx % 2 == 0) {
+                    String genModel = (idx == 0) ? "gen-model-a" : "gen-model-b";
+                    return new LLMResponse("Answer [cite: src/App.java:1-5]", 10, 5, 1L, genModel);
+                }
+                String judgeModel = (idx == 1) ? "judge-model-a" : "judge-model-b";
+                return new LLMResponse("""
+                        {
+                          "claims": [{"claim": "Ans", "verdict": "SUPPORTED"}],
+                          "relevancyRating": 5,
+                          "correctnessRating": 5,
+                          "citationVerdicts": [{"citationIndex": 0, "verdict": "SUPPORTED", "rationale": "ok"}]
+                        }
+                        """, 10, 5, 1L, judgeModel);
+            }
+        };
+
+        GenerationEvaluator evaluator = new GenerationEvaluator(
+                mixedLlm, new LlmRetryHelper(1, 0, 1.0, 0, 0), templateLoader);
+        GenerationBenchmarkRunner runner = new GenerationBenchmarkRunner(
+                promptBuilder, mixedLlm, new LlmRetryHelper(1, 0, 1.0, 0, 0),
+                new CitationParser(), new CitationValidator(), new CitationMetricsCalculator(), evaluator, 10);
+
+        BenchmarkQueryDefinition q1 = new BenchmarkQueryDefinition("Q1", "q1", "C", "repo", "METHOD", List.of(), "r1", List.of());
+        BenchmarkQueryDefinition q2 = new BenchmarkQueryDefinition("Q2", "q2", "C", "repo", "METHOD", List.of(), "r2", List.of());
+        QueryBenchmarkResultDTO dto1 = new QueryBenchmarkResultDTO("Q1", "q1", "C", "METHOD", "METHOD", true, "SUCCESS", null, List.of(), null, null);
+        QueryBenchmarkResultDTO dto2 = new QueryBenchmarkResultDTO("Q2", "q2", "C", "METHOD", "METHOD", true, "SUCCESS", null, List.of(), null, null);
+
+        List<GenerationBenchmarkRunner.RetainedBenchmarkQuery> retained = List.of(
+                new GenerationBenchmarkRunner.RetainedBenchmarkQuery(q1, dto1, List.of(), QueryIntent.METHOD, "repo"),
+                new GenerationBenchmarkRunner.RetainedBenchmarkQuery(q2, dto2, List.of(), QueryIntent.METHOD, "repo"));
+        BenchmarkRequest req = new BenchmarkRequest("repo");
+        req.setEvaluateGeneration(true);
+
+        BenchmarkGenerationSummaryDTO summary = runner.runGenerationEvaluation(retained, req, null);
+        assertEquals("MIXED(gen-model-a, gen-model-b)", summary.getObservedGenerationModel());
+        assertEquals("MIXED(judge-model-a, judge-model-b)", summary.getObservedJudgeModel());
     }
 }

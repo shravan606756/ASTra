@@ -135,8 +135,11 @@ public class GenerationBenchmarkRunner {
                 totalQueries, batchCount, batchSize);
 
         String sourceRoot = (request != null) ? request.getSourceRoot() : null;
-        String observedGenModel = null;
-        String observedJudgeModel = null;
+        Set<String> observedGenModels = new LinkedHashSet<>();
+        Set<String> observedJudgeModels = new LinkedHashSet<>();
+        String pinnedGenModel = llmClient != null ? llmClient.getConfiguredModelName() : null;
+        String pinnedJudgeModel = (generationEvaluator != null && generationEvaluator.getLlmClient() != null)
+                ? generationEvaluator.getLlmClient().getConfiguredModelName() : null;
 
         for (int b = 0; b < batches.size(); b++) {
             List<RetainedBenchmarkQuery> batch = batches.get(b);
@@ -147,22 +150,29 @@ public class GenerationBenchmarkRunner {
                 String effectiveRevision = resolveEffectiveRevision(request, bq, suiteSourceRevision);
 
                 ObservedModels models = evaluateSingleGeneration(retained, sourceRoot, effectiveRevision);
-                if (observedGenModel == null && models.generationModel() != null && !models.generationModel().isBlank()) {
-                    observedGenModel = models.generationModel().trim();
+                if (models.generationModel() != null && !models.generationModel().isBlank()) {
+                    observedGenModels.add(models.generationModel().trim());
                 }
-                if (observedJudgeModel == null && models.judgeModel() != null && !models.judgeModel().isBlank()) {
-                    observedJudgeModel = models.judgeModel().trim();
+                if (models.judgeModel() != null && !models.judgeModel().isBlank()) {
+                    observedJudgeModels.add(models.judgeModel().trim());
                 }
             }
         }
 
         BenchmarkGenerationSummaryDTO summary = aggregateGenerationSummary(retainedQueries, batchCount, sourceRoot, suiteSourceRevision);
-        summary.setObservedGenerationModel(observedGenModel != null ? observedGenModel
-                : (llmClient != null ? llmClient.getConfiguredModelName() : null));
-        summary.setObservedJudgeModel(observedJudgeModel != null ? observedJudgeModel
-                : (generationEvaluator != null && generationEvaluator.getLlmClient() != null
-                ? generationEvaluator.getLlmClient().getConfiguredModelName() : null));
+        summary.setObservedGenerationModel(resolveObservedModelProvenance(observedGenModels, pinnedGenModel));
+        summary.setObservedJudgeModel(resolveObservedModelProvenance(observedJudgeModels, pinnedJudgeModel));
         return summary;
+    }
+
+    private static String resolveObservedModelProvenance(Set<String> observedModels, String configuredFallback) {
+        if (observedModels == null || observedModels.isEmpty()) {
+            return configuredFallback;
+        }
+        if (observedModels.size() == 1) {
+            return observedModels.iterator().next();
+        }
+        return "MIXED(" + String.join(", ", observedModels) + ")";
     }
 
     private record ObservedModels(String generationModel, String judgeModel) {}

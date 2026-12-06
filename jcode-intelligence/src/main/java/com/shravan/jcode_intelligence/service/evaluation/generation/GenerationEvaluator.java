@@ -9,6 +9,7 @@ import com.shravan.jcode_intelligence.service.evaluation.citation.Citation;
 import com.shravan.jcode_intelligence.service.evaluation.citation.CitationParser;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.ai.chat.prompt.ChatOptions;
 import org.springframework.ai.document.Document;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
@@ -153,9 +154,12 @@ public class GenerationEvaluator {
                     .replace("{{generatedAnswer}}", generatedAnswer)
                     .replace("{{citations}}", citationsSection);
 
-            // 4. Call judge LLM with retry helper
+            // 4. Call judge LLM with retry helper using configured evaluation temperature
+            ChatOptions judgeOptions = ChatOptions.builder()
+                    .temperature(temperature)
+                    .build();
             LLMResponse response = retryHelper.executeWithRetry(() ->
-                    llmClient.generateWithUsage(prompt, null)
+                    llmClient.generateWithUsage(prompt, judgeOptions)
             );
 
             if (response == null || response.text() == null || response.text().isBlank()) {

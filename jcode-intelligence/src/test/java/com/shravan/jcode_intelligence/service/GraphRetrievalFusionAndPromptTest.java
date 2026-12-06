@@ -149,7 +149,9 @@ class GraphRetrievalFusionAndPromptTest {
         assertEquals("shared", top.getId());
         assertEquals(RetrievalConstants.PROVENANCE_DENSE_SPARSE_AND_GRAPH,
                 top.getMetadata().get(RetrievalConstants.METADATA_FUSION_PROVENANCE));
-        double expectedRrf = 0.5 / 62.0 + 0.5 / 61.0 + 0.4 / 61.0;
+        double expectedRrf = cfg.getDenseWeight(QueryIntent.RELATIONSHIP) / 62.0
+                + cfg.getSparseWeight(QueryIntent.RELATIONSHIP) / 61.0
+                + cfg.getGraphWeight(QueryIntent.RELATIONSHIP) / 61.0;
         assertEquals(expectedRrf,
                 ((Number) top.getMetadata().get(RetrievalConstants.METADATA_RRF_SCORE)).doubleValue(),
                 1e-9);
@@ -176,6 +178,7 @@ class GraphRetrievalFusionAndPromptTest {
         RetrievalConfig retConfig = new RetrievalConfig();
         retConfig.setSparseEnabled(true);
         retConfig.setGraphEnabled(true);
+        retConfig.setGraphWeight(QueryIntent.METHOD, 0.4);
         retConfig.setIndexDir(tempDir.resolve("sparse-pipeline").toString());
         LuceneGenerationStore lucene = new LuceneGenerationStore(retConfig, new LuceneDocumentMapper(), new LuceneQueryBuilder(retConfig));
 
@@ -649,6 +652,55 @@ class GraphRetrievalFusionAndPromptTest {
                 req, null);
         assertEquals(100.0, genSum.getAveragePromptTokens(), 1e-6,
                 "Average prompt tokens must divide by prompt-specific observation count (1), not total-token count (2)");
+    }
+
+    @Test
+    @DisplayName("Default RetrievalConfig disables graph expansion for CLASS/METHOD/SEARCH while keeping WORKFLOW/RELATIONSHIP/DESIGN/ARCHITECTURE active")
+    void testDefaultIntentGraphGatingSingleEntityVsMultiHop() {
+        String repo = "intent-gate-repo";
+        RetrievalConfig retConfig = new RetrievalConfig();
+        retConfig.setGraphEnabled(true);
+        retConfig.setSparseEnabled(false);
+
+        Document docA = doc("doc-a", "class OrderService { void process() {} }",
+                Map.of("repositoryId", repo, "type", "CLASS", "chunkId", "CA"));
+        VectorStore vs = mock(VectorStore.class);
+        when(vs.similaritySearch(any(SearchRequest.class))).thenReturn(List.of(docA));
+
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        when(jdbc.query(anyString(), any(Object[].class), any(RowMapper.class))).thenReturn(List.of());
+        when(jdbc.query(anyString(), any(RowMapper.class), any())).thenReturn(List.of());
+
+        CodeGraphService mockGraph = mock(CodeGraphService.class);
+        when(mockGraph.expandConnectedNodes(eq(repo), any(), any(), any(GraphTraversalOptions.class)))
+                .thenReturn(new CodeGraphService.GraphRetrievalOutcome(
+                        GraphCoherenceResult.coherent("g1", "g1"), List.of(), List.of()));
+
+        RetrievalStrategySelector selector = new RetrievalStrategySelector(
+                vs, jdbc, new SymbolExtractor(), new IntentRetrievalConfig(),
+                new ArchitectureContextBuilder(jdbc), new ObjectMapper(), Runnable::run,
+                null, new ReciprocalRankFusion(retConfig), retConfig, null, null, null, mockGraph);
+
+        for (QueryIntent singleEntity : List.of(QueryIntent.CLASS, QueryIntent.METHOD, QueryIntent.SEARCH)) {
+            org.mockito.Mockito.clearInvocations(mockGraph);
+            RetrievalStrategySelector.RetrievalOutcome outcome = selector.retrieveWithOutcome(
+                    "how does system handle flow", singleEntity, repo, RetrievalStrategy.HYBRID);
+            org.mockito.Mockito.verify(mockGraph, never()).expandConnectedNodes(any(), any(), any(), any());
+            assertNotNull(outcome.graphOutcome());
+            assertEquals("SKIPPED_BY_INTENT", outcome.graphOutcome().coherence().status(),
+                    "Single-entity intent " + singleEntity + " must record SKIPPED_BY_INTENT");
+        }
+
+        for (QueryIntent multiHop : List.of(
+                QueryIntent.WORKFLOW, QueryIntent.RELATIONSHIP, QueryIntent.DESIGN, QueryIntent.ARCHITECTURE)) {
+            org.mockito.Mockito.clearInvocations(mockGraph);
+            assertTrue(retConfig.getGraphWeight(multiHop) > 0.0,
+                    "Multi-hop intent " + multiHop + " must retain positive graph weight");
+            RetrievalStrategySelector.RetrievalOutcome outcome = selector.retrieveWithOutcome(
+                    "how does checkout workflow coordinate payment", multiHop, repo, RetrievalStrategy.HYBRID);
+            org.mockito.Mockito.verify(mockGraph, times(1)).expandConnectedNodes(eq(repo), any(), any(), any());
+            assertEquals("COHERENT", outcome.graphOutcome().coherence().status());
+        }
     }
 
     private static String extractRenderedContext(String fullPrompt) {

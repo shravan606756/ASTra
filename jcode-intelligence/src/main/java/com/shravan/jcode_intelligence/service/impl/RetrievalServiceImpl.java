@@ -138,10 +138,12 @@ public class RetrievalServiceImpl implements RetrievalService {
         com.shravan.jcode_intelligence.graph.CodeGraphService.GraphRetrievalOutcome graphOutcome = null;
         if (strategySelector != null) {
             strategySelector.clearLastGraphOutcome();
+            strategySelector.setRequestedTopKOverride(topK);
             try {
                 rawDocuments = strategySelector.retrieve(query, intent, repositoryId, effectiveStrategy);
                 graphOutcome = strategySelector.consumeLastGraphOutcome();
             } finally {
+                strategySelector.clearRequestedTopKOverride();
                 strategySelector.clearLastGraphOutcome();
             }
             if (rawDocuments == null) {
@@ -214,7 +216,10 @@ public class RetrievalServiceImpl implements RetrievalService {
 
         String graphStatus = (graphOutcome != null && graphOutcome.coherence() != null)
                 ? graphOutcome.coherence().status() : null;
-        String graphFallbackReason = (graphOutcome != null && graphOutcome.coherence() != null && !graphOutcome.isUsable())
+        String graphFallbackReason = (graphOutcome != null && graphOutcome.coherence() != null
+                && !graphOutcome.isUsable()
+                && !"SKIPPED_BY_INTENT".equalsIgnoreCase(graphStatus)
+                && !"NOT_APPLICABLE_FOR_INTENT".equalsIgnoreCase(graphStatus))
                 ? graphOutcome.coherence().reason() : null;
 
         // Step 4: Log retrieval analytics (Phase 10)

@@ -1519,6 +1519,7 @@ class RetrievalStrategySelectorTest {
         RetrievalConfig retConfig = new RetrievalConfig();
         retConfig.setGraphEnabled(true);
         retConfig.setSparseEnabled(true);
+        retConfig.setGraphWeight(QueryIntent.METHOD, 0.4);
         retConfig.setGraphMaxCandidates(10);
         retConfig.setGraphMaxVisitedNodes(6);
 
@@ -1642,6 +1643,8 @@ class RetrievalStrategySelectorTest {
         retConfig.setSparseEnabled(true);
         retConfig.setGraphEnabled(true);
         retConfig.setGraphMaxHops(1);
+        retConfig.setGraphWeight(QueryIntent.METHOD, 0.4);
+        retConfig.setGraphWeight(QueryIntent.CLASS, 0.4);
         retConfig.setIndexDir(tempDir.resolve("sparse-single-pass").toString());
         LuceneGenerationStore emptyLucene = new LuceneGenerationStore(
                 retConfig, new LuceneDocumentMapper(), new LuceneQueryBuilder(retConfig));
@@ -1727,6 +1730,7 @@ class RetrievalStrategySelectorTest {
         RetrievalConfig retConfig = new RetrievalConfig();
         retConfig.setSparseEnabled(false);
         retConfig.setGraphEnabled(true);
+        retConfig.setGraphWeight(QueryIntent.METHOD, 0.4);
         retConfig.setIndexDir(tempDir.resolve("sparse-concurrent").toString());
         LuceneGenerationStore emptyLucene = new LuceneGenerationStore(
                 retConfig, new LuceneDocumentMapper(), new LuceneQueryBuilder(retConfig));
@@ -1808,6 +1812,554 @@ class RetrievalStrategySelectorTest {
         }
     }
 
+    @Test
+    @DisplayName("Single-pass 3-list RRF preserves DENSE_AND_SPARSE / DENSE_SPARSE_AND_GRAPH, sparse_rank, and SQL seeds across intents")
+    void testSinglePassThreeListRrfPreservesConsensusProvenanceScoresAndSqlSeeds() {
+        String repoId = "repo-3list";
+        RetrievalConfig retConfig = new RetrievalConfig();
+        retConfig.setSparseEnabled(true);
+        retConfig.setGraphEnabled(true);
+        retConfig.setGraphWeight(QueryIntent.METHOD, 0.4);
+        retConfig.setGraphWeight(QueryIntent.CLASS, 0.4);
+        TestLuceneStore lucene = new TestLuceneStore(retConfig);
+
+        Document docConsensus = Document.builder()
+                .id("consensus-1")
+                .text("void handleConsensus() {}")
+                .metadata(Map.of(
+                        "repositoryId", repoId, "type", "METHOD", "chunkId", "C_CONS",
+                        "elementName", "handleConsensus", "className", "Svc",
+                        "filePath", "src/main/java/com/acme/Svc.java", "startLine", 10, "endLine", 20))
+                .score(0.92)
+                .build();
+        Document docAllThree = Document.builder()
+                .id("all-three-2")
+                .text("void runWorker() {}")
+                .metadata(Map.of(
+                        "repositoryId", repoId, "type", "METHOD", "chunkId", "C_ALL",
+                        "elementName", "runWorker", "className", "Worker",
+                        "filePath", "src/main/java/com/acme/Worker.java", "startLine", 30, "endLine", 45))
+                .score(0.85)
+                .build();
+        Document docSqlOnly = Document.builder()
+                .id("sql-only-3")
+                .text("void handleConsensusHelper() {}")
+                .metadata(Map.of(
+                        "repositoryId", repoId, "type", "METHOD", "chunkId", "C_SQL",
+                        "elementName", "handleConsensusHelper", "className", "Svc",
+                        "filePath", "src/main/java/com/acme/Svc.java", "startLine", 22, "endLine", 28))
+                .build();
+        Document docGraphOnly = Document.builder()
+                .id("graph-only-4")
+                .text("void downstreamAudit() {}")
+                .metadata(Map.of(
+                        "repositoryId", repoId, "type", "METHOD", "chunkId", "C_GRAPH",
+                        "elementName", "downstreamAudit", "className", "Audit",
+                        "filePath", "src/main/java/com/acme/Audit.java", "startLine", 5, "endLine", 15))
+                .build();
+
+        testVectorStore.defaultSearchResults = List.of(docConsensus, docAllThree);
+        lucene.defaultSearchResults = List.of(docAllThree, docConsensus);
+
+        JdbcTemplate jdbc = new TestJdbcTemplate() {
+            @Override
+            @SuppressWarnings("unchecked")
+            public <T> List<T> query(String sql, Object[] args, RowMapper<T> rowMapper) {
+                if (sql != null && sql.contains("WHERE id::text = ANY (?)")) {
+                    return (List<T>) List.of(docAllThree, docGraphOnly);
+                }
+                if (sql != null && (sql.contains("metadata->>'methodName' = ?")
+                        || sql.contains("metadata->>'elementName' = ?")
+                        || sql.contains("metadata->>'className' = ?"))) {
+                    return (List<T>) List.of(docSqlOnly, docConsensus);
+                }
+                return super.query(sql, args, rowMapper);
+            }
+        };
+
+        com.shravan.jcode_intelligence.graph.CodeGraphService mockGraph =
+                mock(com.shravan.jcode_intelligence.graph.CodeGraphService.class);
+        when(mockGraph.expandConnectedNodes(
+                org.mockito.ArgumentMatchers.eq(repoId), any(), any(),
+                any(com.shravan.jcode_intelligence.graph.GraphTraversalOptions.class)))
+                .thenReturn(new com.shravan.jcode_intelligence.graph.CodeGraphService.GraphRetrievalOutcome(
+                        com.shravan.jcode_intelligence.graph.GraphCoherenceResult.coherent("gen1", "gen1"),
+                        List.of("all-three-2", "graph-only-4"),
+                        List.of(
+                                new com.shravan.jcode_intelligence.graph.GraphTraversalHit(
+                                        "all-three-2", 0.90, 1, null, List.of("Svc.handleConsensus -[CALLS]-> Worker.runWorker")),
+                                new com.shravan.jcode_intelligence.graph.GraphTraversalHit(
+                                        "graph-only-4", 0.70, 1, null, List.of("Worker.runWorker -[CALLS]-> Audit.downstreamAudit")))));
+
+        RetrievalStrategySelector unifiedSelector = new RetrievalStrategySelector(
+                testVectorStore, jdbc, symbolExtractor, config, archBuilder,
+                new ObjectMapper(), Runnable::run, lucene, new ReciprocalRankFusion(retConfig),
+                retConfig, null, null, null, mockGraph);
+
+        for (QueryIntent intent : List.of(QueryIntent.METHOD, QueryIntent.CLASS, QueryIntent.WORKFLOW, QueryIntent.RELATIONSHIP)) {
+            org.mockito.Mockito.clearInvocations(mockGraph);
+            List<Document> out = unifiedSelector.retrieve("handleConsensus()", intent, repoId, RetrievalStrategy.HYBRID);
+
+            @SuppressWarnings("unchecked")
+            org.mockito.ArgumentCaptor<List<String>> seedCaptor = org.mockito.ArgumentCaptor.forClass(List.class);
+            org.mockito.Mockito.verify(mockGraph, org.mockito.Mockito.times(1)).expandConnectedNodes(
+                    org.mockito.ArgumentMatchers.eq(repoId), seedCaptor.capture(), any(), any());
+            assertTrue(seedCaptor.getValue().contains("sql-only-3"),
+                    "SQL exact match must feed graph seed traversal for intent " + intent);
+            assertTrue(seedCaptor.getValue().contains("consensus-1"));
+            assertTrue(seedCaptor.getValue().contains("all-three-2"));
+
+            Document consensusOut = out.stream().filter(d -> "consensus-1".equals(d.getId())).findFirst().orElseThrow();
+            assertEquals(RetrievalConstants.PROVENANCE_DENSE_AND_SPARSE,
+                    consensusOut.getMetadata().get(RetrievalConstants.METADATA_FUSION_PROVENANCE));
+            assertEquals(1, consensusOut.getMetadata().get(RetrievalConstants.METADATA_DENSE_RANK));
+            assertEquals(2, consensusOut.getMetadata().get(RetrievalConstants.METADATA_SPARSE_RANK));
+            double wD = retConfig.getDenseWeight(intent);
+            double wS = retConfig.getSparseWeight(intent);
+            double wG = retConfig.getGraphWeight(intent);
+            double expectedConsensusScore = (wD / 61.0) + (wS / 62.0);
+            assertEquals(expectedConsensusScore, consensusOut.getScore(), 1e-12,
+                    "Consensus hit must keep true 3-list RRF score without dense-list re-scoring");
+
+            Document allThreeOut = out.stream().filter(d -> "all-three-2".equals(d.getId())).findFirst().orElseThrow();
+            assertEquals(RetrievalConstants.PROVENANCE_DENSE_SPARSE_AND_GRAPH,
+                    allThreeOut.getMetadata().get(RetrievalConstants.METADATA_FUSION_PROVENANCE));
+            assertEquals(2, allThreeOut.getMetadata().get(RetrievalConstants.METADATA_DENSE_RANK));
+            assertEquals(1, allThreeOut.getMetadata().get(RetrievalConstants.METADATA_SPARSE_RANK));
+            assertEquals(1, allThreeOut.getMetadata().get(RetrievalConstants.METADATA_GRAPH_RANK));
+            double expectedAllThreeScore = (wD / 62.0) + (wS / 61.0) + (wG / 61.0);
+            assertEquals(expectedAllThreeScore, allThreeOut.getScore(), 1e-12);
+
+            Document sqlOnlyOut = out.stream().filter(d -> "sql-only-3".equals(d.getId())).findFirst().orElseThrow();
+            assertNull(sqlOnlyOut.getMetadata().get(RetrievalConstants.METADATA_FUSION_PROVENANCE),
+                    "SQL-only match must not receive synthetic DENSE_ONLY fusion provenance");
+            assertNull(sqlOnlyOut.getScore(),
+                    "SQL-only match must not receive synthetic dense-list RRF score");
+        }
+    }
+
+    @Test
+    @DisplayName("All HYBRID intents invoke graph expansion at most once and match 2-list RRF when graph is disabled, zero-weight, or empty")
+    void testSingleGraphExpansionAcrossAllIntentsAndTwoListEquivalence() {
+        String repoId = "repo-all-intents";
+        RetrievalConfig retConfig = new RetrievalConfig();
+        retConfig.setSparseEnabled(true);
+        retConfig.setGraphEnabled(true);
+        TestLuceneStore lucene = new TestLuceneStore(retConfig);
+        ReciprocalRankFusion rrf = new ReciprocalRankFusion(retConfig);
+
+        Document d1 = Document.builder().id("d1").text("alpha logic").metadata(Map.of(
+                "repositoryId", repoId, "type", "METHOD", "chunkId", "C1",
+                "elementName", "alphaLogic", "filePath", "A.java", "startLine", 1, "endLine", 5)).score(0.9).build();
+        Document d2 = Document.builder().id("d2").text("beta logic").metadata(Map.of(
+                "repositoryId", repoId, "type", "METHOD", "chunkId", "C2",
+                "elementName", "betaLogic", "filePath", "B.java", "startLine", 10, "endLine", 15)).score(0.8).build();
+        testVectorStore.defaultSearchResults = List.of(d1, d2);
+        lucene.defaultSearchResults = List.of(d2, d1);
+
+        com.shravan.jcode_intelligence.graph.CodeGraphService mockGraph =
+                mock(com.shravan.jcode_intelligence.graph.CodeGraphService.class);
+        when(mockGraph.expandConnectedNodes(
+                org.mockito.ArgumentMatchers.eq(repoId), any(), any(),
+                any(com.shravan.jcode_intelligence.graph.GraphTraversalOptions.class)))
+                .thenReturn(new com.shravan.jcode_intelligence.graph.CodeGraphService.GraphRetrievalOutcome(
+                        com.shravan.jcode_intelligence.graph.GraphCoherenceResult.coherent("gen1", "gen1"),
+                        List.of(), List.of()));
+
+        RetrievalStrategySelector selectorAll = new RetrievalStrategySelector(
+                testVectorStore, testJdbcTemplate, symbolExtractor, config, archBuilder,
+                new ObjectMapper(), Runnable::run, lucene, rrf,
+                retConfig, null, null, null, mockGraph);
+
+        for (QueryIntent intent : QueryIntent.values()) {
+            retConfig.setGraphWeight(intent, 0.4);
+            org.mockito.Mockito.clearInvocations(mockGraph);
+            String query = (intent == QueryIntent.SEARCH) ? "how does system handle retries" : "alpha";
+            selectorAll.retrieve(query, intent, repoId, RetrievalStrategy.HYBRID);
+            org.mockito.Mockito.verify(mockGraph, org.mockito.Mockito.atMost(1)).expandConnectedNodes(
+                    org.mockito.ArgumentMatchers.eq(repoId), any(), any(), any());
+            org.mockito.Mockito.verify(mockGraph, org.mockito.Mockito.times(1)).expandConnectedNodes(
+                    org.mockito.ArgumentMatchers.eq(repoId), any(), any(), any());
+        }
+
+        // Strict equivalence with 2-list RRF when graphDocs is empty, graphEnabled=false, or graphWeight=0
+        List<Document> expectedTwoList = rrf.fuse(
+                List.of(d1, d2), List.of(d2, d1), QueryIntent.UNKNOWN, config.getRawTopK(QueryIntent.UNKNOWN));
+
+        List<Document> emptyGraphOut = selectorAll.retrieve("how does flow work", QueryIntent.UNKNOWN, repoId, RetrievalStrategy.HYBRID);
+        assertEquals(expectedTwoList.size(), emptyGraphOut.size());
+        for (int i = 0; i < expectedTwoList.size(); i++) {
+            assertEquals(expectedTwoList.get(i).getId(), emptyGraphOut.get(i).getId());
+            assertEquals(expectedTwoList.get(i).getScore(), emptyGraphOut.get(i).getScore(), 1e-12);
+            assertEquals(expectedTwoList.get(i).getMetadata().get(RetrievalConstants.METADATA_FUSION_PROVENANCE),
+                    emptyGraphOut.get(i).getMetadata().get(RetrievalConstants.METADATA_FUSION_PROVENANCE));
+        }
+
+        retConfig.setGraphEnabled(false);
+        org.mockito.Mockito.clearInvocations(mockGraph);
+        List<Document> disabledGraphOut = selectorAll.retrieve("how does flow work", QueryIntent.UNKNOWN, repoId, RetrievalStrategy.HYBRID);
+        org.mockito.Mockito.verify(mockGraph, org.mockito.Mockito.never()).expandConnectedNodes(any(), any(), any(), any());
+        assertEquals(expectedTwoList.size(), disabledGraphOut.size());
+        for (int i = 0; i < expectedTwoList.size(); i++) {
+            assertEquals(expectedTwoList.get(i).getScore(), disabledGraphOut.get(i).getScore(), 1e-12);
+        }
+
+        retConfig.setGraphEnabled(true);
+        retConfig.setGraphWeight(QueryIntent.UNKNOWN, 0.0);
+        List<Document> zeroWeightOut = selectorAll.retrieve("how does flow work", QueryIntent.UNKNOWN, repoId, RetrievalStrategy.HYBRID);
+        org.mockito.Mockito.verify(mockGraph, org.mockito.Mockito.never()).expandConnectedNodes(any(), any(), any(), any());
+        assertEquals(expectedTwoList.size(), zeroWeightOut.size());
+        for (int i = 0; i < expectedTwoList.size(); i++) {
+            assertEquals(expectedTwoList.get(i).getScore(), zeroWeightOut.get(i).getScore(), 1e-12);
+        }
+    }
+
+    @Test
+    @DisplayName("Caller topK propagates through RetrievalServiceImpl and 3-list RRF preserves consensus hits at small rawTopK")
+    void testCallerTopKPropagationAndThreeListPoolPreservesConsensusHits() {
+        String repoId = "repo-topk";
+        RetrievalConfig retConfig = new RetrievalConfig();
+        retConfig.setSparseEnabled(true);
+        retConfig.setGraphEnabled(true);
+        retConfig.setGraphWeight(QueryIntent.METHOD, 0.4);
+        retConfig.setMaxCandidateDepth(100);
+        TestLuceneStore lucene = new TestLuceneStore(retConfig);
+
+        List<Document> fiftyDocs = new ArrayList<>();
+        for (int i = 1; i <= 50; i++) {
+            fiftyDocs.add(Document.builder()
+                    .id("doc-" + i)
+                    .text("void method" + i + "() {}")
+                    .metadata(Map.of(
+                            "repositoryId", repoId, "type", "METHOD", "chunkId", "C_" + i,
+                            "elementName", "method" + i, "filePath", "F" + i + ".java",
+                            "startLine", i * 10, "endLine", i * 10 + 5))
+                    .score(1.0 - (i * 0.005))
+                    .build());
+        }
+        List<Document> graphExtras = new ArrayList<>();
+        List<com.shravan.jcode_intelligence.graph.GraphTraversalHit> graphHits = new ArrayList<>();
+        List<String> graphIds = new ArrayList<>();
+        for (int i = 1; i <= 4; i++) {
+            String gid = "gdoc-" + i;
+            graphIds.add(gid);
+            graphExtras.add(Document.builder()
+                    .id(gid)
+                    .text("void graph" + i + "() {}")
+                    .metadata(Map.of(
+                            "repositoryId", repoId, "type", "METHOD", "chunkId", "CG_" + i,
+                            "elementName", "graph" + i, "filePath", "G" + i + ".java",
+                            "startLine", i * 10, "endLine", i * 10 + 5))
+                    .build());
+            graphHits.add(new com.shravan.jcode_intelligence.graph.GraphTraversalHit(
+                    gid, 0.95 - (i * 0.05), 1, null, List.of()));
+        }
+
+        testVectorStore.defaultSearchResults = fiftyDocs;
+        lucene.defaultSearchResults = fiftyDocs;
+
+        JdbcTemplate jdbc = new TestJdbcTemplate() {
+            @Override
+            @SuppressWarnings("unchecked")
+            public <T> List<T> query(String sql, Object[] args, RowMapper<T> rowMapper) {
+                if (sql != null && sql.contains("WHERE id::text = ANY (?)")) {
+                    return (List<T>) graphExtras;
+                }
+                return super.query(sql, args, rowMapper);
+            }
+        };
+
+        com.shravan.jcode_intelligence.graph.CodeGraphService mockGraph =
+                mock(com.shravan.jcode_intelligence.graph.CodeGraphService.class);
+        when(mockGraph.expandConnectedNodes(
+                org.mockito.ArgumentMatchers.eq(repoId), any(), any(),
+                any(com.shravan.jcode_intelligence.graph.GraphTraversalOptions.class)))
+                .thenReturn(new com.shravan.jcode_intelligence.graph.CodeGraphService.GraphRetrievalOutcome(
+                        com.shravan.jcode_intelligence.graph.GraphCoherenceResult.coherent("gen1", "gen1"),
+                        graphIds, graphHits));
+
+        RetrievalStrategySelector realSelector = new RetrievalStrategySelector(
+                testVectorStore, jdbc, symbolExtractor, config, archBuilder,
+                new ObjectMapper(), Runnable::run, lucene, new ReciprocalRankFusion(retConfig),
+                retConfig, null, null, null, mockGraph);
+
+        com.shravan.jcode_intelligence.service.impl.RetrievalServiceImpl service =
+                new com.shravan.jcode_intelligence.service.impl.RetrievalServiceImpl(
+                        new QueryIntentClassifier(),
+                        realSelector,
+                        new RetrievalReranker(config),
+                        symbolExtractor,
+                        config,
+                        retConfig,
+                        List.of(new RetrievalReranker(config)));
+
+        // 1. Caller topK = 50 (> configured rawTopK = 10 for METHOD) propagates through RetrievalServiceImpl
+        RetrievalService.RetrievalDiagnostics diag50 = service.retrieveWithDiagnostics(
+                "explain workflow", 50, repoId,
+                com.shravan.jcode_intelligence.dto.request.ChatMode.EXPLAIN_METHOD,
+                RetrievalStrategy.HYBRID, "heuristic");
+        assertEquals(50, testVectorStore.lastSearchRequest.getTopK(),
+                "Dense branch must fetch caller topK=50 instead of rawTopK=10");
+        assertEquals(50, lucene.lastTopK,
+                "Sparse branch must fetch caller topK=50 instead of rawTopK=10");
+        assertEquals(54, diag50.rawDocuments().size(),
+                "All 50 dense/sparse consensus hits + 4 graph hits must survive 3-list RRF");
+
+        // Subsequent default call must NOT see stale requestedTopKOverride from ThreadLocal
+        realSelector.retrieve("explain workflow", QueryIntent.METHOD, repoId, RetrievalStrategy.HYBRID);
+        assertEquals(config.getRawTopK(QueryIntent.METHOD), testVectorStore.lastSearchRequest.getTopK(),
+                "ThreadLocal requestedTopKOverride must not leak across calls");
+
+        // 2. Small configured rawTopK + 4 disjoint graph hits preserves all consensus hits
+        RetrievalConfig smallRetConfig = new RetrievalConfig();
+        smallRetConfig.setSparseEnabled(true);
+        smallRetConfig.setGraphEnabled(true);
+        smallRetConfig.setGraphWeight(QueryIntent.METHOD, 0.4);
+        IntentRetrievalConfig smallIntentConfig = new IntentRetrievalConfig() {
+            @Override public int getFinalTopK(QueryIntent intent) { return 2; }
+            @Override public int getRawTopK(QueryIntent intent) { return 4; }
+            @Override public double getSimilarityThreshold() { return 0.5; }
+        };
+        TestLuceneStore smallLucene = new TestLuceneStore(smallRetConfig);
+        smallLucene.defaultSearchResults = fiftyDocs.subList(0, 4);
+        RetrievalStrategySelector smallPoolSelector = new RetrievalStrategySelector(
+                testVectorStore, jdbc, symbolExtractor, smallIntentConfig, archBuilder,
+                new ObjectMapper(), Runnable::run, smallLucene, new ReciprocalRankFusion(smallRetConfig),
+                smallRetConfig, null, null, null, mockGraph);
+        List<Document> smallPool = smallPoolSelector.retrieve(
+                "explain workflow", QueryIntent.METHOD, repoId, RetrievalStrategy.HYBRID);
+        assertEquals(8, smallPool.size(),
+                "Graph hits must expand pool at small rawTopK=4 rather than evicting top dense/sparse consensus hits");
+        for (int i = 1; i <= 4; i++) {
+            String expectedId = "doc-" + i;
+            assertTrue(smallPool.stream().anyMatch(d -> expectedId.equals(d.getId())),
+                    "Top consensus hit " + expectedId + " must not be evicted by graph hits");
+        }
+
+        // 3. Respects maxCandidateDepth bound when requestedTopK exceeds it
+        retConfig.setMaxCandidateDepth(30);
+        List<Document> capped = realSelector.retrieve(
+                "explain workflow", QueryIntent.METHOD, repoId, RetrievalStrategy.HYBRID, 50);
+        assertEquals(30, testVectorStore.lastSearchRequest.getTopK());
+        assertEquals(30, capped.size(), "Effective limit must stay bounded by maxCandidateDepth");
+    }
+
+    @Test
+    @DisplayName("Degraded dense/sparse + SQL exact fallback and concurrent topK calls stay isolated without ThreadLocal leakage")
+    void testDegradedBranchesWithSqlAndGraphAndConcurrentTopKIsolation() throws Exception {
+        String repoId = "repo-degraded-conc";
+        RetrievalConfig retConfig = new RetrievalConfig();
+        retConfig.setSparseEnabled(true);
+        retConfig.setGraphEnabled(true);
+        retConfig.setGraphWeight(QueryIntent.METHOD, 0.4);
+        TestLuceneStore lucene = new TestLuceneStore(retConfig);
+
+        List<Document> manyDocs = new ArrayList<>();
+        for (int i = 1; i <= 30; i++) {
+            manyDocs.add(Document.builder()
+                    .id("s-" + i)
+                    .text("void step" + i + "() {}")
+                    .metadata(Map.of(
+                            "repositoryId", repoId, "type", "METHOD", "chunkId", "CS_" + i,
+                            "elementName", "step" + i, "filePath", "S" + i + ".java",
+                            "startLine", i * 10, "endLine", i * 10 + 5))
+                    .score(0.9 - (i * 0.01))
+                    .build());
+        }
+        Document sqlDoc = Document.builder()
+                .id("sql-exact")
+                .text("void okMethod() {}")
+                .metadata(Map.of(
+                        "repositoryId", repoId, "type", "METHOD", "chunkId", "C_SQLEXACT",
+                        "elementName", "okMethod", "filePath", "Sql.java", "startLine", 1, "endLine", 5))
+                .build();
+        Document graphDoc = Document.builder()
+                .id("graph-neigh")
+                .text("void neigh() {}")
+                .metadata(Map.of(
+                        "repositoryId", repoId, "type", "METHOD", "chunkId", "C_GN",
+                        "elementName", "neigh", "filePath", "Graph.java", "startLine", 1, "endLine", 5))
+                .build();
+
+        VectorStore failingDense = mock(VectorStore.class);
+        when(failingDense.similaritySearch(any(SearchRequest.class)))
+                .thenThrow(new RuntimeException("pgvector offline"));
+        lucene.defaultSearchResults = List.of(manyDocs.get(0));
+
+        JdbcTemplate jdbc = new TestJdbcTemplate() {
+            @Override
+            @SuppressWarnings("unchecked")
+            public <T> List<T> query(String sql, Object[] args, RowMapper<T> rowMapper) {
+                if (sql != null && sql.contains("WHERE id::text = ANY (?)")) {
+                    return (List<T>) List.of(graphDoc);
+                }
+                if (sql != null && (sql.contains("metadata->>'methodName' = ?") || sql.contains("metadata->>'elementName' = ?"))) {
+                    return (List<T>) List.of(sqlDoc);
+                }
+                return super.query(sql, args, rowMapper);
+            }
+        };
+
+        com.shravan.jcode_intelligence.graph.CodeGraphService mockGraph =
+                mock(com.shravan.jcode_intelligence.graph.CodeGraphService.class);
+        when(mockGraph.expandConnectedNodes(
+                org.mockito.ArgumentMatchers.eq(repoId), any(), any(),
+                any(com.shravan.jcode_intelligence.graph.GraphTraversalOptions.class)))
+                .thenReturn(new com.shravan.jcode_intelligence.graph.CodeGraphService.GraphRetrievalOutcome(
+                        com.shravan.jcode_intelligence.graph.GraphCoherenceResult.coherent("gen1", "gen1"),
+                        List.of("graph-neigh"),
+                        List.of(new com.shravan.jcode_intelligence.graph.GraphTraversalHit(
+                                "graph-neigh", 0.88, 1, null, List.of()))));
+
+        RetrievalStrategySelector degradedSqlSelector = new RetrievalStrategySelector(
+                failingDense, jdbc, symbolExtractor, config, archBuilder,
+                new ObjectMapper(), Runnable::run, lucene, new ReciprocalRankFusion(retConfig),
+                retConfig, null, null, null, mockGraph);
+
+        List<Document> degradedOut = degradedSqlSelector.retrieve("okMethod()", QueryIntent.METHOD, repoId, RetrievalStrategy.HYBRID);
+        assertEquals(3, degradedOut.size(), "SQL exact match, sparse survivor, and graph neighbor must all be returned");
+        assertTrue(degradedOut.stream().allMatch(d ->
+                RetrievalConstants.STATUS_DEGRADED_DENSE_FAILED.equals(
+                        d.getMetadata().get(RetrievalConstants.METADATA_RETRIEVAL_STATUS))),
+                "All returned documents including SQL exact matches must carry DEGRADED_DENSE_FAILED status");
+
+        // Concurrent queries with differing caller topK on shared executor must remain isolated
+        testVectorStore.defaultSearchResults = manyDocs;
+        lucene.defaultSearchResults = manyDocs;
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(4);
+        java.util.concurrent.ExecutorService callers = java.util.concurrent.Executors.newFixedThreadPool(2);
+        try {
+            RetrievalStrategySelector concSelector = new RetrievalStrategySelector(
+                    testVectorStore, testJdbcTemplate, symbolExtractor, config, archBuilder,
+                    new ObjectMapper(), pool, lucene, new ReciprocalRankFusion(retConfig),
+                    retConfig, null, null, null, null);
+            var f25 = callers.submit(() -> concSelector.retrieveWithOutcome(
+                    "how flow works", QueryIntent.UNKNOWN, repoId, RetrievalStrategy.HYBRID, 25));
+            var f12 = callers.submit(() -> concSelector.retrieveWithOutcome(
+                    "how flow works", QueryIntent.UNKNOWN, repoId, RetrievalStrategy.HYBRID, 12));
+
+            RetrievalStrategySelector.RetrievalOutcome out25 = f25.get(5, java.util.concurrent.TimeUnit.SECONDS);
+            RetrievalStrategySelector.RetrievalOutcome out12 = f12.get(5, java.util.concurrent.TimeUnit.SECONDS);
+            assertEquals(25, out25.documents().size());
+            assertEquals(config.getRawTopK(QueryIntent.UNKNOWN), out12.documents().size());
+            assertNull(concSelector.consumeLastGraphOutcome(), "Caller ThreadLocal must remain clean after retrieveWithOutcome");
+        } finally {
+            callers.shutdownNow();
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    @DisplayName("Graph hydration uses native UUID PK predicate (= ANY (?::uuid[])), skips non-UUID IDs on relational DataSource, and enforces generation checks")
+    void testGraphHydrationNativeUuidLookupAndNonUuidHandling() throws Exception {
+        String repoId = "repo-uuid-hydrate";
+        RetrievalConfig retConfig = new RetrievalConfig();
+        retConfig.setSparseEnabled(false);
+        retConfig.setGraphEnabled(true);
+        retConfig.setGraphWeight(QueryIntent.WORKFLOW, 0.5);
+
+        String validUuid1 = UUID.randomUUID().toString();
+        String validUuid2MismatchGen = UUID.randomUUID().toString();
+        String nonUuidId = "not-a-uuid-id";
+
+        Document validDoc = Document.builder()
+                .id(validUuid1)
+                .text("void target() {}")
+                .metadata(Map.of(
+                        "repositoryId", repoId, "type", "METHOD", "chunkId", "C_VALID",
+                        "generationId", "gen-live", "filePath", "Target.java", "startLine", 1, "endLine", 5))
+                .build();
+        Document staleGenDoc = Document.builder()
+                .id(validUuid2MismatchGen)
+                .text("void stale() {}")
+                .metadata(Map.of(
+                        "repositoryId", repoId, "type", "METHOD", "chunkId", "C_STALE",
+                        "generationId", "gen-old", "filePath", "Stale.java", "startLine", 1, "endLine", 5))
+                .build();
+
+        List<String> capturedSql = new ArrayList<>();
+        List<Object[]> capturedArgs = new ArrayList<>();
+        javax.sql.DataSource mockDs = mock(javax.sql.DataSource.class);
+        JdbcTemplate relationalLikeJdbc = new TestJdbcTemplate() {
+            @Override
+            public javax.sql.DataSource getDataSource() {
+                return mockDs;
+            }
+
+            @Override
+            @SuppressWarnings("unchecked")
+            public <T> List<T> query(String sql, Object[] args, RowMapper<T> rowMapper) {
+                capturedSql.add(sql);
+                capturedArgs.add(args);
+                if (sql != null && sql.contains("WHERE id = ANY (?::uuid[])")) {
+                    return (List<T>) List.of(validDoc, staleGenDoc);
+                }
+                return super.query(sql, args, rowMapper);
+            }
+        };
+
+        testVectorStore.defaultSearchResults = List.of(Document.builder()
+                .id(UUID.randomUUID().toString())
+                .text("void seed() {}")
+                .metadata(Map.of("repositoryId", repoId, "type", "METHOD", "chunkId", "C_SEED",
+                        "filePath", "Seed.java", "startLine", 1, "endLine", 5))
+                .score(0.9)
+                .build());
+
+        com.shravan.jcode_intelligence.graph.CodeGraphService mockGraph =
+                mock(com.shravan.jcode_intelligence.graph.CodeGraphService.class);
+        when(mockGraph.expandConnectedNodes(
+                org.mockito.ArgumentMatchers.eq(repoId), any(), any(),
+                any(com.shravan.jcode_intelligence.graph.GraphTraversalOptions.class)))
+                .thenReturn(new com.shravan.jcode_intelligence.graph.CodeGraphService.GraphRetrievalOutcome(
+                        com.shravan.jcode_intelligence.graph.GraphCoherenceResult.coherent("gen-live", "gen-live"),
+                        List.of(validUuid1, validUuid2MismatchGen, nonUuidId),
+                        List.of(
+                                new com.shravan.jcode_intelligence.graph.GraphTraversalHit(validUuid1, 0.9, 1, null, List.of()),
+                                new com.shravan.jcode_intelligence.graph.GraphTraversalHit(validUuid2MismatchGen, 0.85, 1, null, List.of()),
+                                new com.shravan.jcode_intelligence.graph.GraphTraversalHit(nonUuidId, 0.8, 1, null, List.of()))));
+
+        RetrievalStrategySelector selectorUuid = new RetrievalStrategySelector(
+                testVectorStore, relationalLikeJdbc, symbolExtractor, config, archBuilder,
+                new ObjectMapper(), Runnable::run, null, new ReciprocalRankFusion(retConfig),
+                retConfig, null, null, null, mockGraph);
+
+        List<Document> out = selectorUuid.retrieve("seed workflow", QueryIntent.WORKFLOW, repoId, RetrievalStrategy.HYBRID);
+        assertTrue(out.stream().anyMatch(d -> validUuid1.equals(d.getId())),
+                "Valid matching-generation UUID graph hit must be hydrated");
+        assertFalse(out.stream().anyMatch(d -> validUuid2MismatchGen.equals(d.getId())),
+                "requiredGen mismatch must still exclude stale vector_store doc");
+
+        String hydrationSql = capturedSql.stream()
+                .filter(s -> s != null && s.contains("code_graph_nodes"))
+                .findFirst()
+                .orElseThrow();
+        assertTrue(hydrationSql.contains("WHERE id = ANY (?::uuid[])"),
+                "Hydration must use native UUID PK predicate instead of id::text = ANY (?): " + hydrationSql);
+        assertFalse(hydrationSql.contains("WHERE id::text = ANY (?)"),
+                "Hydration must never defeat PK index with id::text = ANY (?): " + hydrationSql);
+        assertTrue(hydrationSql.contains("AND EXISTS (SELECT 1 FROM code_graph_nodes n WHERE n.repository_id = ? AND n.generation_id = ?"),
+                "Hydration must preserve code_graph_nodes EXISTS generation check");
+
+        Object[] bindArgs = capturedArgs.get(capturedSql.indexOf(hydrationSql));
+        String[] boundUuids = assertInstanceOf(String[].class, bindArgs[0]);
+        assertEquals(List.of(validUuid1, validUuid2MismatchGen), Arrays.asList(boundUuids),
+                "Only parsed valid UUIDs must be bound into ?::uuid[], safely skipping non-UUID IDs");
+
+        // When only non-UUID IDs exist against a real relational DataSource, skip cleanly without querying id::text = ANY (?)
+        capturedSql.clear();
+        when(mockGraph.expandConnectedNodes(
+                org.mockito.ArgumentMatchers.eq(repoId), any(), any(),
+                any(com.shravan.jcode_intelligence.graph.GraphTraversalOptions.class)))
+                .thenReturn(new com.shravan.jcode_intelligence.graph.CodeGraphService.GraphRetrievalOutcome(
+                        com.shravan.jcode_intelligence.graph.GraphCoherenceResult.coherent("gen-live", "gen-live"),
+                        List.of(nonUuidId),
+                        List.of(new com.shravan.jcode_intelligence.graph.GraphTraversalHit(nonUuidId, 0.8, 1, null, List.of()))));
+        selectorUuid.retrieve("seed workflow", QueryIntent.WORKFLOW, repoId, RetrievalStrategy.HYBRID);
+        assertTrue(capturedSql.stream().noneMatch(s -> s != null && s.contains("WHERE id::text = ANY (?)")),
+                "Relational DataSource must never run id::text = ANY (?) scan on non-UUID IDs");
+    }
+
     // ── Test doubles ──────────────────────────────────────────
 
     private static class RetrievalStrategyStrategyWrapper extends RetrievalStrategySelector {
@@ -1824,6 +2376,7 @@ class RetrievalStrategySelectorTest {
         List<Document> defaultSearchResults = List.of();
         boolean throwError = false;
         int callCount = 0;
+        int lastTopK = -1;
 
         TestLuceneStore(RetrievalConfig config) {
             super(config, null, null);
@@ -1832,6 +2385,7 @@ class RetrievalStrategySelectorTest {
         @Override
         public List<Document> search(String repositoryId, String queryStr, int topK) {
             callCount++;
+            this.lastTopK = topK;
             if (throwError) {
                 throw new RuntimeException("Simulated Lucene index failure");
             }

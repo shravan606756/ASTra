@@ -409,6 +409,63 @@ class FixtureProjectChunkIdentityTest {
         }
     }
 
+    @Test
+    @DisplayName("Resolves inherited member types before package fallback and same-package Process before java.lang.Process")
+    void testInheritedMemberTypeAndSamePackageShadowingJavaLang() throws IOException {
+        Path project = tempDir.resolve("type-resolution-fixture");
+        writeJava(project, "src/main/java/p/Base.java", """
+                package p;
+
+                public class Base {
+                    public static class Item {}
+                }
+                """);
+        writeJava(project, "src/main/java/p/Process.java", """
+                package p;
+
+                public class Process {}
+                """);
+        writeJava(project, "src/main/java/p/Service.java", """
+                package p;
+
+                public class Service extends Base {
+                    public void handle(Item item) {}
+                    public void handle(Process proc) {}
+                }
+                """);
+        writeJava(project, "src/main/java/other/JdkProcessUser.java", """
+                package other;
+
+                public class JdkProcessUser {
+                    public void handle(Process proc) {}
+                }
+                """);
+
+        Pipeline p = createPipeline(new ChunkingConfig());
+        List<CodeChunk> chunks = parseProjectChunks(p, project, "repo-shadow");
+
+        CodeChunk itemOverload = chunks.stream()
+                .filter(c -> "METHOD".equals(c.getType()) && c.getIdentityKey() != null
+                        && c.getIdentityKey().equals("handle(p.Base.Item)"))
+                .findFirst().orElse(null);
+        assertNotNull(itemOverload, "Inherited member type p.Base.Item must resolve before package fallback p.Item");
+
+        CodeChunk pkgProcess = chunks.stream()
+                .filter(c -> "METHOD".equals(c.getType()) && c.getIdentityKey() != null
+                        && c.getIdentityKey().equals("handle(p.Process)"))
+                .findFirst().orElse(null);
+        assertNotNull(pkgProcess, "Same-package p.Process must resolve before java.lang.Process");
+
+        CodeChunk jdkProcess = chunks.stream()
+                .filter(c -> "METHOD".equals(c.getType()) && c.getIdentityKey() != null
+                        && c.getIdentityKey().equals("handle(java.lang.Process)"))
+                .findFirst().orElse(null);
+        assertNotNull(jdkProcess, "When no same-package Process exists, java.lang.Process must resolve");
+
+        assertNotEquals(pkgProcess.getId(), jdkProcess.getId(),
+                "p.Process and java.lang.Process overloads must yield distinct chunk IDs");
+    }
+
     private static Map<String, String> toChunkToDocIdMap(List<Document> docs) {
         Map<String, String> map = new LinkedHashMap<>();
         Set<String> seenIds = docs.stream().map(Document::getId).collect(Collectors.toSet());

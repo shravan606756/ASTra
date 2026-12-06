@@ -235,8 +235,8 @@ public class CallSiteExtractor {
             ResolvedMethodDeclaration resolved = call.resolve();
             String ownerFqn = safeQualifiedTypeName(resolved.declaringType());
             String ownerSimple = simpleTypeName(ownerFqn);
-            if (!cheapScope && ownerFqn != null) {
-                receiverType = new TypeInfo(ownerSimple, ownerFqn);
+            if (!cheapScope) {
+                receiverType = resolveScopeType(scope);
             }
             boolean isInterface = isInterfaceOrAbstractOwner(resolved);
 

@@ -10,6 +10,9 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -110,5 +113,76 @@ class TypeSolverSupportTest {
         SymbolReference<ResolvedReferenceTypeDeclaration> missing2 = solver.tryToSolveType("com.acme.DoesNotExist");
         assertFalse(missing1.isSolved());
         assertFalse(missing2.isSolved());
+    }
+
+    @Test
+    void inferSourceRootsHandlesCommentsBeforePackageAndLongHeadersUnderCustomRoot() throws Exception {
+        Path project = tempDir.resolve("repo");
+        Path customFile = project.resolve("custom/com/acme/LongHeader.java");
+        Files.createDirectories(customFile.getParent());
+
+        StringBuilder content = new StringBuilder();
+        content.append("/*\n");
+        content.append(" * Multi-line header comment mentioning fake declarations:\n");
+        content.append("public class FakeBeforePackage {\n");
+        content.append("protected interface IgnoredInterface {}\n");
+        for (int i = 0; i < 160; i++) {
+            content.append(" * License line ").append(i).append('\n');
+        }
+        content.append(" */\n");
+        content.append("// public class SingleLineCommentType\n");
+        content.append("package com.acme;\n");
+        content.append("public class LongHeader {}\n");
+        Files.writeString(customFile, content.toString());
+
+        Set<Path> roots = TypeSolverSupport.inferSourceRoots(project, List.of(customFile));
+        Path expectedCustomRoot = project.resolve("custom").toAbsolutePath().normalize();
+        assertTrue(roots.contains(expectedCustomRoot),
+                "Expected nonstandard root " + expectedCustomRoot + " but inferred " + roots);
+    }
+
+    @Test
+    void mapFilesCancelsBlockedWorkersImmediatelyOnFirstWorkerFailure() throws Exception {
+        List<Path> inputs = List.of(
+                Path.of("block.java"), Path.of("fail.java"), Path.of("third.java"), Path.of("fourth.java"));
+        CountDownLatch blockerEntered = new CountDownLatch(1);
+        CountDownLatch releaseBlocker = new CountDownLatch(1);
+        AtomicBoolean blockerWasInterrupted = new AtomicBoolean(false);
+
+        long startNanos = System.nanoTime();
+        IllegalStateException thrown = assertThrows(IllegalStateException.class, () ->
+                TypeSolverSupport.mapFilesWithPerWorkerContext(
+                        "fail-fast-test",
+                        "repo",
+                        inputs,
+                        2,
+                        () -> 1,
+                        (ctx, file) -> {
+                            String name = file.getFileName().toString();
+                            if ("block.java".equals(name)) {
+                                blockerEntered.countDown();
+                                try {
+                                    releaseBlocker.await(30, TimeUnit.SECONDS);
+                                } catch (InterruptedException ie) {
+                                    blockerWasInterrupted.set(true);
+                                    Thread.currentThread().interrupt();
+                                }
+                                return "blocked";
+                            }
+                            if ("fail.java".equals(name)) {
+                                try {
+                                    assertTrue(blockerEntered.await(5, TimeUnit.SECONDS));
+                                } catch (InterruptedException ignored) {
+                                    Thread.currentThread().interrupt();
+                                }
+                                throw new IllegalStateException("worker boom");
+                            }
+                            return name;
+                        }));
+        long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+
+        assertTrue(thrown.getMessage().contains("worker boom"));
+        assertTrue(elapsedMs < 5_000, "Coordinator must cancel blocked workers without waiting, took " + elapsedMs + "ms");
+        releaseBlocker.countDown();
     }
 }

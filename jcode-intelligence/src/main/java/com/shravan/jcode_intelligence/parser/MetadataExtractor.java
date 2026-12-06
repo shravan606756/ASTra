@@ -43,6 +43,21 @@ public class MetadataExtractor {
     public static final com.github.javaparser.ast.DataKey<String> RELATIVE_FILE_PATH_KEY =
             new com.github.javaparser.ast.DataKey<>() {};
 
+    private record CachedParsedCu(long lastModifiedMillis, CompilationUnit cu) {}
+
+    private static final com.github.javaparser.JavaParser TYPE_LOOKUP_PARSER =
+            new com.github.javaparser.JavaParser(
+                    new com.github.javaparser.ParserConfiguration()
+                            .setLanguageLevel(com.github.javaparser.ParserConfiguration.LanguageLevel.JAVA_21));
+    private static final int MAX_PARSED_CU_CACHE = 256;
+    private static final Map<java.nio.file.Path, CachedParsedCu> PARSED_CU_CACHE =
+            java.util.Collections.synchronizedMap(new LinkedHashMap<>(64, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<java.nio.file.Path, CachedParsedCu> eldest) {
+                    return size() > MAX_PARSED_CU_CACHE;
+                }
+            });
+
     // ── CompilationUnit-level extraction ──────────────────────
 
     public String getPackageName(CompilationUnit cu) {
@@ -471,13 +486,17 @@ public class MetadataExtractor {
         String first = segments.get(0);
         String tail = segments.size() > 1 ? "." + String.join(".", segments.subList(1, segments.size())) : "";
 
-        // 1. Enclosing owner / member types in enclosing type chain
+        // 1. Enclosing owner / member types in enclosing type chain and inherited supertypes
         Node cursor = contextNode;
         while (cursor != null) {
             if (cursor instanceof TypeDeclaration<?> ownerTd) {
                 TypeDeclaration<?> memberMatch = findDirectMemberType(ownerTd, first);
                 if (memberMatch != null) {
                     return new ErasedType(buildTypeFqn(memberMatch, pkg) + tail, true);
+                }
+                String inheritedMemberFqn = resolveInheritedMemberType(ownerTd, first, cu, new HashSet<>());
+                if (inheritedMemberFqn != null) {
+                    return new ErasedType(inheritedMemberFqn + tail, true);
                 }
                 if (ownerTd.getNameAsString().equals(first)) {
                     return new ErasedType(buildTypeFqn(ownerTd, pkg) + tail, true);
@@ -517,7 +536,12 @@ public class MetadataExtractor {
             return new ErasedType(explicitImports.get(first) + tail, true);
         }
 
-        // 4. Implicit java.lang.* built-in types (only when not shadowed by CU/imports)
+        // 4. Same-package type declared in another source file (takes precedence over java.lang.*)
+        if (!pkg.isBlank() && hasSamePackageTypeDeclaration(first, pkg, cu)) {
+            return new ErasedType(pkg + "." + String.join(".", segments), true);
+        }
+
+        // 5. Implicit java.lang.* built-in types (only when not shadowed by CU/imports/same-package type)
         if (isJavaLangClass(segments)) {
             return new ErasedType("java.lang." + String.join(".", segments), true);
         }
@@ -535,6 +559,239 @@ public class MetadataExtractor {
             return new ErasedType(joined, false);
         }
         return new ErasedType(pkg + "." + joined, false);
+    }
+
+    private String resolveInheritedMemberType(TypeDeclaration<?> ownerTd,
+                                                String targetSimpleName,
+                                                CompilationUnit originCu,
+                                                Set<String> visitedOwnerFqns) {
+        if (ownerTd == null || targetSimpleName == null || originCu == null) {
+            return null;
+        }
+        String originPkg = getPackageName(originCu);
+        String ownerFqn = buildTypeFqn(ownerTd, originPkg);
+        if (!visitedOwnerFqns.add(ownerFqn)) {
+            return null;
+        }
+
+        List<ClassOrInterfaceType> directParents = new ArrayList<>();
+        if (ownerTd instanceof ClassOrInterfaceDeclaration cid) {
+            directParents.addAll(cid.getExtendedTypes());
+            directParents.addAll(cid.getImplementedTypes());
+        } else if (ownerTd instanceof RecordDeclaration rd) {
+            directParents.addAll(rd.getImplementedTypes());
+        } else if (ownerTd instanceof EnumDeclaration ed) {
+            directParents.addAll(ed.getImplementedTypes());
+        }
+
+        for (ClassOrInterfaceType parentRef : directParents) {
+            List<String> parentSegs = extractRawTypeSegments(parentRef);
+            if (parentSegs.isEmpty()) {
+                continue;
+            }
+            ResolvedOwnerType anc = resolveOwnerTypeDeclaration(parentSegs, ownerTd, originCu);
+            if (anc == null || anc.typeDecl() == null) {
+                continue;
+            }
+            TypeDeclaration<?> memberMatch = findDirectMemberType(anc.typeDecl(), targetSimpleName);
+            if (memberMatch != null) {
+                return buildTypeFqn(memberMatch, anc.packageName());
+            }
+            String deeper = resolveInheritedMemberType(anc.typeDecl(), targetSimpleName, anc.cu(), visitedOwnerFqns);
+            if (deeper != null) {
+                return deeper;
+            }
+        }
+        return null;
+    }
+
+    private record ResolvedOwnerType(TypeDeclaration<?> typeDecl, CompilationUnit cu, String packageName) {}
+
+    private ResolvedOwnerType resolveOwnerTypeDeclaration(List<String> segments, Node contextNode, CompilationUnit cu) {
+        if (segments == null || segments.isEmpty() || cu == null) {
+            return null;
+        }
+        String first = segments.get(0);
+        String pkg = getPackageName(cu);
+
+        // 1. Check top-level or nested types in the same CompilationUnit
+        TypeDeclaration<?> inCu = findTypeInCuBySegments(cu, segments);
+        if (inCu != null) {
+            return new ResolvedOwnerType(inCu, cu, pkg);
+        }
+
+        // 2. Qualify FQN via imports or same-package name
+        String candidateFqn = null;
+        for (ImportDeclaration imp : cu.getImports()) {
+            if (!imp.isAsterisk() && !imp.isStatic()) {
+                String impName = imp.getNameAsString();
+                int lastDot = impName.lastIndexOf('.');
+                String simple = lastDot >= 0 ? impName.substring(lastDot + 1) : impName;
+                if (simple.equals(first)) {
+                    String tail = segments.size() > 1 ? "." + String.join(".", segments.subList(1, segments.size())) : "";
+                    candidateFqn = impName + tail;
+                    break;
+                }
+            }
+        }
+        if (candidateFqn == null) {
+            if (segments.size() >= 2 && Character.isLowerCase(first.charAt(0))) {
+                candidateFqn = String.join(".", segments);
+            } else if (!pkg.isBlank()) {
+                candidateFqn = pkg + "." + String.join(".", segments);
+            } else {
+                candidateFqn = String.join(".", segments);
+            }
+        }
+
+        CompilationUnit targetCu = loadCuForTypeFqn(cu, candidateFqn);
+        if (targetCu != null) {
+            String targetPkg = getPackageName(targetCu);
+            String remainder = candidateFqn;
+            if (!targetPkg.isBlank() && candidateFqn.startsWith(targetPkg + ".")) {
+                remainder = candidateFqn.substring(targetPkg.length() + 1);
+            }
+            List<String> relSegs = List.of(remainder.split("\\."));
+            TypeDeclaration<?> found = findTypeInCuBySegments(targetCu, relSegs);
+            if (found != null) {
+                return new ResolvedOwnerType(found, targetCu, targetPkg);
+            }
+        }
+        return null;
+    }
+
+    private static TypeDeclaration<?> findTypeInCuBySegments(CompilationUnit cu, List<String> segments) {
+        if (cu == null || segments == null || segments.isEmpty()) {
+            return null;
+        }
+        TypeDeclaration<?> current = null;
+        for (TypeDeclaration<?> top : cu.getTypes()) {
+            if (top.getNameAsString().equals(segments.get(0))) {
+                current = top;
+                break;
+            }
+        }
+        for (int i = 1; i < segments.size() && current != null; i++) {
+            current = findDirectMemberType(current, segments.get(i));
+        }
+        return current;
+    }
+
+    private static boolean hasSamePackageTypeDeclaration(String simpleName, String pkg, CompilationUnit cu) {
+        if (simpleName == null || simpleName.isBlank() || pkg == null || pkg.isBlank() || cu == null) {
+            return false;
+        }
+        Optional<java.nio.file.Path> dirOpt = cu.getStorage().map(s -> s.getDirectory());
+        if (dirOpt.isEmpty()) {
+            return false;
+        }
+        java.nio.file.Path packageDir = dirOpt.get();
+        java.nio.file.Path directFile = packageDir.resolve(simpleName + ".java");
+        if (java.nio.file.Files.isRegularFile(directFile)) {
+            CompilationUnit parsed = parseCachedCu(directFile);
+            if (parsed != null && pkg.equals(getStaticPackageName(parsed))) {
+                for (TypeDeclaration<?> td : parsed.getTypes()) {
+                    if (td.getNameAsString().equals(simpleName)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        // Also scan other .java files in the same package directory (e.g. package-private top-level types)
+        try (var stream = java.nio.file.Files.list(packageDir)) {
+            for (java.nio.file.Path candidate : (Iterable<java.nio.file.Path>) stream::iterator) {
+                if (!java.nio.file.Files.isRegularFile(candidate)
+                        || !candidate.getFileName().toString().endsWith(".java")
+                        || candidate.equals(directFile)) {
+                    continue;
+                }
+                CompilationUnit parsed = parseCachedCu(candidate);
+                if (parsed != null && pkg.equals(getStaticPackageName(parsed))) {
+                    for (TypeDeclaration<?> td : parsed.getTypes()) {
+                        if (td.getNameAsString().equals(simpleName)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return false;
+    }
+
+    private static CompilationUnit loadCuForTypeFqn(CompilationUnit originCu, String fqn) {
+        if (originCu == null || fqn == null || fqn.isBlank()) {
+            return null;
+        }
+        Optional<java.nio.file.Path> dirOpt = originCu.getStorage().map(s -> s.getDirectory());
+        if (dirOpt.isEmpty()) {
+            return null;
+        }
+        java.nio.file.Path sourceRoot = deriveSourceRoot(dirOpt.get(), getStaticPackageName(originCu));
+        if (sourceRoot == null) {
+            return null;
+        }
+        // Walk from longest FQN prefix down to resolve top-level or nested type files
+        String candidate = fqn;
+        while (!candidate.isBlank()) {
+            java.nio.file.Path javaFile = sourceRoot.resolve(candidate.replace('.', '/') + ".java");
+            if (java.nio.file.Files.isRegularFile(javaFile)) {
+                return parseCachedCu(javaFile);
+            }
+            int lastDot = candidate.lastIndexOf('.');
+            if (lastDot <= 0) {
+                break;
+            }
+            candidate = candidate.substring(0, lastDot);
+        }
+        return null;
+    }
+
+    private static java.nio.file.Path deriveSourceRoot(java.nio.file.Path packageDir, String packageName) {
+        if (packageDir == null) {
+            return null;
+        }
+        if (packageName == null || packageName.isBlank()) {
+            return packageDir;
+        }
+        String[] parts = packageName.split("\\.");
+        java.nio.file.Path cur = packageDir.toAbsolutePath().normalize();
+        for (int i = parts.length - 1; i >= 0; i--) {
+            if (cur == null || cur.getFileName() == null || !parts[i].equals(cur.getFileName().toString())) {
+                return packageDir;
+            }
+            cur = cur.getParent();
+        }
+        return cur;
+    }
+
+    private static String getStaticPackageName(CompilationUnit cu) {
+        return cu.getPackageDeclaration().map(pd -> pd.getNameAsString()).orElse("");
+    }
+
+    private static CompilationUnit parseCachedCu(java.nio.file.Path file) {
+        try {
+            java.nio.file.Path norm = file.toAbsolutePath().normalize();
+            long mtime = java.nio.file.Files.getLastModifiedTime(norm).toMillis();
+            CachedParsedCu cached = PARSED_CU_CACHE.get(norm);
+            if (cached != null && cached.lastModifiedMillis() == mtime) {
+                return cached.cu();
+            }
+            synchronized (TYPE_LOOKUP_PARSER) {
+                cached = PARSED_CU_CACHE.get(norm);
+                if (cached != null && cached.lastModifiedMillis() == mtime) {
+                    return cached.cu();
+                }
+                var res = TYPE_LOOKUP_PARSER.parse(norm);
+                if (res.isSuccessful() && res.getResult().isPresent()) {
+                    CompilationUnit parsed = res.getResult().get();
+                    PARSED_CU_CACHE.put(norm, new CachedParsedCu(mtime, parsed));
+                    return parsed;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
     }
 
     private static TypeDeclaration<?> findDirectMemberType(TypeDeclaration<?> owner, String name) {

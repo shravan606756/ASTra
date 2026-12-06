@@ -23,6 +23,8 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletionService;
+import java.util.concurrent.ExecutorCompletionService;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -53,7 +55,6 @@ public final class TypeSolverSupport {
             "/.mvn/", "/target/", "/build/", "/test_sourcecode/",
             "/src/test/resources/", "/test-resources/"
     );
-    private static final int PACKAGE_SCAN_MAX_LINES = 120;
     private static final long JAVAPARSER_SOLVER_CACHE_LIMIT = 64L;
     private static final int POSITIVE_TYPE_CACHE_LIMIT = 256;
     private static final int NEGATIVE_TYPE_CACHE_LIMIT = 16_384;
@@ -127,16 +128,42 @@ public final class TypeSolverSupport {
 
     private static String readPackageName(Path absFile) throws IOException {
         try (BufferedReader reader = Files.newBufferedReader(absFile)) {
-            for (int lineCount = 0; lineCount < PACKAGE_SCAN_MAX_LINES; lineCount++) {
-                String line = reader.readLine();
-                if (line == null) {
-                    break;
+            boolean inBlockComment = false;
+            String line;
+            while ((line = reader.readLine()) != null) {
+                StringBuilder code = new StringBuilder(line.length());
+                int len = line.length();
+                for (int i = 0; i < len; i++) {
+                    char c = line.charAt(i);
+                    if (inBlockComment) {
+                        if (c == '*' && i + 1 < len && line.charAt(i + 1) == '/') {
+                            inBlockComment = false;
+                            i++;
+                            code.append(' ');
+                        }
+                    } else if (c == '/' && i + 1 < len) {
+                        char next = line.charAt(i + 1);
+                        if (next == '/') {
+                            break;
+                        }
+                        if (next == '*') {
+                            inBlockComment = true;
+                            i++;
+                        } else {
+                            code.append(c);
+                        }
+                    } else {
+                        code.append(c);
+                    }
                 }
-                Matcher pkgMatcher = PACKAGE_DECL_PATTERN.matcher(line);
+                if (code.isEmpty()) {
+                    continue;
+                }
+                Matcher pkgMatcher = PACKAGE_DECL_PATTERN.matcher(code);
                 if (pkgMatcher.find()) {
                     return pkgMatcher.group(1);
                 }
-                if (TYPE_DECL_START_PATTERN.matcher(line).find()) {
+                if (TYPE_DECL_START_PATTERN.matcher(code).find()) {
                     break;
                 }
             }
@@ -246,9 +273,10 @@ public final class TypeSolverSupport {
         });
 
         try {
-            List<Future<?>> futures = new ArrayList<>(workers);
+            CompletionService<Void> completionService = new ExecutorCompletionService<>(pool);
+            List<Future<Void>> futures = new ArrayList<>(workers);
             for (int w = 0; w < workers; w++) {
-                futures.add(pool.submit(() -> {
+                futures.add(completionService.submit(() -> {
                     try {
                         C ctx = workerContextSupplier.get();
                         while (firstError.get() == null) {
@@ -267,17 +295,33 @@ public final class TypeSolverSupport {
                     } catch (Throwable t) {
                         firstError.compareAndSet(null, t);
                     }
+                    return null;
                 }));
             }
-            for (Future<?> future : futures) {
+            for (int w = 0; w < workers; w++) {
                 try {
-                    future.get();
+                    Future<Void> completedFuture = completionService.take();
+                    completedFuture.get();
+                    if (firstError.get() != null) {
+                        for (Future<Void> f : futures) {
+                            f.cancel(true);
+                        }
+                        break;
+                    }
                 } catch (InterruptedException ie) {
                     Thread.currentThread().interrupt();
                     firstError.compareAndSet(null, new IllegalStateException(stageName + " interrupted", ie));
+                    for (Future<Void> f : futures) {
+                        f.cancel(true);
+                    }
+                    break;
                 } catch (Exception e) {
                     Throwable cause = e.getCause() != null ? e.getCause() : e;
                     firstError.compareAndSet(null, cause);
+                    for (Future<Void> f : futures) {
+                        f.cancel(true);
+                    }
+                    break;
                 }
             }
         } finally {

@@ -553,6 +553,14 @@ class RetrievalEvaluatorTest {
         assertNull(evaluator.checkSymbolMatch("work", "Other", "work", "METHOD", "Service.work"),
                 "Qualified GT Service.work must NOT match element 'work' in unrelated class Other");
         assertNull(evaluator.checkSymbolMatch("work", "Other", "work", "METHOD", "Service#work"));
+
+        // Fully qualified & nested class names match CLASS / CONSTRUCTOR chunks while keeping method strictness
+        assertEquals("CLASS_DECLARATION_MATCH",
+                evaluator.checkSymbolMatch("Service", "Service", null, "CLASS", "com.acme.Service"));
+        assertEquals("CLASS_DECLARATION_MATCH",
+                evaluator.checkSymbolMatch("Inner", "Inner", null, "CLASS", "Outer.Inner"));
+        assertEquals("CONSTRUCTOR_MATCH",
+                evaluator.checkSymbolMatch("Service", "Service", "Service", "CONSTRUCTOR", "com.acme.Service"));
     }
 
     private Document createDocument(String filePath, String className, String elementName) {

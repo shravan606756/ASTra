@@ -983,6 +983,7 @@ public class AblationBenchmarkRunner {
             boolean graphEnabled,
             int graphMaxHops,
             int graphMaxTier,
+            double graphMinScoreThreshold,
             boolean parentEnrichmentEnabled,
             int maxContextDocuments,
             int maxContextSize,
@@ -996,6 +997,7 @@ public class AblationBenchmarkRunner {
                     rc.isGraphEnabled(),
                     rc.getGraphMaxHops(),
                     rc.getGraphMaxTier(),
+                    rc.getGraphMinScoreThreshold(),
                     ic.isParentEnrichmentEnabled(),
                     pb.getMaxContextDocuments(),
                     pb.getMaxContextSize(),
@@ -1010,6 +1012,7 @@ public class AblationBenchmarkRunner {
             rc.setGraphEnabled(graphEnabled);
             rc.setGraphMaxHops(graphMaxHops);
             rc.setGraphMaxTier(graphMaxTier);
+            rc.setGraphMinScoreThreshold(graphMinScoreThreshold);
             ic.setParentEnrichmentEnabled(parentEnrichmentEnabled);
             pb.setMaxContextDocuments(maxContextDocuments);
             pb.setMaxContextSize(maxContextSize);

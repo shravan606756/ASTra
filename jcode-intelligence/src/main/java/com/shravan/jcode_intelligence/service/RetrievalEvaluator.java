@@ -1017,6 +1017,14 @@ public class RetrievalEvaluator {
 
                 boolean classOk = expectedClass.equalsIgnoreCase(baseClass);
                 if (!classOk) {
+                    boolean isTypeChunk = "CLASS".equals(docType) || "INTERFACE".equals(docType)
+                            || "RECORD".equals(docType) || "ENUM".equals(docType);
+                    if (isTypeChunk && !baseGt.isBlank() && baseGt.equalsIgnoreCase(baseClass)) {
+                        return "CLASS_DECLARATION_MATCH";
+                    }
+                    if ("CONSTRUCTOR".equals(docType) && !baseGt.isBlank() && baseGt.equalsIgnoreCase(baseClass)) {
+                        return "CONSTRUCTOR_MATCH";
+                    }
                     return null;
                 }
                 boolean methodOk = !expectedMethod.isBlank()

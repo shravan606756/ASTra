@@ -859,8 +859,8 @@ class AblationBenchmarkRunnerTest {
                 "WEAK", "cS", "cT", "F.java", 1, 1, "C", "m()", "");
         assertEquals(3, weakEdge.edgeTier());
         assertEquals(0.25, weakEdge.edgeWeight(), 1e-9);
-        assertTrue(rc1.getGraphMinScoreThreshold() <= 0.25,
-                "Shared minScoreThreshold was restored cleanly after ablation run");
+        assertEquals(0.25, rc1.getGraphMinScoreThreshold(), 1e-9,
+                "Original graphMinScoreThreshold must be restored after ablation run");
         double decayedWeakScore = 1.0 * weakEdge.edgeWeight() * rc1.getGraphHopDecay();
         assertTrue(decayedWeakScore >= 0.15,
                 "Default-weight Tier 3 1-hop score (" + decayedWeakScore + ") passes shared benchmark threshold 0.15");
@@ -919,6 +919,8 @@ class AblationBenchmarkRunnerTest {
                 new RetrievalEvaluator(), pb, rc1, ic, mockStore, null);
         assertThrows(IllegalStateException.class,
                 () -> mixedGenRunner.runArms(suite, List.of(AblationArm.A2), retOnlyCfg));
+        assertEquals(0.25, rc1.getGraphMinScoreThreshold(), 1e-9,
+                "Original graphMinScoreThreshold must be restored even when ablation run throws");
     }
 
     private static RetrievalService mockService(Document d, String graphStatus, String fallbackReason) {

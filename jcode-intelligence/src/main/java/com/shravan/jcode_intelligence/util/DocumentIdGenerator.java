@@ -89,18 +89,25 @@ public final class DocumentIdGenerator {
         }
         String normalized = path.replace('\\', '/').trim();
         if (checkoutRoot != null) {
-            String slashRoot = checkoutRoot.toString().replace('\\', '/').trim();
-            while (slashRoot.endsWith("/") && slashRoot.length() > 1) {
-                slashRoot = slashRoot.substring(0, slashRoot.length() - 1);
-            }
+            String rawRoot = checkoutRoot.toString().replace('\\', '/').trim();
+            String slashRoot = normalizeAbsolutePathSpelling(rawRoot);
+            String normInput = normalizeAbsolutePathSpelling(normalized);
             if (!slashRoot.isEmpty()
                     && isAbsolutePathSpelling(slashRoot)
-                    && isAbsolutePathSpelling(normalized)
-                    && normalized.length() > slashRoot.length()
-                    && startsWithRootIgnoreWindowsDriveCase(normalized, slashRoot)
-                    && normalized.charAt(slashRoot.length()) == '/') {
-                String rel = normalized.substring(slashRoot.length() + 1);
-                return stripLeadingSlashes(normalizeDotSegments(rel));
+                    && isAbsolutePathSpelling(normInput)
+                    && startsWithRootIgnoreWindowsDriveCase(normInput, slashRoot)) {
+                if (normInput.length() == slashRoot.length()) {
+                    return "";
+                }
+                if (slashRoot.endsWith("/")) {
+                    // Drive root like "C:/" or POSIX "/"
+                    String rel = normInput.substring(slashRoot.length());
+                    return stripLeadingSlashes(normalizeDotSegments(rel));
+                }
+                if (normInput.charAt(slashRoot.length()) == '/') {
+                    String rel = normInput.substring(slashRoot.length() + 1);
+                    return stripLeadingSlashes(normalizeDotSegments(rel));
+                }
             }
             try {
                 java.nio.file.Path cp = java.nio.file.Path.of(normalized);
@@ -126,6 +133,25 @@ public final class DocumentIdGenerator {
             normalized = normalized.substring(3);
         }
         return stripLeadingSlashes(normalized);
+    }
+
+    private static String normalizeAbsolutePathSpelling(String slashPath) {
+        if (slashPath == null || slashPath.isEmpty()) {
+            return "";
+        }
+        if (slashPath.length() >= 3
+                && Character.isLetter(slashPath.charAt(0))
+                && slashPath.charAt(1) == ':'
+                && slashPath.charAt(2) == '/') {
+            String prefix = slashPath.substring(0, 3);
+            String rest = normalizeDotSegments(slashPath.substring(3));
+            return rest.isEmpty() ? prefix : prefix + rest;
+        }
+        if (slashPath.startsWith("/")) {
+            String rest = normalizeDotSegments(slashPath.substring(1));
+            return rest.isEmpty() ? "/" : "/" + rest;
+        }
+        return slashPath;
     }
 
     private static boolean isAbsolutePathSpelling(String slashPath) {
@@ -310,32 +336,42 @@ public final class DocumentIdGenerator {
             return name + "()";
         }
 
-        // Split parameters by comma respecting angle brackets (generics)
-        List<String> rawParams = new ArrayList<>();
-        int depth = 0;
-        int start = 0;
-        for (int i = 0; i < paramsInside.length(); i++) {
-            char c = paramsInside.charAt(i);
-            if (c == '<') depth++;
-            else if (c == '>') depth--;
-            else if (c == ',' && depth == 0) {
-                rawParams.add(paramsInside.substring(start, i).trim());
-                start = i + 1;
-            }
+        // Strip annotations across the full parameter list first so quoted literals or commas inside @Ann(...) never break splitting
+        String strippedParamsInside = stripTypeAnnotations(paramsInside).trim();
+        if (strippedParamsInside.isEmpty()) {
+            return name + "()";
         }
-        if (start < paramsInside.length()) {
-            rawParams.add(paramsInside.substring(start).trim());
-        }
+
+        // Split parameters by comma respecting generics, parentheses, braces, and quoted literals
+        List<String> rawParams = splitParametersSafely(strippedParamsInside);
 
         List<String> paramTypes = new ArrayList<>(rawParams.size());
         for (String param : rawParams) {
-            String cleanParam = stripTypeAnnotations(param).trim();
+            String cleanParam = param.trim();
             cleanParam = cleanParam.replaceAll("^(?:final|volatile)\\s+", "").trim();
+            if (cleanParam.isEmpty()) {
+                continue;
+            }
+
+            // Capture post-identifier array dimensions such as "String a[]" or "int m [] []"
+            StringBuilder trailingDims = new StringBuilder();
+            String withoutTrailingDims = cleanParam;
+            while (true) {
+                java.util.regex.Matcher dimMatcher = java.util.regex.Pattern
+                        .compile("^(.*?)\\s*(\\[\\s*\\])\\s*$")
+                        .matcher(withoutTrailingDims);
+                if (dimMatcher.matches() && !dimMatcher.group(1).trim().isEmpty()) {
+                    withoutTrailingDims = dimMatcher.group(1).trim();
+                    trailingDims.append("[]");
+                } else {
+                    break;
+                }
+            }
 
             int pDepth = 0;
             int lastSpaceOutsideGenerics = -1;
-            for (int i = 0; i < cleanParam.length(); i++) {
-                char c = cleanParam.charAt(i);
+            for (int i = 0; i < withoutTrailingDims.length(); i++) {
+                char c = withoutTrailingDims.charAt(i);
                 if (c == '<') pDepth++;
                 else if (c == '>') pDepth--;
                 else if (Character.isWhitespace(c) && pDepth == 0) {
@@ -345,10 +381,10 @@ public final class DocumentIdGenerator {
 
             String typeOnly;
             if (lastSpaceOutsideGenerics > 0) {
-                String typePart = cleanParam.substring(0, lastSpaceOutsideGenerics).trim();
-                String namePart = cleanParam.substring(lastSpaceOutsideGenerics + 1).trim();
+                String typePart = withoutTrailingDims.substring(0, lastSpaceOutsideGenerics).trim();
+                String namePart = withoutTrailingDims.substring(lastSpaceOutsideGenerics + 1).trim();
                 if (isValidJavaIdentifier(namePart)) {
-                    typeOnly = typePart;
+                    typeOnly = typePart + trailingDims;
                 } else {
                     typeOnly = cleanParam;
                 }
@@ -361,32 +397,88 @@ public final class DocumentIdGenerator {
         return name + "(" + String.join(",", paramTypes) + ")";
     }
 
+    private static List<String> splitParametersSafely(String params) {
+        List<String> rawParams = new ArrayList<>();
+        int angleDepth = 0;
+        int parenDepth = 0;
+        int braceDepth = 0;
+        int start = 0;
+        int len = params.length();
+        for (int i = 0; i < len; i++) {
+            char c = params.charAt(i);
+            if (c == '"' || c == '\'') {
+                i = skipQuotedLiteral(params, i, c) - 1;
+                continue;
+            }
+            if (c == '<') angleDepth++;
+            else if (c == '>' && angleDepth > 0) angleDepth--;
+            else if (c == '(') parenDepth++;
+            else if (c == ')' && parenDepth > 0) parenDepth--;
+            else if (c == '{') braceDepth++;
+            else if (c == '}' && braceDepth > 0) braceDepth--;
+            else if (c == ',' && angleDepth == 0 && parenDepth == 0 && braceDepth == 0) {
+                rawParams.add(params.substring(start, i).trim());
+                start = i + 1;
+            }
+        }
+        if (start < len) {
+            rawParams.add(params.substring(start).trim());
+        }
+        return rawParams;
+    }
+
+    private static int skipQuotedLiteral(String input, int openIndex, char quoteChar) {
+        int i = openIndex + 1;
+        int len = input.length();
+        while (i < len) {
+            char ch = input.charAt(i++);
+            if (ch == '\\' && i < len) {
+                i++;
+            } else if (ch == quoteChar) {
+                break;
+            }
+        }
+        return i;
+    }
+
     private static String stripTypeAnnotations(String input) {
         if (input == null || input.indexOf('@') < 0) {
             return input == null ? "" : input;
         }
         StringBuilder out = new StringBuilder(input.length());
         int i = 0;
-        while (i < input.length()) {
+        int len = input.length();
+        while (i < len) {
             char c = input.charAt(i);
+            if (c == '"' || c == '\'') {
+                int end = skipQuotedLiteral(input, i, c);
+                out.append(input, i, end);
+                i = end;
+                continue;
+            }
             if (c == '@') {
                 i++;
-                while (i < input.length() && (Character.isJavaIdentifierPart(input.charAt(i)) || input.charAt(i) == '.')) {
+                while (i < len && (Character.isJavaIdentifierPart(input.charAt(i)) || input.charAt(i) == '.')) {
                     i++;
                 }
-                while (i < input.length() && Character.isWhitespace(input.charAt(i))) {
+                while (i < len && Character.isWhitespace(input.charAt(i))) {
                     i++;
                 }
-                if (i < input.length() && input.charAt(i) == '(') {
+                if (i < len && input.charAt(i) == '(') {
                     int parenDepth = 1;
                     i++;
-                    while (i < input.length() && parenDepth > 0) {
+                    while (i < len && parenDepth > 0) {
                         char pc = input.charAt(i++);
-                        if (pc == '(') parenDepth++;
-                        else if (pc == ')') parenDepth--;
+                        if (pc == '"' || pc == '\'') {
+                            i = skipQuotedLiteral(input, i - 1, pc);
+                        } else if (pc == '(') {
+                            parenDepth++;
+                        } else if (pc == ')') {
+                            parenDepth--;
+                        }
                     }
                 }
-                while (i < input.length() && Character.isWhitespace(input.charAt(i))) {
+                while (i < len && Character.isWhitespace(input.charAt(i))) {
                     i++;
                 }
                 continue;

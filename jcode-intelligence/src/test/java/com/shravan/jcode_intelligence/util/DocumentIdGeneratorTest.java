@@ -433,5 +433,34 @@ class DocumentIdGeneratorTest {
         assertEquals("src/A.java",
                 DocumentIdGenerator.normalizeFilePath("C:\\workspace\\repo\\src\\..\\src\\.\\A.java",
                         java.nio.file.Path.of("C:\\workspace\\repo")));
+
+        // Checkout root itself containing dot segments on Unix and Windows spellings
+        assertEquals("src/A.java",
+                DocumentIdGenerator.normalizeFilePath("/workspace/repo/src/A.java",
+                        java.nio.file.Path.of("/workspace/sub/../repo/.")));
+        assertEquals("src/A.java",
+                DocumentIdGenerator.normalizeFilePath("d:\\workspace\\repo\\src\\A.java",
+                        java.nio.file.Path.of("D:\\workspace\\sub\\..\\repo\\.")));
+    }
+
+    @Test
+    @DisplayName("extractIdentityKeyFromSignature handles quoted annotation parens/commas and post-identifier array dimensions")
+    void testSignatureExtractionWithQuotedAnnotationsAndPostNameArrays() {
+        // Quoted unbalanced parens & escaped quotes inside annotation literal must preserve parameter types
+        assertEquals("f(String)", DocumentIdGenerator.extractIdentityKeyFromSignature(
+                "public void f(@Pattern(regexp = \"(abc\\\"def\", flags = 0) String input)"));
+        assertNotEquals(
+                DocumentIdGenerator.extractIdentityKeyFromSignature("public void f()"),
+                DocumentIdGenerator.extractIdentityKeyFromSignature("public void f(@Desc(\"(\") String input)"));
+
+        // Commas inside array-valued annotations must not split parameter list prematurely
+        assertEquals("g(List,int)", DocumentIdGenerator.extractIdentityKeyFromSignature(
+                "void g(@SuppressWarnings({\"a\", \"b\"}) List<String> items, int count)"));
+
+        // Post-identifier array dimensions must normalize identically to pre-identifier array dimensions
+        assertEquals("h(String[],int[][])",
+                DocumentIdGenerator.extractIdentityKeyFromSignature("void h(String[] names, int[][] matrix)"));
+        assertEquals("h(String[],int[][])",
+                DocumentIdGenerator.extractIdentityKeyFromSignature("void h(String names[], int matrix [] [])"));
     }
 }

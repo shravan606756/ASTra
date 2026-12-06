@@ -651,6 +651,89 @@ class RetrievalBenchmarkTest {
         assertTrue(allJson.contains("COHERENT_NO_HITS"));
     }
 
+    @Test
+    @DisplayName("Intent-gated graph skipping emits SKIPPED_BY_INTENT on CLASS/METHOD/SEARCH without incrementing graphFallbackCount")
+    void testIntentGatedGraphSkippingDoesNotCountAsFallback(@org.junit.jupiter.api.io.TempDir java.nio.file.Path historyTempDir) throws Exception {
+        RetrievalConfig rc = new RetrievalConfig();
+        rc.setGraphEnabled(true);
+        rc.setSparseEnabled(true);
+
+        com.shravan.jcode_intelligence.config.IntentRetrievalConfig ic = new com.shravan.jcode_intelligence.config.IntentRetrievalConfig();
+        String repoId = "repo-intent-gate";
+
+        org.springframework.ai.vectorstore.VectorStore vs = org.mockito.Mockito.mock(org.springframework.ai.vectorstore.VectorStore.class);
+        Document doc = new Document("doc-1", "public class Foo { void bar() {} }",
+                Map.of("repositoryId", repoId, "type", "METHOD", "chunkId", "C1", "filePath", "src/Foo.java"));
+        org.mockito.Mockito.when(vs.similaritySearch(org.mockito.ArgumentMatchers.any(org.springframework.ai.vectorstore.SearchRequest.class)))
+                .thenReturn(List.of(doc));
+
+        org.springframework.jdbc.core.JdbcTemplate jt = org.mockito.Mockito.mock(org.springframework.jdbc.core.JdbcTemplate.class);
+        org.mockito.Mockito.when(jt.query(org.mockito.ArgumentMatchers.anyString(),
+                        org.mockito.ArgumentMatchers.any(Object[].class),
+                        org.mockito.ArgumentMatchers.<org.springframework.jdbc.core.RowMapper<Object>>any()))
+                .thenReturn(List.of());
+
+        com.shravan.jcode_intelligence.graph.CodeGraphService mockGraph =
+                org.mockito.Mockito.mock(com.shravan.jcode_intelligence.graph.CodeGraphService.class);
+        org.mockito.Mockito.when(mockGraph.expandConnectedNodes(
+                        org.mockito.ArgumentMatchers.eq(repoId),
+                        org.mockito.ArgumentMatchers.any(),
+                        org.mockito.ArgumentMatchers.any(),
+                        org.mockito.ArgumentMatchers.any()))
+                .thenReturn(new com.shravan.jcode_intelligence.graph.CodeGraphService.GraphRetrievalOutcome(
+                        com.shravan.jcode_intelligence.graph.GraphCoherenceResult.coherent("g1", "g1"),
+                        List.of(), List.of()));
+
+        RetrievalStrategySelector realSelector = new RetrievalStrategySelector(
+                vs, jt, new SymbolExtractor(), ic, new ArchitectureContextBuilder(jt),
+                new com.fasterxml.jackson.databind.ObjectMapper(), Runnable::run, null,
+                new com.shravan.jcode_intelligence.sparse.fusion.ReciprocalRankFusion(rc),
+                rc, null, null, null, mockGraph);
+
+        RetrievalServiceImpl realService = new RetrievalServiceImpl(
+                intentClassifier, realSelector, new RetrievalReranker(ic),
+                new SymbolExtractor(), ic, rc, List.of(new RetrievalReranker(ic)));
+
+        RetrievalBenchmark benchmark = new RetrievalBenchmark(
+                realService, intentClassifier, datasetProvider, evaluator,
+                null, null, historyTempDir.toString(), rc);
+
+        // 1. Single-entity queries ONLY (CLASS, METHOD, SEARCH) -> SKIPPED_BY_INTENT, 0 expandConnectedNodes, 0 fallbacks
+        BenchmarkRequest singleReq = new BenchmarkRequest(repoId, List.of(
+                "Explain Foo class",
+                "What does bar method do",
+                "find references to baz"));
+        singleReq.setRetrievalConfiguration("HYBRID_RRF");
+        singleReq.setGraphEnabled(true);
+
+        BenchmarkResponse singleResp = benchmark.runBenchmark(singleReq);
+        assertEquals(0, singleResp.getSummary().getGraphFallbackCount(),
+                "Intent-gated skipping on CLASS/METHOD/SEARCH must not increment graphFallbackCount");
+        assertEquals("SKIPPED_BY_INTENT", singleResp.getGraphStatus());
+        assertNull(singleResp.getGraphFallbackReason());
+        assertTrue(singleResp.getResults().stream()
+                .allMatch(r -> "SKIPPED_BY_INTENT".equals(r.getGraphStatus())));
+        org.mockito.Mockito.verify(mockGraph, org.mockito.Mockito.never()).expandConnectedNodes(
+                org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any(),
+                org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any());
+
+        // 2. Mixed suite: CLASS/METHOD (SKIPPED_BY_INTENT) + WORKFLOW (COHERENT) -> 1 graph invocation, 0 fallbacks
+        BenchmarkRequest mixedReq = new BenchmarkRequest(repoId, List.of(
+                "Explain Foo class",
+                "How does the checkout workflow execute end to end"));
+        mixedReq.setRetrievalConfiguration("HYBRID_RRF");
+        mixedReq.setGraphEnabled(true);
+
+        BenchmarkResponse mixedResp = benchmark.runBenchmark(mixedReq);
+        assertEquals(0, mixedResp.getSummary().getGraphFallbackCount(),
+                "Mixed single-entity skipped + coherent workflow must report 0 fallbacks");
+        assertEquals("COHERENT_NO_HITS", mixedResp.getGraphStatus());
+        assertNull(mixedResp.getGraphFallbackReason());
+        org.mockito.Mockito.verify(mockGraph, org.mockito.Mockito.times(1)).expandConnectedNodes(
+                org.mockito.ArgumentMatchers.eq(repoId), org.mockito.ArgumentMatchers.any(),
+                org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any());
+    }
+
     // ── Stub Retrieval Service ────────────────────────────────
 
     private static class FixedDocumentsRetrievalService extends RetrievalServiceImpl {

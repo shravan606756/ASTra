@@ -514,6 +514,10 @@ public class RetrievalBenchmark {
         }
     }
 
+    private static boolean isIntentSkippedGraphStatus(String status) {
+        return "SKIPPED_BY_INTENT".equals(status) || "NOT_APPLICABLE_FOR_INTENT".equals(status);
+    }
+
     private static String resolveQueryGraphStatus(boolean effectiveGraphEnabled,
                                                   RetrievalStrategy queryStrategy,
                                                   String diagStatus) {
@@ -533,7 +537,7 @@ public class RetrievalBenchmark {
                                                   RetrievalStrategy queryStrategy,
                                                   String resolvedStatus,
                                                   String diagReason) {
-        if (!effectiveGraphEnabled || "COHERENT".equals(resolvedStatus)) {
+        if (!effectiveGraphEnabled || "COHERENT".equals(resolvedStatus) || isIntentSkippedGraphStatus(resolvedStatus)) {
             return null;
         }
         if (queryStrategy != RetrievalStrategy.HYBRID) {
@@ -567,6 +571,7 @@ public class RetrievalBenchmark {
         }
         int coherentCount = 0;
         int coherentWithHitsCount = 0;
+        int skippedByIntentCount = 0;
         int fallbackCount = 0;
         int notRunCount = 0;
         String singleFallbackStatus = null;
@@ -580,6 +585,8 @@ public class RetrievalBenchmark {
                 if (qr.getGraphCandidateCount() != null && qr.getGraphCandidateCount() > 0) {
                     coherentWithHitsCount++;
                 }
+            } else if (isIntentSkippedGraphStatus(st)) {
+                skippedByIntentCount++;
             } else if ("NOT_RUN".equals(st)) {
                 notRunCount++;
                 if (firstReason == null && qr.getGraphFallbackReason() != null && !qr.getGraphFallbackReason().isBlank()) {
@@ -607,6 +614,9 @@ public class RetrievalBenchmark {
             response.setGraphFallbackReason(firstReason);
         } else if (coherentCount > 0 && fallbackCount == 0 && notRunCount == 0) {
             response.setGraphStatus(coherentWithHitsCount > 0 ? "COHERENT" : "COHERENT_NO_HITS");
+            response.setGraphFallbackReason(null);
+        } else if (skippedByIntentCount > 0 && coherentCount == 0 && fallbackCount == 0 && notRunCount == 0) {
+            response.setGraphStatus("SKIPPED_BY_INTENT");
             response.setGraphFallbackReason(null);
         } else if (fallbackCount > 0 || notRunCount > 0) {
             response.setGraphStatus("PARTIAL_FALLBACK");

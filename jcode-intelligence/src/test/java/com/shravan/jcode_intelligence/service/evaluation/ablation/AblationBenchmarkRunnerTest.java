@@ -587,6 +587,113 @@ class AblationBenchmarkRunnerTest {
         assertEquals("COHERENT", coherentZeroMatch.queryResults().get(0).getGraphStatus());
         assertEquals(0, coherentZeroMatch.failuresAndFallbacks().graphFallbacks());
         assertEquals(0, coherentZeroMatch.failuresAndFallbacks().graphNotRunCount());
+
+        // 4. Graph-enabled arm (A9) with SKIPPED_BY_INTENT -> recorded explicitly with 0 fallbacks & 0 not-run
+        AblationBenchmarkRunner runnerSkippedByIntent = new AblationBenchmarkRunner(
+                mockService(plainDoc, "SKIPPED_BY_INTENT", null), new RetrievalEvaluator(), createPromptBuilder(),
+                new RetrievalConfig(), new IntentRetrievalConfig(), null, null);
+        ArmEvaluationResult skippedRes = runnerSkippedByIntent.runArms(suite, List.of(AblationArm.A9), cfg).armResults().get(0);
+        assertEquals("SKIPPED_BY_INTENT", skippedRes.queryResults().get(0).getGraphStatus());
+        assertEquals(0, skippedRes.failuresAndFallbacks().graphFallbacks());
+        assertEquals(0, skippedRes.failuresAndFallbacks().graphNotRunCount());
+    }
+
+    @Test
+    @DisplayName("ConfigSnapshot captures and restores graphIntentWeights and all graph knobs across normal and failing runs")
+    void testConfigSnapshotRestoresGraphIntentWeightsAndFieldsOnSuccessAndThrow() {
+        Document plainDoc = doc("p1", "src/main/java/com/acme/A.java", "A", "m", 1, 5, "void m() {}", Map.of("generationId", "g1"));
+        BenchmarkQueryDefinition q = new BenchmarkQueryDefinition(
+                "Q1", "Explain m", "Method", "ablation-repo", "METHOD",
+                List.of(new RelevantChunkDefinition("src/main/java/com/acme/A.java", "m", 1, 5, 3)),
+                null, List.of());
+        BenchmarkSuite suite = new BenchmarkSuite("snap-state", "", "1.0", "ablation-repo", List.of(q));
+        ArmInvariantConfig cfg = new ArmInvariantConfig(
+                "ablation-repo", "UNAVAILABLE:test", "heuristic", 5, 5, 4000, 200,
+                null, "rev-1", "stub-embed", "none",
+                new JudgeSettings("none", 0.0, false, "none"),
+                WarmColdState.COLD, 1L, 1024L, false);
+
+        RetrievalConfig rc = new RetrievalConfig();
+        rc.setDefaultGraphWeight(0.42);
+        rc.setGraphHopDecay(0.77);
+        rc.setGraphMaxFanoutPerNode(16);
+        rc.setGraphMaxVisitedNodes(120);
+        rc.setGraphMaxCandidates(14);
+        rc.setGraphMinScoreThreshold(0.28);
+        rc.setGraphWeight(QueryIntent.METHOD, 0.11);
+        rc.setGraphWeight(QueryIntent.WORKFLOW, 0.66);
+
+        RetrievalService mutatingService = new RetrievalService() {
+            @Override
+            public RetrievalDiagnostics retrieveWithDiagnostics(String query, int topK, String repositoryId,
+                                                                ChatMode mode, RetrievalStrategy strategy,
+                                                                String rerankingStrategy) {
+                rc.setDefaultGraphWeight(0.99);
+                rc.setGraphHopDecay(0.5);
+                rc.setGraphMaxFanoutPerNode(99);
+                rc.setGraphMaxVisitedNodes(500);
+                rc.setGraphMaxCandidates(88);
+                rc.setGraphWeight(QueryIntent.METHOD, 0.88);
+                rc.setGraphWeight(QueryIntent.WORKFLOW, 0.0);
+                return new RetrievalDiagnostics(List.of(plainDoc), List.of(plainDoc), Map.of("vector", 1),
+                        QueryIntent.METHOD, strategy, rerankingStrategy, 1L, 1L, 0L,
+                        rerankingStrategy, null, 512, 1, "COHERENT", null);
+            }
+            @Override public List<Document> retrieve(String query, int topK, String repositoryId, ChatMode mode, RetrievalStrategy strategy) { return List.of(); }
+            @Override public List<Document> retrieve(String query, int topK, String repositoryId, ChatMode mode) { return List.of(); }
+            @Override public List<Document> retrieve(String query, int topK, String repositoryId) { return List.of(); }
+            @Override public List<Document> retrieve(String query, int topK) { return List.of(); }
+            @Override public List<Document> retrieve(String query) { return List.of(); }
+        };
+
+        AblationBenchmarkRunner okRunner = new AblationBenchmarkRunner(
+                mutatingService, new RetrievalEvaluator(), createPromptBuilder(),
+                rc, new IntentRetrievalConfig(), null, null);
+        okRunner.runArms(suite, List.of(AblationArm.A7), cfg);
+
+        assertEquals(0.42, rc.getDefaultGraphWeight(), 1e-9);
+        assertEquals(0.77, rc.getGraphHopDecay(), 1e-9);
+        assertEquals(16, rc.getGraphMaxFanoutPerNode());
+        assertEquals(120, rc.getGraphMaxVisitedNodes());
+        assertEquals(14, rc.getGraphMaxCandidates());
+        assertEquals(0.28, rc.getGraphMinScoreThreshold(), 1e-9);
+        assertEquals(0.11, rc.getGraphWeight(QueryIntent.METHOD), 1e-9);
+        assertEquals(0.66, rc.getGraphWeight(QueryIntent.WORKFLOW), 1e-9);
+
+        // Throwing run via mixed generations across two queries must still restore every captured field
+        BenchmarkQueryDefinition q2 = new BenchmarkQueryDefinition(
+                "Q2", "Explain n", "Method", "ablation-repo", "METHOD",
+                List.of(new RelevantChunkDefinition("src/main/java/com/acme/B.java", "n", 1, 5, 3)),
+                null, List.of());
+        BenchmarkSuite twoQuerySuite = new BenchmarkSuite("snap-state-2", "", "1.0", "ablation-repo", List.of(q, q2));
+        Document badDoc = doc("p2", "src/main/java/com/acme/B.java", "B", "n", 1, 5, "void n() {}", Map.of("generationId", "g2"));
+        RetrievalService throwingMutatingService = new RetrievalService() {
+            int calls = 0;
+            @Override
+            public RetrievalDiagnostics retrieveWithDiagnostics(String query, int topK, String repositoryId,
+                                                                ChatMode mode, RetrievalStrategy strategy,
+                                                                String rerankingStrategy) {
+                rc.setGraphWeight(QueryIntent.METHOD, 0.99);
+                rc.setGraphMaxVisitedNodes(777);
+                Document d = (calls++ == 0) ? plainDoc : badDoc;
+                return new RetrievalDiagnostics(List.of(d), List.of(d), Map.of(),
+                        QueryIntent.METHOD, strategy, rerankingStrategy, 1L, 0L, 0L,
+                        rerankingStrategy, null, 512, 1, "COHERENT", null);
+            }
+            @Override public List<Document> retrieve(String query, int topK, String repositoryId, ChatMode mode, RetrievalStrategy strategy) { return List.of(); }
+            @Override public List<Document> retrieve(String query, int topK, String repositoryId, ChatMode mode) { return List.of(); }
+            @Override public List<Document> retrieve(String query, int topK, String repositoryId) { return List.of(); }
+            @Override public List<Document> retrieve(String query, int topK) { return List.of(); }
+            @Override public List<Document> retrieve(String query) { return List.of(); }
+        };
+        AblationBenchmarkRunner failRunner = new AblationBenchmarkRunner(
+                throwingMutatingService, new RetrievalEvaluator(), createPromptBuilder(),
+                rc, new IntentRetrievalConfig(), null, null);
+        assertThrows(RuntimeException.class, () -> failRunner.runArms(twoQuerySuite, List.of(AblationArm.A7), cfg));
+        assertEquals(0.11, rc.getGraphWeight(QueryIntent.METHOD), 1e-9);
+        assertEquals(0.66, rc.getGraphWeight(QueryIntent.WORKFLOW), 1e-9);
+        assertEquals(120, rc.getGraphMaxVisitedNodes());
+        assertEquals(0.28, rc.getGraphMinScoreThreshold(), 1e-9);
     }
 
     @Test

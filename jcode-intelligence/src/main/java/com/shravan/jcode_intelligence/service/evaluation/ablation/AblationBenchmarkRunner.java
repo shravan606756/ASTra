@@ -17,6 +17,7 @@ import com.shravan.jcode_intelligence.llm.LLMClient;
 import com.shravan.jcode_intelligence.llm.PromptBuilder;
 import com.shravan.jcode_intelligence.llm.PromptContextResult;
 import com.shravan.jcode_intelligence.model.QueryIntent;
+import com.shravan.jcode_intelligence.model.QueryIntent;
 import com.shravan.jcode_intelligence.model.RetrievalStrategy;
 import com.shravan.jcode_intelligence.model.benchmark.BenchmarkQueryDefinition;
 import com.shravan.jcode_intelligence.model.benchmark.BenchmarkSuite;
@@ -443,22 +444,28 @@ public class AblationBenchmarkRunner {
             }
             QueryIntent intent = diag.intent() != null ? diag.intent() : QueryIntent.UNKNOWN;
 
-            // Track fallback counts accurately (graphStatus == null on graph-enabled arm is NOT_RUN fallback)
+            // Track fallback counts accurately (graphStatus == null on graph-enabled arm is NOT_RUN fallback;
+            // explicit SKIPPED_BY_INTENT / NOT_APPLICABLE_FOR_INTENT is intentional non-failure gating)
             if (diag.fallbackReason() != null
                     || (!invariants.rerankingStrategy().equalsIgnoreCase(diag.actualReranker())
                     && "cross-encoder".equalsIgnoreCase(invariants.rerankingStrategy()))) {
                 acc.rerankerFallbacks++;
             }
             String effectiveQueryGraphStatus;
+            String rawGraphStatus = (diag.graphStatus() != null)
+                    ? diag.graphStatus().trim().toUpperCase(Locale.ROOT)
+                    : null;
             if (!arm.isGraphEnabled()) {
                 effectiveQueryGraphStatus = "DISABLED";
-            } else if (diag.graphStatus() == null || diag.graphStatus().isBlank()) {
+            } else if (rawGraphStatus == null || rawGraphStatus.isBlank()) {
                 acc.graphFallbacks++;
                 acc.graphNotRunCount++;
                 effectiveQueryGraphStatus = "NOT_RUN";
-            } else if (!"COHERENT".equalsIgnoreCase(diag.graphStatus().trim())) {
+            } else if ("SKIPPED_BY_INTENT".equals(rawGraphStatus) || "NOT_APPLICABLE_FOR_INTENT".equals(rawGraphStatus)) {
+                effectiveQueryGraphStatus = rawGraphStatus;
+            } else if (!"COHERENT".equals(rawGraphStatus)) {
                 acc.graphFallbacks++;
-                effectiveQueryGraphStatus = diag.graphStatus().trim().toUpperCase(Locale.ROOT);
+                effectiveQueryGraphStatus = rawGraphStatus;
             } else {
                 effectiveQueryGraphStatus = "COHERENT";
             }
@@ -984,6 +991,12 @@ public class AblationBenchmarkRunner {
             int graphMaxHops,
             int graphMaxTier,
             double graphMinScoreThreshold,
+            double graphHopDecay,
+            int graphMaxFanoutPerNode,
+            int graphMaxVisitedNodes,
+            int graphMaxCandidates,
+            double defaultGraphWeight,
+            Map<QueryIntent, Double> graphIntentWeights,
             boolean parentEnrichmentEnabled,
             int maxContextDocuments,
             int maxContextSize,
@@ -998,6 +1011,12 @@ public class AblationBenchmarkRunner {
                     rc.getGraphMaxHops(),
                     rc.getGraphMaxTier(),
                     rc.getGraphMinScoreThreshold(),
+                    rc.getGraphHopDecay(),
+                    rc.getGraphMaxFanoutPerNode(),
+                    rc.getGraphMaxVisitedNodes(),
+                    rc.getGraphMaxCandidates(),
+                    rc.getDefaultGraphWeight(),
+                    rc.getGraphIntentWeights(),
                     ic.isParentEnrichmentEnabled(),
                     pb.getMaxContextDocuments(),
                     pb.getMaxContextSize(),
@@ -1013,6 +1032,12 @@ public class AblationBenchmarkRunner {
             rc.setGraphMaxHops(graphMaxHops);
             rc.setGraphMaxTier(graphMaxTier);
             rc.setGraphMinScoreThreshold(graphMinScoreThreshold);
+            rc.setGraphHopDecay(graphHopDecay);
+            rc.setGraphMaxFanoutPerNode(graphMaxFanoutPerNode);
+            rc.setGraphMaxVisitedNodes(graphMaxVisitedNodes);
+            rc.setGraphMaxCandidates(graphMaxCandidates);
+            rc.setDefaultGraphWeight(defaultGraphWeight);
+            rc.replaceGraphIntentWeights(graphIntentWeights);
             ic.setParentEnrichmentEnabled(parentEnrichmentEnabled);
             pb.setMaxContextDocuments(maxContextDocuments);
             pb.setMaxContextSize(maxContextSize);

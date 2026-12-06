@@ -355,15 +355,8 @@ public class StreamingIndexingService {
         String graphGenId = (stagedSparseGenId != null)
                 ? stagedSparseGenId
                 : ((callSiteSession != null) ? callSiteSession.getGenerationId() : java.util.UUID.randomUUID().toString());
-        CodeGraphService.StreamingGraphSession graphSession = (codeGraphService != null)
-                ? codeGraphService.startStreamingSession(repoId, graphGenId, jobId, stagedSparseGenId, revision, projectRoot, eligibleFiles)
-                : null;
-
-        // Register job with worker and sub-batch hints and an unbounded total hint
-        embeddingQueue.registerJob(jobId, repoId, configuredWorkers, maxSubBatchSize, Integer.MAX_VALUE);
-        log.info(
-                "[LARGE REPO - STREAMING STEP 1] Registered streaming job '{}' for repository '{}' (workers: {}, subBatchSize: {}, pass threshold: {})",
-                jobId, repoId, configuredWorkers, maxSubBatchSize, threshold);
+        CodeGraphService.StreamingGraphSession graphSession = null;
+        boolean jobRegistered = false;
 
         Semaphore semaphore = new Semaphore(configuredWorkers);
         AtomicReference<Throwable> firstFailureRef = new AtomicReference<>();
@@ -384,6 +377,15 @@ public class StreamingIndexingService {
         int passCounter = 0;
 
         try {
+            embeddingQueue.registerJob(jobId, repoId, configuredWorkers, maxSubBatchSize, Integer.MAX_VALUE);
+            jobRegistered = true;
+            log.info(
+                    "[LARGE REPO - STREAMING STEP 1] Registered streaming job '{}' for repository '{}' (workers: {}, subBatchSize: {}, pass threshold: {})",
+                    jobId, repoId, configuredWorkers, maxSubBatchSize, threshold);
+            if (codeGraphService != null) {
+                graphSession = codeGraphService.startStreamingSession(
+                        repoId, graphGenId, jobId, stagedSparseGenId, revision, projectRoot, eligibleFiles);
+            }
             if (repositoryManagementService != null) {
                 preExistingVectorIds = repositoryManagementService.getRepositoryVectorIds(repoId);
                 if (preExistingVectorIds == null) {
@@ -569,17 +571,17 @@ public class StreamingIndexingService {
             }
             shutdownAndAwaitTermination(executor);
 
-            // 2. Mark job as failed in queue so writers discard drained batches
-            embeddingQueue.failJob(jobId, firstFailureRef.get());
-
-            // 3. Await in-flight persistence settlement before rolling back
+            // 2. Mark job as failed in queue and await persistence settlement only if job registration succeeded
             boolean settled = false;
-            try {
-                embeddingQueue.awaitJobSettled(jobId, Duration.ofSeconds(30));
-                settled = true;
-            } catch (Exception settleEx) {
-                log.warn("Timed out or interrupted waiting for in-flight persistence to settle for job '{}': {}",
-                        jobId, settleEx.getMessage());
+            if (jobRegistered) {
+                embeddingQueue.failJob(jobId, firstFailureRef.get());
+                try {
+                    embeddingQueue.awaitJobSettled(jobId, Duration.ofSeconds(30));
+                    settled = true;
+                } catch (Exception settleEx) {
+                    log.warn("Timed out or interrupted waiting for in-flight persistence to settle for job '{}': {}",
+                            jobId, settleEx.getMessage());
+                }
             }
 
             // 4. Discard uncommitted sparse, call-site, and code-graph sessions

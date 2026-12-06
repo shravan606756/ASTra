@@ -51,9 +51,11 @@ public final class TypeSolverSupport {
     private static final Pattern TYPE_DECL_START_PATTERN =
             Pattern.compile("^\\s*(?:public|protected|private|abstract|final|sealed|non-sealed|static)?\\s*"
                     + "(?:class|interface|enum|record|@interface)\\b");
-    private static final List<String> IGNORED_SOLVER_PATH_SEGMENTS = List.of(
-            "/.mvn/", "/target/", "/build/", "/test_sourcecode/",
-            "/src/test/resources/", "/test-resources/"
+    private static final List<String> IGNORED_BUILD_ROOT_SEGMENTS = List.of(
+            "/.mvn/", "/target/", "/build/"
+    );
+    private static final List<String> IGNORED_FIXTURE_SEGMENTS = List.of(
+            "/test_sourcecode/", "/src/test/resources/", "/test-resources/"
     );
     private static final long JAVAPARSER_SOLVER_CACHE_LIMIT = 64L;
     private static final int POSITIVE_TYPE_CACHE_LIMIT = 256;
@@ -83,7 +85,7 @@ public final class TypeSolverSupport {
                 if (candidate == null) {
                     continue;
                 }
-                if (isIgnoredSolverPath(abs, absProjectRoot)) {
+                if (isIgnoredSolverPath(candidate, abs, absProjectRoot)) {
                     fallbackRoots.add(candidate);
                 } else {
                     roots.add(candidate);
@@ -171,20 +173,30 @@ public final class TypeSolverSupport {
         return null;
     }
 
-    private static boolean isIgnoredSolverPath(Path absFile, Path absProjectRoot) {
-        String checkPath;
-        if (absProjectRoot != null && absFile.startsWith(absProjectRoot)) {
-            checkPath = absProjectRoot.relativize(absFile).toString();
-        } else {
-            checkPath = absFile.toString();
+    private static boolean isIgnoredSolverPath(Path candidateRoot, Path absFile, Path absProjectRoot) {
+        String relRoot = relativizeNormalized(candidateRoot, absProjectRoot);
+        for (String segment : IGNORED_BUILD_ROOT_SEGMENTS) {
+            if (relRoot.contains(segment)) {
+                return true;
+            }
         }
-        String normalized = "/" + checkPath.replace('\\', '/').toLowerCase(Locale.ROOT) + "/";
-        for (String segment : IGNORED_SOLVER_PATH_SEGMENTS) {
-            if (normalized.contains(segment)) {
+        String relFile = relativizeNormalized(absFile, absProjectRoot);
+        for (String segment : IGNORED_FIXTURE_SEGMENTS) {
+            if (relFile.contains(segment)) {
                 return true;
             }
         }
         return false;
+    }
+
+    private static String relativizeNormalized(Path absPath, Path absProjectRoot) {
+        String checkPath;
+        if (absProjectRoot != null && absPath.startsWith(absProjectRoot)) {
+            checkPath = absProjectRoot.relativize(absPath).toString();
+        } else {
+            checkPath = absPath.toString();
+        }
+        return "/" + checkPath.replace('\\', '/').toLowerCase(Locale.ROOT) + "/";
     }
 
     /**

@@ -185,4 +185,26 @@ class TypeSolverSupportTest {
         assertTrue(elapsedMs < 5_000, "Coordinator must cancel blocked workers without waiting, took " + elapsedMs + "ms");
         releaseBlocker.countDown();
     }
+
+    @Test
+    void inferSourceRootsRetainsMainRootForBuildNamedPackageAndResolvesCrossFileTypes() throws Exception {
+        Path project = tempDir.resolve("repo-build-pkg");
+        Path mainRoot = project.resolve("src/main/java");
+        Path buildPkgHelper = mainRoot.resolve("com/acme/build/BuildHelper.java");
+        Path buildPkgCaller = mainRoot.resolve("com/acme/build/BuildCaller.java");
+        Path otherMain = mainRoot.resolve("com/acme/Main.java");
+
+        Files.createDirectories(buildPkgHelper.getParent());
+        Files.writeString(buildPkgHelper, "package com.acme.build;\npublic class BuildHelper { public void run() {} }\n");
+        Files.writeString(buildPkgCaller, "package com.acme.build;\npublic class BuildCaller { void go(BuildHelper h) { h.run(); } }\n");
+        Files.writeString(otherMain, "package com.acme;\npublic class Main {}\n");
+
+        Set<Path> roots = TypeSolverSupport.inferSourceRoots(project, List.of(buildPkgHelper, buildPkgCaller, otherMain));
+        assertTrue(roots.contains(mainRoot.toAbsolutePath().normalize()),
+                "Package named 'build' must not exclude main source root: " + roots);
+
+        var solver = TypeSolverSupport.createTypeSolver(roots);
+        assertTrue(solver.tryToSolveType("com.acme.build.BuildHelper").isSolved());
+        assertTrue(solver.tryToSolveType("com.acme.build.BuildCaller").isSolved());
+    }
 }

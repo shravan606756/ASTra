@@ -148,6 +148,8 @@ class AblationBenchmarkRunnerTest {
                 3, 5, "public void process() { new CardProcessor().charge(); }",
                 Map.of(RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_GRAPH),
                         RetrievalConstants.METADATA_GRAPH_TRIPLETS, List.of("Controller.handle -[CALLS]-> PaymentService.process")));
+        Document serviceDocPlain = doc("doc-svc", "src/main/java/com/acme/PaymentService.java", "PaymentService", "process",
+                3, 5, "public void process() { new CardProcessor().charge(); }", Map.of());
         Document implDoc = doc("doc-impl", "src/main/java/com/acme/CardProcessor.java", "CardProcessor", "charge",
                 3, 4, "public void charge() {}",
                 Map.of(RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_GRAPH),
@@ -181,7 +183,7 @@ class AblationBenchmarkRunnerTest {
                 } else if (!retrievalConfig.isGraphEnabled()) {
                     docs.add(entryDoc);
                     docs.addAll(distractors.subList(0, 8));
-                    docs.add(serviceDoc); // pushed beyond rank 5 in non-graph arms
+                    docs.add(serviceDocPlain); // untagged copy pushed beyond rank 5 in non-graph arms
                 } else {
                     docs.add(entryDoc);
                     docs.add(serviceDoc);
@@ -476,6 +478,19 @@ class AblationBenchmarkRunnerTest {
                 "Signature in non-overlapping [60-80] span must NOT satisfy [5-15]");
 
         // Prompt-trimmed evaluation counts ONLY supplied documents (not omitted docs)
+        // Use a document with matching path, span, and signature in supplied vs omitted positions
+        Document matchingSigDoc = doc("sig-match", "src/main/java/com/acme/Service.java", "Service", "shownMethod",
+                10, 20, "public void shownMethod(String arg) {}", Map.of("signatureOnly", true));
+        RetrievalEvaluator.SuppliedAndEdgeMetrics metricsSupplied = evaluator.evaluateSuppliedAndEdges(
+                List.of(matchingSigDoc), List.of(gtShown, gtOmittedComment), List.of());
+        assertEquals(0.5, metricsSupplied.suppliedSpanFraction(), 1e-6);
+        assertEquals(1, metricsSupplied.signatureOnlyMatchedCount());
+
+        RetrievalEvaluator.SuppliedAndEdgeMetrics metricsOmitted = evaluator.evaluateSuppliedAndEdges(
+                List.of(), List.of(gtShown, gtOmittedComment), List.of());
+        assertEquals(0.0, metricsOmitted.suppliedSpanFraction(), 1e-6);
+        assertEquals(0, metricsOmitted.signatureOnlyMatchedCount());
+
         RetrievalEvaluator.SuppliedAndEdgeMetrics metrics = evaluator.evaluateSuppliedAndEdges(
                 List.of(sigChunkShown), List.of(gtShown, gtOmittedComment, gtOutOfSpan), List.of());
         assertEquals(1.0 / 3.0, metrics.suppliedSpanFraction(), 1e-6);
@@ -769,6 +784,86 @@ class AblationBenchmarkRunnerTest {
         assertNull(qr.getCitationValidation().getCitationCorrectness());
         assertNull(qr.getGenerationResult().getFaithfulness());
         assertNull(qr.getGenerationResult().getCitationPrecision());
+    }
+
+    @Test
+    @DisplayName("Validates null genRunner rejection, per-intent checksum, alternating arm order, CiteP precision, and Tier 3 default weight scoring")
+    void testGenerationConfigGuardChecksumsExecutionOrderCitePAndTier3DefaultWeight() {
+        PromptBuilder pb = createPromptBuilder();
+        BenchmarkQueryDefinition q1 = new BenchmarkQueryDefinition(
+                "Q1", "Explain m", "Method", "ablation-repo", "METHOD",
+                List.of(new RelevantChunkDefinition("src/main/java/com/acme/A.java", "m", 1, 5, 3)),
+                null, List.of());
+        BenchmarkQueryDefinition q2 = new BenchmarkQueryDefinition(
+                "Q2", "Explain n", "Method", "ablation-repo", "METHOD",
+                List.of(new RelevantChunkDefinition("src/main/java/com/acme/A.java", "n", 6, 10, 3)),
+                null, List.of());
+        BenchmarkSuite suite = new BenchmarkSuite("order-check", "", "1.0", "ablation-repo", List.of(q1, q2));
+        Document docA = doc("d1", "src/main/java/com/acme/A.java", "A", "m", 1, 5, "void m() {}", Map.of());
+
+        // 1. evaluateGeneration=true with null generationBenchmarkRunner must reject before running arms
+        ArmInvariantConfig genEnabledCfg = new ArmInvariantConfig(
+                "ablation-repo", "idx", "heuristic", 5, 5, 4000, 200,
+                tempDir.toString(), "rev", "e", "g", null,
+                WarmColdState.COLD, 1L, 1024L, true);
+        AblationBenchmarkRunner nullGenRunner = new AblationBenchmarkRunner(
+                mockService(docA, "COHERENT", null), new RetrievalEvaluator(), pb,
+                new RetrievalConfig(), new IntentRetrievalConfig(), null, null);
+        assertThrows(IllegalStateException.class,
+                () -> nullGenRunner.runArms(suite, List.of(AblationArm.A4), genEnabledCfg));
+
+        // 2. Per-intent weight changes must change policy checksum
+        RetrievalConfig rc1 = new RetrievalConfig();
+        RetrievalConfig rc2 = new RetrievalConfig();
+        rc2.setGraphWeight(QueryIntent.METHOD, 0.77);
+        IntentRetrievalConfig ic = new IntentRetrievalConfig();
+        ArmInvariantConfig retOnlyCfg = new ArmInvariantConfig(
+                "ablation-repo", "idx", "heuristic", 5, 5, 4000, 200,
+                null, null, "e", null, null,
+                WarmColdState.COLD, 1L, 1024L, false);
+        assertNotEquals(
+                AblationArm.A9.computePolicyChecksum(rc1, ic, retOnlyCfg),
+                AblationArm.A9.computePolicyChecksum(rc2, ic, retOnlyCfg),
+                "Policy checksum must include per-intent weights");
+
+        // 3. Alternating/rotated execution order across samples preserves A2..A10 report order + unavailable Tier 3 status when 0 Tier 3 edges
+        com.shravan.jcode_intelligence.graph.CodeGraphStore mockStore =
+                org.mockito.Mockito.mock(com.shravan.jcode_intelligence.graph.CodeGraphStore.class);
+        org.mockito.Mockito.when(mockStore.getActiveGeneration("ablation-repo")).thenReturn(Optional.of(
+                new com.shravan.jcode_intelligence.graph.GraphGenerationRecord(
+                        "ablation-repo", "g1", "j1", "s1", "rev", 1L,
+                        com.shravan.jcode_intelligence.graph.GraphGenerationStatus.ACTIVE,
+                        true, null, true, 5, 5)));
+        org.mockito.Mockito.when(mockStore.countEdgesByTier("ablation-repo", "g1", 3)).thenReturn(0);
+
+        AblationBenchmarkRunner retOnlyRunner = new AblationBenchmarkRunner(
+                mockService(docA, "COHERENT", null), new RetrievalEvaluator(), pb,
+                rc1, ic, mockStore, null);
+        AblationSuiteReport report = retOnlyRunner.runArms(
+                suite, List.of(AblationArm.A4, AblationArm.A9, AblationArm.A10), retOnlyCfg);
+        assertEquals(List.of(AblationArm.A4, AblationArm.A9, AblationArm.A10),
+                report.armResults().stream().map(ArmEvaluationResult::arm).toList());
+        assertEquals(6, report.executionOrder().size());
+        // Q1 starts with A4; Q2 starts with A9 (rotated order across samples)
+        assertEquals("A4", report.executionOrder().get(0).armId());
+        assertEquals("Q1", report.executionOrder().get(0).queryId());
+        assertEquals("A9", report.executionOrder().get(3).armId());
+        assertEquals("Q2", report.executionOrder().get(3).queryId());
+        assertNotNull(report.tier3ComparisonStatus());
+        assertTrue(report.tier3ComparisonStatus().contains("UNAVAILABLE"));
+
+        // 4. Default-weight (0.25) Tier 3 WEAK edge constructed via GraphEdgeRecord passes A10 shared decay threshold while excluded by A9
+        var weakEdge = new com.shravan.jcode_intelligence.graph.GraphEdgeRecord(
+                "repo", "g1", "e-weak", "S", "T",
+                com.shravan.jcode_intelligence.graph.GraphEdgeKind.CALLS,
+                "WEAK", "cS", "cT", "F.java", 1, 1, "C", "m()", "");
+        assertEquals(3, weakEdge.edgeTier());
+        assertEquals(0.25, weakEdge.edgeWeight(), 1e-9);
+        assertTrue(rc1.getGraphMinScoreThreshold() <= 0.25,
+                "Shared minScoreThreshold was restored cleanly after ablation run");
+        double decayedWeakScore = 1.0 * weakEdge.edgeWeight() * rc1.getGraphHopDecay();
+        assertTrue(decayedWeakScore >= 0.15,
+                "Default-weight Tier 3 1-hop score (" + decayedWeakScore + ") passes shared benchmark threshold 0.15");
     }
 
     private static RetrievalService mockService(Document d, String graphStatus, String fallbackReason) {

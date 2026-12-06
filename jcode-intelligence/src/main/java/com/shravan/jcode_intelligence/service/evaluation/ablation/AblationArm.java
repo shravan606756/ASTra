@@ -101,6 +101,11 @@ public enum AblationArm {
             canonical.put("graphMaxFanoutPerNode", retrievalConfig.getGraphMaxFanoutPerNode());
             canonical.put("graphMaxVisitedNodes", retrievalConfig.getGraphMaxVisitedNodes());
             canonical.put("graphMaxCandidates", retrievalConfig.getGraphMaxCandidates());
+            for (com.shravan.jcode_intelligence.model.QueryIntent intent : com.shravan.jcode_intelligence.model.QueryIntent.values()) {
+                canonical.put("intentDense." + intent.name(), retrievalConfig.getDenseWeight(intent));
+                canonical.put("intentSparse." + intent.name(), retrievalConfig.getSparseWeight(intent));
+                canonical.put("intentGraph." + intent.name(), retrievalConfig.getGraphWeight(intent));
+            }
         }
         if (intentConfig != null) {
             canonical.put("similarityThreshold", intentConfig.getSimilarityThreshold());

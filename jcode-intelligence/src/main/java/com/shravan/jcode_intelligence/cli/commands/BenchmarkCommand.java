@@ -33,7 +33,7 @@ public class BenchmarkCommand implements Command {
 
     private static final int COLLAPSED_PREVIEW_LIMIT = 5;
     private static final int MAX_PREVIEW_QUERY_CHARS = 42;
-    private static final Set<String> DETAILS_SUBCOMMANDS = Set.of("details", "questions", "results", "show");
+    private static final String DETAILS_SUBCOMMAND = "details";
 
     private final ApiClient apiClient;
     private final ShellContext context;
@@ -63,7 +63,8 @@ public class BenchmarkCommand implements Command {
 
     @Override
     public CommandResult execute(List<String> args) {
-        if (!args.isEmpty() && DETAILS_SUBCOMMANDS.contains(args.get(0).toLowerCase(Locale.ROOT))) {
+        if (!args.isEmpty() && DETAILS_SUBCOMMAND.equalsIgnoreCase(args.get(0))
+                && (args.size() == 1 || (args.size() == 2 && !isBenchmarkOption(args.get(1))))) {
             String selector = args.size() > 1 ? args.get(1) : "all";
             return handleDetailsSubcommand(selector);
         }
@@ -103,6 +104,13 @@ public class BenchmarkCommand implements Command {
                     graphEnabled = Boolean.FALSE;
                     graphFlagPassed = true;
                     i++;
+                } else if ("--repo".equalsIgnoreCase(arg) || "--repository".equalsIgnoreCase(arg)) {
+                    if (i + 1 < args.size() && !args.get(i + 1).startsWith("--")) {
+                        repositoryName = args.get(i + 1).trim();
+                        i += 2;
+                    } else {
+                        i++;
+                    }
                 } else if ("--details".equalsIgnoreCase(arg)
                         || "--expand".equalsIgnoreCase(arg)
                         || "--show-questions".equalsIgnoreCase(arg)) {
@@ -165,8 +173,11 @@ public class BenchmarkCommand implements Command {
             retrievalStrategy = "HYBRID_RRF";
         }
 
+        boolean interactiveRun = (suiteName == null && customQuestions.isEmpty());
+
         // Interactive prompts for missing parameters
         if (repositoryName == null || repositoryName.isBlank()) {
+            interactiveRun = true;
             String activeRepo = context != null ? context.getCurrentRepository() : null;
             if (activeRepo != null && !activeRepo.isBlank()) {
                 repositoryName = prompt("Enter repository name [default: " + activeRepo + "]: ");
@@ -278,7 +289,7 @@ public class BenchmarkCommand implements Command {
             if (context != null) {
                 context.setLastBenchmarkResponse(response);
             }
-            displayBenchmarkResults(response, showDetails);
+            displayBenchmarkResults(response, showDetails, interactiveRun);
         } catch (ApiException e) {
             consoleUI.stopProgressAnimation();
             consoleUI.printError("Benchmark execution failed: " + e.getMessage());
@@ -299,6 +310,28 @@ public class BenchmarkCommand implements Command {
         return "";
     }
 
+    private static boolean isBenchmarkOption(String arg) {
+        if (arg == null) {
+            return false;
+        }
+        String norm = arg.trim().toLowerCase(Locale.ROOT);
+        return norm.startsWith("-")
+                || "--repo".equals(norm)
+                || "--repository".equals(norm)
+                || "--suite".equals(norm)
+                || "--strategy".equals(norm)
+                || "--mode".equals(norm)
+                || "--top-k".equals(norm)
+                || "--topk".equals(norm)
+                || "--graph".equals(norm)
+                || "--no-graph".equals(norm)
+                || "--details".equals(norm)
+                || "--expand".equals(norm)
+                || "--show-questions".equals(norm)
+                || "--generate".equals(norm)
+                || "--source-root".equals(norm);
+    }
+
     private void printUsage() {
         consoleUI.printInfo("Usage:");
         consoleUI.printInfo("  benchmark                                                    Interactive execution");
@@ -307,6 +340,7 @@ public class BenchmarkCommand implements Command {
         consoleUI.printInfo("  benchmark <repository> \"<q1>\" [\"<q2>\" ...] [--generate]       Run custom questions");
         consoleUI.printInfo("  benchmark details [all|<#>|<start-end>]                      Inspect Question Results from last run");
         consoleUI.printInfo("  Options:");
+        consoleUI.printInfo("    --repo, --repository <id>  Target repository name (disambiguates from subcommands)");
         consoleUI.printInfo("    --strategy <mode>          DENSE_ONLY, SPARSE_ONLY, HYBRID_RRF, AUTO, or ChatMode");
         consoleUI.printInfo("    --graph / --no-graph       Enable or disable Code Graph expansion (HYBRID_RRF/AUTO)");
         consoleUI.printInfo("    --top-k <n>                Override retrieval topK (default: 5)");
@@ -344,7 +378,7 @@ public class BenchmarkCommand implements Command {
         return !"DENSE_ONLY".equals(norm) && !"SPARSE_ONLY".equals(norm);
     }
 
-    private void displayBenchmarkResults(BenchmarkResponse response, boolean showDetails) {
+    private void displayBenchmarkResults(BenchmarkResponse response, boolean showDetails, boolean interactiveRun) {
         BenchmarkSummaryDTO summary = response.getSummary();
         boolean hasFailures = summary != null && summary.getFailedQueries() > 0;
 
@@ -379,7 +413,7 @@ public class BenchmarkCommand implements Command {
                     "p95 Latency", "Max Latency", "Timeouts");
             String effStrategy = response.getEffectiveStrategy() != null ? response.getEffectiveStrategy()
                     : response.getRetrievalConfiguration();
-            String graphLabel = formatGraphLabel(effStrategy, response.getGraphEnabled());
+            String graphLabel = formatGraphLabel(effStrategy, response.getGraphEnabled(), response.getGraphStatus());
             perfTable.addRow(
                     effStrategy != null ? effStrategy : "-",
                     graphLabel,
@@ -389,6 +423,14 @@ public class BenchmarkCommand implements Command {
                     String.format("%.1f ms", summary.getMaxLatencyMs()),
                     String.valueOf(summary.getTimeoutCount()));
             consoleUI.printTable(perfTable);
+            if (response.getGraphFallbackReason() != null && !response.getGraphFallbackReason().isBlank()) {
+                consoleUI.printWarning("Graph RAG fallback (" + response.getGraphStatus() + "): "
+                        + response.getGraphFallbackReason());
+            } else if ("COHERENT_NO_HITS".equalsIgnoreCase(response.getGraphStatus())) {
+                consoleUI.printInfo("Graph RAG: Coherent graph traversed with 0 additional chunk hits.");
+            } else if ("NOT_RUN".equalsIgnoreCase(response.getGraphStatus())) {
+                consoleUI.printInfo("Graph RAG: Graph traversal did not execute for this run.");
+            }
             System.out.println();
         }
 
@@ -471,7 +513,7 @@ public class BenchmarkCommand implements Command {
                 printQuestionDetails(response, 0, results.size() - 1);
             } else {
                 printCollapsedQuestionPreview(results);
-                if (scanner != null && scanner.hasNextLine()) {
+                if (interactiveRun && scanner != null && scanner.hasNextLine()) {
                     String expandChoice = prompt(
                             "Expand detailed Question Results? [y/N / # / start-end]: ");
                     if (!expandChoice.isBlank()
@@ -534,6 +576,17 @@ public class BenchmarkCommand implements Command {
 
             System.out.printf("[%d/%d] %s (%s, %d ms, %d chunks)%n",
                     i + 1, total, qr.getQuery(), qStatus, latency, chunkCount);
+
+            if (qr.getGraphStatus() != null && !qr.getGraphStatus().isBlank()) {
+                StringBuilder graphLine = new StringBuilder("   Graph: ").append(qr.getGraphStatus());
+                if ("COHERENT".equalsIgnoreCase(qr.getGraphStatus()) && qr.getGraphCandidateCount() != null) {
+                    graphLine.append(" (").append(qr.getGraphCandidateCount()).append(" hit(s))");
+                }
+                if (qr.getGraphFallbackReason() != null && !qr.getGraphFallbackReason().isBlank()) {
+                    graphLine.append(" - ").append(qr.getGraphFallbackReason());
+                }
+                System.out.println(graphLine);
+            }
 
             if ("FAILED".equalsIgnoreCase(qStatus)) {
                 consoleUI.printError("   Error: " + qr.getErrorMessage());
@@ -622,9 +675,9 @@ public class BenchmarkCommand implements Command {
                     start = end;
                     end = tmp;
                 }
-                int clampedStart = Math.max(0, Math.min(total - 1, start - 1));
-                int clampedEnd = Math.max(0, Math.min(total - 1, end - 1));
-                return new int[] { clampedStart, clampedEnd };
+                int clampedStart = Math.max(1, Math.min(total, start));
+                int clampedEnd = Math.max(1, Math.min(total, end));
+                return new int[] { clampedStart - 1, clampedEnd - 1 };
             } catch (NumberFormatException e) {
                 return null;
             }
@@ -667,15 +720,23 @@ public class BenchmarkCommand implements Command {
         return matches + " match(es)";
     }
 
-    private static String formatGraphLabel(String strategy, Boolean graphEnabled) {
+    private static String formatGraphLabel(String strategy, Boolean graphEnabled, String graphStatus) {
         if ("DENSE".equalsIgnoreCase(strategy) || "SPARSE".equalsIgnoreCase(strategy)
                 || "DENSE_ONLY".equalsIgnoreCase(strategy) || "SPARSE_ONLY".equalsIgnoreCase(strategy)) {
             return "N/A (" + strategy + ")";
         }
-        if (graphEnabled == null) {
-            return "Default";
+        String base = graphEnabled == null ? "Default" : (graphEnabled ? "Enabled" : "Disabled");
+        if (graphStatus == null || graphStatus.isBlank()) {
+            return base;
         }
-        return graphEnabled ? "Enabled" : "Disabled";
+        String norm = graphStatus.trim().toUpperCase(Locale.ROOT);
+        if ("DISABLED".equals(norm)) {
+            return "Disabled";
+        }
+        if ("COHERENT_NO_HITS".equals(norm)) {
+            return base + " (COHERENT, 0 hits)";
+        }
+        return base + " (" + norm + ")";
     }
 
     private String formatPct(Double val) {

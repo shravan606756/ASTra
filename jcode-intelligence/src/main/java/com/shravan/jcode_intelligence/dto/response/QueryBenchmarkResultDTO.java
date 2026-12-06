@@ -21,6 +21,8 @@ public class QueryBenchmarkResultDTO {
     private String status; // "SUCCESS" or "FAILED"
     private String errorMessage;
     private String graphStatus;
+    private String graphFallbackReason;
+    private Integer graphCandidateCount;
     private List<RetrievedChunkDTO> retrievedChunks = new ArrayList<>();
     private QueryQualityMetricsDTO qualityMetrics;
     private QueryOperationalMetricsDTO operationalMetrics;
@@ -230,6 +232,22 @@ public class QueryBenchmarkResultDTO {
 
     public void setGraphStatus(String graphStatus) {
         this.graphStatus = graphStatus;
+    }
+
+    public String getGraphFallbackReason() {
+        return graphFallbackReason;
+    }
+
+    public void setGraphFallbackReason(String graphFallbackReason) {
+        this.graphFallbackReason = graphFallbackReason;
+    }
+
+    public Integer getGraphCandidateCount() {
+        return graphCandidateCount;
+    }
+
+    public void setGraphCandidateCount(Integer graphCandidateCount) {
+        this.graphCandidateCount = graphCandidateCount;
     }
 
     // ── Nested DTOs ──────────────────────────────────────────

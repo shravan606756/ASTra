@@ -15,8 +15,18 @@ import java.util.List;
 public record PromptContextResult(
         String promptText,
         List<Document> suppliedDocuments,
-        List<Document> omittedDocuments
+        List<Document> omittedDocuments,
+        List<String> renderedTriplets
 ) {
+    /**
+     * Backward-compatible constructor defaulting {@code renderedTriplets} to an empty list.
+     */
+    public PromptContextResult(String promptText,
+                               List<Document> suppliedDocuments,
+                               List<Document> omittedDocuments) {
+        this(promptText, suppliedDocuments, omittedDocuments, List.of());
+    }
+
     /**
      * Replaces null prompt text and null document lists with empty values and makes
      * unmodifiable copies of non-null lists. Document objects themselves are not copied.
@@ -27,6 +37,7 @@ public record PromptContextResult(
         promptText = (promptText != null) ? promptText : "";
         suppliedDocuments = (suppliedDocuments != null) ? List.copyOf(suppliedDocuments) : List.of();
         omittedDocuments = (omittedDocuments != null) ? List.copyOf(omittedDocuments) : List.of();
+        renderedTriplets = (renderedTriplets != null) ? List.copyOf(renderedTriplets) : List.of();
     }
 }
 

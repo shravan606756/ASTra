@@ -368,9 +368,23 @@ class BenchmarkCommandTest {
 
         BenchmarkCommand cmd = new BenchmarkCommand(mockClient, context, consoleUI,
                 new Scanner(new ByteArrayInputStream(new byte[0])));
-        CommandResult result = cmd.execute(List.of("javaparser", "--suite", "default", "--generate"));
+        PrintStream origOut = System.out;
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        CommandResult result;
+        try {
+            System.setOut(new PrintStream(baos, true, StandardCharsets.UTF_8));
+            result = cmd.execute(List.of("javaparser", "--suite", "default", "--generate", "--details"));
+        } finally {
+            System.setOut(origOut);
+        }
 
         assertEquals(CommandResult.SUCCESS, result);
+        String out = baos.toString(StandardCharsets.UTF_8);
+        assertTrue(out.contains("Generation Quality & Semantic Evaluation"));
+        assertTrue(out.contains("Question Results (1-1 of 1)"));
+        assertTrue(out.contains("Generation Status: SUCCESS"));
+        assertTrue(out.contains("Faithfulness: 95.0%"));
+        assertTrue(out.contains("Citations: 1 attempted, 1 valid syntax, 1 structurally valid"));
     }
 
     @Test
@@ -417,10 +431,23 @@ class BenchmarkCommandTest {
         BenchmarkCommand cmd = new BenchmarkCommand(mockClient, context, consoleUI,
                 new Scanner(new ByteArrayInputStream(new byte[0])));
 
-        // topK = 50 specified in CLI arguments
-        CommandResult result = cmd.execute(List.of("javaparser", "--suite", "default", "--top-k", "50"));
+        // topK = 50 specified in CLI arguments with --details to verify Question Results table rendering
+        PrintStream origOut = System.out;
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        CommandResult result;
+        try {
+            System.setOut(new PrintStream(baos, true, StandardCharsets.UTF_8));
+            result = cmd.execute(List.of("javaparser", "--suite", "default", "--top-k", "50", "--details"));
+        } finally {
+            System.setOut(origOut);
+        }
 
         assertEquals(CommandResult.SUCCESS, result);
+        String out = baos.toString(StandardCharsets.UTF_8);
+        assertTrue(out.contains("Question Results (1-1 of 1)"));
+        assertTrue(out.contains("How are visitors printed?"));
+        assertTrue(out.contains("PrintVisitor.java"));
+        assertTrue(out.contains("visit"));
     }
 
     @Test
@@ -473,8 +500,23 @@ class BenchmarkCommandTest {
         BenchmarkCommand cmd = new BenchmarkCommand(mockClient, context, consoleUI,
                 new Scanner(new ByteArrayInputStream(new byte[0])));
 
-        CommandResult result = cmd.execute(List.of("jp2", "--suite", "default", "--top-k", "50"));
+        PrintStream origOut = System.out;
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        CommandResult result;
+        try {
+            System.setOut(new PrintStream(baos, true, StandardCharsets.UTF_8));
+            result = cmd.execute(List.of("jp2", "--suite", "default", "--top-k", "50", "--details"));
+        } finally {
+            System.setOut(origOut);
+        }
+
         assertEquals(CommandResult.SUCCESS, result);
+        String out = baos.toString(StandardCharsets.UTF_8);
+        assertTrue(out.contains("Question Results (1-2 of 2)"));
+        assertTrue(out.contains("[1/2] Where is LexicalPreservingPrinter implemented?"));
+        assertTrue(out.contains("[2/2] Trace the LexicalPreservingPrinter setup and print workflow"));
+        assertTrue(out.contains("CompleteTest.java"));
+        assertTrue(out.contains("print"));
     }
 
     @Test
@@ -613,5 +655,72 @@ class BenchmarkCommandTest {
         } finally {
             System.setOut(origOut);
         }
+    }
+
+    @Test
+    @DisplayName("Allows 'results' as repository name with benchmark args and avoids consuming stdin after argument-driven preview")
+    void testResultsRepoNameDispatchAndNonBlockingPreviewAndRangeClamping() {
+        AtomicReference<BenchmarkRequest> captured = new AtomicReference<>();
+        List<QueryBenchmarkResultDTO> results = new ArrayList<>();
+        for (int i = 1; i <= 6; i++) {
+            QueryBenchmarkResultDTO qr = new QueryBenchmarkResultDTO(
+                    "Q" + i, "Query " + i, "Cat", "CLASS", "CLASS", true, "SUCCESS", null, List.of(), null, null);
+            qr.setGraphStatus("NOT_INDEXED");
+            qr.setGraphFallbackReason("No active graph");
+            results.add(qr);
+        }
+        BenchmarkSummaryDTO summary = new BenchmarkSummaryDTO();
+        summary.setTotalQueries(6);
+        summary.setSuccessfulQueries(6);
+        summary.setHasGroundTruth(false);
+
+        BenchmarkResponse response = new BenchmarkResponse("results", "default", "HYBRID_RRF", 5, summary, results);
+        response.setEffectiveStrategy("HYBRID");
+        response.setGraphEnabled(true);
+        response.setGraphStatus("NOT_INDEXED");
+        response.setGraphFallbackReason("No active graph");
+
+        ApiClient mockClient = new ApiClient("http://localhost:8080") {
+            @Override
+            public BenchmarkResponse runBenchmark(BenchmarkRequest request) {
+                captured.set(request);
+                return response;
+            }
+        };
+
+        // Pre-populate scanner with a subsequent shell command that MUST NOT be consumed by preview prompt
+        Scanner sharedScanner = new Scanner(new ByteArrayInputStream(
+                "next-shell-command\n".getBytes(StandardCharsets.UTF_8)));
+        BenchmarkCommand cmd = new BenchmarkCommand(mockClient, context, consoleUI, sharedScanner);
+
+        PrintStream origOut = System.out;
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        try {
+            System.setOut(new PrintStream(baos, true, StandardCharsets.UTF_8));
+            CommandResult res = cmd.execute(List.of("results", "--suite", "default", "--strategy", "HYBRID_RRF", "--graph"));
+            assertEquals(CommandResult.SUCCESS, res);
+            assertEquals("results", captured.get().getRepositoryName());
+            assertEquals("next-shell-command", sharedScanner.nextLine(),
+                    "Argument-driven preview must return without consuming stdin");
+
+            String out = baos.toString(StandardCharsets.UTF_8);
+            assertTrue(out.contains("Enabled (NOT_INDEXED)"));
+            assertTrue(out.contains("Graph RAG fallback (NOT_INDEXED): No active graph"));
+
+            baos.reset();
+            assertEquals(CommandResult.SUCCESS, cmd.execute(List.of("--repo", "details", "--suite", "default")));
+            assertEquals("details", captured.get().getRepositoryName());
+
+            baos.reset();
+            assertEquals(CommandResult.SUCCESS, cmd.execute(List.of("details", "1")));
+            assertTrue(baos.toString(StandardCharsets.UTF_8).contains("Graph: NOT_INDEXED - No active graph"));
+        } finally {
+            System.setOut(origOut);
+        }
+
+        // Range clamping: reversed range preserved & negative extreme avoids Integer.MIN_VALUE - 1 overflow
+        assertArrayEquals(new int[] { 0, 4 }, BenchmarkCommand.parseQuestionRange("5-1", 10));
+        assertArrayEquals(new int[] { 0, 0 }, BenchmarkCommand.parseQuestionRange("1-" + Integer.MIN_VALUE, 5));
+        assertArrayEquals(new int[] { 1, 4 }, BenchmarkCommand.parseQuestionRange("2-999", 5));
     }
 }

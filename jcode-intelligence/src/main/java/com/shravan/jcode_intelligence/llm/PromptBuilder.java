@@ -446,12 +446,14 @@ public class PromptBuilder {
         int maxCandidatePrefix = Math.min(candidates.size(), maxDocs);
         String chosenContext = null;
         List<Document> chosenSupplied = List.of();
+        List<String> chosenTriplets = List.of();
         Map<String, Map<String, Integer>> statsByRepo = new java.util.HashMap<>();
 
         // Find the largest contiguous prefix [0..k) whose actually rendered context obeys maxDocs & maxRenderedChars
         for (int k = maxCandidatePrefix; k >= 1; k--) {
             List<Document> prefix = candidates.subList(0, k);
             String repoForPrefix = resolveRepositoryId(repositoryId, prefix);
+            List<String> attemptTriplets = new ArrayList<>();
 
             if (architectureMode) {
                 Map<String, Integer> cachedStats = statsByRepo.computeIfAbsent(
@@ -463,20 +465,22 @@ public class PromptBuilder {
                     continue;
                 }
                 String rendered = graphFormat
-                        ? renderGraphArchitectureContext(archContext, archSupplied, maxRenderedChars, k == 1)
+                        ? renderGraphArchitectureContext(archContext, archSupplied, maxRenderedChars, k == 1, attemptTriplets)
                         : trimWithinRenderedBudget(architectureAnalyzer.analyzeAndFormat(archContext), maxRenderedChars);
                 if (rendered != null && rendered.length() <= maxRenderedChars) {
                     chosenContext = rendered;
                     chosenSupplied = archSupplied;
+                    chosenTriplets = List.copyOf(attemptTriplets);
                     break;
                 }
             } else {
                 String rendered = graphFormat
-                        ? renderGraphStructuredContext(prefix, maxRenderedChars, k == 1)
+                        ? renderGraphStructuredContext(prefix, maxRenderedChars, k == 1, attemptTriplets)
                         : trimWithinRenderedBudget(formatStructuredContext(prefix), maxRenderedChars);
                 if (rendered != null && rendered.length() <= maxRenderedChars) {
                     chosenContext = rendered;
                     chosenSupplied = List.copyOf(prefix);
+                    chosenTriplets = List.copyOf(attemptTriplets);
                     break;
                 }
             }
@@ -485,6 +489,7 @@ public class PromptBuilder {
         if (chosenContext == null) {
             chosenContext = maxRenderedChars >= EMPTY_CONTEXT_MESSAGE.length() ? EMPTY_CONTEXT_MESSAGE : "";
             chosenSupplied = List.of();
+            chosenTriplets = List.of();
         }
 
         Set<Document> suppliedIdentity = Collections.newSetFromMap(new IdentityHashMap<>());
@@ -505,7 +510,7 @@ public class PromptBuilder {
                 .replace("{{question}}", query != null ? query : "")
                 .replace("{{context}}", chosenContext);
 
-        return new PromptContextResult(promptText, chosenSupplied, omittedDocuments);
+        return new PromptContextResult(promptText, chosenSupplied, omittedDocuments, chosenTriplets);
     }
 
     private static String trimWithinRenderedBudget(String rendered, int maxRenderedChars) {
@@ -518,7 +523,8 @@ public class PromptBuilder {
 
     private String renderGraphStructuredContext(List<Document> documents,
                                                 int maxRenderedChars,
-                                                boolean allowWholeTripletSubset) {
+                                                boolean allowWholeTripletSubset,
+                                                List<String> renderedTripletsOut) {
         if (documents == null || documents.isEmpty()) {
             return maxRenderedChars >= EMPTY_CONTEXT_MESSAGE.length() ? EMPTY_CONTEXT_MESSAGE : "";
         }
@@ -570,7 +576,7 @@ public class PromptBuilder {
         }
 
         List<String> triplets = collectUniqueTriplets(documents);
-        if (!appendTripletsSection(sb, triplets, maxRenderedChars, allowWholeTripletSubset)) {
+        if (!appendTripletsSection(sb, triplets, maxRenderedChars, allowWholeTripletSubset, renderedTripletsOut)) {
             return null;
         }
 
@@ -581,7 +587,8 @@ public class PromptBuilder {
     private String renderGraphArchitectureContext(ArchitectureContext archContext,
                                                   List<Document> archSupplied,
                                                   int maxRenderedChars,
-                                                  boolean allowWholeTripletSubset) {
+                                                  boolean allowWholeTripletSubset,
+                                                  List<String> renderedTripletsOut) {
         String baseArch = architectureAnalyzer.analyzeAndFormat(archContext);
         StringBuilder sb = new StringBuilder(baseArch);
 
@@ -598,7 +605,7 @@ public class PromptBuilder {
         }
 
         List<String> triplets = collectUniqueTriplets(archSupplied);
-        if (!appendTripletsSection(sb, triplets, maxRenderedChars, allowWholeTripletSubset)) {
+        if (!appendTripletsSection(sb, triplets, maxRenderedChars, allowWholeTripletSubset, renderedTripletsOut)) {
             return null;
         }
 
@@ -617,7 +624,11 @@ public class PromptBuilder {
     private boolean appendTripletsSection(StringBuilder sb,
                                           List<String> triplets,
                                           int maxRenderedChars,
-                                          boolean allowWholeTripletSubset) {
+                                          boolean allowWholeTripletSubset,
+                                          List<String> renderedTripletsOut) {
+        if (renderedTripletsOut != null) {
+            renderedTripletsOut.clear();
+        }
         if (triplets == null || triplets.isEmpty()) {
             return trimTrailingNewlines(sb) <= maxRenderedChars;
         }
@@ -631,11 +642,13 @@ public class PromptBuilder {
         }
 
         int added = 0;
+        List<String> appended = new ArrayList<>();
         StringBuilder section = new StringBuilder(heading);
         for (String triplet : triplets) {
             String line = "- " + triplet + "\n";
             if (baseLen + section.length() + line.length() <= maxRenderedChars) {
                 section.append(line);
+                appended.add(triplet);
                 added++;
             } else {
                 if (!allowWholeTripletSubset) {
@@ -648,7 +661,13 @@ public class PromptBuilder {
             return false;
         }
         sb.append(section);
-        return trimTrailingNewlines(sb) <= maxRenderedChars;
+        if (trimTrailingNewlines(sb) <= maxRenderedChars) {
+            if (renderedTripletsOut != null) {
+                renderedTripletsOut.addAll(appended);
+            }
+            return true;
+        }
+        return false;
     }
 
     private void appendGraphDocumentBlock(StringBuilder sb, Document doc) {

@@ -301,6 +301,7 @@ public class GenerationBenchmarkRunner {
         long sumTotalTokens = 0L;
         boolean hasAnyTokens = false;
         int countQueriesWithTokens = 0;
+        int countQueriesWithPromptTokens = 0;
 
         double sumFaithfulness = 0.0;
         int countFaithfulness = 0;
@@ -369,16 +370,19 @@ public class GenerationBenchmarkRunner {
                 failedGenerations++;
             }
 
+            if (qr.getPromptTokens() != null) {
+                hasAnyTokens = true;
+                sumPromptTokens += qr.getPromptTokens();
+                countQueriesWithPromptTokens++;
+            }
+            if (qr.getCompletionTokens() != null) {
+                hasAnyTokens = true;
+                sumCompletionTokens += qr.getCompletionTokens();
+            }
             if (qr.getTotalTokens() != null) {
                 hasAnyTokens = true;
                 sumTotalTokens += qr.getTotalTokens();
                 countQueriesWithTokens++;
-                if (qr.getPromptTokens() != null) {
-                    sumPromptTokens += qr.getPromptTokens();
-                }
-                if (qr.getCompletionTokens() != null) {
-                    sumCompletionTokens += qr.getCompletionTokens();
-                }
             }
 
             if (cite != null) {
@@ -435,8 +439,10 @@ public class GenerationBenchmarkRunner {
             summary.setTotalPromptTokens(sumPromptTokens);
             summary.setTotalCompletionTokens(sumCompletionTokens);
             summary.setTotalTokens(sumTotalTokens);
-            summary.setAveragePromptTokens(countQueriesWithTokens > 0 ? round4((double) sumPromptTokens / countQueriesWithTokens) : null);
-            summary.setAverageTokensPerQuery(countQueriesWithTokens > 0 ? round4((double) sumTotalTokens / countQueriesWithTokens) : null);
+            summary.setAveragePromptTokens(countQueriesWithPromptTokens > 0
+                    ? round4((double) sumPromptTokens / countQueriesWithPromptTokens) : null);
+            summary.setAverageTokensPerQuery(countQueriesWithTokens > 0
+                    ? round4((double) sumTotalTokens / countQueriesWithTokens) : null);
         }
 
         summary.setAverageFaithfulness(countFaithfulness > 0 ? round4(sumFaithfulness / countFaithfulness) : null);

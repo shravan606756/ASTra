@@ -153,7 +153,46 @@ public final class AblationReport {
             double avgPromptTokens,
             long indexTimeMs,
             long peakHeapBytes,
-            int signatureOnlyMatchedCount
+            int signatureOnlyMatchedCount,
+            Double citationCorrectness
+    ) {
+        public ArmEvaluationMetrics(
+                Double recallAt5,
+                Double recallAt10,
+                Double recallAt20,
+                Double mrr,
+                Double ndcgAt10,
+                Double suppliedSpanFraction,
+                Double allEvidenceHitRate,
+                Double suppliedAllEvidenceHitRate,
+                Double contextPrecision,
+                Double edgePrecision,
+                Double edgeRecall,
+                Double faithfulness,
+                Double citationPrecision,
+                Double citationRecall,
+                double p50LatencyMs,
+                double p95LatencyMs,
+                long totalPromptTokens,
+                double avgPromptTokens,
+                long indexTimeMs,
+                long peakHeapBytes,
+                int signatureOnlyMatchedCount
+        ) {
+            this(recallAt5, recallAt10, recallAt20, mrr, ndcgAt10,
+                    suppliedSpanFraction, allEvidenceHitRate, suppliedAllEvidenceHitRate,
+                    contextPrecision, edgePrecision, edgeRecall,
+                    faithfulness, citationPrecision, citationRecall,
+                    p50LatencyMs, p95LatencyMs, totalPromptTokens, avgPromptTokens,
+                    indexTimeMs, peakHeapBytes, signatureOnlyMatchedCount, null);
+        }
+    }
+
+    public record ArmExecutionTiming(
+            String armId,
+            String queryId,
+            int executionIndex,
+            long rawLatencyMs
     ) {}
 
     public record ArmEvaluationResult(
@@ -172,10 +211,20 @@ public final class AblationReport {
             String suiteName,
             String repositoryId,
             ArmInvariantConfig invariants,
-            List<ArmEvaluationResult> armResults
+            List<ArmEvaluationResult> armResults,
+            List<ArmExecutionTiming> executionOrder,
+            String tier3ComparisonStatus
     ) {
+        public AblationSuiteReport(String suiteName,
+                                   String repositoryId,
+                                   ArmInvariantConfig invariants,
+                                   List<ArmEvaluationResult> armResults) {
+            this(suiteName, repositoryId, invariants, armResults, List.of(), null);
+        }
+
         public AblationSuiteReport {
             armResults = armResults != null ? List.copyOf(armResults) : List.of();
+            executionOrder = executionOrder != null ? List.copyOf(executionOrder) : List.of();
         }
 
         public String formatMarkdownTable() {
@@ -191,19 +240,26 @@ public final class AblationReport {
                     .append(" | Warm/Cold: ").append(invariants.warmColdState())
                     .append(" | IndexTimeMs: ").append(invariants.indexTimeMs())
                     .append(" | PeakHeapBytes: ").append(invariants.peakHeapBytes()).append('\n');
-            sb.append("| Arm | R@5 | R@10 | R@20 | MRR | nDCG@10 | SuppliedSpan | AllEvHR | CtxPrec | EdgeP | EdgeR | Faith | CiteP | CiteR | p50(ms) | p95(ms) | PromptTok | Fail | Fallbacks | PolicySHA |\n");
-            sb.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n");
+            if (tier3ComparisonStatus != null && !tier3ComparisonStatus.isBlank()) {
+                sb.append("- Tier3Comparison (A10): ").append(tier3ComparisonStatus).append('\n');
+            }
+            if (!executionOrder.isEmpty()) {
+                sb.append("- ExecutionOrderSamples: ").append(executionOrder.size())
+                        .append(" (alternating/rotated across samples)\n");
+            }
+            sb.append("| Arm | R@5 | R@10 | R@20 | MRR | nDCG@10 | SuppliedSpan | AllEvHR | CtxPrec | EdgeP | EdgeR | Faith | CiteP | CiteCorr | CiteR | p50(ms) | p95(ms) | PromptTok | Fail | Fallbacks | PolicySHA |\n");
+            sb.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n");
             for (ArmEvaluationResult r : armResults) {
                 ArmEvaluationMetrics m = r.metrics();
                 FailureAndFallbackCounts f = r.failuresAndFallbacks();
                 sb.append(String.format(Locale.ROOT,
-                        "| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %.1f | %.1f | %d (%.1f) | %d | d=%d,s=%d,g=%d,r=%d | %s |\n",
+                        "| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %.1f | %.1f | %d (%.1f) | %d | d=%d,s=%d,g=%d,r=%d | %s |\n",
                         r.arm().getArmId(),
                         fmt(m.recallAt5()), fmt(m.recallAt10()), fmt(m.recallAt20()),
                         fmt(m.mrr()), fmt(m.ndcgAt10()),
                         fmt(m.suppliedSpanFraction()), fmt(m.allEvidenceHitRate()), fmt(m.contextPrecision()),
                         fmt(m.edgePrecision()), fmt(m.edgeRecall()),
-                        fmt(m.faithfulness()), fmt(m.citationPrecision()), fmt(m.citationRecall()),
+                        fmt(m.faithfulness()), fmt(m.citationPrecision()), fmt(m.citationCorrectness()), fmt(m.citationRecall()),
                         m.p50LatencyMs(), m.p95LatencyMs(),
                         m.totalPromptTokens(), m.avgPromptTokens(),
                         f.failedQueries() + f.failedGenerations(),

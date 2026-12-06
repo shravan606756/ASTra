@@ -192,6 +192,19 @@ public class RetrievalEvaluator {
     public SuppliedAndEdgeMetrics evaluateSuppliedAndEdges(List<Document> suppliedDocuments,
                                                            List<RelevantChunkDefinition> groundTruths,
                                                            List<ExpectedEdgeDefinition> expectedEdges) {
+        return evaluateSuppliedAndEdges(suppliedDocuments, null, groundTruths, expectedEdges);
+    }
+
+    /**
+     * Evaluates post-trim supplied span coverage and code-graph edge precision &amp; recall.
+     * When {@code renderedTriplets} is supplied for a single-document prompt fallback, counts only
+     * the triplets that actually fit in the rendered prompt; multi-document prompts retain full document
+     * triplet evaluation (with partial triplet sections rejected during prompt rendering).
+     */
+    public SuppliedAndEdgeMetrics evaluateSuppliedAndEdges(List<Document> suppliedDocuments,
+                                                           List<String> renderedTriplets,
+                                                           List<RelevantChunkDefinition> groundTruths,
+                                                           List<ExpectedEdgeDefinition> expectedEdges) {
         List<Document> shown = suppliedDocuments != null ? suppliedDocuments : List.of();
         Double suppliedSpanFraction = null;
         Double suppliedAllEvidenceHit = null;
@@ -231,7 +244,7 @@ public class RetrievalEvaluator {
         Double edgePrecision = null;
         Double edgeRecall = null;
         if (expectedEdges != null && !expectedEdges.isEmpty()) {
-            List<String> predictedTriplets = extractPredictedTriplets(shown);
+            List<String> predictedTriplets = extractPredictedTriplets(shown, renderedTriplets);
             int matchedExpected = 0;
             for (ExpectedEdgeDefinition expected : expectedEdges) {
                 if (expected == null) {
@@ -404,9 +417,18 @@ public class RetrievalEvaluator {
         return null;
     }
 
-    private static List<String> extractPredictedTriplets(List<Document> docs) {
+    private static List<String> extractPredictedTriplets(List<Document> docs, List<String> renderedTriplets) {
         if (docs == null || docs.isEmpty()) {
             return List.of();
+        }
+        if (renderedTriplets != null && docs.size() <= 1) {
+            Set<String> renderedUnique = new LinkedHashSet<>();
+            for (String t : renderedTriplets) {
+                if (t != null && !t.isBlank()) {
+                    renderedUnique.add(t.trim());
+                }
+            }
+            return List.copyOf(renderedUnique);
         }
         Set<String> unique = new LinkedHashSet<>();
         for (Document doc : docs) {

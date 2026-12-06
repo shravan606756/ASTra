@@ -575,6 +575,82 @@ class RetrievalBenchmarkTest {
         assertEquals(List.of(true), observedGraphFlags);
     }
 
+    @Test
+    @DisplayName("Benchmark distinguishes unavailable fallback, graph not run, and coherent zero hits in response and saved history")
+    void testGraphOutcomeReportedSeparatelyFromConfigEnabled(@org.junit.jupiter.api.io.TempDir java.nio.file.Path historyTempDir) throws Exception {
+        RetrievalConfig rc = new RetrievalConfig();
+        rc.setGraphEnabled(true);
+
+        RetrievalServiceImpl outcomeService = new RetrievalServiceImpl(null, null, null, null, null, rc, null) {
+            @Override
+            public RetrievalDiagnostics retrieveWithDiagnostics(String query, int topK, String repositoryId,
+                                                                ChatMode mode, RetrievalStrategy strategy,
+                                                                String rerankingStrategyName) {
+                if (query.contains("fallback")) {
+                    return new RetrievalDiagnostics(List.of(), List.of(), Map.of(), QueryIntent.METHOD,
+                            RetrievalStrategy.HYBRID, "heuristic", 1L, 0L, 0L,
+                            "heuristic", null, 0, 0, "NOT_INDEXED", "No active graph generation");
+                }
+                if (query.contains("notrun")) {
+                    return new RetrievalDiagnostics(List.of(), List.of(), Map.of(), QueryIntent.METHOD,
+                            RetrievalStrategy.HYBRID, "heuristic", 1L, 0L, 0L,
+                            "heuristic", null, 0, 0, null, null);
+                }
+                // Coherent traversal with 0 graph hits
+                return new RetrievalDiagnostics(List.of(), List.of(), Map.of(), QueryIntent.METHOD,
+                        RetrievalStrategy.HYBRID, "heuristic", 1L, 0L, 0L,
+                        "heuristic", null, 0, 0, "COHERENT", null);
+            }
+        };
+
+        RetrievalBenchmark benchmark = new RetrievalBenchmark(
+                outcomeService, intentClassifier, datasetProvider, evaluator,
+                null, null, historyTempDir.toString(), rc);
+
+        BenchmarkRequest fallbackReq = new BenchmarkRequest("javaparser", List.of("fallback query"));
+        fallbackReq.setRetrievalConfiguration("HYBRID_RRF");
+        fallbackReq.setGraphEnabled(true);
+        BenchmarkResponse fallbackResp = benchmark.runBenchmark(fallbackReq);
+        assertEquals(Boolean.TRUE, fallbackResp.getGraphEnabled());
+        assertEquals("NOT_INDEXED", fallbackResp.getGraphStatus());
+        assertEquals("No active graph generation", fallbackResp.getGraphFallbackReason());
+        assertEquals(1, fallbackResp.getSummary().getGraphFallbackCount());
+        assertEquals("NOT_INDEXED", fallbackResp.getResults().get(0).getGraphStatus());
+        assertEquals("No active graph generation", fallbackResp.getResults().get(0).getGraphFallbackReason());
+
+        BenchmarkRequest notRunReq = new BenchmarkRequest("javaparser", List.of("notrun query"));
+        notRunReq.setRetrievalConfiguration("HYBRID_RRF");
+        notRunReq.setGraphEnabled(true);
+        BenchmarkResponse notRunResp = benchmark.runBenchmark(notRunReq);
+        assertEquals("NOT_RUN", notRunResp.getGraphStatus());
+        assertEquals("NOT_RUN", notRunResp.getResults().get(0).getGraphStatus());
+        assertEquals(1, notRunResp.getSummary().getGraphFallbackCount());
+
+        BenchmarkRequest coherentZeroReq = new BenchmarkRequest("javaparser", List.of("coherent zero hits"));
+        coherentZeroReq.setRetrievalConfiguration("HYBRID_RRF");
+        coherentZeroReq.setGraphEnabled(true);
+        BenchmarkResponse coherentZeroResp = benchmark.runBenchmark(coherentZeroReq);
+        assertEquals("COHERENT_NO_HITS", coherentZeroResp.getGraphStatus());
+        assertNull(coherentZeroResp.getGraphFallbackReason());
+        assertEquals(0, coherentZeroResp.getSummary().getGraphFallbackCount());
+        assertEquals("COHERENT", coherentZeroResp.getResults().get(0).getGraphStatus());
+        assertEquals(0, coherentZeroResp.getResults().get(0).getGraphCandidateCount());
+
+        // Verify persisted JSON history retained graphStatus and graphFallbackReason
+        List<java.nio.file.Path> savedFiles;
+        try (var stream = java.nio.file.Files.list(historyTempDir)) {
+            savedFiles = stream.filter(p -> p.getFileName().toString().endsWith(".json")).toList();
+        }
+        assertEquals(3, savedFiles.size());
+        String allJson = savedFiles.stream().map(p -> {
+            try { return java.nio.file.Files.readString(p); } catch (Exception e) { throw new RuntimeException(e); }
+        }).collect(java.util.stream.Collectors.joining("\n"));
+        assertTrue(allJson.contains("NOT_INDEXED"));
+        assertTrue(allJson.contains("No active graph generation"));
+        assertTrue(allJson.contains("NOT_RUN"));
+        assertTrue(allJson.contains("COHERENT_NO_HITS"));
+    }
+
     // ── Stub Retrieval Service ────────────────────────────────
 
     private static class FixedDocumentsRetrievalService extends RetrievalServiceImpl {

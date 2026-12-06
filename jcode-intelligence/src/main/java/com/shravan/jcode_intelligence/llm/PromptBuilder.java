@@ -37,9 +37,11 @@ public class PromptBuilder {
 
     private static final Logger log = LoggerFactory.getLogger(PromptBuilder.class);
 
-    private static final int GRAPH_MAX_CONTEXT_DOCUMENTS = 20;
-    private static final int GRAPH_MAX_RENDERED_CONTEXT_CHARS = 16_000;
+    public static final int GRAPH_MAX_CONTEXT_DOCUMENTS = 20;
+    public static final int GRAPH_MAX_RENDERED_CONTEXT_CHARS = 16_000;
     private static final String EMPTY_CONTEXT_MESSAGE = "No relevant code chunks were found in the indexed repository.";
+
+    private final ThreadLocal<Boolean> benchmarkUniformBudgetOverride = new ThreadLocal<>();
 
     private final PromptRouter router;
     private final PromptTemplateLoader templateLoader;
@@ -155,14 +157,40 @@ public class PromptBuilder {
         return assemblePromptContext(query, contextDocuments, repositoryId, rawTemplate, architectureMode, includeCitations);
     }
 
+    public PromptContextResult buildBenchmarkPromptContext(String query, List<Document> contextDocuments,
+                                                            String repositoryId, QueryIntent intent,
+                                                            boolean includeCitations) {
+        Boolean prev = benchmarkUniformBudgetOverride.get();
+        benchmarkUniformBudgetOverride.set(Boolean.TRUE);
+        try {
+            return buildPromptContext(query, contextDocuments, repositoryId, intent, includeCitations);
+        } finally {
+            setBenchmarkUniformBudgetOverride(prev);
+        }
+    }
+
+    public Boolean getBenchmarkUniformBudgetOverride() {
+        return benchmarkUniformBudgetOverride.get();
+    }
+
+    public void setBenchmarkUniformBudgetOverride(Boolean enabled) {
+        if (enabled == null) {
+            benchmarkUniformBudgetOverride.remove();
+        } else {
+            benchmarkUniformBudgetOverride.set(enabled);
+        }
+    }
+
     private PromptContextResult assemblePromptContext(String query,
                                                       List<Document> contextDocuments,
                                                       String repositoryId,
                                                       String rawTemplate,
                                                       boolean architectureMode,
                                                       boolean includeCitations) {
-        if (isGraphPrompt(contextDocuments)) {
-            return assembleGraphPromptContext(query, contextDocuments, repositoryId, rawTemplate, architectureMode);
+        boolean graphPrompt = isGraphPrompt(contextDocuments);
+        if (graphPrompt || Boolean.TRUE.equals(benchmarkUniformBudgetOverride.get())) {
+            return assembleBoundedRenderedPromptContext(
+                    query, contextDocuments, repositoryId, rawTemplate, architectureMode, graphPrompt);
         }
 
         BudgetResult budgetResult = applyContextBudget(contextDocuments);
@@ -196,9 +224,9 @@ public class PromptBuilder {
         }
 
         String promptText = rawTemplate
+                .replace("{{repository}}", effectiveRepoId)
                 .replace("{{question}}", query != null ? query : "")
-                .replace("{{context}}", contextText)
-                .replace("{{repository}}", effectiveRepoId);
+                .replace("{{context}}", contextText);
 
         return new PromptContextResult(promptText, suppliedDocuments, omittedDocuments);
     }
@@ -393,11 +421,12 @@ public class PromptBuilder {
         return false;
     }
 
-    private PromptContextResult assembleGraphPromptContext(String query,
-                                                             List<Document> contextDocuments,
-                                                             String repositoryId,
-                                                             String rawTemplate,
-                                                             boolean architectureMode) {
+    private PromptContextResult assembleBoundedRenderedPromptContext(String query,
+                                                                     List<Document> contextDocuments,
+                                                                     String repositoryId,
+                                                                     String rawTemplate,
+                                                                     boolean architectureMode,
+                                                                     boolean graphFormat) {
         List<Document> candidates = contextDocuments != null ? contextDocuments : List.of();
         int maxDocs = Math.min(GRAPH_MAX_CONTEXT_DOCUMENTS, Math.max(0, maxContextDocuments));
         int configuredCharBudget = Math.max(0, maxContextSize - reservedResponseSize);
@@ -408,15 +437,16 @@ public class PromptBuilder {
         if (candidates.isEmpty() || maxDocs == 0 || maxRenderedChars == 0) {
             String emptyCtx = maxRenderedChars >= EMPTY_CONTEXT_MESSAGE.length() ? EMPTY_CONTEXT_MESSAGE : "";
             String promptText = rawTemplate
+                    .replace("{{repository}}", fallbackRepoId)
                     .replace("{{question}}", query != null ? query : "")
-                    .replace("{{context}}", emptyCtx)
-                    .replace("{{repository}}", fallbackRepoId);
+                    .replace("{{context}}", emptyCtx);
             return new PromptContextResult(promptText, List.of(), List.copyOf(candidates));
         }
 
         int maxCandidatePrefix = Math.min(candidates.size(), maxDocs);
         String chosenContext = null;
         List<Document> chosenSupplied = List.of();
+        Map<String, Map<String, Integer>> statsByRepo = new java.util.HashMap<>();
 
         // Find the largest contiguous prefix [0..k) whose actually rendered context obeys maxDocs & maxRenderedChars
         for (int k = maxCandidatePrefix; k >= 1; k--) {
@@ -424,19 +454,26 @@ public class PromptBuilder {
             String repoForPrefix = resolveRepositoryId(repositoryId, prefix);
 
             if (architectureMode) {
-                ArchitectureContext archContext = architectureContextBuilder.buildBudgetedContext(repoForPrefix, prefix);
+                Map<String, Integer> cachedStats = statsByRepo.computeIfAbsent(
+                        repoForPrefix, architectureContextBuilder::fetchRepositoryStatisticsSnapshot);
+                ArchitectureContext archContext = architectureContextBuilder.buildBudgetedContext(
+                        repoForPrefix, prefix, cachedStats);
                 List<Document> archSupplied = archContext != null ? archContext.toFlatDocumentList() : List.of();
                 if (archSupplied.size() > maxDocs) {
                     continue;
                 }
-                String rendered = renderGraphArchitectureContext(archContext, archSupplied, maxRenderedChars, k == 1);
+                String rendered = graphFormat
+                        ? renderGraphArchitectureContext(archContext, archSupplied, maxRenderedChars, k == 1)
+                        : trimWithinRenderedBudget(architectureAnalyzer.analyzeAndFormat(archContext), maxRenderedChars);
                 if (rendered != null && rendered.length() <= maxRenderedChars) {
                     chosenContext = rendered;
                     chosenSupplied = archSupplied;
                     break;
                 }
             } else {
-                String rendered = renderGraphStructuredContext(prefix, maxRenderedChars, k == 1);
+                String rendered = graphFormat
+                        ? renderGraphStructuredContext(prefix, maxRenderedChars, k == 1)
+                        : trimWithinRenderedBudget(formatStructuredContext(prefix), maxRenderedChars);
                 if (rendered != null && rendered.length() <= maxRenderedChars) {
                     chosenContext = rendered;
                     chosenSupplied = List.copyOf(prefix);
@@ -464,11 +501,19 @@ public class PromptBuilder {
                 : resolveRepositoryId(repositoryId, chosenSupplied);
 
         String promptText = rawTemplate
+                .replace("{{repository}}", effectiveRepoId)
                 .replace("{{question}}", query != null ? query : "")
-                .replace("{{context}}", chosenContext)
-                .replace("{{repository}}", effectiveRepoId);
+                .replace("{{context}}", chosenContext);
 
         return new PromptContextResult(promptText, chosenSupplied, omittedDocuments);
+    }
+
+    private static String trimWithinRenderedBudget(String rendered, int maxRenderedChars) {
+        if (rendered == null) {
+            return null;
+        }
+        String trimmed = rendered.trim();
+        return trimmed.length() <= maxRenderedChars ? trimmed : null;
     }
 
     private String renderGraphStructuredContext(List<Document> documents,

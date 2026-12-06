@@ -30,6 +30,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.*;
+import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
@@ -140,6 +141,7 @@ class CodeGraphResolutionAndFallbackTest {
 
                 import java.util.List;
                 import java.util.function.Function;
+                import java.util.function.Supplier;
 
                 public class CallerService {
                     private final Processor processor = new FastProcessor();
@@ -170,14 +172,16 @@ class CodeGraphResolutionAndFallbackTest {
                         // External calls sharing simple names (List.of, System.out.println) must NEVER link to ChainFactory.println
                         System.out.println(List.of("ext").size());
 
-                        // Valid unambiguous method ref
+                        // Valid unambiguous method ref + constructor method ref (Widget::new style)
                         Function<String, String> staticRef = ChainFactory::println;
                         staticRef.apply("ok");
+                        Supplier<ChildWorker> ctorRef = ChildWorker::new;
+                        ctorRef.get();
                     }
 
                     public void brokenOrAmbiguous(Object unresolvable) {
-                        // Unresolved receiver must produce no false edge
-                        ((Processor) null).handle((String) null);
+                        // Unresolved receiver invoking an internal method name must produce no false edge
+                        ((com.external.MissingProcessor) unresolvable).handle("unresolved");
                         // External call
                         String.valueOf(unresolvable);
                     }
@@ -218,14 +222,49 @@ class CodeGraphResolutionAndFallbackTest {
                 .filter(e -> executeAllChunk.equals(e.sourceChunkId()))
                 .toList();
 
-        // 1. Overloads & Interface dispatch + fan-out
-        assertEdgePresent(executeEdges, "com.acme.demo.Processor::INTERFACE::METHOD::handle(java.lang.String)", GraphEdgeKind.INTERFACE_DISPATCH);
-        assertEdgePresent(executeEdges, "com.acme.demo.FastProcessor::CLASS::METHOD::handle(java.lang.String)", GraphEdgeKind.INTERFACE_DISPATCH);
-        assertEdgePresent(executeEdges, "com.acme.demo.SafeProcessor::CLASS::METHOD::handle(java.lang.String)", GraphEdgeKind.INTERFACE_DISPATCH);
+        // 1. Overloads & Interface dispatch + fan-out grouped strictly by (callLine, callColumn) per invocation site
+        List<String> callerLines = Files.readAllLines(pkgDir.resolve("CallerService.java"), StandardCharsets.UTF_8);
+        int stringHandleLine = findLineNumberContaining(callerLines, "processor.handle(\"abc\")");
+        int intHandleLine = findLineNumberContaining(callerLines, "processor.handle(42)");
+        int unresolvedHandleLine = findLineNumberContaining(callerLines, "MissingProcessor) unresolvable).handle(");
 
-        assertEdgePresent(executeEdges, "com.acme.demo.Processor::INTERFACE::METHOD::handle(java.lang.Integer)", GraphEdgeKind.INTERFACE_DISPATCH);
-        assertEdgePresent(executeEdges, "com.acme.demo.FastProcessor::CLASS::METHOD::handle(java.lang.Integer)", GraphEdgeKind.INTERFACE_DISPATCH);
-        assertEdgePresent(executeEdges, "com.acme.demo.SafeProcessor::CLASS::METHOD::handle(java.lang.Integer)", GraphEdgeKind.INTERFACE_DISPATCH);
+        Map<String, Set<String>> handleTargetsBySite = executeEdges.stream()
+                .filter(e -> e.edgeKind() == GraphEdgeKind.INTERFACE_DISPATCH
+                        && (e.callLine() == stringHandleLine || e.callLine() == intHandleLine))
+                .collect(Collectors.groupingBy(
+                        e -> e.callLine() + ":" + e.callColumn(),
+                        Collectors.mapping(GraphEdgeRecord::targetChunkId, Collectors.toSet())));
+
+        assertEquals(2, handleTargetsBySite.size(),
+                "Expected two distinct call sites for processor.handle(String) and processor.handle(Integer)");
+
+        Set<String> stringSiteTargets = handleTargetsBySite.entrySet().stream()
+                .filter(en -> en.getKey().startsWith(stringHandleLine + ":"))
+                .map(Map.Entry::getValue)
+                .findFirst().orElseThrow();
+        assertEquals(Set.of(
+                "com.acme.demo.Processor::INTERFACE::METHOD::handle(java.lang.String)",
+                "com.acme.demo.FastProcessor::CLASS::METHOD::handle(java.lang.String)",
+                "com.acme.demo.SafeProcessor::CLASS::METHOD::handle(java.lang.String)"
+        ), stringSiteTargets);
+
+        Set<String> intSiteTargets = handleTargetsBySite.entrySet().stream()
+                .filter(en -> en.getKey().startsWith(intHandleLine + ":"))
+                .map(Map.Entry::getValue)
+                .findFirst().orElseThrow();
+        assertEquals(Set.of(
+                "com.acme.demo.Processor::INTERFACE::METHOD::handle(java.lang.Integer)",
+                "com.acme.demo.FastProcessor::CLASS::METHOD::handle(java.lang.Integer)",
+                "com.acme.demo.SafeProcessor::CLASS::METHOD::handle(java.lang.Integer)"
+        ), intSiteTargets);
+
+        // Unresolved receiver calling internal method name 'handle' must emit NO edge at its call line
+        String brokenChunk = "com.acme.demo.CallerService::CLASS::METHOD::brokenOrAmbiguous(java.lang.Object)";
+        assertTrue(edges.stream().noneMatch(e ->
+                (brokenChunk.equals(e.sourceChunkId()) || e.callLine() == unresolvedHandleLine)
+                        && e.filePath().endsWith("CallerService.java")
+                        && e.callLine() == unresolvedHandleLine),
+                "Unresolved receiver invocation in brokenOrAmbiguous must produce no edge");
 
         // 2. Static call + chains
         assertEdgePresent(executeEdges, "com.acme.demo.ChainFactory::CLASS::METHOD::create()", GraphEdgeKind.STATIC_CALL);
@@ -273,8 +312,9 @@ class CodeGraphResolutionAndFallbackTest {
                         && "com.acme.demo.BaseWorker::CLASS::METHOD::inheritedHelper(java.lang.String)".equals(e.targetChunkId())
                         && e.edgeKind() == GraphEdgeKind.CALLS));
 
-        // 5. Method reference
+        // 5. Method reference (static + constructor reference ChildWorker::new)
         assertEdgePresent(executeEdges, "com.acme.demo.ChainFactory::CLASS::METHOD::println(java.lang.String)", GraphEdgeKind.METHOD_REF);
+        assertEdgePresent(executeEdges, "com.acme.demo.ChildWorker::CLASS", GraphEdgeKind.METHOD_REF);
         // Ensure System.out.println did NOT create a CALLS edge to ChainFactory.println
         assertFalse(executeEdges.stream().anyMatch(e ->
                 "com.acme.demo.ChainFactory::CLASS::METHOD::println(java.lang.String)".equals(e.targetChunkId())
@@ -334,7 +374,17 @@ class CodeGraphResolutionAndFallbackTest {
         // Existing dense+sparse coherence metadata remains COHERENT
         assertEquals(RetrievalConstants.STATUS_COHERENT,
                 diag.documents().get(0).getMetadata().get(RetrievalConstants.METADATA_RETRIEVAL_STATUS));
-        verify(graphStore, never()).findNeighborNodeIds(anyString(), anyString(), anyCollection(), anyCollection(), anyInt());
+        verify(graphStore, never()).traverseGeneration(
+                anyString(), anyString(), anyCollection(), anyCollection(), any(), anyBoolean());
+    }
+
+    private static int findLineNumberContaining(List<String> lines, String snippet) {
+        for (int i = 0; i < lines.size(); i++) {
+            if (lines.get(i).contains(snippet)) {
+                return i + 1;
+            }
+        }
+        throw new AssertionError("Line containing '" + snippet + "' not found");
     }
 
     @Test
@@ -356,6 +406,39 @@ class CodeGraphResolutionAndFallbackTest {
         order.verify(concurrencyManager).acquireOrThrow("repo-remove");
         order.verify(graphService).deleteRepositoryGraph("repo-remove");
         order.verify(concurrencyManager).release("repo-remove");
+    }
+
+    @Test
+    @DisplayName("Excluded seed and path neighbors do not consume per-node fanout cap")
+    void testFanoutExcludesSeedsBeforeCapping() {
+        List<GraphEdgeRecord> fanoutEdges = List.of(
+                new GraphEdgeRecord(
+                        "repo", "g1", "e-seed", "S", "SEED2", GraphEdgeKind.CALLS,
+                        "DIRECT", "cS", "c2", "F.java", 1, 1, "C", "m()", "", 1, 1.0),
+                new GraphEdgeRecord(
+                        "repo", "g1", "e-keep", "S", "N1", GraphEdgeKind.CALLS,
+                        "DIRECT", "cS", "cN1", "F.java", 2, 1, "C", "m()", "", 1, 0.9)
+        );
+        java.util.Map<String, GraphNodeRecord> nodeMap = new java.util.LinkedHashMap<>();
+        nodeMap.put("S", new GraphNodeRecord(
+                "repo", "g1", "S", "cS", "cS", null, "CLASS", "p", "S", "S", "S", "S",
+                "F.java", 1, 10, null, List.of(), List.of("public")));
+        nodeMap.put("SEED2", new GraphNodeRecord(
+                "repo", "g1", "SEED2", "c2", "c2", null, "CLASS", "p", "SEED2", "SEED2", "SEED2", "SEED2",
+                "F.java", 1, 10, null, List.of(), List.of("public")));
+        nodeMap.put("N1", new GraphNodeRecord(
+                "repo", "g1", "N1", "cN1", "cN1", null, "CLASS", "p", "N1", "N1", "N1", "N1",
+                "F.java", 1, 10, null, List.of(), List.of("public")));
+        java.util.Map<String, List<CodeGraphStore.IncidentEdge>> incMap = java.util.Map.of(
+                "S", List.of(
+                        new CodeGraphStore.IncidentEdge("SEED2", fanoutEdges.get(0)),
+                        new CodeGraphStore.IncidentEdge("N1", fanoutEdges.get(1)))
+        );
+        List<GraphTraversalHit> hits = CodeGraphStore.runBoundedTraversal(
+                nodeMap, incMap, java.util.Set.of("S", "SEED2"),
+                new GraphTraversalOptions(1, 0.85, 0.1, 2, 1, 10, 10));
+        assertEquals(1, hits.size(), "Excluded seed neighbor must not consume fanout=1 slot");
+        assertEquals("N1", hits.get(0).nodeId());
     }
 
     private static void assertEdgePresent(List<GraphEdgeRecord> edges, String targetChunkId, GraphEdgeKind kind) {

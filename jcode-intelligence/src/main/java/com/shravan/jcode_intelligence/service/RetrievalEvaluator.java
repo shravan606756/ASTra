@@ -325,6 +325,16 @@ public class RetrievalEvaluator {
         if (gtSym == null || gtSym.isBlank()) {
             return rawGtPath != null && !rawGtPath.isBlank();
         }
+        String expectedOwner = extractExpectedOwner(gtSym);
+        if (expectedOwner != null && !expectedOwner.isBlank()) {
+            String docClass = stripSignature(String.valueOf(meta.getOrDefault("className", "")));
+            boolean ownerOk = (!docClass.isBlank())
+                    ? expectedOwner.equalsIgnoreCase(docClass)
+                    : containsWholeIdentifier(shownDoc.getText(), expectedOwner);
+            if (!ownerOk) {
+                return false;
+            }
+        }
         return shownTextContainsSymbolSignature(shownDoc.getText(), stripSignature(gtSym));
     }
 
@@ -345,18 +355,53 @@ public class RetrievalEvaluator {
         if (shownText == null || shownText.isBlank() || baseSymbol == null || baseSymbol.isBlank()) {
             return false;
         }
-        String target = baseSymbol.toLowerCase(Locale.ROOT);
+        return containsWholeIdentifier(shownText, baseSymbol);
+    }
+
+    private static boolean containsWholeIdentifier(String shownText, String identifier) {
+        if (shownText == null || shownText.isBlank() || identifier == null || identifier.isBlank()) {
+            return false;
+        }
+        Pattern idPattern = Pattern.compile(
+                "(?<![A-Za-z0-9_$])" + Pattern.quote(identifier) + "(?![A-Za-z0-9_$])",
+                Pattern.CASE_INSENSITIVE);
         String[] lines = shownText.split("\\R");
         for (String line : lines) {
             String trimmed = line.trim();
-            if (trimmed.isEmpty() || trimmed.startsWith("//") && trimmed.contains("omitted")) {
+            if (trimmed.isEmpty() || (trimmed.startsWith("//") && trimmed.contains("omitted"))) {
                 continue;
             }
-            if (trimmed.toLowerCase(Locale.ROOT).contains(target)) {
+            if (idPattern.matcher(trimmed).find()) {
                 return true;
             }
         }
         return false;
+    }
+
+    private static String extractExpectedOwner(String rawGtSymbol) {
+        if (rawGtSymbol == null || rawGtSymbol.isBlank()) {
+            return null;
+        }
+        String clean = rawGtSymbol.trim();
+        int parenIdx = clean.indexOf('(');
+        if (parenIdx >= 0) {
+            clean = clean.substring(0, parenIdx).trim();
+        }
+        int hashIdx = clean.lastIndexOf('#');
+        if (hashIdx > 0) {
+            String owner = clean.substring(0, hashIdx).trim();
+            int dot = owner.lastIndexOf('.');
+            return dot >= 0 && dot < owner.length() - 1 ? owner.substring(dot + 1) : owner;
+        }
+        if (!clean.endsWith(".java")) {
+            int dotIdx = clean.lastIndexOf('.');
+            if (dotIdx > 0) {
+                String owner = clean.substring(0, dotIdx).trim();
+                int prevDot = owner.lastIndexOf('.');
+                return prevDot >= 0 && prevDot < owner.length() - 1 ? owner.substring(prevDot + 1) : owner;
+            }
+        }
+        return null;
     }
 
     private static List<String> extractPredictedTriplets(List<Document> docs) {
@@ -618,17 +663,15 @@ public class RetrievalEvaluator {
                 if (countSuppliedAllEv > 0) {
                     summary.setSuppliedAllEvidenceHitRate(round(sumSuppliedAllEv / countSuppliedAllEv));
                 }
-                summary.setEdgePrecision(countEdgePrec > 0 ? round(sumEdgePrec / countEdgePrec) : null);
-                summary.setEdgeRecall(countEdgeRec > 0 ? round(sumEdgeRec / countEdgeRec) : null);
             }
         } else {
             summary.setHasGroundTruth(false);
-            if (countEdgePrec > 0) {
-                summary.setEdgePrecision(round(sumEdgePrec / countEdgePrec));
-            }
-            if (countEdgeRec > 0) {
-                summary.setEdgeRecall(round(sumEdgeRec / countEdgeRec));
-            }
+        }
+        if (countEdgePrec > 0) {
+            summary.setEdgePrecision(round(sumEdgePrec / countEdgePrec));
+        }
+        if (countEdgeRec > 0) {
+            summary.setEdgeRecall(round(sumEdgeRec / countEdgeRec));
         }
 
         int nTotal = results.size();
@@ -1001,6 +1044,13 @@ public class RetrievalEvaluator {
         int hashIdx = clean.lastIndexOf('#');
         if (hashIdx >= 0 && hashIdx < clean.length() - 1) {
             clean = clean.substring(hashIdx + 1).trim();
+        }
+        // If dot-qualified (and not a file name), take the trailing member identifier
+        if (!clean.endsWith(".java")) {
+            int dotIdx = clean.lastIndexOf('.');
+            if (dotIdx >= 0 && dotIdx < clean.length() - 1) {
+                clean = clean.substring(dotIdx + 1).trim();
+            }
         }
         return clean;
     }

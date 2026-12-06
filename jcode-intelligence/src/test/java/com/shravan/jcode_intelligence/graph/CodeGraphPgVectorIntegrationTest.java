@@ -477,8 +477,11 @@ class CodeGraphPgVectorIntegrationTest {
                 new EmbeddingBudgetValidator(beFail), ccFail, repoMgmtService, concurrencyManager,
                 null, null, null, null, null, luceneStore,
                 new CallSiteExtractor(meFail), callSiteIndexStore, codeGraphService);
-        assertThrows(RuntimeException.class, () ->
+        RuntimeException wholeEx = assertThrows(RuntimeException.class, () ->
                 failingWholeRepo.indexProject(fixtureRoot.toString(), "fail-whole-repo-fresh"));
+        verify(failingVectorStore, atLeastOnce()).add(any());
+        assertTrue(hasCauseContaining(wholeEx, "Simulated dense outage"),
+                "Expected dense outage cause, got: " + wholeEx.getMessage());
         assertTrue(codeGraphStore.getActiveGeneration("fail-whole-repo-fresh").isEmpty());
         assertEquals(0, jdbcTemplate.queryForObject(
                 "SELECT COUNT(*) FROM code_graph_nodes WHERE repository_id = 'fail-whole-repo-fresh'", Integer.class));
@@ -507,8 +510,11 @@ class CodeGraphPgVectorIntegrationTest {
                 new CallSiteExtractor(me), callSiteIndexStore, codeGraphService);
 
         List<Path> files = new JavaSourceDiscovery().discover(fixtureRoot);
-        assertThrows(RuntimeException.class, () ->
+        RuntimeException streamEx = assertThrows(RuntimeException.class, () ->
                 failingStreaming.index("fail-after-g1", fixtureRoot, files));
+        verify(failingQueue).awaitJobCompletion(any(), any());
+        assertTrue(hasCauseContaining(streamEx, "Simulated queue outage"),
+                "Expected queue outage cause, got: " + streamEx.getMessage());
 
         GraphGenerationRecord stillG1 = codeGraphStore.getActiveGeneration("fail-after-g1").orElseThrow();
         assertEquals(g1.generationId(), stillG1.generationId(), "Prior completed generation must remain active after failed run");
@@ -656,16 +662,24 @@ class CodeGraphPgVectorIntegrationTest {
         String targetRepo = "pg-plan-target";
         String targetGen = "gen-plan-target";
         GraphStagingSession s = codeGraphStore.beginStaging(targetRepo, targetGen, "job-plan-t", targetGen, "rev-t");
-        codeGraphStore.upsertStagedNodes(s, List.of(
-                pgNode(targetRepo, targetGen, "S", "Ctrl", "entry"),
-                pgNode(targetRepo, targetGen, "Bridge", "Svc", "bridge"),
-                pgNode(targetRepo, targetGen, "Target", "Repo", "target")
-        ));
-        codeGraphStore.upsertStagedEdges(s, List.of(
-                pgEdge(targetRepo, targetGen, "e-sb", "S", "Bridge", GraphEdgeKind.CALLS, "EXACT", 1, 1.0),
-                pgEdge(targetRepo, targetGen, "e-bt", "Bridge", "Target", GraphEdgeKind.CALLS, "EXACT", 1, 1.0),
-                pgEdge(targetRepo, targetGen, "e-st-w", "S", "Target", GraphEdgeKind.CALLS, "INHERITED", 2, 0.30)
-        ));
+        List<GraphNodeRecord> targetNodes = new ArrayList<>();
+        targetNodes.add(pgNode(targetRepo, targetGen, "S", "Ctrl", "entry"));
+        targetNodes.add(pgNode(targetRepo, targetGen, "Bridge", "Svc", "bridge"));
+        targetNodes.add(pgNode(targetRepo, targetGen, "Target", "Repo", "target"));
+        List<GraphEdgeRecord> targetEdges = new ArrayList<>();
+        targetEdges.add(pgEdge(targetRepo, targetGen, "e-sb", "S", "Bridge", GraphEdgeKind.CALLS, "EXACT", 1, 1.0));
+        targetEdges.add(pgEdge(targetRepo, targetGen, "e-bt", "Bridge", "Target", GraphEdgeKind.CALLS, "EXACT", 1, 1.0));
+        targetEdges.add(pgEdge(targetRepo, targetGen, "e-st-w", "S", "Target", GraphEdgeKind.CALLS, "INHERITED", 2, 0.30));
+        for (int i = 0; i < 400; i++) {
+            String dNode = "D" + i;
+            targetNodes.add(pgNode(targetRepo, targetGen, dNode, "Distractor" + i, "m" + i));
+            if (i > 0) {
+                targetEdges.add(pgEdge(targetRepo, targetGen, "ed-" + i, "D" + (i - 1), dNode,
+                        GraphEdgeKind.CALLS, "EXACT", 1, 0.9));
+            }
+        }
+        codeGraphStore.upsertStagedNodes(s, targetNodes);
+        codeGraphStore.upsertStagedEdges(s, targetEdges);
         codeGraphStore.publishGeneration(s);
 
         jdbcTemplate.execute("ANALYZE code_graph_nodes");
@@ -691,8 +705,12 @@ class CodeGraphPgVectorIntegrationTest {
                 (rs, rowNum) -> rs.getString(1)
         );
         String adjPlanText = String.join("\n", adjPlan);
-        assertTrue(adjPlanText.contains("Index Scan") || adjPlanText.contains("Bitmap Index Scan"),
-                "Adjacency query must use index scan on code_graph_edges, got:\n" + adjPlanText);
+        boolean usesEndpointIndex = adjPlanText.contains("idx_code_graph_edges_source")
+                || adjPlanText.contains("idx_code_graph_edges_target")
+                || (adjPlanText.contains("Index Cond:")
+                    && (adjPlanText.contains("source_node_id") || adjPlanText.contains("target_node_id")));
+        assertTrue(usesEndpointIndex,
+                "Adjacency query must use endpoint index or source/target Index Cond, got:\n" + adjPlanText);
 
         List<String> nodePlan = jdbcTemplate.query(
                 """
@@ -1060,5 +1078,16 @@ class CodeGraphPgVectorIntegrationTest {
         public int dimensions() {
             return dimensions;
         }
+    }
+
+    private static boolean hasCauseContaining(Throwable t, String needle) {
+        Throwable cursor = t;
+        while (cursor != null) {
+            if (cursor.getMessage() != null && cursor.getMessage().contains(needle)) {
+                return true;
+            }
+            cursor = cursor.getCause();
+        }
+        return false;
     }
 }

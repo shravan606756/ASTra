@@ -628,9 +628,10 @@ public class RetrievalStrategySelector {
                     if (sparseFailed && !denseFailed) {
                         log.warn("Sparse index unready or failed for repository '{}'; reporting degraded dense-only retrieval", repositoryId);
                         List<Document> graphDocs = fetchGraphCandidates(query, filteredDense, repositoryId, rawTopK);
-                        List<Document> base = graphDocs.isEmpty()
-                                ? filteredDense
-                                : rrf.fuse(filteredDense, List.of(), graphDocs, intent, rawTopK);
+                        boolean graphContributes = !graphDocs.isEmpty() && retrievalConfig.getGraphWeight(intent) > 0.0;
+                        List<Document> base = graphContributes
+                                ? rrf.fuse(filteredDense, List.of(), graphDocs, intent, rawTopK)
+                                : filteredDense;
                         List<Document> degraded = new ArrayList<>(base.size());
                         for (Document d : base) {
                             Map<String, Object> meta = new LinkedHashMap<>(d.getMetadata() != null ? d.getMetadata() : Map.of());
@@ -642,9 +643,10 @@ public class RetrievalStrategySelector {
                     } else if (denseFailed && !sparseFailed) {
                         log.warn("Dense search failed for repository '{}'; reporting degraded sparse-only retrieval", repositoryId);
                         List<Document> graphDocs = fetchGraphCandidates(query, filteredSparse, repositoryId, rawTopK);
-                        List<Document> base = graphDocs.isEmpty()
-                                ? filteredSparse
-                                : rrf.fuse(List.of(), filteredSparse, graphDocs, intent, rawTopK);
+                        boolean graphContributes = !graphDocs.isEmpty() && retrievalConfig.getGraphWeight(intent) > 0.0;
+                        List<Document> base = graphContributes
+                                ? rrf.fuse(List.of(), filteredSparse, graphDocs, intent, rawTopK)
+                                : filteredSparse;
                         List<Document> degraded = new ArrayList<>(base.size());
                         for (Document d : base) {
                             Map<String, Object> meta = new LinkedHashMap<>(d.getMetadata() != null ? d.getMetadata() : Map.of());
@@ -1677,16 +1679,19 @@ public class RetrievalStrategySelector {
     }
 
     private GraphTraversalOptions buildGraphTraversalOptions(int maxCandidatesOverride) {
+        int configuredMaxCandidates = retrievalConfig.getGraphMaxCandidates();
+        int configuredMaxVisited = retrievalConfig.getGraphMaxVisitedNodes();
         int maxCand = maxCandidatesOverride > 0
-                ? maxCandidatesOverride
-                : retrievalConfig.getGraphMaxCandidates();
+                ? Math.min(maxCandidatesOverride, configuredMaxCandidates)
+                : configuredMaxCandidates;
+        maxCand = Math.min(maxCand, configuredMaxVisited);
         return new GraphTraversalOptions(
                 retrievalConfig.getGraphMaxHops(),
                 retrievalConfig.getGraphHopDecay(),
                 retrievalConfig.getGraphMinScoreThreshold(),
                 retrievalConfig.getGraphMaxTier(),
                 retrievalConfig.getGraphMaxFanoutPerNode(),
-                Math.max(retrievalConfig.getGraphMaxVisitedNodes(), maxCand),
+                configuredMaxVisited,
                 maxCand
         );
     }

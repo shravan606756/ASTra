@@ -418,4 +418,20 @@ class DocumentIdGeneratorTest {
         String linuxUuid = DocumentIdGenerator.generateDeterministicId("repo-x", linuxNorm, chunkId, "run(java.util.List,java.lang.String[])", 45, 55, null, "other body");
         assertEquals(winUuid, linuxUuid);
     }
+
+    @Test
+    @DisplayName("Relative checkout roots preserve relative paths while absolute roots normalize dot segments")
+    void testRelativePrefixPreservedAndAbsoluteDotSegmentsNormalized() {
+        // Relative path 'repo/src/A.java' against relative root 'repo' stays relative to 'repo'
+        assertEquals("repo/src/A.java",
+                DocumentIdGenerator.normalizeFilePath("repo/src/A.java", java.nio.file.Path.of("repo")));
+
+        // Absolute roots with dot segments collapse equivalently on Linux and Windows spellings
+        assertEquals("src/A.java",
+                DocumentIdGenerator.normalizeFilePath("/workspace/repo/src/../src/./A.java",
+                        java.nio.file.Path.of("/workspace/repo")));
+        assertEquals("src/A.java",
+                DocumentIdGenerator.normalizeFilePath("C:\\workspace\\repo\\src\\..\\src\\.\\A.java",
+                        java.nio.file.Path.of("C:\\workspace\\repo")));
+    }
 }

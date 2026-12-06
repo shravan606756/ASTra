@@ -1513,6 +1513,127 @@ class RetrievalStrategySelectorTest {
         assertEquals("CAND_1", docs.get(0).getMetadata().get("chunkId"));
     }
 
+    @Test
+    @DisplayName("Graph traversal options cap maxCandidates at graph.max-candidates and reduce it to fit maxVisitedNodes")
+    void testBuildGraphTraversalOptionsCapsCandidatesWithinConfiguredVisitedLimit() {
+        RetrievalConfig retConfig = new RetrievalConfig();
+        retConfig.setGraphEnabled(true);
+        retConfig.setSparseEnabled(true);
+        retConfig.setGraphMaxCandidates(10);
+        retConfig.setGraphMaxVisitedNodes(6);
+
+        TestLuceneStore lucene = new TestLuceneStore(retConfig);
+        Document d1 = Document.builder().id("seed-1").text("void findFoo() {}").metadata(Map.of(
+                "repositoryId", "repo-budget", "type", "METHOD", "chunkId", "C1")).score(0.9).build();
+        testVectorStore.defaultSearchResults = List.of(d1);
+        lucene.defaultSearchResults = List.of(d1);
+
+        com.shravan.jcode_intelligence.graph.CodeGraphService mockGraph =
+                mock(com.shravan.jcode_intelligence.graph.CodeGraphService.class);
+        when(mockGraph.expandConnectedNodes(any(), any(), any(),
+                any(com.shravan.jcode_intelligence.graph.GraphTraversalOptions.class)))
+                .thenReturn(new com.shravan.jcode_intelligence.graph.CodeGraphService.GraphRetrievalOutcome(
+                        com.shravan.jcode_intelligence.graph.GraphCoherenceResult.coherent("gen1", "gen1"),
+                        List.of(), List.of()));
+
+        RetrievalStrategySelector graphSelector = new RetrievalStrategySelector(
+                testVectorStore, testJdbcTemplate, symbolExtractor, config, archBuilder,
+                new ObjectMapper(), Runnable::run, lucene, new ReciprocalRankFusion(retConfig),
+                retConfig, null, null, null, mockGraph);
+
+        graphSelector.fetchCandidates("findFoo", 50, "repo-budget", RetrievalStrategy.HYBRID, QueryIntent.METHOD);
+
+        org.mockito.ArgumentCaptor<com.shravan.jcode_intelligence.graph.GraphTraversalOptions> optsCaptor =
+                org.mockito.ArgumentCaptor.forClass(com.shravan.jcode_intelligence.graph.GraphTraversalOptions.class);
+        org.mockito.Mockito.verify(mockGraph).expandConnectedNodes(
+                org.mockito.ArgumentMatchers.eq("repo-budget"), any(), any(), optsCaptor.capture());
+        assertEquals(6, optsCaptor.getValue().maxCandidates(),
+                "Candidate budget must be reduced to maxVisitedNodes instead of inflating visited budget");
+        assertEquals(6, optsCaptor.getValue().maxVisitedNodes(),
+                "Configured graph.max-visited-nodes must not be exceeded");
+
+        retConfig.setGraphMaxVisitedNodes(100);
+        graphSelector.fetchCandidates("findFoo", 50, "repo-budget", RetrievalStrategy.HYBRID, QueryIntent.METHOD);
+        org.mockito.Mockito.verify(mockGraph, org.mockito.Mockito.times(2)).expandConnectedNodes(
+                org.mockito.ArgumentMatchers.eq("repo-budget"), any(), any(), optsCaptor.capture());
+        assertEquals(10, optsCaptor.getValue().maxCandidates(),
+                "Candidate budget must be capped at configured graph.max-candidates when visited limit is larger");
+        assertEquals(100, optsCaptor.getValue().maxVisitedNodes());
+    }
+
+    @Test
+    @DisplayName("HYBRID degraded fallback skips 3-list RRF when intent graphWeight is 0 and preserves original scores")
+    void testHybridDegradedFallbackRespectsGraphWeightAndPreservesOriginalScores() {
+        String repoId = "repo-degraded-gw";
+        RetrievalConfig retConfig = new RetrievalConfig();
+        retConfig.setSparseEnabled(true);
+        retConfig.setGraphEnabled(true);
+        retConfig.setIndexDir(tempDir.resolve("sparse-degraded-gw").toString());
+        LuceneGenerationStore emptyLucene = new LuceneGenerationStore(
+                retConfig, new LuceneDocumentMapper(), new LuceneQueryBuilder(retConfig));
+
+        Document denseDoc = Document.builder()
+                .id("dense-1")
+                .text("void handleOrder() {}")
+                .metadata(Map.of("repositoryId", repoId, "type", "METHOD", "chunkId", "C_DENSE"))
+                .score(0.87)
+                .build();
+        Document graphDoc = Document.builder()
+                .id("graph-1")
+                .text("void saveOrder() {}")
+                .metadata(Map.of("repositoryId", repoId, "type", "METHOD", "chunkId", "C_GRAPH"))
+                .build();
+
+        testVectorStore.defaultSearchResults = List.of(denseDoc);
+
+        JdbcTemplate graphLookupJdbc = new TestJdbcTemplate() {
+            @Override
+            @SuppressWarnings("unchecked")
+            public <T> List<T> query(String sql, Object[] args, RowMapper<T> rowMapper) {
+                if (sql != null && sql.contains("WHERE id::text = ANY (?)")) {
+                    return (List<T>) List.of(graphDoc);
+                }
+                return super.query(sql, args, rowMapper);
+            }
+        };
+
+        com.shravan.jcode_intelligence.graph.CodeGraphService mockGraph =
+                mock(com.shravan.jcode_intelligence.graph.CodeGraphService.class);
+        when(mockGraph.expandConnectedNodes(
+                org.mockito.ArgumentMatchers.eq(repoId), any(), any(),
+                any(com.shravan.jcode_intelligence.graph.GraphTraversalOptions.class)))
+                .thenReturn(new com.shravan.jcode_intelligence.graph.CodeGraphService.GraphRetrievalOutcome(
+                        com.shravan.jcode_intelligence.graph.GraphCoherenceResult.coherent("gen1", "gen1"),
+                        List.of("graph-1"),
+                        List.of(new com.shravan.jcode_intelligence.graph.GraphTraversalHit(
+                                "graph-1", 0.91, 1, null, List.of()))));
+
+        retConfig.setGraphWeight(QueryIntent.METHOD, 0.0);
+        RetrievalStrategySelector zeroWeightSelector = new RetrievalStrategySelector(
+                testVectorStore, graphLookupJdbc, symbolExtractor, config, archBuilder,
+                new ObjectMapper(), Runnable::run, emptyLucene, new ReciprocalRankFusion(retConfig),
+                retConfig, null, null, null, mockGraph);
+
+        List<Document> zeroWeightResults = zeroWeightSelector.fetchCandidates(
+                "handleOrder", 5, repoId, RetrievalStrategy.HYBRID, QueryIntent.METHOD);
+        assertEquals(1, zeroWeightResults.size(),
+                "Zero graphWeight must preserve surviving dense hits without fusing graph hits");
+        assertEquals("dense-1", zeroWeightResults.get(0).getId());
+        assertEquals(0.87, zeroWeightResults.get(0).getScore(), 1e-9,
+                "Original dense score must be preserved when graph fallback fusion is skipped");
+        assertEquals(RetrievalConstants.STATUS_DEGRADED_SPARSE_UNAVAILABLE,
+                zeroWeightResults.get(0).getMetadata().get(RetrievalConstants.METADATA_RETRIEVAL_STATUS));
+
+        retConfig.setGraphWeight(QueryIntent.METHOD, 0.4);
+        List<Document> positiveWeightResults = zeroWeightSelector.fetchCandidates(
+                "handleOrder", 5, repoId, RetrievalStrategy.HYBRID, QueryIntent.METHOD);
+        assertEquals(2, positiveWeightResults.size(),
+                "Positive graphWeight must fuse surviving dense hits with graph hits");
+        assertTrue(positiveWeightResults.stream().anyMatch(d -> "graph-1".equals(d.getId())));
+
+        emptyLucene.close();
+    }
+
     // ── Test doubles ──────────────────────────────────────────
 
     private static class RetrievalStrategyStrategyWrapper extends RetrievalStrategySelector {

@@ -411,7 +411,9 @@ public class CodeGraphExtractor {
             }
             GraphNodeRecord targetNode = catalog.findCallableNode(
                     inv.calleeOwnerFqn(), inv.calleeMemberKind(), inv.calleeIdentityKey());
-            if (targetNode == null && inv.baseKind() == GraphEdgeKind.CONSTRUCTOR_CALL) {
+            if (targetNode == null && (inv.baseKind() == GraphEdgeKind.CONSTRUCTOR_CALL
+                    || (inv.baseKind() == GraphEdgeKind.METHOD_REF
+                    && ChunkType.CONSTRUCTOR.name().equals(inv.calleeMemberKind())))) {
                 String ownerSimple = simpleTypeName(inv.calleeOwnerFqn());
                 if ((ownerSimple + "()").equals(inv.calleeIdentityKey())) {
                     targetNode = catalog.typeNodesByFqn.get(inv.calleeOwnerFqn());
@@ -726,11 +728,12 @@ public class CodeGraphExtractor {
         if (caller == null) {
             return;
         }
-        if ("new".equals(ref.getIdentifier())) {
-            return;
-        }
         int line = ref.getBegin().map(p -> p.line).orElse(-1);
         int col = ref.getBegin().map(p -> p.column).orElse(0);
+        if ("new".equals(ref.getIdentifier())) {
+            collectConstructorMethodReference(ref, caller, filePath, line, col, out);
+            return;
+        }
         try {
             ResolvedMethodDeclaration resolved = ref.resolve();
             String ownerFqn = safeQualifiedTypeName(resolved.declaringType());
@@ -758,6 +761,106 @@ public class CodeGraphExtractor {
             ));
         } catch (Exception | StackOverflowError ignored) {
             // Ambiguous overloaded or unresolvable method references are omitted
+        }
+    }
+
+    private void collectConstructorMethodReference(MethodReferenceExpr ref,
+                                                   CallerAnchor caller,
+                                                   String filePath,
+                                                   int line,
+                                                   int col,
+                                                   List<InvocationObservation> out) {
+        try {
+            if (ref.getScope() == null) {
+                return;
+            }
+            ResolvedType scopeType = ref.getScope().calculateResolvedType();
+            if (!scopeType.isReferenceType()) {
+                return;
+            }
+            ResolvedReferenceTypeDeclaration ownerDecl = scopeType.asReferenceType().getTypeDeclaration().orElse(null);
+            String ownerFqn = ownerDecl != null
+                    ? safeQualifiedTypeName(ownerDecl)
+                    : scopeType.asReferenceType().getQualifiedName();
+            if (ownerDecl == null || ownerFqn == null || ownerFqn.isBlank()) {
+                return;
+            }
+
+            String simpleName = simpleTypeName(ownerFqn);
+            List<ResolvedConstructorDeclaration> ctors = ownerDecl.getConstructors();
+            String identityKey = null;
+            boolean isPrivate = false;
+
+            if (ctors == null || ctors.isEmpty()) {
+                identityKey = simpleName + "()";
+            } else if (ctors.size() == 1) {
+                ResolvedConstructorDeclaration ctor = ctors.get(0);
+                identityKey = buildErasedConstructorIdentityKey(ctor, simpleName);
+                isPrivate = ctor.accessSpecifier() == com.github.javaparser.ast.AccessSpecifier.PRIVATE;
+            } else {
+                ResolvedConstructorDeclaration disambiguated = disambiguateConstructorRef(ref, ctors);
+                if (disambiguated == null) {
+                    return;
+                }
+                identityKey = buildErasedConstructorIdentityKey(disambiguated, simpleName);
+                isPrivate = disambiguated.accessSpecifier() == com.github.javaparser.ast.AccessSpecifier.PRIVATE;
+            }
+
+            out.add(new InvocationObservation(
+                    caller.logicalChunkId,
+                    caller.typeFqn,
+                    filePath,
+                    line,
+                    col,
+                    GraphEdgeKind.METHOD_REF,
+                    "METHOD_REF",
+                    ownerFqn,
+                    identityKey,
+                    ChunkType.CONSTRUCTOR.name(),
+                    false,
+                    false,
+                    false,
+                    isPrivate,
+                    false,
+                    buildSnippet(ref)
+            ));
+        } catch (Exception | StackOverflowError ignored) {
+            // Unresolvable or ambiguous constructor reference: omit
+        }
+    }
+
+    private ResolvedConstructorDeclaration disambiguateConstructorRef(
+            MethodReferenceExpr ref,
+            List<ResolvedConstructorDeclaration> ctors) {
+        try {
+            ResolvedType refType = ref.calculateResolvedType();
+            if (!refType.isReferenceType()) {
+                return null;
+            }
+            ResolvedReferenceTypeDeclaration fiDecl = refType.asReferenceType().getTypeDeclaration().orElse(null);
+            if (fiDecl == null || !fiDecl.isInterface()) {
+                return null;
+            }
+            List<ResolvedMethodDeclaration> abstractMethods = fiDecl.getAllMethods().stream()
+                    .map(com.github.javaparser.resolution.MethodUsage::getDeclaration)
+                    .filter(m -> {
+                        try {
+                            return m.isAbstract() && !"java.lang.Object".equals(safeQualifiedTypeName(m.declaringType()));
+                        } catch (Exception e) {
+                            return false;
+                        }
+                    })
+                    .toList();
+            if (abstractMethods.size() != 1) {
+                return null;
+            }
+            int samArity = abstractMethods.get(0).getNumberOfParams();
+            List<ResolvedConstructorDeclaration> byArity = ctors.stream()
+                    .filter(c -> c.getNumberOfParams() == samArity)
+                    .toList();
+            return byArity.size() == 1 ? byArity.get(0) : null;
+        } catch (Exception | StackOverflowError e) {
+            return null;
         }
     }
 

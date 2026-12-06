@@ -86,7 +86,7 @@ class RepositoryManagementServiceTransactionTest {
             // Sparse index must be deleted after commit
             verify(store).deleteRepositoryIndex("repo-tx");
         } finally {
-            TransactionSynchronizationManager.clearSynchronization();
+            TransactionSynchronizationManager.clear();
         }
     }
 
@@ -112,7 +112,7 @@ class RepositoryManagementServiceTransactionTest {
             // Rollback occurs (afterCommit is NOT called)
             verify(store, never()).deleteRepositoryIndex(anyString());
         } finally {
-            TransactionSynchronizationManager.clearSynchronization();
+            TransactionSynchronizationManager.clear();
         }
 
         // After clearing, verify sparse deletion was never called
@@ -404,5 +404,59 @@ class RepositoryManagementServiceTransactionTest {
                 .thenReturn(Boolean.FALSE);
         when(store.isGenerationReady("empty-repo")).thenReturn(false);
         assertFalse(service.hasUsableIndex("empty-repo"));
+    }
+
+    @Test
+    @DisplayName("Holds concurrency guard until afterCompletion in active transactions and succeeds without graph schema DDL")
+    void testGuardHeldUntilAfterCompletionAndDeletesWithoutGraphDdl() throws Exception {
+        JdbcTemplate jdbcTemplate = mock(JdbcTemplate.class);
+        javax.sql.DataSource ds = mock(javax.sql.DataSource.class);
+        java.sql.Connection conn = mock(java.sql.Connection.class);
+        java.sql.DatabaseMetaData dbMeta = mock(java.sql.DatabaseMetaData.class);
+        java.sql.ResultSet emptyTables = mock(java.sql.ResultSet.class);
+        when(emptyTables.next()).thenReturn(false);
+        when(dbMeta.getTables(any(), any(), anyString(), any())).thenReturn(emptyTables);
+        when(conn.getMetaData()).thenReturn(dbMeta);
+        when(ds.getConnection()).thenReturn(conn);
+        when(jdbcTemplate.getDataSource()).thenReturn(ds);
+        when(jdbcTemplate.execute(any(org.springframework.jdbc.core.ConnectionCallback.class))).thenAnswer(inv -> {
+            org.springframework.jdbc.core.ConnectionCallback<?> cb = inv.getArgument(0);
+            return cb.doInConnection(conn);
+        });
+        when(jdbcTemplate.update(anyString(), eq("repo-no-ddl"))).thenReturn(1);
+
+        com.shravan.jcode_intelligence.graph.CodeGraphStore realStore =
+                new com.shravan.jcode_intelligence.graph.CodeGraphStore(jdbcTemplate);
+        com.shravan.jcode_intelligence.graph.CodeGraphService graphService =
+                new com.shravan.jcode_intelligence.graph.CodeGraphService(
+                        new com.shravan.jcode_intelligence.graph.CodeGraphExtractor(), realStore);
+
+        LuceneGenerationStore store = mock(LuceneGenerationStore.class);
+        when(store.hasIndex("repo-no-ddl")).thenReturn(true);
+        RepositoryConcurrencyManager concurrencyManager = mock(RepositoryConcurrencyManager.class);
+
+        RepositoryManagementServiceImpl service = new RepositoryManagementServiceImpl(
+                jdbcTemplate, concurrencyManager, store, null, null, graphService);
+
+        TransactionSynchronizationManager.initSynchronization();
+        TransactionSynchronizationManager.setActualTransactionActive(true);
+        try {
+            assertTrue(service.removeRepository("repo-no-ddl"));
+            verify(jdbcTemplate, never()).execute(contains("CREATE TABLE"));
+            verify(concurrencyManager, never()).release("repo-no-ddl");
+
+            for (TransactionSynchronization sync : TransactionSynchronizationManager.getSynchronizations()) {
+                sync.afterCommit();
+            }
+            verify(store).deleteRepositoryIndex("repo-no-ddl");
+            verify(concurrencyManager, never()).release("repo-no-ddl");
+
+            for (TransactionSynchronization sync : TransactionSynchronizationManager.getSynchronizations()) {
+                sync.afterCompletion(TransactionSynchronization.STATUS_COMMITTED);
+            }
+            verify(concurrencyManager).release("repo-no-ddl");
+        } finally {
+            TransactionSynchronizationManager.clear();
+        }
     }
 }

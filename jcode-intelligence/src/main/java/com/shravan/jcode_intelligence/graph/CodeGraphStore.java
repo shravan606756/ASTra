@@ -703,7 +703,10 @@ public class CodeGraphStore {
             return 0;
         }
         String repo = repositoryId.trim();
-        ensureSchema();
+        if (!hasInitializedGraphTables()) {
+            evictCache(repo);
+            return 0;
+        }
         int removed = inTransaction(status -> {
             int deletedEdges = jdbcTemplate.update("DELETE FROM code_graph_edges WHERE repository_id = ?", repo);
             int deletedNodes = jdbcTemplate.update("DELETE FROM code_graph_nodes WHERE repository_id = ?", repo);
@@ -712,6 +715,32 @@ public class CodeGraphStore {
         });
         evictCache(repo);
         return removed;
+    }
+
+    private boolean hasInitializedGraphTables() {
+        try {
+            return Boolean.TRUE.equals(jdbcTemplate.execute((java.sql.Connection conn) -> {
+                var meta = conn.getMetaData();
+                String schema = conn.getSchema();
+                return tableExists(meta, schema, "code_graph_generations")
+                        && tableExists(meta, schema, "code_graph_nodes")
+                        && tableExists(meta, schema, "code_graph_edges");
+            }));
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private static boolean tableExists(java.sql.DatabaseMetaData meta, String schema, String tableName) throws java.sql.SQLException {
+        try (var rs = meta.getTables(null, schema, tableName, new String[]{"TABLE"})) {
+            if (rs.next()) {
+                return true;
+            }
+        }
+        try (var rsUpper = meta.getTables(null, schema != null ? schema.toUpperCase(Locale.ROOT) : null,
+                tableName.toUpperCase(Locale.ROOT), new String[]{"TABLE"})) {
+            return rsUpper.next();
+        }
     }
 
     // ── Coherence Assessment & Queries ────────────────────────
@@ -1095,72 +1124,147 @@ public class CodeGraphStore {
         }
 
         Set<String> expandedForSql = new LinkedHashSet<>();
-        Set<String> frontier = new LinkedHashSet<>(resolvedSeeds);
         Map<String, List<IncidentEdge>> incidentEdges = new HashMap<>();
         Set<String> seenIncidentKeys = new HashSet<>();
         Set<String> nodeIdsToHydrate = new LinkedHashSet<>(resolvedSeeds);
 
-        for (int hop = 0; hop < options.maxHops() && !frontier.isEmpty(); hop++) {
+        Comparator<TraversalState> stateOrder = Comparator
+                .comparingDouble(TraversalState::score).reversed()
+                .thenComparingInt(TraversalState::hops)
+                .thenComparing(TraversalState::nodeId);
+        PriorityQueue<TraversalState> pq = new PriorityQueue<>(stateOrder);
+        Map<String, TraversalState> bestState = new HashMap<>();
+        List<String> sortedSeeds = new ArrayList<>(resolvedSeeds);
+        Collections.sort(sortedSeeds);
+        for (String seedId : sortedSeeds) {
+            TraversalState initial = new TraversalState(seedId, 1.0, 0, Set.of(seedId), List.of());
+            bestState.put(seedId, initial);
+            pq.add(initial);
+        }
+        Map<String, TraversalState> settledNonSeeds = new LinkedHashMap<>();
+
+        for (int hop = 0; hop < options.maxHops() && !pq.isEmpty(); hop++) {
+            List<TraversalState> expandStates = new ArrayList<>();
             Set<String> batch = new LinkedHashSet<>();
-            for (String nodeId : frontier) {
-                if (expandedForSql.add(nodeId)) {
-                    batch.add(nodeId);
+            while (!pq.isEmpty()) {
+                TraversalState current = pq.poll();
+                TraversalState recordedBest = bestState.get(current.nodeId());
+                if (recordedBest == null || isStrictlyBetter(recordedBest, current)) {
+                    continue;
+                }
+                if (current.hops() > 0) {
+                    if (settledNonSeeds.containsKey(current.nodeId())) {
+                        TraversalState prevSettled = settledNonSeeds.get(current.nodeId());
+                        if (!isStrictlyBetter(current, prevSettled)) {
+                            continue;
+                        }
+                        settledNonSeeds.put(current.nodeId(), current);
+                    } else {
+                        if (settledNonSeeds.size() >= options.maxVisitedNodes()) {
+                            break;
+                        }
+                        settledNonSeeds.put(current.nodeId(), current);
+                    }
+                }
+                if (current.hops() < options.maxHops()
+                        && current.score() * options.hopDecay() + 1e-12 >= options.minScoreThreshold()
+                        && expandedForSql.add(current.nodeId())) {
+                    expandStates.add(current);
+                    batch.add(current.nodeId());
+                } else if (current.hops() < options.maxHops()
+                        && incidentEdges.containsKey(current.nodeId())) {
+                    expandStates.add(current);
                 }
             }
-            if (batch.isEmpty()) {
+            if (!batch.isEmpty()) {
+                String[] batchArr = batch.toArray(new String[0]);
+                List<GraphEdgeRecord> hopEdges = jdbcTemplate.query(
+                        """
+                        SELECT * FROM code_graph_edges
+                        WHERE repository_id = ?
+                          AND generation_id = ?
+                          AND edge_tier <= ?
+                          AND (source_node_id = ANY (?) OR target_node_id = ANY (?))
+                        ORDER BY edge_weight DESC, edge_tier ASC, edge_kind ASC, edge_id ASC
+                        """,
+                        ps -> {
+                            var arr = ps.getConnection().createArrayOf("text", batchArr);
+                            ps.setString(1, repo);
+                            ps.setString(2, gen);
+                            ps.setInt(3, options.maxTier());
+                            ps.setArray(4, arr);
+                            ps.setArray(5, arr);
+                        },
+                        this::mapEdgeRow
+                );
+
+                for (GraphEdgeRecord edge : hopEdges) {
+                    if (edge == null || edge.sourceNodeId() == null || edge.targetNodeId() == null) {
+                        continue;
+                    }
+                    if (edge.sourceNodeId().equals(edge.targetNodeId())) {
+                        continue;
+                    }
+                    if (batch.contains(edge.sourceNodeId())) {
+                        if (seenIncidentKeys.add(edge.sourceNodeId() + "|" + edge.edgeId() + "|" + edge.targetNodeId())) {
+                            incidentEdges.computeIfAbsent(edge.sourceNodeId(), k -> new ArrayList<>())
+                                    .add(new IncidentEdge(edge.targetNodeId(), edge));
+                        }
+                    }
+                    if (batch.contains(edge.targetNodeId())) {
+                        if (seenIncidentKeys.add(edge.targetNodeId() + "|" + edge.edgeId() + "|" + edge.sourceNodeId())) {
+                            incidentEdges.computeIfAbsent(edge.targetNodeId(), k -> new ArrayList<>())
+                                    .add(new IncidentEdge(edge.sourceNodeId(), edge));
+                        }
+                    }
+                }
+            }
+
+            if (expandStates.isEmpty()) {
                 break;
             }
-            String[] batchArr = batch.toArray(new String[0]);
-            List<GraphEdgeRecord> hopEdges = jdbcTemplate.query(
-                    """
-                    SELECT * FROM code_graph_edges
-                    WHERE repository_id = ?
-                      AND generation_id = ?
-                      AND edge_tier <= ?
-                      AND (source_node_id = ANY (?) OR target_node_id = ANY (?))
-                    ORDER BY edge_weight DESC, edge_tier ASC, edge_kind ASC, edge_id ASC
-                    """,
-                    ps -> {
-                        var arr = ps.getConnection().createArrayOf("text", batchArr);
-                        ps.setString(1, repo);
-                        ps.setString(2, gen);
-                        ps.setInt(3, options.maxTier());
-                        ps.setArray(4, arr);
-                        ps.setArray(5, arr);
-                    },
-                    this::mapEdgeRow
-            );
+            for (TraversalState current : expandStates) {
+                List<IncidentEdge> topFanout = selectTopFanoutEdges(
+                        incidentEdges.getOrDefault(current.nodeId(), List.of()),
+                        options, resolvedSeeds, current.pathNodeIds());
+                for (IncidentEdge incident : topFanout) {
+                    String neighborId = incident.neighborNodeId();
+                    double effectiveWeight = clampWeight(incident.edge().edgeWeight());
+                    double nextScore = current.score() * effectiveWeight * options.hopDecay();
+                    if (nextScore + 1e-12 < options.minScoreThreshold()) {
+                        continue;
+                    }
+                    int nextHops = current.hops() + 1;
+                    List<GraphEdgeRecord> nextEdges = new ArrayList<>(current.pathEdges().size() + 1);
+                    nextEdges.addAll(current.pathEdges());
+                    nextEdges.add(incident.edge());
 
-            Set<String> nextFrontier = new LinkedHashSet<>();
-            for (GraphEdgeRecord edge : hopEdges) {
-                if (edge == null || edge.sourceNodeId() == null || edge.targetNodeId() == null) {
-                    continue;
-                }
-                if (edge.sourceNodeId().equals(edge.targetNodeId())) {
-                    continue;
-                }
-                nodeIdsToHydrate.add(edge.sourceNodeId());
-                nodeIdsToHydrate.add(edge.targetNodeId());
-                if (batch.contains(edge.sourceNodeId())) {
-                    if (seenIncidentKeys.add(edge.sourceNodeId() + "|" + edge.edgeId() + "|" + edge.targetNodeId())) {
-                        incidentEdges.computeIfAbsent(edge.sourceNodeId(), k -> new ArrayList<>())
-                                .add(new IncidentEdge(edge.targetNodeId(), edge));
-                    }
-                    if (!expandedForSql.contains(edge.targetNodeId())) {
-                        nextFrontier.add(edge.targetNodeId());
-                    }
-                }
-                if (batch.contains(edge.targetNodeId())) {
-                    if (seenIncidentKeys.add(edge.targetNodeId() + "|" + edge.edgeId() + "|" + edge.sourceNodeId())) {
-                        incidentEdges.computeIfAbsent(edge.targetNodeId(), k -> new ArrayList<>())
-                                .add(new IncidentEdge(edge.sourceNodeId(), edge));
-                    }
-                    if (!expandedForSql.contains(edge.sourceNodeId())) {
-                        nextFrontier.add(edge.sourceNodeId());
+                    Set<String> nextPathNodes = new HashSet<>(current.pathNodeIds().size() + 2);
+                    nextPathNodes.addAll(current.pathNodeIds());
+                    nextPathNodes.add(neighborId);
+
+                    TraversalState candidate = new TraversalState(neighborId, nextScore, nextHops, nextPathNodes, nextEdges);
+                    TraversalState existing = bestState.get(neighborId);
+                    if (existing == null || isStrictlyBetter(candidate, existing)) {
+                        if (!settledNonSeeds.containsKey(neighborId)
+                                && settledNonSeeds.size() >= options.maxVisitedNodes()) {
+                            continue;
+                        }
+                        bestState.put(neighborId, candidate);
+                        nodeIdsToHydrate.add(neighborId);
+                        pq.add(candidate);
                     }
                 }
             }
-            frontier = nextFrontier;
+        }
+
+        // Only hydrate nodes referenced by surviving paths / hydrated traversal hits
+        for (TraversalState state : bestState.values()) {
+            nodeIdsToHydrate.add(state.nodeId());
+            for (GraphEdgeRecord e : state.pathEdges()) {
+                nodeIdsToHydrate.add(e.sourceNodeId());
+                nodeIdsToHydrate.add(e.targetNodeId());
+            }
         }
 
         Map<String, GraphNodeRecord> nodesById = new HashMap<>();
@@ -1246,12 +1350,10 @@ public class CodeGraphStore {
             }
 
             List<IncidentEdge> topFanout = selectTopFanoutEdges(
-                    incidentEdgesByNode.getOrDefault(current.nodeId(), List.of()), options);
+                    incidentEdgesByNode.getOrDefault(current.nodeId(), List.of()),
+                    options, resolvedSeeds, current.pathNodeIds());
             for (IncidentEdge incident : topFanout) {
                 String neighborId = incident.neighborNodeId();
-                if (resolvedSeeds.contains(neighborId) || current.pathNodeIds().contains(neighborId)) {
-                    continue;
-                }
                 double effectiveWeight = clampWeight(incident.edge().edgeWeight());
                 double nextScore = current.score() * effectiveWeight * options.hopDecay();
                 if (nextScore + 1e-12 < options.minScoreThreshold()) {
@@ -1305,7 +1407,10 @@ public class CodeGraphStore {
         return List.copyOf(hits);
     }
 
-    private static List<IncidentEdge> selectTopFanoutEdges(List<IncidentEdge> rawEdges, GraphTraversalOptions options) {
+    private static List<IncidentEdge> selectTopFanoutEdges(List<IncidentEdge> rawEdges,
+                                                            GraphTraversalOptions options,
+                                                            Set<String> resolvedSeeds,
+                                                            Set<String> pathNodeIds) {
         if (rawEdges == null || rawEdges.isEmpty()) {
             return List.of();
         }
@@ -1319,6 +1424,11 @@ public class CodeGraphStore {
         List<IncidentEdge> filtered = new ArrayList<>();
         for (IncidentEdge ie : rawEdges) {
             if (ie == null || ie.edge() == null) {
+                continue;
+            }
+            String neighborId = ie.neighborNodeId();
+            if ((resolvedSeeds != null && resolvedSeeds.contains(neighborId))
+                    || (pathNodeIds != null && pathNodeIds.contains(neighborId))) {
                 continue;
             }
             if (ie.edge().edgeTier() <= options.maxTier() && ie.edge().edgeWeight() > 0.0) {

@@ -163,6 +163,7 @@ public class RepositoryManagementServiceImpl implements RepositoryManagementServ
         if (concurrencyManager != null) {
             concurrencyManager.acquireOrThrow(safeRepoId);
         }
+        boolean releaseInSynchronization = false;
         try {
             boolean isSafeSparseId = LuceneGenerationStore.isValidRepositoryId(safeRepoId);
             // Check sparse and call-site existence before SQL deletion only if ID is safe for filesystem store
@@ -179,12 +180,13 @@ public class RepositoryManagementServiceImpl implements RepositoryManagementServ
 
             boolean removed = deletedVectors > 0 || deletedStats > 0 || deletedGraphRows > 0 || sparseExisted || callSiteExisted;
 
-            // Delete sparse and call-site data after commit, or immediately without an active transaction, only if safe
-            if (removed && isSafeSparseId && (luceneGenerationStore != null || callSiteIndexStore != null)) {
-                if (TransactionSynchronizationManager.isActualTransactionActive()) {
-                    TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-                        @Override
-                        public void afterCommit() {
+            boolean needsPostCommitCleanup = removed && isSafeSparseId && (luceneGenerationStore != null || callSiteIndexStore != null);
+            if (TransactionSynchronizationManager.isActualTransactionActive()
+                    && TransactionSynchronizationManager.isSynchronizationActive()) {
+                TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                    @Override
+                    public void afterCommit() {
+                        if (needsPostCommitCleanup) {
                             if (luceneGenerationStore != null) {
                                 luceneGenerationStore.deleteRepositoryIndex(safeRepoId);
                             }
@@ -192,20 +194,28 @@ public class RepositoryManagementServiceImpl implements RepositoryManagementServ
                                 callSiteIndexStore.deleteRepositoryIndex(safeRepoId);
                             }
                         }
-                    });
-                } else {
-                    if (luceneGenerationStore != null) {
-                        luceneGenerationStore.deleteRepositoryIndex(safeRepoId);
                     }
-                    if (callSiteIndexStore != null) {
-                        callSiteIndexStore.deleteRepositoryIndex(safeRepoId);
+
+                    @Override
+                    public void afterCompletion(int status) {
+                        if (concurrencyManager != null) {
+                            concurrencyManager.release(safeRepoId);
+                        }
                     }
+                });
+                releaseInSynchronization = true;
+            } else if (needsPostCommitCleanup) {
+                if (luceneGenerationStore != null) {
+                    luceneGenerationStore.deleteRepositoryIndex(safeRepoId);
+                }
+                if (callSiteIndexStore != null) {
+                    callSiteIndexStore.deleteRepositoryIndex(safeRepoId);
                 }
             }
 
             return removed;
         } finally {
-            if (concurrencyManager != null) {
+            if (!releaseInSynchronization && concurrencyManager != null) {
                 concurrencyManager.release(safeRepoId);
             }
         }

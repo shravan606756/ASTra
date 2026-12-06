@@ -93,10 +93,14 @@ public final class DocumentIdGenerator {
             while (slashRoot.endsWith("/") && slashRoot.length() > 1) {
                 slashRoot = slashRoot.substring(0, slashRoot.length() - 1);
             }
-            if (!slashRoot.isEmpty() && normalized.length() > slashRoot.length()
-                    && normalized.startsWith(slashRoot)
+            if (!slashRoot.isEmpty()
+                    && isAbsolutePathSpelling(slashRoot)
+                    && isAbsolutePathSpelling(normalized)
+                    && normalized.length() > slashRoot.length()
+                    && startsWithRootIgnoreWindowsDriveCase(normalized, slashRoot)
                     && normalized.charAt(slashRoot.length()) == '/') {
-                return stripLeadingSlashes(normalized.substring(slashRoot.length() + 1));
+                String rel = normalized.substring(slashRoot.length() + 1);
+                return stripLeadingSlashes(normalizeDotSegments(rel));
             }
             try {
                 java.nio.file.Path cp = java.nio.file.Path.of(normalized);
@@ -122,6 +126,57 @@ public final class DocumentIdGenerator {
             normalized = normalized.substring(3);
         }
         return stripLeadingSlashes(normalized);
+    }
+
+    private static boolean isAbsolutePathSpelling(String slashPath) {
+        if (slashPath == null || slashPath.isEmpty()) {
+            return false;
+        }
+        if (slashPath.startsWith("/")) {
+            return true;
+        }
+        return slashPath.length() >= 3
+                && Character.isLetter(slashPath.charAt(0))
+                && slashPath.charAt(1) == ':'
+                && slashPath.charAt(2) == '/';
+    }
+
+    private static boolean startsWithRootIgnoreWindowsDriveCase(String normalizedPath, String slashRoot) {
+        if (normalizedPath.startsWith(slashRoot)) {
+            return true;
+        }
+        if (slashRoot.length() >= 3
+                && Character.isLetter(slashRoot.charAt(0))
+                && slashRoot.charAt(1) == ':'
+                && normalizedPath.length() >= slashRoot.length()
+                && Character.toLowerCase(normalizedPath.charAt(0)) == Character.toLowerCase(slashRoot.charAt(0))
+                && normalizedPath.charAt(1) == ':') {
+            return normalizedPath.regionMatches(2, slashRoot, 2, slashRoot.length() - 2);
+        }
+        return false;
+    }
+
+    private static String normalizeDotSegments(String relPath) {
+        if (relPath == null || relPath.isEmpty()) {
+            return "";
+        }
+        String[] parts = relPath.split("/");
+        java.util.List<String> resolved = new java.util.ArrayList<>(parts.length);
+        for (String part : parts) {
+            if (part.isEmpty() || ".".equals(part)) {
+                continue;
+            }
+            if ("..".equals(part)) {
+                if (!resolved.isEmpty() && !"..".equals(resolved.get(resolved.size() - 1))) {
+                    resolved.remove(resolved.size() - 1);
+                } else {
+                    resolved.add("..");
+                }
+            } else {
+                resolved.add(part);
+            }
+        }
+        return String.join("/", resolved);
     }
 
     private static String stripLeadingSlashes(String value) {

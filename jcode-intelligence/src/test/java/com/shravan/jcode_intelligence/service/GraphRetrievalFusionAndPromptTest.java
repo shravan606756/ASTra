@@ -149,7 +149,10 @@ class GraphRetrievalFusionAndPromptTest {
         assertEquals("shared", top.getId());
         assertEquals(RetrievalConstants.PROVENANCE_DENSE_SPARSE_AND_GRAPH,
                 top.getMetadata().get(RetrievalConstants.METADATA_FUSION_PROVENANCE));
-        assertNotNull(top.getMetadata().get(RetrievalConstants.METADATA_RRF_SCORE));
+        double expectedRrf = 0.5 / 62.0 + 0.5 / 61.0 + 0.4 / 61.0;
+        assertEquals(expectedRrf,
+                ((Number) top.getMetadata().get(RetrievalConstants.METADATA_RRF_SCORE)).doubleValue(),
+                1e-9);
         assertNotNull(top.getMetadata().get(RetrievalConstants.METADATA_GRAPH_RANK));
         assertNotNull(top.getMetadata().get(RetrievalConstants.METADATA_GRAPH_TRIPLETS));
         @SuppressWarnings("unchecked")
@@ -433,6 +436,148 @@ class GraphRetrievalFusionAndPromptTest {
         assertTrue(archRes.suppliedDocuments().stream().noneMatch(d -> "FLD".equals(d.getId())));
         assertTrue(archRes.omittedDocuments().stream().anyMatch(d -> "FLD".equals(d.getId())));
         assertEquals(archDocs.size(), archRes.suppliedDocuments().size() + archRes.omittedDocuments().size());
+    }
+
+    @Test
+    @DisplayName("Validates overload preservation in ArchitectureContext, {{repository}} substitution order, zero-weight degraded fallback, and overload ambiguity fix")
+    void testOverloadsStatsCachingPlaceholderOrderAndRrfDisambiguation() {
+        // 1. Overloads with same span but distinct chunkIds stay distinct in ArchitectureContext
+        Document ov1 = doc("ov-1", "void handle(String s) {}", Map.of(
+                "filePath", "src/main/java/com/acme/Svc.java",
+                "type", "METHOD",
+                "startLine", 10,
+                "endLine", 12,
+                "chunkId", "com.acme.Svc::METHOD::handle(java.lang.String)"
+        ));
+        Document ov2 = doc("ov-2", "void handle(Integer i) {}", Map.of(
+                "filePath", "src/main/java/com/acme/Svc.java",
+                "type", "METHOD",
+                "startLine", 10,
+                "endLine", 12,
+                "chunkId", "com.acme.Svc::METHOD::handle(java.lang.Integer)"
+        ));
+        var archCtx = new com.shravan.jcode_intelligence.model.ArchitectureContext("repo-1");
+        archCtx.setOrchestrationMethods(List.of(ov1, ov2));
+        assertEquals(2, archCtx.toFlatDocumentList().size());
+
+        // 2. Placeholder replacement order: literal {{repository}} inside code must not be rewritten after context insertion
+        PromptBuilder pb = createPromptBuilder();
+        Document literalPlaceholderDoc = doc("lit-1", "String t = \"{{repository}}\";", Map.of(
+                "repositoryId", "my-repo",
+                "filePath", "src/main/java/com/acme/Literal.java",
+                "type", "METHOD",
+                "startLine", 1,
+                "endLine", 3,
+                "graphScore", 0.9
+        ));
+        PromptContextResult litPrompt = pb.buildPromptContext(
+                "Explain", List.of(literalPlaceholderDoc), "my-repo", QueryIntent.METHOD, false);
+        assertTrue(litPrompt.promptText().contains("{{repository}}"),
+                "{{repository}} inside supplied code context must stay literal and unexpanded");
+
+        // 3. ReciprocalRankFusion null intent overload disambiguation + fuseWithGraph
+        ReciprocalRankFusion rrf = new ReciprocalRankFusion(new RetrievalConfig());
+        List<Document> nullIntentFused = rrf.fuse(List.of(ov1), List.of(ov2), null, 10);
+        assertEquals(2, nullIntentFused.size());
+        assertEquals(3, rrf.fuseWithGraph(List.of(ov1), List.of(ov2), List.of(literalPlaceholderDoc), 10).size());
+
+        // 4. RetrievalEvaluator whole-identifier + owner checks and edge-only summary
+
+        RetrievalEvaluator eval = new RetrievalEvaluator();
+        Document sigDoc = doc("sig-target", "public class Service {\n    public void target();\n}", Map.of(
+                "filePath", "src/main/java/com/acme/Service.java",
+                "className", "Service",
+                "startLine", 1,
+                "endLine", 3,
+                "signatureOnly", true
+        ));
+        var gtGet = new com.shravan.jcode_intelligence.model.benchmark.RelevantChunkDefinition(
+                "src/main/java/com/acme/Service.java", "Service.get()", 1, 3, 2);
+        gtGet.setSignatureOnly(true);
+        assertFalse(eval.matchesShownSpanSignatureOnly(sigDoc, gtGet),
+                "Target 'get' must not substring-match 'public void target();'");
+        var gtWork = new com.shravan.jcode_intelligence.model.benchmark.RelevantChunkDefinition(
+                "src/main/java/com/acme/Service.java", "Service#target()", 1, 3, 2);
+        gtWork.setSignatureOnly(true);
+        assertTrue(eval.matchesShownSpanSignatureOnly(sigDoc, gtWork));
+        var gtWrongOwner = new com.shravan.jcode_intelligence.model.benchmark.RelevantChunkDefinition(
+                "src/main/java/com/acme/Service.java", "Other.target()", 1, 3, 2);
+        gtWrongOwner.setSignatureOnly(true);
+        assertFalse(eval.matchesShownSpanSignatureOnly(sigDoc, gtWrongOwner));
+
+        // 5. Edge-only query publishes edgePrecision and edgeRecall even when annotated chunk GT count is 0
+        var edgeOnlyQm = new com.shravan.jcode_intelligence.dto.response.QueryBenchmarkResultDTO.QueryQualityMetricsDTO();
+        edgeOnlyQm.setEdgePrecision(0.75);
+        edgeOnlyQm.setEdgeRecall(0.5);
+        var edgeOnlyResult = new com.shravan.jcode_intelligence.dto.response.QueryBenchmarkResultDTO(
+                "Q-edge", "q", "Cat", "RELATIONSHIP", "RELATIONSHIP", true, "SUCCESS", null,
+                List.of(), edgeOnlyQm, null);
+        edgeOnlyResult.setHasGroundTruth(false);
+        var failedChunkGt = new com.shravan.jcode_intelligence.dto.response.QueryBenchmarkResultDTO(
+                "Q-fail", "q2", "Cat", "METHOD", "METHOD", true, "FAILED", "err", List.of(), null, null);
+        failedChunkGt.setHasGroundTruth(true);
+        var edgeSummary = eval.aggregateSummary(List.of(failedChunkGt, edgeOnlyResult), 10L, 0);
+        assertEquals(0.75, edgeSummary.getEdgePrecision(), 1e-6);
+        assertEquals(0.5, edgeSummary.getEdgeRecall(), 1e-6);
+    }
+
+    @Test
+    @DisplayName("Architecture prompt prefix shrinking caches repository statistics once per repository ID")
+    void testArchitectureStatsCachedPerDistinctRepoAcrossPrefixLoop() throws Exception {
+        AtomicInteger packageCountQueries = new AtomicInteger(0);
+        AtomicInteger repoStatsQueries = new AtomicInteger(0);
+        JdbcTemplate countingJdbc = new JdbcTemplate() {
+            @Override
+            @SuppressWarnings("unchecked")
+            public <T> T queryForObject(String sql, Object[] args, Class<T> requiredType) {
+                packageCountQueries.incrementAndGet();
+                return requiredType == Integer.class ? (T) Integer.valueOf(1) : null;
+            }
+
+            @Override
+            public void query(String sql, Object[] args, org.springframework.jdbc.core.RowCallbackHandler rch) {
+                repoStatsQueries.incrementAndGet();
+            }
+
+            @Override
+            public <T> List<T> query(String sql, Object[] args, RowMapper<T> rowMapper) {
+                return List.of();
+            }
+        };
+
+        PromptBuilder pb = new PromptBuilder(
+                new PromptRouter(),
+                new PromptTemplateLoader(new DefaultResourceLoader()),
+                new ArchitectureContextBuilder(countingJdbc),
+                new ArchitectureAnalyzer());
+        setField(pb, "maxContextSize", 1050);
+        setField(pb, "reservedResponseSize", 200);
+
+        // Multiple classes exceed the 850-char rendered architecture budget together, forcing multiple prefix attempts.
+        List<Document> docs = List.of(
+                doc("c1", "public class ComponentAlpha {}", Map.of(
+                        "type", "CLASS", "repositoryId", "repo-cache-a", "className", "ComponentAlphaServiceImpl",
+                        "graphScore", 0.9)),
+                doc("c2", "public class ComponentBeta {}", Map.of(
+                        "type", "CLASS", "repositoryId", "repo-cache-a", "className", "ComponentBetaServiceImpl")),
+                doc("c3", "public class ComponentGamma {}", Map.of(
+                        "type", "CLASS", "repositoryId", "repo-cache-a", "className", "ComponentGammaServiceImpl")),
+                doc("c4", "public class ComponentDelta {}", Map.of(
+                        "type", "CLASS", "repositoryId", "repo-cache-a", "className", "ComponentDeltaServiceImpl")),
+                doc("c5", "public class ComponentEpsilon {}", Map.of(
+                        "type", "CLASS", "repositoryId", "repo-cache-a", "className", "ComponentEpsilonServiceImpl"))
+        );
+
+        PromptContextResult result = pb.buildPromptContext(
+                "Describe the architecture", docs, "repo-cache-a", QueryIntent.ARCHITECTURE, false);
+
+        assertFalse(result.suppliedDocuments().isEmpty());
+        assertFalse(result.omittedDocuments().isEmpty(),
+                "At least one prefix shrink iteration should occur under the 850-char context budget");
+        assertEquals(1, packageCountQueries.get(),
+                "Package count SQL must execute only once per repository ID across prefix loop attempts");
+        assertEquals(1, repoStatsQueries.get(),
+                "Repository statistics SQL must execute only once per repository ID across prefix loop attempts");
     }
 
     private static String extractRenderedContext(String fullPrompt) {

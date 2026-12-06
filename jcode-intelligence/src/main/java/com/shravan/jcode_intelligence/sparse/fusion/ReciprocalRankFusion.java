@@ -114,10 +114,11 @@ public class ReciprocalRankFusion {
 
     /**
      * Fuses dense, sparse, and graph candidate lists using default weights and configured k.
-     * When graph retrieval is disabled or {@code graphDocs} is null/empty, behaves identically to
-     * two-list {@link #fuse(List, List, int)}.
+     * Named distinctly from four-argument {@link #fuse(List, List, QueryIntent, int)} so null intent calls
+     * remain unambiguous.
      */
-    public List<Document> fuse(List<Document> denseDocs, List<Document> sparseDocs, List<Document> graphDocs, int limit) {
+    public List<Document> fuseWithGraph(List<Document> denseDocs, List<Document> sparseDocs,
+                                        List<Document> graphDocs, int limit) {
         if (!config.isGraphEnabled() || graphDocs == null || graphDocs.isEmpty()) {
             return fuse(denseDocs, sparseDocs, limit);
         }

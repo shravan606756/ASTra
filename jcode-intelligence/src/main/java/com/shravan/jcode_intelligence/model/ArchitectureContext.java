@@ -129,12 +129,40 @@ public class ArchitectureContext {
             String filePath = String.valueOf(meta.getOrDefault("filePath", ""));
             String startLine = String.valueOf(meta.getOrDefault("startLine", "0"));
             String endLine = String.valueOf(meta.getOrDefault("endLine", "0"));
+            String distinctId = firstNonBlank(
+                    metaString(meta, "chunkId"),
+                    metaString(meta, "logicalId"),
+                    doc.getId(),
+                    metaString(meta, "signature"),
+                    metaString(meta, "elementName")
+            );
+            if (distinctId == null) {
+                distinctId = String.valueOf(System.identityHashCode(doc));
+            }
 
-            String key = String.format("%s:%s:%s:%s:%s", repoId, filePath, startLine, endLine, type);
+            String key = String.format("%s:%s:%s:%s:%s:%s", repoId, filePath, startLine, endLine, type, distinctId);
             if (seenKeys.add(key)) {
                 target.add(doc);
             }
         }
+    }
+
+    private static String metaString(Map<String, Object> meta, String key) {
+        Object val = meta.get(key);
+        if (val == null) {
+            return null;
+        }
+        String s = val.toString().trim();
+        return s.isEmpty() ? null : s;
+    }
+
+    private static String firstNonBlank(String... values) {
+        for (String v : values) {
+            if (v != null && !v.isBlank()) {
+                return v;
+            }
+        }
+        return null;
     }
 
     /**

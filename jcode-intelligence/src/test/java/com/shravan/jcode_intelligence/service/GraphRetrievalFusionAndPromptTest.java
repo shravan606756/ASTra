@@ -703,6 +703,120 @@ class GraphRetrievalFusionAndPromptTest {
         }
     }
 
+    @Test
+    @DisplayName("3-list RRF followed by diversity reranking admits graph collaborators in top-10 despite 60 anchor-class helpers")
+    void testThreeListFusionAndRerankerAdmitGraphCollaboratorsDespiteAnchorSaturation() {
+        RetrievalConfig retConfig = new RetrievalConfig();
+        retConfig.setGraphEnabled(true);
+        ReciprocalRankFusion rrf = new ReciprocalRankFusion(retConfig);
+
+        List<Document> dense = new ArrayList<>();
+        List<Document> sparse = new ArrayList<>();
+        for (int i = 1; i <= 60; i++) {
+            Document d = doc("anchor-" + i, "void helper" + i + "() {}", Map.of(
+                    "className", "LexicalPreservingPrinter",
+                    "packageName", "com.github.javaparser.printer.lexicalpreservation",
+                    "elementName", "helper" + i,
+                    RetrievalConstants.METADATA_DENSE_SCORE, 0.90 - (i * 0.005)));
+            dense.add(d);
+            sparse.add(d);
+        }
+
+        List<Document> graph = List.of(
+                doc("collab-csm", "class ConcreteSyntaxModel {}", Map.of(
+                        "type", "CLASS",
+                        "className", "ConcreteSyntaxModel",
+                        "packageName", "com.github.javaparser.printer",
+                        "elementName", "ConcreteSyntaxModel",
+                        RetrievalConstants.METADATA_GRAPH_SCORE, 0.85,
+                        RetrievalConstants.METADATA_GRAPH_HOP, 1)),
+                doc("collab-dpp", "class DefaultPrettyPrinter {}", Map.of(
+                        "type", "CLASS",
+                        "className", "DefaultPrettyPrinter",
+                        "packageName", "com.github.javaparser.printer",
+                        "elementName", "DefaultPrettyPrinter",
+                        RetrievalConstants.METADATA_GRAPH_SCORE, 0.72,
+                        RetrievalConstants.METADATA_GRAPH_HOP, 1))
+        );
+
+        List<Document> fused = rrf.fuse(dense, sparse, graph, QueryIntent.WORKFLOW, 80);
+
+        IntentRetrievalConfig intentConfig = new IntentRetrievalConfig();
+        intentConfig.setDiversityEnabled(true);
+        intentConfig.setMaxSiblingChunks(2);
+        intentConfig.setMaxClassHelperChunks(3);
+        intentConfig.setMaxGraphEvidenceSlots(5);
+        RetrievalReranker reranker = new RetrievalReranker(intentConfig);
+
+        List<Document> top10 = reranker.rerankWithSymbols(
+                fused, QueryIntent.WORKFLOW, "LexicalPreservingPrinter", List.of("LexicalPreservingPrinter"), 10);
+        assertEquals(10, top10.size());
+        List<String> top10Ids = top10.stream().map(Document::getId).toList();
+        assertTrue(top10Ids.contains("collab-csm"), "Expected collab-csm in top-10: " + top10Ids);
+        assertTrue(top10Ids.contains("collab-dpp"), "Expected collab-dpp in top-10: " + top10Ids);
+
+        List<Document> top50 = reranker.rerankWithSymbols(
+                fused, QueryIntent.WORKFLOW, "LexicalPreservingPrinter", List.of("LexicalPreservingPrinter"), 50);
+        List<String> top50Ids = top50.stream().map(Document::getId).toList();
+        assertTrue(top50Ids.contains("collab-csm"));
+        assertTrue(top50Ids.contains("collab-dpp"));
+    }
+
+    @Test
+    @DisplayName("(b) WORKFLOW calibrated graphWeight (0.30 < sparseWeight 0.40) never displaces rank 5-10 consensus hits past rank 10")
+    void testWorkflowConsensusRank5To10NotDisplacedByLowerConfidenceGraphOnlyNeighbors() {
+        RetrievalConfig retConfig = new RetrievalConfig();
+        retConfig.setGraphEnabled(true);
+        assertTrue(retConfig.getGraphWeight(QueryIntent.WORKFLOW) < retConfig.getSparseWeight(QueryIntent.WORKFLOW),
+                "WORKFLOW graph weight must sit strictly below WORKFLOW sparse weight");
+
+        ReciprocalRankFusion rrf = new ReciprocalRankFusion(retConfig);
+        List<Document> dense = new ArrayList<>();
+        List<Document> sparse = new ArrayList<>();
+        for (int i = 1; i <= 10; i++) {
+            Document hit = doc("wf-hit-" + i, "void workflowStep" + i + "() {}", Map.of(
+                    "className", "ParseProblem" + i,
+                    "packageName", "com.github.javaparser.wf" + i,
+                    "elementName", "workflowStep" + i,
+                    RetrievalConstants.METADATA_DENSE_SCORE, 0.90 - i * 0.02));
+            dense.add(hit);
+            sparse.add(hit);
+        }
+        // Rank-10 consensus ground truth in ProblemReporter (similar to Q23/Q32 2nd ground-truth chunk at rank 5-10)
+        // vs 10 lower-confidence GRAPH_ONLY hub neighbors
+        List<Document> graph = new ArrayList<>();
+        for (int i = 1; i <= 10; i++) {
+            graph.add(doc("graph-hub-" + i, "class AstHub" + i + " {}", Map.of(
+                    "type", "CLASS",
+                    "className", "AstHub" + i,
+                    "packageName", "com.github.javaparser.ast" + i,
+                    "elementName", "AstHub" + i,
+                    RetrievalConstants.METADATA_GRAPH_SCORE, 0.85 - i * 0.02,
+                    RetrievalConstants.METADATA_GRAPH_HOP, 1)));
+        }
+
+        List<Document> fused = rrf.fuse(dense, sparse, graph, QueryIntent.WORKFLOW, 25);
+
+        IntentRetrievalConfig intentConfig = new IntentRetrievalConfig();
+        intentConfig.setDiversityEnabled(true);
+        intentConfig.setMaxSiblingChunks(2);
+        intentConfig.setMaxClassHelperChunks(3);
+        intentConfig.setMaxGraphEvidenceSlots(5);
+        RetrievalReranker reranker = new RetrievalReranker(intentConfig);
+
+        List<Document> top10 = reranker.rerankWithSymbols(fused, QueryIntent.WORKFLOW, null, List.of(), 10);
+        List<String> top10Ids = top10.stream().map(Document::getId).toList();
+
+        // All rank 1..10 DENSE_AND_SPARSE consensus hits must remain in both fused RRF top-10 and reranked top-10
+        List<String> fusedTop10Ids = fused.subList(0, 10).stream().map(Document::getId).toList();
+        for (int i = 1; i <= 10; i++) {
+            assertTrue(fusedTop10Ids.contains("wf-hit-" + i),
+                    "Fused RRF top-10 must keep consensus hit wf-hit-" + i + ", got " + fusedTop10Ids);
+            assertTrue(top10Ids.contains("wf-hit-" + i),
+                    "Reranked top-10 must keep consensus hit wf-hit-" + i + ", got " + top10Ids);
+        }
+    }
+
     private static String extractRenderedContext(String fullPrompt) {
         int start = fullPrompt.indexOf("--- RETRIEVED JAVA CODE CONTEXT ---");
         if (start >= 0) {

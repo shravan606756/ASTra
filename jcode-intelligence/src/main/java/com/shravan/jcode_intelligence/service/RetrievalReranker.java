@@ -9,6 +9,7 @@ import org.springframework.ai.document.Document;
 import org.springframework.stereotype.Component;
 
 import java.util.*;
+import java.util.regex.Pattern;
 
 /**
  * Reranks retrieved documents using intent-aware heuristic scoring with candidate score normalization.
@@ -37,7 +38,21 @@ public class RetrievalReranker implements RerankingStrategy {
     private static final Logger log = LoggerFactory.getLogger(RetrievalReranker.class);
     private static final double MAX_UNFUSED_GRAPH_NORM = 0.35;
     private static final double CONSENSUS_PRIMARY_BONUS_RATIO = 0.40;
+    private static final double CONSENSUS_PARTIAL_BASE_RATIO = 0.10;
     private static final double CONSENSUS_PARTIAL_BONUS_RATIO = 0.20;
+    private static final Pattern FIELD_INTENT_QUERY_PATTERN = Pattern.compile(
+            "\\b(fields?|attributes?|properties|property|constants?)\\b",
+            Pattern.CASE_INSENSITIVE
+    );
+    private static final Pattern NON_ALNUM_TOKEN_SPLIT = Pattern.compile("[^a-zA-Z0-9_]+");
+    private static final Set<String> QUERY_MEMBER_STOPWORDS = Set.of(
+            "the", "and", "for", "with", "from", "into", "what", "which", "where", "when", "why", "who",
+            "how", "does", "are", "its", "their", "this", "that", "can", "you", "explain", "trace",
+            "describe", "show", "class", "classes", "method", "methods", "interface", "interfaces",
+            "file", "files", "java", "source", "start", "finish", "flow", "workflow", "logic",
+            "work", "works", "working", "between", "other", "another", "during", "multiple",
+            "individual", "instance", "instances", "using", "used", "determine", "implementation"
+    );
 
     private final IntentRetrievalConfig config;
 
@@ -53,7 +68,10 @@ public class RetrievalReranker implements RerankingStrategy {
     @Override
     public List<Document> rerank(List<Document> documents, String query, QueryIntent intent,
                                   String targetSymbol, int finalTopK) {
-        return rerank(documents, intent, targetSymbol, finalTopK);
+        List<String> symbols = (targetSymbol != null && !targetSymbol.isBlank())
+                ? List.of(targetSymbol)
+                : List.of();
+        return rerankWithSymbols(documents, query, intent, targetSymbol, symbols, finalTopK);
     }
 
     /**
@@ -71,13 +89,13 @@ public class RetrievalReranker implements RerankingStrategy {
         List<String> symbols = (targetSymbol != null && !targetSymbol.isBlank())
                 ? List.of(targetSymbol)
                 : List.of();
-        return rerankWithSymbols(documents, intent, targetSymbol, symbols, finalTopK);
+        return rerankWithSymbols(documents, null, intent, targetSymbol, symbols, finalTopK);
     }
 
     @Override
     public List<Document> rerank(List<Document> documents, String query, QueryIntent intent,
                                  String targetSymbol, List<String> targetSymbols, int finalTopK) {
-        return rerankWithSymbols(documents, intent, targetSymbol, targetSymbols, finalTopK);
+        return rerankWithSymbols(documents, query, intent, targetSymbol, targetSymbols, finalTopK);
     }
 
     /**
@@ -86,7 +104,7 @@ public class RetrievalReranker implements RerankingStrategy {
     public List<Document> rerankWithSymbols(List<Document> documents, QueryIntent intent,
                                             List<String> targetSymbols, int finalTopK) {
         String primary = (targetSymbols != null && !targetSymbols.isEmpty()) ? targetSymbols.get(0) : null;
-        return rerankWithSymbols(documents, intent, primary, targetSymbols, finalTopK);
+        return rerankWithSymbols(documents, null, intent, primary, targetSymbols, finalTopK);
     }
 
     /**
@@ -100,6 +118,14 @@ public class RetrievalReranker implements RerankingStrategy {
      * @return reranked and trimmed list of documents
      */
     public List<Document> rerankWithSymbols(List<Document> documents, QueryIntent intent,
+                                            String primarySymbol, List<String> targetSymbols, int finalTopK) {
+        return rerankWithSymbols(documents, null, intent, primarySymbol, targetSymbols, finalTopK);
+    }
+
+    /**
+     * Query-aware overload preserving query lexical tokens for member exemption and field suppression.
+     */
+    public List<Document> rerankWithSymbols(List<Document> documents, String query, QueryIntent intent,
                                             String primarySymbol, List<String> targetSymbols, int finalTopK) {
         if (documents == null || documents.isEmpty() || finalTopK <= 0) {
             return List.of();
@@ -123,6 +149,15 @@ public class RetrievalReranker implements RerankingStrategy {
             }
         }
 
+        Set<String> queryMemberTokens = extractQueryMemberTokens(query);
+        boolean fieldLevelQuery = isFieldLevelQuery(query);
+        boolean hasMatchedTypeDeclaration = (intent == QueryIntent.CLASS)
+                && hasMatchedTypeDeclaration(documents, primarySymbol, targetSymbols);
+        boolean suppressFieldCollisions = !fieldLevelQuery
+                && (hasMatchedTypeDeclaration
+                    || (supportsFieldCollisionSuppression(intent)
+                        && hasMatchedDeclarationCandidate(documents, primarySymbol, targetSymbols)));
+
         List<ScoredDocument> scored = new ArrayList<>(documents.size());
         for (int i = 0; i < documents.size(); i++) {
             Document doc = documents.get(i);
@@ -136,7 +171,7 @@ public class RetrievalReranker implements RerankingStrategy {
             }
             double score = calculateScore(
                     doc, extractions.get(i), intent, primarySymbol, targetSymbols,
-                    weights, hasAnyScoredCandidate, boundsByChannel);
+                    weights, hasAnyScoredCandidate, boundsByChannel, suppressFieldCollisions);
             scored.add(new ScoredDocument(doc, score, i));
         }
 
@@ -149,7 +184,8 @@ public class RetrievalReranker implements RerankingStrategy {
             return Integer.compare(a.originalIndex, b.originalIndex);
         });
 
-        List<Document> result = applyDiversityAndSlotPolicy(scored, targetSymbols, finalTopK);
+        List<Document> result = applyDiversityAndSlotPolicy(
+                scored, intent, targetSymbols, queryMemberTokens, finalTopK, suppressFieldCollisions);
 
         if (log.isDebugEnabled()) {
             logRankingDetails(scored, intent, finalTopK);
@@ -159,8 +195,11 @@ public class RetrievalReranker implements RerankingStrategy {
     }
 
     private List<Document> applyDiversityAndSlotPolicy(List<ScoredDocument> scored,
+                                                       QueryIntent intent,
                                                        List<String> targetSymbols,
-                                                       int finalTopK) {
+                                                       Set<String> queryMemberTokens,
+                                                       int finalTopK,
+                                                       boolean suppressFieldCollisions) {
         String slotStrategy = (config != null) ? config.getParentSlotStrategy() : IntentRetrievalConfig.BASELINE_PARENT_SLOT_STRATEGY;
         boolean reservedParentSlot = "RESERVED_SLOT".equalsIgnoreCase(slotStrategy);
         int maxParentSlots = (config != null) ? config.getMaxParentSlots() : IntentRetrievalConfig.BASELINE_MAX_PARENT_SLOTS;
@@ -168,6 +207,16 @@ public class RetrievalReranker implements RerankingStrategy {
         int maxSiblings = (config != null)
                 ? Math.max(1, config.getMaxSiblingChunks())
                 : IntentRetrievalConfig.BASELINE_MAX_SIBLING_CHUNKS;
+        int maxClassHelperChunks = (config != null)
+                ? Math.max(1, config.getMaxClassHelperChunks())
+                : IntentRetrievalConfig.BASELINE_MAX_CLASS_HELPER_CHUNKS;
+        int maxGraphEvidenceSlots = (config != null)
+                ? Math.max(0, config.getMaxGraphEvidenceSlots())
+                : IntentRetrievalConfig.BASELINE_MAX_GRAPH_EVIDENCE_SLOTS;
+        int cfgAnchorFloor = (config != null)
+                ? Math.max(1, config.getPrimaryAnchorFloor())
+                : IntentRetrievalConfig.BASELINE_PRIMARY_ANCHOR_FLOOR;
+        boolean multiHopGraphIntent = supportsGraphEvidenceBudget(intent);
 
         List<Document> result = new ArrayList<>(Math.min(scored.size(), finalTopK));
         if (!reservedParentSlot && !diversity) {
@@ -178,11 +227,32 @@ public class RetrievalReranker implements RerankingStrategy {
             return result;
         }
 
+        boolean singleEntitySelective = !multiHopGraphIntent
+                && (intent == QueryIntent.CLASS || intent == QueryIntent.METHOD);
+        int effectiveGraphBudget = multiHopGraphIntent
+                ? maxGraphEvidenceSlots
+                : (singleEntitySelective && finalTopK > 6 ? 2 : 0);
+
+        boolean hasGraphCandidates = false;
+        if (diversity && maxGraphEvidenceSlots > 0) {
+            for (ScoredDocument sd : scored) {
+                if (hasGraphRouteOrScore(sd.document)) {
+                    hasGraphCandidates = true;
+                    break;
+                }
+            }
+        }
+        boolean applyClassHelperCap = multiHopGraphIntent && hasGraphCandidates && maxGraphEvidenceSlots > 0;
+
         int parentCount = 0;
         List<ScoredDocument> deferredParents = new ArrayList<>();
+        List<ScoredDocument> primaryPool = new ArrayList<>();
         List<ScoredDocument> deferredPrimarySiblings = new ArrayList<>();
+        List<ScoredDocument> deferredDemotedFields = new ArrayList<>();
+        List<ScoredDocument> strongGraphCandidates = new ArrayList<>();
         List<ScoredDocument> peripheralGraphCandidates = new ArrayList<>();
         Map<String, Integer> siblingCounts = new HashMap<>();
+        Map<String, Integer> classHelperCounts = new HashMap<>();
 
         for (ScoredDocument sd : scored) {
             if (reservedParentSlot && isParentContextDocument(sd.document)) {
@@ -201,45 +271,224 @@ public class RetrievalReranker implements RerankingStrategy {
                 continue;
             }
             if (isPeripheralGraphOnly(sd.document, targetSymbols)) {
-                peripheralGraphCandidates.add(sd);
+                if ((multiHopGraphIntent && isStrongGraphDiscovery(sd.document, finalTopK))
+                        || (singleEntitySelective && isSelectiveOneHopGraphDiscovery(sd.document))) {
+                    strongGraphCandidates.add(sd);
+                } else {
+                    peripheralGraphCandidates.add(sd);
+                }
+                continue;
+            }
+            if (isDemotedFieldChunk(sd.document, intent, suppressFieldCollisions)) {
+                deferredDemotedFields.add(sd);
                 continue;
             }
             String siblingKey = buildSiblingKey(sd.document);
-            int count = siblingCounts.getOrDefault(siblingKey, 0);
-            if (count < maxSiblings) {
-                if (result.size() < finalTopK) {
-                    result.add(sd.document);
-                    siblingCounts.put(siblingKey, count + 1);
+            int sibCount = siblingCounts.getOrDefault(siblingKey, 0);
+            boolean siblingOk = sibCount < maxSiblings;
+
+            String classKey = applyClassHelperCap ? buildClassKey(sd.document) : null;
+            boolean declarationExempt = applyClassHelperCap && isTypeDeclaration(sd.document);
+            boolean directMemberMatch = applyClassHelperCap
+                    && (matchesExtractedMemberSymbol(sd.document, targetSymbols)
+                        || matchesQueryMemberToken(sd.document, queryMemberTokens));
+            boolean exemptFromClassCap = !applyClassHelperCap
+                    || classKey == null
+                    || declarationExempt
+                    || directMemberMatch;
+            int classCount = (classKey != null) ? classHelperCounts.getOrDefault(classKey, 0) : 0;
+            boolean classOk = exemptFromClassCap || classCount < maxClassHelperChunks;
+
+            if (siblingOk && classOk) {
+                primaryPool.add(sd);
+                siblingCounts.put(siblingKey, sibCount + 1);
+                if (!exemptFromClassCap) {
+                    classHelperCounts.put(classKey, classCount + 1);
                 }
             } else {
                 deferredPrimarySiblings.add(sd);
             }
         }
 
-        // Admit deferred primary/target-class siblings before peripheral graph-only neighbors so
-        // sibling diversity never drops target-class chunks when finalTopK is large.
-        for (ScoredDocument ds : deferredPrimarySiblings) {
+        if (!diversity) {
+            return result;
+        }
+
+        // Partition strong graph discoveries into distinct collaborator-class first vs same-class extras
+        List<ScoredDocument> distinctStrongGraph = new ArrayList<>();
+        List<ScoredDocument> extraStrongGraph = new ArrayList<>();
+        if (effectiveGraphBudget > 0 && !strongGraphCandidates.isEmpty()) {
+            Set<String> seenGraphClasses = new HashSet<>();
+            for (ScoredDocument gs : strongGraphCandidates) {
+                String classKey = buildClassKey(gs.document);
+                if (classKey == null || seenGraphClasses.add(classKey)) {
+                    distinctStrongGraph.add(gs);
+                } else {
+                    extraStrongGraph.add(gs);
+                }
+            }
+        } else {
+            extraStrongGraph.addAll(strongGraphCandidates);
+        }
+
+        int admittedGraphEvidence = 0;
+        List<ScoredDocument> remainingDistinctGraph = new ArrayList<>();
+        List<ScoredDocument> remainingPrimary = new ArrayList<>();
+        List<ScoredDocument> remainingDeferredSiblings = new ArrayList<>();
+
+        if (singleEntitySelective) {
+            // Single-entity CLASS/METHOD: admit target-symbol primary anchors first (capped so 1-hop
+            // collaborators can still enter top ranks when finalTopK > 6), keeping 100% target precision
+            // when finalTopK <= 6 and never letting deferred sibling overloads beat distinct primaryPool items.
+            int singleEntityAnchorCap = (effectiveGraphBudget > 0 && !distinctStrongGraph.isEmpty())
+                    ? Math.min(finalTopK, Math.max(cfgAnchorFloor, 6))
+                    : finalTopK;
+            List<ScoredDocument> nonTargetPrimary = new ArrayList<>();
+            int targetAnchorsAdmitted = 0;
+            for (ScoredDocument pd : primaryPool) {
+                if (result.size() < finalTopK
+                        && matchesAnyTargetSymbol(pd.document, targetSymbols)
+                        && targetAnchorsAdmitted < singleEntityAnchorCap) {
+                    result.add(pd.document);
+                    targetAnchorsAdmitted++;
+                } else {
+                    nonTargetPrimary.add(pd);
+                }
+            }
+            if (targetAnchorsAdmitted == 0 && !nonTargetPrimary.isEmpty()) {
+                int minFallback = Math.min(nonTargetPrimary.size(), Math.min(2, finalTopK - result.size()));
+                for (int i = 0; i < minFallback; i++) {
+                    result.add(nonTargetPrimary.get(i).document);
+                }
+                nonTargetPrimary = nonTargetPrimary.subList(minFallback, nonTargetPrimary.size());
+            }
+
+            if (effectiveGraphBudget > 0 && !distinctStrongGraph.isEmpty()) {
+                for (ScoredDocument gs : distinctStrongGraph) {
+                    String siblingKey = buildSiblingKey(gs.document);
+                    int sibCount = siblingCounts.getOrDefault(siblingKey, 0);
+                    if (result.size() < finalTopK
+                            && admittedGraphEvidence < effectiveGraphBudget
+                            && sibCount < maxSiblings) {
+                        result.add(gs.document);
+                        siblingCounts.put(siblingKey, sibCount + 1);
+                        admittedGraphEvidence++;
+                    } else {
+                        remainingDistinctGraph.add(gs);
+                    }
+                }
+            } else {
+                remainingDistinctGraph.addAll(distinctStrongGraph);
+            }
+            for (ScoredDocument np : nonTargetPrimary) {
+                if (result.size() < finalTopK) {
+                    result.add(np.document);
+                } else {
+                    remainingPrimary.add(np);
+                }
+            }
+            for (ScoredDocument ds : deferredPrimarySiblings) {
+                if (result.size() < finalTopK && matchesAnyTargetSymbol(ds.document, targetSymbols)) {
+                    result.add(ds.document);
+                } else {
+                    remainingDeferredSiblings.add(ds);
+                }
+            }
+        } else {
+            remainingDeferredSiblings.addAll(deferredPrimarySiblings);
+            if (effectiveGraphBudget > 0 && !distinctStrongGraph.isEmpty() && result.size() < finalTopK) {
+                // Multi-hop (WORKFLOW / RELATIONSHIP / DESIGN / ARCHITECTURE):
+                // Protect dual-branch DENSE_AND_SPARSE consensus & target-symbol anchors (up to top-10,
+                // or full finalTopK when finalTopK <= 12), then interleave strong collaborator-class graph hits
+                // competitively ahead of single-branch overflow.
+                int remainingSlots = finalTopK - result.size();
+                int anchorFloor = Math.min(primaryPool.size(),
+                        Math.min(cfgAnchorFloor, Math.max(2, (remainingSlots - 1) / 2)));
+                int maxConsensusBeforeGraph = (finalTopK <= 12) ? finalTopK : Math.min(finalTopK, 10);
+                int pIdx = 0;
+                while (pIdx < primaryPool.size() && result.size() < finalTopK) {
+                    Document nextPrimary = primaryPool.get(pIdx).document;
+                    boolean protectedConsensus = pIdx < maxConsensusBeforeGraph
+                            && (hasDualBranchConsensus(nextPrimary) || matchesAnyTargetSymbol(nextPrimary, targetSymbols));
+                    if (pIdx < anchorFloor || protectedConsensus) {
+                        result.add(nextPrimary);
+                        pIdx++;
+                    } else {
+                        break;
+                    }
+                }
+                int gIdx = 0;
+                while (result.size() < finalTopK
+                        && (pIdx < primaryPool.size()
+                            || (gIdx < distinctStrongGraph.size() && admittedGraphEvidence < effectiveGraphBudget))) {
+                    if (gIdx < distinctStrongGraph.size() && admittedGraphEvidence < effectiveGraphBudget) {
+                        ScoredDocument gs = distinctStrongGraph.get(gIdx++);
+                        String siblingKey = buildSiblingKey(gs.document);
+                        int sibCount = siblingCounts.getOrDefault(siblingKey, 0);
+                        if (sibCount < maxSiblings) {
+                            result.add(gs.document);
+                            siblingCounts.put(siblingKey, sibCount + 1);
+                            admittedGraphEvidence++;
+                        } else {
+                            remainingDistinctGraph.add(gs);
+                        }
+                    }
+                    if (result.size() < finalTopK && pIdx < primaryPool.size()) {
+                        result.add(primaryPool.get(pIdx++).document);
+                    }
+                }
+                while (pIdx < primaryPool.size()) {
+                    remainingPrimary.add(primaryPool.get(pIdx++));
+                }
+                while (gIdx < distinctStrongGraph.size()) {
+                    remainingDistinctGraph.add(distinctStrongGraph.get(gIdx++));
+                }
+            } else {
+                for (ScoredDocument pd : primaryPool) {
+                    if (result.size() < finalTopK) {
+                        result.add(pd.document);
+                    } else {
+                        remainingPrimary.add(pd);
+                    }
+                }
+                remainingDistinctGraph.addAll(distinctStrongGraph);
+            }
+        }
+
+        // Drain any remaining primary candidates
+        for (ScoredDocument rp : remainingPrimary) {
+            if (result.size() >= finalTopK) break;
+            result.add(rp.document);
+        }
+
+        // Drain remaining strong graph candidates within budget (same-class extras if fewer distinct classes)
+        List<ScoredDocument> unbudgetedStrongGraph = new ArrayList<>(remainingDistinctGraph);
+        for (ScoredDocument gs : extraStrongGraph) {
+            String siblingKey = buildSiblingKey(gs.document);
+            int sibCount = siblingCounts.getOrDefault(siblingKey, 0);
+            if (result.size() < finalTopK
+                    && admittedGraphEvidence < effectiveGraphBudget
+                    && sibCount < maxSiblings) {
+                result.add(gs.document);
+                siblingCounts.put(siblingKey, sibCount + 1);
+                admittedGraphEvidence++;
+            } else {
+                unbudgetedStrongGraph.add(gs);
+            }
+        }
+
+        // Preserve deferred primary/target siblings ahead of peripheral 2-hop graph noise and demoted fields
+        for (ScoredDocument ds : remainingDeferredSiblings) {
             if (result.size() >= finalTopK) break;
             result.add(ds.document);
         }
 
-        if (!peripheralGraphCandidates.isEmpty() && result.size() < finalTopK) {
-            List<ScoredDocument> deferredGraphSiblings = new ArrayList<>();
-            for (ScoredDocument gs : peripheralGraphCandidates) {
-                if (result.size() >= finalTopK) break;
-                String siblingKey = buildSiblingKey(gs.document);
-                int count = siblingCounts.getOrDefault(siblingKey, 0);
-                if (count < maxSiblings) {
-                    result.add(gs.document);
-                    siblingCounts.put(siblingKey, count + 1);
-                } else {
-                    deferredGraphSiblings.add(gs);
-                }
-            }
-            for (ScoredDocument dgs : deferredGraphSiblings) {
-                if (result.size() >= finalTopK) break;
-                result.add(dgs.document);
-            }
+        drainWithSiblingDiversity(unbudgetedStrongGraph, result, siblingCounts, maxSiblings, finalTopK);
+        drainWithSiblingDiversity(peripheralGraphCandidates, result, siblingCounts, maxSiblings, finalTopK);
+
+        for (ScoredDocument df : deferredDemotedFields) {
+            if (result.size() >= finalTopK) break;
+            result.add(df.document);
         }
 
         for (ScoredDocument dp : deferredParents) {
@@ -247,6 +496,279 @@ public class RetrievalReranker implements RerankingStrategy {
             result.add(dp.document);
         }
         return result;
+    }
+
+    private static void drainWithSiblingDiversity(List<ScoredDocument> pool,
+                                                  List<Document> result,
+                                                  Map<String, Integer> siblingCounts,
+                                                  int maxSiblings,
+                                                  int finalTopK) {
+        if (pool == null || pool.isEmpty() || result.size() >= finalTopK) {
+            return;
+        }
+        List<ScoredDocument> deferred = new ArrayList<>();
+        for (ScoredDocument sd : pool) {
+            if (result.size() >= finalTopK) break;
+            String siblingKey = buildSiblingKeyStatic(sd.document);
+            int count = siblingCounts.getOrDefault(siblingKey, 0);
+            if (count < maxSiblings) {
+                result.add(sd.document);
+                siblingCounts.put(siblingKey, count + 1);
+            } else {
+                deferred.add(sd);
+            }
+        }
+        for (ScoredDocument ds : deferred) {
+            if (result.size() >= finalTopK) break;
+            result.add(ds.document);
+        }
+    }
+
+    private static boolean supportsGraphEvidenceBudget(QueryIntent intent) {
+        return intent == QueryIntent.WORKFLOW
+                || intent == QueryIntent.RELATIONSHIP
+                || intent == QueryIntent.DESIGN
+                || intent == QueryIntent.ARCHITECTURE;
+    }
+
+    private int countDistinctStrongGraphDiscoveries(List<ScoredDocument> scored,
+                                                   List<String> targetSymbols,
+                                                   int finalTopK,
+                                                   int limit,
+                                                   boolean oneHopOnly) {
+        if (scored == null || scored.isEmpty() || limit <= 0) {
+            return 0;
+        }
+        Set<String> seenKeys = new HashSet<>();
+        for (ScoredDocument sd : scored) {
+            if (!isPeripheralGraphOnly(sd.document, targetSymbols)) {
+                continue;
+            }
+            boolean qualifies = oneHopOnly
+                    ? isSelectiveOneHopGraphDiscovery(sd.document)
+                    : isStrongGraphDiscovery(sd.document, finalTopK);
+            if (!qualifies) {
+                continue;
+            }
+            String classKey = buildClassKey(sd.document);
+            String dedupKey = (classKey != null) ? classKey : buildSiblingKey(sd.document);
+            seenKeys.add(dedupKey);
+            if (seenKeys.size() >= limit) {
+                return limit;
+            }
+        }
+        return seenKeys.size();
+    }
+
+    private boolean isSelectiveOneHopGraphDiscovery(Document doc) {
+        if (doc == null || doc.getMetadata() == null) {
+            return false;
+        }
+        Map<String, Object> meta = doc.getMetadata();
+        Integer hop = firstInteger(meta, RetrievalConstants.METADATA_GRAPH_HOP, "graph_hop");
+        if (hop == null || hop != 1) {
+            return false;
+        }
+        Integer edgeTier = firstInteger(meta, "edge_tier", "edgeTier");
+        Double graphScore = firstFiniteDouble(meta, RetrievalConstants.METADATA_GRAPH_SCORE, "graphScore");
+        Integer graphRank = firstInteger(meta, RetrievalConstants.METADATA_GRAPH_RANK, "graphRank");
+        return (edgeTier != null && edgeTier == 1)
+                || (graphScore != null && graphScore >= 0.30)
+                || (graphRank != null && graphRank > 0 && graphRank <= 3);
+    }
+
+    private boolean matchesAnyTargetSymbol(Document doc, List<String> targetSymbols) {
+        if (doc == null || targetSymbols == null || targetSymbols.isEmpty()) {
+            return false;
+        }
+        for (String symbol : targetSymbols) {
+            if (computeSymbolBonus(doc, symbol) > 0.0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean isStrongGraphDiscovery(Document doc, int finalTopK) {
+        if (doc == null || doc.getMetadata() == null) {
+            return false;
+        }
+        Map<String, Object> meta = doc.getMetadata();
+        Set<String> routes = extractRouteSet(meta);
+        Object provObj = firstNonNull(meta, RetrievalConstants.METADATA_FUSION_PROVENANCE, "fusion_provenance");
+        Double graphScore = firstFiniteDouble(meta, RetrievalConstants.METADATA_GRAPH_SCORE, "graphScore");
+        boolean graphProvenance = routes.contains(RetrievalConstants.ROUTE_GRAPH)
+                || (provObj != null && RetrievalConstants.PROVENANCE_GRAPH_ONLY.equals(String.valueOf(provObj)))
+                || graphScore != null;
+        if (!graphProvenance) {
+            return false;
+        }
+
+        Integer edgeTier = firstInteger(meta, "edge_tier", "edgeTier");
+        if (edgeTier != null && edgeTier == 1) {
+            return true;
+        }
+
+        Integer rrfRank = firstInteger(meta, RetrievalConstants.METADATA_RRF_RANK, "rrfRank");
+        Double rrfScore = firstFiniteDouble(meta, RetrievalConstants.METADATA_RRF_SCORE, "rrf_score");
+        Integer graphRank = firstInteger(meta, RetrievalConstants.METADATA_GRAPH_RANK, "graphRank");
+        int strongRrfCutoff = Math.max(25, finalTopK);
+        if (rrfRank != null && rrfRank > 0 && rrfRank <= strongRrfCutoff) {
+            return true;
+        }
+        if (rrfScore != null && rrfScore > 0.0 && graphRank != null && graphRank > 0 && graphRank <= 10) {
+            return true;
+        }
+
+        double minStrongScore = (config != null)
+                ? config.getStrongGraphMinScore()
+                : IntentRetrievalConfig.BASELINE_STRONG_GRAPH_MIN_SCORE;
+        if (graphScore != null && graphScore >= minStrongScore) {
+            return true;
+        }
+
+        Integer hop = firstInteger(meta, RetrievalConstants.METADATA_GRAPH_HOP, "graph_hop");
+        return hop != null && hop == 1 && graphScore != null && graphScore >= 0.25;
+    }
+
+    private boolean hasGraphRouteOrScore(Document doc) {
+        if (doc == null || doc.getMetadata() == null) {
+            return false;
+        }
+        Map<String, Object> meta = doc.getMetadata();
+        Set<String> routes = extractRouteSet(meta);
+        if (routes.contains(RetrievalConstants.ROUTE_GRAPH)) {
+            return true;
+        }
+        return firstFiniteDouble(meta, RetrievalConstants.METADATA_GRAPH_SCORE, "graphScore") != null;
+    }
+
+    private static boolean isTypeDeclaration(Document doc) {
+        if (doc == null || doc.getMetadata() == null) {
+            return false;
+        }
+        Object rawType = doc.getMetadata().get("type");
+        if (rawType == null) {
+            return false;
+        }
+        String t = String.valueOf(rawType).trim().toUpperCase(Locale.ROOT);
+        return "CLASS".equals(t) || "INTERFACE".equals(t) || "RECORD".equals(t) || "ENUM".equals(t);
+    }
+
+    private static boolean matchesQueryMemberToken(Document doc, Set<String> queryMemberTokens) {
+        if (doc == null || doc.getMetadata() == null || queryMemberTokens == null || queryMemberTokens.isEmpty()) {
+            return false;
+        }
+        Map<String, Object> meta = doc.getMetadata();
+        Object rawType = meta.get("type");
+        if (rawType != null && "FIELD".equalsIgnoreCase(String.valueOf(rawType).trim())) {
+            return false;
+        }
+        String elementName = meta.get("elementName") != null ? String.valueOf(meta.get("elementName")).trim() : "";
+        String methodName = meta.get("methodName") != null ? String.valueOf(meta.get("methodName")).trim() : "";
+        String elemLower = elementName.toLowerCase(Locale.ROOT);
+        int hashIdx = elemLower.indexOf('#');
+        String elemBaseLower = (hashIdx >= 0) ? elemLower.substring(0, hashIdx) : elemLower;
+        String methodLower = methodName.toLowerCase(Locale.ROOT);
+        return (!elemLower.isEmpty() && queryMemberTokens.contains(elemLower))
+                || (!elemBaseLower.isEmpty() && queryMemberTokens.contains(elemBaseLower))
+                || (!methodLower.isEmpty() && queryMemberTokens.contains(methodLower));
+    }
+
+    private static Set<String> extractQueryMemberTokens(String query) {
+        if (query == null || query.isBlank()) {
+            return Set.of();
+        }
+        String[] rawTokens = NON_ALNUM_TOKEN_SPLIT.split(query.trim());
+        Set<String> tokens = new HashSet<>();
+        for (String raw : rawTokens) {
+            if (raw == null || raw.length() < 3) {
+                continue;
+            }
+            String lower = raw.toLowerCase(Locale.ROOT);
+            if (!QUERY_MEMBER_STOPWORDS.contains(lower)) {
+                tokens.add(lower);
+            }
+        }
+        return tokens.isEmpty() ? Set.of() : Collections.unmodifiableSet(tokens);
+    }
+
+    private static boolean isFieldLevelQuery(String query) {
+        return query != null && !query.isBlank() && FIELD_INTENT_QUERY_PATTERN.matcher(query).find();
+    }
+
+    private static boolean supportsFieldCollisionSuppression(QueryIntent intent) {
+        return intent == QueryIntent.CLASS
+                || intent == QueryIntent.METHOD
+                || intent == QueryIntent.WORKFLOW
+                || intent == QueryIntent.RELATIONSHIP;
+    }
+
+    private static String buildClassKey(Document doc) {
+        if (doc == null || doc.getMetadata() == null) {
+            return null;
+        }
+        Map<String, Object> meta = doc.getMetadata();
+        String className = meta.get("className") != null ? String.valueOf(meta.get("className")).trim() : "";
+        if (className.isBlank()) {
+            return null;
+        }
+        String packageName = meta.get("packageName") != null ? String.valueOf(meta.get("packageName")).trim() : "";
+        String filePath = meta.get("filePath") != null ? String.valueOf(meta.get("filePath")).trim() : "";
+        String scope = !packageName.isBlank() ? packageName : (!filePath.isBlank() ? filePath : "");
+        return scope + "::" + className;
+    }
+
+    private static boolean hasDualBranchConsensus(Document doc) {
+        if (doc == null || doc.getMetadata() == null) {
+            return false;
+        }
+        Map<String, Object> meta = doc.getMetadata();
+        Object provObj = firstNonNull(meta, RetrievalConstants.METADATA_FUSION_PROVENANCE, "fusion_provenance");
+        if (provObj != null) {
+            String prov = String.valueOf(provObj);
+            if (RetrievalConstants.PROVENANCE_DENSE_AND_SPARSE.equals(prov)
+                    || RetrievalConstants.PROVENANCE_DENSE_SPARSE_AND_GRAPH.equals(prov)) {
+                return true;
+            }
+        }
+        Object denseRank = firstNonNull(meta, RetrievalConstants.METADATA_DENSE_RANK, "dense_rank");
+        Object sparseRank = firstNonNull(meta, RetrievalConstants.METADATA_SPARSE_RANK, "sparse_rank");
+        return denseRank instanceof Number && sparseRank instanceof Number;
+    }
+
+    private static boolean isDemotedFieldChunk(Document doc, QueryIntent intent, boolean suppressFieldCollisions) {
+        if (doc == null || doc.getMetadata() == null) {
+            return false;
+        }
+        Object rawType = doc.getMetadata().get("type");
+        if (rawType == null || !"FIELD".equalsIgnoreCase(String.valueOf(rawType).trim())) {
+            return false;
+        }
+        return intent == QueryIntent.ARCHITECTURE
+                || intent == QueryIntent.DESIGN
+                || intent == QueryIntent.PACKAGE
+                || (suppressFieldCollisions && supportsFieldCollisionSuppression(intent));
+    }
+
+    private static boolean matchesExtractedMemberSymbol(Document doc, List<String> targetSymbols) {
+        if (doc == null || doc.getMetadata() == null || targetSymbols == null || targetSymbols.isEmpty()) {
+            return false;
+        }
+        Map<String, Object> meta = doc.getMetadata();
+        String elementName = meta.get("elementName") != null ? String.valueOf(meta.get("elementName")) : "";
+        String methodName = meta.get("methodName") != null ? String.valueOf(meta.get("methodName")) : "";
+        for (String symbol : targetSymbols) {
+            if (symbol == null || symbol.isBlank()) {
+                continue;
+            }
+            if (symbol.equalsIgnoreCase(elementName)
+                    || symbol.equalsIgnoreCase(methodName)
+                    || elementName.startsWith(symbol + "#")) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private boolean hasCallSiteRoute(Document doc) {
@@ -271,6 +793,10 @@ public class RetrievalReranker implements RerankingStrategy {
     }
 
     private String buildSiblingKey(Document doc) {
+        return buildSiblingKeyStatic(doc);
+    }
+
+    private static String buildSiblingKeyStatic(Document doc) {
         if (doc == null) {
             return "";
         }
@@ -325,7 +851,8 @@ public class RetrievalReranker implements RerankingStrategy {
      */
     private double calculateScore(Document doc, ScoreExtraction extraction, QueryIntent intent,
                                    String primarySymbol, List<String> targetSymbols, Map<String, Double> weights,
-                                   boolean hasAnyScoredCandidate, EnumMap<ScoreChannel, ChannelBounds> boundsByChannel) {
+                                   boolean hasAnyScoredCandidate, EnumMap<ScoreChannel, ChannelBounds> boundsByChannel,
+                                   boolean suppressFieldCollisions) {
         Map<String, Object> meta = doc.getMetadata();
         String type = (meta != null) ? String.valueOf(meta.getOrDefault("type", "")) : "";
 
@@ -365,12 +892,13 @@ public class RetrievalReranker implements RerankingStrategy {
         }
 
         // Factor 3: Exact symbol match (distinguishing primary target vs secondary supporting symbols)
+        boolean suppressFieldElementMatch = suppressFieldCollisions && "FIELD".equalsIgnoreCase(type);
         if (targetSymbols != null && !targetSymbols.isEmpty()) {
             String effectivePrimary = (primarySymbol != null && !primarySymbol.isBlank())
                     ? primarySymbol
                     : targetSymbols.get(0);
 
-            double primaryBonus = computeSymbolBonus(doc, effectivePrimary);
+            double primaryBonus = computeSymbolBonus(doc, effectivePrimary, suppressFieldElementMatch);
             boolean matchesPrimary = primaryBonus > 0.0;
 
             double secondaryBonusTotal = 0.0;
@@ -379,7 +907,7 @@ public class RetrievalReranker implements RerankingStrategy {
                 if (targetSymbol == null || targetSymbol.isBlank() || targetSymbol.equalsIgnoreCase(effectivePrimary)) {
                     continue;
                 }
-                double secBonus = computeSymbolBonus(doc, targetSymbol);
+                double secBonus = computeSymbolBonus(doc, targetSymbol, suppressFieldElementMatch);
                 if (secBonus > 0.0) {
                     secondaryBonusTotal += secBonus;
                     matchedSecondaryCount++;
@@ -424,9 +952,12 @@ public class RetrievalReranker implements RerankingStrategy {
         double effectiveWCompleteness = Math.min(config.getWCompleteness(), maxAllowedCompleteness);
         score += effectiveWCompleteness * normalizedCompleteness;
 
-        // Factor 5: FIELD demotion for architectural intents
-        if ("FIELD".equals(type) &&
-                (intent == QueryIntent.ARCHITECTURE || intent == QueryIntent.DESIGN || intent == QueryIntent.PACKAGE)) {
+        // Factor 5: FIELD demotion for architectural intents and declarations with symbol collisions
+        if ("FIELD".equalsIgnoreCase(type) &&
+                (intent == QueryIntent.ARCHITECTURE
+                        || intent == QueryIntent.DESIGN
+                        || intent == QueryIntent.PACKAGE
+                        || (suppressFieldCollisions && supportsFieldCollisionSuppression(intent)))) {
             score -= 30.0;
         }
 
@@ -441,10 +972,85 @@ public class RetrievalReranker implements RerankingStrategy {
         return score;
     }
 
+    private boolean hasMatchedTypeDeclaration(List<Document> documents,
+                                              String primarySymbol,
+                                              List<String> targetSymbols) {
+        if (documents == null || documents.isEmpty()) {
+            return false;
+        }
+        List<String> checkSymbols = new ArrayList<>();
+        if (primarySymbol != null && !primarySymbol.isBlank()) {
+            checkSymbols.add(primarySymbol);
+        }
+        if (targetSymbols != null) {
+            checkSymbols.addAll(targetSymbols);
+        }
+        for (Document doc : documents) {
+            if (doc == null || doc.getMetadata() == null) {
+                continue;
+            }
+            String type = String.valueOf(doc.getMetadata().getOrDefault("type", ""));
+            if (!"CLASS".equalsIgnoreCase(type)
+                    && !"INTERFACE".equalsIgnoreCase(type)
+                    && !"RECORD".equalsIgnoreCase(type)
+                    && !"ENUM".equalsIgnoreCase(type)) {
+                continue;
+            }
+            if (checkSymbols.isEmpty()) {
+                return true;
+            }
+            for (String sym : checkSymbols) {
+                if (computeSymbolBonus(doc, sym, false) > 0.0) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private boolean hasMatchedDeclarationCandidate(List<Document> documents,
+                                                   String primarySymbol,
+                                                   List<String> targetSymbols) {
+        if (documents == null || documents.isEmpty()) {
+            return false;
+        }
+        List<String> checkSymbols = new ArrayList<>();
+        if (primarySymbol != null && !primarySymbol.isBlank()) {
+            checkSymbols.add(primarySymbol);
+        }
+        if (targetSymbols != null) {
+            checkSymbols.addAll(targetSymbols);
+        }
+        if (checkSymbols.isEmpty()) {
+            return false;
+        }
+        for (Document doc : documents) {
+            if (doc == null || doc.getMetadata() == null) {
+                continue;
+            }
+            String type = String.valueOf(doc.getMetadata().getOrDefault("type", ""));
+            if (!isTypeDeclaration(doc)
+                    && !"METHOD".equalsIgnoreCase(type)
+                    && !"CONSTRUCTOR".equalsIgnoreCase(type)) {
+                continue;
+            }
+            for (String sym : checkSymbols) {
+                if (computeSymbolBonus(doc, sym, false) > 0.0) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     /**
      * Computes the raw symbol match bonus of a candidate document against an individual symbol.
      */
     private double computeSymbolBonus(Document doc, String symbol) {
+        return computeSymbolBonus(doc, symbol, false);
+    }
+
+    private double computeSymbolBonus(Document doc, String symbol, boolean suppressFieldElementMatch) {
         if (symbol == null || symbol.isBlank() || doc == null) {
             return 0.0;
         }
@@ -459,14 +1065,15 @@ public class RetrievalReranker implements RerankingStrategy {
 
         double bonus = 0.0;
         boolean elementMatched = false;
-        if (symbol.equalsIgnoreCase(elementName) || symbol.equalsIgnoreCase(methodName)) {
+        if (!suppressFieldElementMatch
+                && (symbol.equalsIgnoreCase(elementName) || symbol.equalsIgnoreCase(methodName))) {
             bonus += elemBonus;
             elementMatched = true;
         }
-        if (symbol.equalsIgnoreCase(className)) {
+        if (!suppressFieldElementMatch && symbol.equalsIgnoreCase(className)) {
             bonus += classBonus;
         }
-        if (!elementMatched && elementName.startsWith(symbol + "#")) {
+        if (!suppressFieldElementMatch && !elementMatched && elementName.startsWith(symbol + "#")) {
             bonus += fragBonus;
         }
         return bonus;
@@ -537,7 +1144,7 @@ public class RetrievalReranker implements RerankingStrategy {
             }
             if (RetrievalConstants.PROVENANCE_DENSE_AND_GRAPH.equals(prov)
                     || RetrievalConstants.PROVENANCE_SPARSE_AND_GRAPH.equals(prov)) {
-                return CONSENSUS_PARTIAL_BONUS_RATIO;
+                return computePartialGraphConsensusBonus(meta);
             }
             return 0.0;
         }
@@ -548,9 +1155,23 @@ public class RetrievalReranker implements RerankingStrategy {
             return CONSENSUS_PRIMARY_BONUS_RATIO;
         }
         if ((denseRank instanceof Number || sparseRank instanceof Number) && graphRank instanceof Number) {
-            return CONSENSUS_PARTIAL_BONUS_RATIO;
+            return computePartialGraphConsensusBonus(meta);
         }
         return 0.0;
+    }
+
+    private static double computePartialGraphConsensusBonus(Map<String, Object> meta) {
+        Double graphScore = firstFiniteDouble(meta, RetrievalConstants.METADATA_GRAPH_SCORE, "graphScore");
+        Integer edgeTier = firstInteger(meta, "edge_tier", "edgeTier");
+        Integer hop = firstInteger(meta, RetrievalConstants.METADATA_GRAPH_HOP, "graph_hop");
+        boolean highTierOne = (edgeTier != null)
+                ? (edgeTier == 1)
+                : (hop != null && hop == 1 && graphScore != null && graphScore >= 0.60);
+        if (highTierOne && graphScore != null && graphScore > 0.0) {
+            return CONSENSUS_PARTIAL_BASE_RATIO
+                    + (CONSENSUS_PARTIAL_BONUS_RATIO - CONSENSUS_PARTIAL_BASE_RATIO) * clamp01(graphScore);
+        }
+        return CONSENSUS_PARTIAL_BASE_RATIO;
     }
 
     private static Set<String> extractRouteSet(Map<String, Object> meta) {
@@ -587,6 +1208,29 @@ public class RetrievalReranker implements RerankingStrategy {
         }
         Double primary = finiteDouble(meta.get(primaryKey));
         return (primary != null) ? primary : finiteDouble(meta.get(secondaryKey));
+    }
+
+    private static Integer firstInteger(Map<String, Object> meta, String primaryKey, String secondaryKey) {
+        if (meta == null) {
+            return null;
+        }
+        Integer primary = parseInteger(meta.get(primaryKey));
+        return (primary != null) ? primary : parseInteger(meta.get(secondaryKey));
+    }
+
+    private static Integer parseInteger(Object obj) {
+        if (obj instanceof Number num) {
+            double val = num.doubleValue();
+            return Double.isFinite(val) ? (int) Math.round(val) : null;
+        }
+        if (obj instanceof String s && !s.isBlank()) {
+            try {
+                return Integer.parseInt(s.trim());
+            } catch (NumberFormatException ignored) {
+                return null;
+            }
+        }
+        return null;
     }
 
     private static Double finiteDouble(Object obj) {

@@ -1656,4 +1656,50 @@ Every `ArmEvaluationResult` pins `model` (`embeddingModel`, `generationModel`), 
 - **Shown-Span Signature-Only Evidence**: `RetrievalEvaluator.matchesShownSpanSignatureOnly(...)` credits signature-only evidence (`signatureOnly = true` chunks or ground truths) **only** when the symbol signature/declaration renders on a non-omission line inside `shownDoc.getText()` overlapping its `[startLine, endLine]` span—never crediting `// ... additional ... signatures omitted` comments or documents removed by prompt trimming.
 - **Revision-Aware Citation & Faithfulness**: Delegates citation and claim verification through `GenerationBenchmarkRunner`, `CitationValidator`, and `GenerationEvaluator`. When `sourceRoot` is configured, non-`MATCHED` checkouts (`DIRTY`, `MISMATCHED`, `UNAVAILABLE`) withhold `faithfulness`, `citationPrecision`, and `citationRecall` (`null`) and increment `skippedCitations`. Default CI tests in `AblationBenchmarkRunnerTest` run deterministically using stubbed offline models with zero live LLM inference.
 
+---
+
+## 24. Graph RAG Extraction, Traversal, Reranking & Benchmark Hardening (`4042382`–`e8469ad`)
+
+Following initial branch integration, five coordinated upgrades hardened AST extraction throughput, graph traversal accuracy and cold-start latency, hybrid RRF fusion, heuristic reranking, and CLI benchmarking.
+
+### 24.1 Parallel & Cached JavaParser Extraction (`TypeSolverSupport`)
+
+- **Shared TypeSolver Construction (`TypeSolverSupport`)**: Consolidates source-root discovery (`inferSourceRoots`), per-worker `JavaParserTypeSolver` (cache limit `64`) + `CachingTypeSolver` (`256` positive / `16,384` negative LRU entries), and Java 21 `JavaParser` setup across both `CallSiteExtractor` and `CodeGraphExtractor`.
+- **Fixture Filtering & Header Scanning**: `readPackageName` strips line/block comments without a fixed line cutoff, while `inferSourceRoots` (aligned with `IndexableJavaFileFilter`) excludes fixture/build trees (`/.mvn/`, `/target/`, `/build/`, `/test_sourcecode/`, `/src/test/resources/`, `/test-resources/`) when real project roots exist without dropping legitimate `com.*.build` packages.
+- **Bounded Per-Worker Execution**: `mapFilesWithPerWorkerContext` (`DEFAULT_MAX_WORKERS = 4`) runs isolated parser/solver instances per worker using `ExecutorCompletionService`, canceling queued workers immediately upon failure without masking `OutOfMemoryError` and preserving deterministic input file ordering.
+
+### 24.2 Query-Aware Traversal Profiles, Target-Hub Dampening & Non-Blocking Warmup
+
+- **Directional & Edge-Kind Profiles (`EdgeTraversalProfile`, `GraphTraversalOptions`)**:
+  - `BALANCED` (default), `HIERARCHY` (boosts `IMPLEMENTS`, `EXTENDS`, and `OVERRIDES` in both directions on interface/inheritance queries while excluding `"method implementation"` false positives), `CALLERS` (boosts incoming call sites/constructors), and `WORKFLOW_FLOW` (prioritizes execution call chains over AST inheritance fan-out).
+  - `EdgeTraversalProfile.resolve(query, intent, seedsInterfaceOrAbstractType)` selects the profile deterministically from query text, `QueryIntent`, and whether primary seeds represent an `INTERFACE` or `abstract` type.
+- **Target-Hub Dampening & Parity (`CodeGraphStore`)**:
+  - Replaces harsh source-degree pruning with gentle target-hub (`neighborDegree > HUB_DEGREE_PIVOT`, `HUB_DEGREE_PIVOT = 8`) dampening floored at `0.45` (`max(0.45, 1.0 / (1.0 + 0.15 * log1p(neighborDegree - 8)))`) so 1-hop edges out of central AST classes/interfaces survive `minScoreThreshold = 0.25`.
+  - Uses hop-aware dominance pruning (`bestStatesByNode` `NavigableMap<Integer, TraversalState>`, `isDominated`, `recordNonDominatedState`) and `loadNodeDegreesBatch` alongside `loadAdjacencyBatch` so `useCache = true` and `useCache = false` produce identical results.
+  - `selectSymbolSeedNodeIds` resolves seeds deterministically from exact `chunkId`/`elementName` and type declarations (`CLASS`, `INTERFACE`, `ENUM`, `RECORD`, `ANNOTATION`) before falling back to non-`FIELD` members.
+- **Single-Flight Epoch-Fenced Snapshot & Pre-Warming (`CodeGraphStore`, `CodeGraphService`)**:
+  - `getOrLoadSnapshot` executes single-flight loads inside `ISOLATION_REPEATABLE_READ` transactions fenced by `repoCacheEpochs` and `isGenerationCurrentlyActive(...)` (`GenerationUnavailableException` on concurrent supersession).
+  - Cold `traverseGeneration(..., useCache = true)` calls trigger `warmSnapshotAsync` in the background while serving immediately via indexed `traverseGenerationUncachedSql`; startup warming (`DEFAULT_STARTUP_WARM_REPOSITORY_LIMIT = 8`) and early retrieval/benchmark warming pre-populate `snapshotCache` before the first `WORKFLOW`/`RELATIONSHIP` query arrives.
+
+### 24.3 Single-Pass 3-List RRF, Native UUID Hydration & Intent-Gated Graph Policy
+
+- **Single-Pass Fusion & Mock-Compatible `topK` Propagation (`RetrievalStrategySelector`, `RetrievalServiceImpl`)**:
+  - Consolidates `HYBRID` graph expansion into a single `fetchCandidatesAsync` -> `fetchGraphCandidates` -> 3-list `ReciprocalRankFusion.fuse` pass while preserving the 4-argument `RetrievalStrategySelector.retrieve(query, intent, repositoryId, strategy)` contract for `RetrievalServiceImpl` and `RetrievalServiceImplTest` mocks (`requestedTopKOverride` / `resolveEffectiveRawTopK` / `resolveFusionLimit`), isolating per-query graph outcomes via `RetrievalOutcome` and `AtomicReference<GraphRetrievalOutcome>`.
+  - `hydrateGraphHits` queries PostgreSQL natively via `WHERE id = ANY (?::uuid[])` joined with an `EXISTS` check against `code_graph_nodes` for the active generation (plus `requiredGen` metadata verification and `.score(null)`), falling back cleanly only on non-relational mock `JdbcTemplate` setups.
+- **Per-Intent Weights, Seed Filtering & Selective `CLASS`/`METHOD` Expansion (`RetrievalConfig`, `RetrievalStrategySelector`)**:
+  - `RetrievalConfig` initializes per-intent graph weights (`CLASS=0.0`, `METHOD=0.0`, `SEARCH=0.0`, `PACKAGE=0.25`, `ARCHITECTURE=0.30`, `DESIGN=0.35`, `WORKFLOW=0.30`, `RELATIONSHIP=0.50`, `UNKNOWN=0.20`), each configurable via `astra.retrieval.rrf.weight.graph.<intent>` and validated by `RetrievalConfig.validate()`.
+  - `combineGraphSeeds` filters out `FIELD` and test-path chunks across intents; `WORKFLOW` caps branch seeds (`WORKFLOW_BRANCH_SEED_LIMIT = 12`), omits broad `lookupClassMembers` from graph seeding, and bounds traversal (`WORKFLOW_GRAPH_CANDIDATE_CAP = 12`, `WORKFLOW_GRAPH_MAX_TIER = 1`).
+  - `shouldActivateSelectiveClassOrMethodGraph` enables a tight 1-hop, tier-1 pass (`SELECTIVE_CLASS_METHOD_GRAPH_WEIGHT = 0.20`, `maxHops = 1`, `maxTier = 1`, `maxCandidates = 6`) for `CLASS`/`METHOD` queries with relational/behavioral cues or `INTERFACE`/`abstract` seeds while keeping pure definitions and `"method implementation"` at `SKIPPED_BY_INTENT` (which `RetrievalBenchmark` reports without incrementing `graphFallbackCount`).
+
+### 24.4 Channel-Separated Reranking & Competitive Graph Admission (`RetrievalReranker`, `IntentRetrievalConfig`)
+
+- **Channel-Separated Normalization**: `RetrievalReranker` normalizes `RRF`, `DENSE`, `SPARSE`, and un-fused `GRAPH` scores per channel (`MAX_UNFUSED_GRAPH_NORM = 0.35`) rather than mixing raw RRF (`~0.005–0.023`) and raw graph (`0.25–0.85`) values in one min-max span, and scales partial-graph consensus bonuses (`CONSENSUS_PARTIAL_BASE_RATIO = 0.10` to `CONSENSUS_PARTIAL_BONUS_RATIO = 0.20`) by graph score and `edge_tier`.
+- **`FIELD` Collision Suppression & Query-Token Exemptions**: Suppresses accidental `FIELD` `elementName` symbol bonuses across `CLASS`, `METHOD`, `WORKFLOW`, and `RELATIONSHIP` when matching declarations exist (unless the query explicitly asks about fields/attributes/constants), and preserves lowercase query-matched member names (`setup`, `print`, etc.) from helper throttling.
+- **Helper Scoping & Graph Interleaving**: `IntentRetrievalConfig` adds `maxClassHelperChunks` (`4`), `maxGraphEvidenceSlots` (`5`), `primaryAnchorFloor` (`5`), and `strongGraphMinScore` (`0.40`). `applyDiversityAndSlotPolicy` applies `maxClassHelperChunks` only on multi-hop intents when graph candidates exist, drains `deferredPrimarySiblings` ahead of weak peripheral graph neighbors, and interleaves distinct strong graph collaborators inside top ranks while protecting dual-branch consensus anchors.
+
+### 24.5 Per-Run Graph Toggles & Benchmark CLI Ergonomics (`BenchmarkCommand`, `RetrievalBenchmark`, `ShellContext`)
+
+- **Thread-Local Per-Benchmark Override**: `RetrievalConfig` provides `graphEnabledThreadOverride` (`getGraphEnabledOverride` / `setGraphEnabledOverride`), propagated across `CompletableFuture.thenCombine` workers in `RetrievalStrategySelector` and scoped per run by `RetrievalBenchmark` via `BenchmarkRequest.graphEnabled` / `BenchmarkResponse.graphEnabled` alongside `graphStatus`, `graphFallbackReason`, and `graphFallbackCount` (restored safely in `AblationBenchmarkRunner.ConfigSnapshot`).
+- **CLI Options & Collapsible Details**: `BenchmarkCommand` supports `--graph`, `--no-graph`, `--strategy`/`--mode`, `--top-k`/`--topk`, `--repo`/`--repository`, and `--details`/`--expand`/`--show-questions`, prompts `[y/n/Enter=server default]` interactively for graph-capable strategies, renders a `Graph RAG` column in the operational table, collapses `Question Results` to a 5-row preview by default, and adds `benchmark details [all|<#>|<start-end>]` backed by `ShellContext.lastBenchmarkResponse`.
+
 

@@ -7,10 +7,13 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.ai.document.Document;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.context.event.ApplicationReadyEvent;
+import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Service;
 
 import java.nio.file.Path;
 import java.util.*;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -23,6 +26,7 @@ public class CodeGraphService {
 
     private static final Logger log = LoggerFactory.getLogger(CodeGraphService.class);
     private static final int DEFAULT_MAX_STREAMING_NODES = 100_000;
+    private static final int DEFAULT_STARTUP_WARM_REPOSITORIES = 8;
     private static final long DEFAULT_STREAMING_MEMORY_BUDGET_BYTES = computeDefaultStreamingBudget();
 
     private final CodeGraphExtractor extractor;
@@ -77,6 +81,33 @@ public class CodeGraphService {
 
     public CodeGraphExtractor getExtractor() {
         return extractor;
+    }
+
+    /**
+     * Triggers non-blocking background warming for active repository code-graph snapshots after startup.
+     */
+    @EventListener(ApplicationReadyEvent.class)
+    public void onApplicationReady() {
+        if (retrievalConfig != null && !retrievalConfig.isGraphEnabled()) {
+            return;
+        }
+        warmActiveRepositoriesOnStartupAsync();
+    }
+
+    public CompletableFuture<Void> warmActiveRepositoriesOnStartupAsync() {
+        if (retrievalConfig != null && !retrievalConfig.isGraphEnabled()) {
+            return CompletableFuture.completedFuture(null);
+        }
+        return store.warmActiveRepositoriesAsync(DEFAULT_STARTUP_WARM_REPOSITORIES);
+    }
+
+    public CompletableFuture<Void> warmActiveGenerationAsync(String repositoryId) {
+        if ((retrievalConfig != null && !retrievalConfig.isGraphEnabled())
+                || repositoryId == null
+                || repositoryId.isBlank()) {
+            return CompletableFuture.completedFuture(null);
+        }
+        return store.warmActiveGenerationForRepositoryAsync(repositoryId);
     }
 
     // ── Whole-Repository Staging & Publication Handle ─────────
@@ -519,8 +550,13 @@ public class CodeGraphService {
     }
 
     public GraphTraversalOptions defaultTraversalOptions() {
+        return defaultTraversalOptions(EdgeTraversalProfile.BALANCED);
+    }
+
+    public GraphTraversalOptions defaultTraversalOptions(EdgeTraversalProfile profile) {
+        EdgeTraversalProfile effectiveProfile = (profile != null) ? profile : EdgeTraversalProfile.BALANCED;
         if (retrievalConfig == null) {
-            return GraphTraversalOptions.defaults();
+            return GraphTraversalOptions.defaults().withProfile(effectiveProfile);
         }
         return new GraphTraversalOptions(
                 retrievalConfig.getGraphMaxHops(),
@@ -529,7 +565,8 @@ public class CodeGraphService {
                 retrievalConfig.getGraphMaxTier(),
                 retrievalConfig.getGraphMaxFanoutPerNode(),
                 retrievalConfig.getGraphMaxVisitedNodes(),
-                retrievalConfig.getGraphMaxCandidates()
+                retrievalConfig.getGraphMaxCandidates(),
+                effectiveProfile
         );
     }
 
@@ -542,7 +579,15 @@ public class CodeGraphService {
                                                       Collection<String> seedNodeIds,
                                                       Collection<String> seedSymbols,
                                                       int limit) {
-        GraphTraversalOptions base = defaultTraversalOptions();
+        return expandConnectedNodes(repositoryId, seedNodeIds, seedSymbols, limit, EdgeTraversalProfile.BALANCED);
+    }
+
+    public GraphRetrievalOutcome expandConnectedNodes(String repositoryId,
+                                                      Collection<String> seedNodeIds,
+                                                      Collection<String> seedSymbols,
+                                                      int limit,
+                                                      EdgeTraversalProfile profile) {
+        GraphTraversalOptions base = defaultTraversalOptions(profile);
         int maxCandidates = limit > 0 ? limit : base.maxCandidates();
         GraphTraversalOptions effective = new GraphTraversalOptions(
                 base.maxHops(),
@@ -551,7 +596,8 @@ public class CodeGraphService {
                 base.maxTier(),
                 base.maxFanoutPerNode(),
                 Math.max(base.maxVisitedNodes(), maxCandidates),
-                maxCandidates
+                maxCandidates,
+                base.profile()
         );
         return expandConnectedNodes(repositoryId, seedNodeIds, seedSymbols, effective);
     }

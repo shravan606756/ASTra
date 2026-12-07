@@ -143,6 +143,7 @@ class CodeGraphPgVectorIntegrationTest {
 
         embeddingModel = new DeterministicTestEmbeddingModel(DIMENSIONS);
         vectorStore = PgVectorStore.builder(jdbcTemplate, embeddingModel)
+                .schemaName(testSchema)
                 .dimensions(DIMENSIONS)
                 .distanceType(PgVectorStore.PgDistanceType.COSINE_DISTANCE)
                 .initializeSchema(false)
@@ -153,6 +154,7 @@ class CodeGraphPgVectorIntegrationTest {
         LargeRepoIndexingConfig largeRepoConfig = new LargeRepoIndexingConfig(3, 0.25);
 
         EmbeddingQueueConfig queueConfig = new EmbeddingQueueConfig(200, 10, 2, 100, 1, 2, 20);
+        queueConfig.setSchemaName(testSchema);
         embeddingQueue = new EmbeddingQueue(queueConfig);
         bulkWriter = new PgVectorBulkWriter(embeddingQueue, jdbcTemplate, queueConfig, new ObjectMapper());
         bulkWriter.start();
@@ -205,7 +207,7 @@ class CodeGraphPgVectorIntegrationTest {
                 vectorStore, jdbcTemplate, new SymbolExtractor(), intentConfig,
                 new ArchitectureContextBuilder(jdbcTemplate), new ObjectMapper(),
                 Runnable::run, luceneStore, new ReciprocalRankFusion(retrievalConfig),
-                retrievalConfig, new VectorStoreConfig(), queueConfig, callSiteIndexStore, codeGraphService);
+                retrievalConfig, new VectorStoreConfig(testSchema, "vector_store"), queueConfig, callSiteIndexStore, codeGraphService);
         retrievalService = new RetrievalServiceImpl(
                 new QueryIntentClassifier(), strategySelector, new RetrievalReranker(intentConfig),
                 new SymbolExtractor(), intentConfig, retrievalConfig);
@@ -539,6 +541,7 @@ class CodeGraphPgVectorIntegrationTest {
         luceneStore.publishGeneration(stageSingleSparseDoc("repo-incoherent-live", "IncoherentCheck"));
         String newerSparse = luceneStore.getCurrentGeneration("repo-incoherent-live").orElseThrow();
         assertNotEquals(liveSparse, newerSparse);
+        codeGraphService.getStore().beginStaging("repo-incoherent-live", newerSparse, "job-incoherent", newerSparse, null);
         codeGraphService.getStore().recordIncoherentGeneration(
                 "repo-incoherent-live", newerSparse, "job-incoherent", newerSparse, null,
                 "Graph construction aborted before publication due to AST resolution failure");
@@ -615,20 +618,31 @@ class CodeGraphPgVectorIntegrationTest {
         countingStore.initializeSchema();
 
         List<GraphTraversalOptions> optionVariants = List.of(
-                new GraphTraversalOptions(2, 0.85, 0.25, 2, 100, 500, 100), // non-binding caps
-                new GraphTraversalOptions(2, 0.85, 0.25, 2, 4, 10, 5),      // binding fanout & candidate caps
-                new GraphTraversalOptions(2, 0.85, 0.25, 3, 100, 500, 100), // includes Tier 3
-                new GraphTraversalOptions(1, 0.85, 0.25, 2, 100, 500, 100)  // 1-hop vs 2-hop
+                new GraphTraversalOptions(2, 0.85, 0.25, 2, 100, 500, 100, EdgeTraversalProfile.BALANCED),      // non-binding caps
+                new GraphTraversalOptions(2, 0.85, 0.25, 2, 4, 10, 5, EdgeTraversalProfile.BALANCED),         // binding fanout & candidate caps
+                new GraphTraversalOptions(2, 0.85, 0.25, 3, 100, 500, 100, EdgeTraversalProfile.BALANCED),      // includes Tier 3
+                new GraphTraversalOptions(1, 0.85, 0.25, 2, 100, 500, 100, EdgeTraversalProfile.BALANCED),      // 1-hop vs 2-hop
+                new GraphTraversalOptions(2, 0.85, 0.25, 2, 100, 500, 100, EdgeTraversalProfile.HIERARCHY),
+                new GraphTraversalOptions(2, 0.85, 0.25, 2, 100, 500, 100, EdgeTraversalProfile.CALLERS),
+                new GraphTraversalOptions(2, 0.85, 0.25, 2, 100, 500, 100, EdgeTraversalProfile.WORKFLOW_FLOW)
         );
 
         // Cold cache traversal falls back immediately via bounded indexed SQL while async warming runs;
-        // explicit getOrLoadSnapshot coalesces cold snapshot load once, then subsequent calls use 0 SQL round-trips!
+        // explicit startup/early warmActiveRepositoriesAsync & warmActiveGenerationForRepositoryAsync populate
+        // snapshotCache, then subsequent calls use 0 SQL round-trips!
         countingStore.clearCache();
         sqlRoundTrips.set(0);
         List<GraphTraversalHit> coldCacheHits = countingStore.traverseGeneration(repo, gen, Set.of("S"), List.of(), optionVariants.get(0), true);
-        assertTrue(sqlRoundTrips.get() <= 5, "Cold traversal SQL + background warming must remain bounded");
+        assertTrue(sqlRoundTrips.get() <= 10, "Cold traversal SQL + background warming must remain bounded (was " + sqlRoundTrips.get() + ")");
         countingStore.warmSnapshotAsync(repo, gen).join();
         assertNotNull(countingStore.getOrLoadSnapshot(repo, gen));
+
+        countingStore.clearCache();
+        countingStore.warmActiveGenerationForRepositoryAsync(repo).join();
+        sqlRoundTrips.set(0);
+        List<GraphTraversalHit> earlyWarmHits = countingStore.traverseGeneration(repo, gen, Set.of("S"), List.of(), optionVariants.get(0), true);
+        assertEquals(0, sqlRoundTrips.get(), "Early repository warming must make first traversal a 0-SQL cache hit");
+        assertEquals(coldCacheHits, earlyWarmHits);
 
         sqlRoundTrips.set(0);
         GraphCoherenceResult coh = countingStore.assessCoherence(repo, gen);
@@ -642,7 +656,7 @@ class CodeGraphPgVectorIntegrationTest {
 
             sqlRoundTrips.set(0);
             List<GraphTraversalHit> sqlHits = countingStore.traverseGeneration(repo, gen, Set.of("S"), List.of(), opts, false);
-            assertTrue(sqlRoundTrips.get() <= 2 + opts.maxHops(),
+            assertTrue(sqlRoundTrips.get() <= 2 + 2 * opts.maxHops(),
                     "Uncached SQL traversal round-trips must be bounded O(hops), got " + sqlRoundTrips.get());
 
             assertEquals(sqlHits, cachedHits, "SQL and uncapped cache must agree identically for options " + opts);
@@ -650,6 +664,33 @@ class CodeGraphPgVectorIntegrationTest {
         assertEquals(countingStore.traverseGeneration(repo, gen, Set.of("S"), List.of(), optionVariants.get(0), true),
                 coldCacheHits, "Cold indexed SQL fallback must agree identically with warm snapshot traversal");
         assertFalse(coldCacheHits.isEmpty());
+
+        // Regression: high-degree hub seed (sourceDegree >= 100) still yields 1-hop IMPLEMENTS/CALLS hits >= 0.25 with SQL vs cache parity
+        String hubRepo = "pg-hub-parity";
+        String hubGen = "gen-hub-parity";
+        GraphStagingSession hubSession = codeGraphStore.beginStaging(hubRepo, hubGen, "job-hub-p", hubGen, "rev-hub");
+        List<GraphNodeRecord> hubNodes = new ArrayList<>();
+        hubNodes.add(pgNode(hubRepo, hubGen, "HUB_SEED", "TypeSolverHub", "TypeSolverHub"));
+        hubNodes.add(pgNode(hubRepo, hubGen, "IMPL_OK", "CombinedSolverImpl", "CombinedSolverImpl"));
+        List<GraphEdgeRecord> hubEdges = new ArrayList<>();
+        hubEdges.add(pgEdge(hubRepo, hubGen, "e-hub-impl", "IMPL_OK", "HUB_SEED", GraphEdgeKind.IMPLEMENTS, "EXACT", 1, 0.95));
+        for (int i = 0; i < 105; i++) {
+            String nid = "H_NOISE_" + i;
+            hubNodes.add(pgNode(hubRepo, hubGen, nid, "Noise" + i, "m" + i));
+            hubEdges.add(pgEdge(hubRepo, hubGen, "e-hn-" + i, "HUB_SEED", nid, GraphEdgeKind.CALLS, "EXACT", 1, 0.70));
+        }
+        codeGraphStore.upsertStagedNodes(hubSession, hubNodes);
+        codeGraphStore.upsertStagedEdges(hubSession, hubEdges);
+        codeGraphStore.publishGeneration(hubSession);
+
+        GraphTraversalOptions hubOpts = new GraphTraversalOptions(1, 0.85, 0.25, 1, 16, 100, 10, EdgeTraversalProfile.HIERARCHY);
+        codeGraphStore.clearCache();
+        List<GraphTraversalHit> hubUncached = codeGraphStore.traverseGeneration(hubRepo, hubGen, Set.of("HUB_SEED"), List.of(), hubOpts, false);
+        codeGraphStore.warmSnapshotAsync(hubRepo, hubGen).join();
+        List<GraphTraversalHit> hubCached = codeGraphStore.traverseGeneration(hubRepo, hubGen, Set.of("HUB_SEED"), List.of(), hubOpts, true);
+        assertEquals(hubUncached, hubCached, "Live PG16 SQL vs cache parity failed on high-degree hub seed");
+        assertTrue(hubCached.stream().anyMatch(h -> "IMPL_OK".equals(h.nodeId()) && h.score() >= 0.25),
+                "High-degree seed in live PG16 must keep 1-hop IMPLEMENTS neighbor >= 0.25: " + hubCached);
     }
 
     @Test
@@ -744,10 +785,10 @@ class CodeGraphPgVectorIntegrationTest {
         List<String> vsPlan = jdbcTemplate.query(
                 """
                 EXPLAIN (FORMAT TEXT)
-                SELECT id::text AS id, content, metadata FROM public.vector_store
+                SELECT id::text AS id, content, metadata FROM vector_store
                 WHERE id = ANY (?::uuid[]) AND metadata->>'repositoryId' = ?
                   AND EXISTS (SELECT 1 FROM code_graph_nodes n WHERE n.repository_id = ?
-                    AND n.generation_id = ? AND n.node_id = public.vector_store.id::text)
+                    AND n.generation_id = ? AND n.node_id = vector_store.id::text)
                 """,
                 new Object[]{
                         new String[]{UUID.randomUUID().toString()},
@@ -862,7 +903,7 @@ class CodeGraphPgVectorIntegrationTest {
 
             // 4. Verify superseded legacy v2 dense IDs & superseded graph generations are purged within this repo
             Integer staleLeftover = jdbcTemplate.queryForObject(
-                    "SELECT COUNT(*) FROM public.vector_store WHERE id = ?::uuid", Integer.class, staleLegacyId);
+                    "SELECT COUNT(*) FROM vector_store WHERE id = ?::uuid", Integer.class, staleLegacyId);
             assertEquals(0, staleLeftover, "Superseded v2 dense row must be purged after reindex of " + repo);
             Integer activeGenCount = jdbcTemplate.queryForObject(
                     "SELECT COUNT(*) FROM code_graph_generations WHERE repository_id = ?", Integer.class, repo);

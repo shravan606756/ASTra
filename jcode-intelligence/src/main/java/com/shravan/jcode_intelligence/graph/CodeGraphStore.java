@@ -22,6 +22,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -160,9 +161,8 @@ public class CodeGraphStore {
             """
     );
 
-    private static final double INCOMING_HIERARCHY_MULTIPLIER = 0.35;
-    private static final double INCOMING_CALL_MULTIPLIER = 0.55;
     private static final int HUB_DEGREE_PIVOT = 8;
+    private static final int DEFAULT_STARTUP_WARM_REPOSITORY_LIMIT = 8;
 
     private final JdbcTemplate jdbcTemplate;
     private final TransactionTemplate transactionTemplate;
@@ -183,9 +183,11 @@ public class CodeGraphStore {
         t.setDaemon(true);
         return t;
     });
+    private final AtomicBoolean warmerShutdown = new AtomicBoolean(false);
 
     @PreDestroy
     public void shutdownSnapshotWarmer() {
+        warmerShutdown.set(true);
         snapshotWarmExecutor.shutdownNow();
     }
 
@@ -1249,12 +1251,152 @@ public class CodeGraphStore {
         return !activeRows.isEmpty();
     }
 
+    boolean hasCachedSnapshot(String repo, String gen) {
+        if (repo == null || repo.isBlank() || gen == null || gen.isBlank()) {
+            return false;
+        }
+        return snapshotCache.containsKey(new GenerationCacheKey(repo.trim(), gen.trim()));
+    }
+
+    boolean hasAnyCachedSnapshotForRepo(String repo) {
+        if (repo == null || repo.isBlank()) {
+            return false;
+        }
+        String cleanRepo = repo.trim();
+        for (GenerationCacheKey key : snapshotCache.keySet()) {
+            if (cleanRepo.equals(key.repositoryId())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    long getCacheEpoch(String repo) {
+        if (repo == null || repo.isBlank()) {
+            return 0L;
+        }
+        return cacheEpochCounter(repo.trim()).get();
+    }
+
+    /**
+     * Triggers best-effort asynchronous snapshot warming for up to {@code maxRepositories} active,
+     * coherent code-graph generations on startup. Never runs DDL, never blocks callers, and ignores
+     * uninitialized schemas or transient database errors.
+     */
+    public CompletableFuture<Void> warmActiveRepositoriesAsync(int maxRepositories) {
+        int limit = maxRepositories > 0 ? maxRepositories : DEFAULT_STARTUP_WARM_REPOSITORY_LIMIT;
+        if (jdbcTemplate == null
+                || jdbcTemplate.getDataSource() == null
+                || warmerShutdown.get()
+                || snapshotWarmExecutor.isShutdown()) {
+            return CompletableFuture.completedFuture(null);
+        }
+        try {
+            return CompletableFuture.runAsync(() -> {
+                if (warmerShutdown.get()) {
+                    return;
+                }
+                List<Map.Entry<String, String>> activePairs;
+                try {
+                    activePairs = jdbcTemplate.query(
+                            """
+                            SELECT repository_id, generation_id
+                            FROM code_graph_generations
+                            WHERE status = 'ACTIVE' AND is_active = TRUE AND coherent = TRUE
+                            ORDER BY published_at DESC NULLS LAST, generation_seq DESC
+                            LIMIT ?
+                            """,
+                            (rs, rowNum) -> Map.entry(rs.getString("repository_id"), rs.getString("generation_id")),
+                            limit
+                    );
+                } catch (Exception e) {
+                    log.debug("Skipping startup code-graph snapshot warm (schema/DB not ready): {}", e.getMessage());
+                    return;
+                }
+                for (Map.Entry<String, String> entry : activePairs) {
+                    if (warmerShutdown.get()) {
+                        return;
+                    }
+                    String repo = entry.getKey();
+                    String gen = entry.getValue();
+                    if (repo == null || repo.isBlank() || gen == null || gen.isBlank()) {
+                        continue;
+                    }
+                    String cleanRepo = repo.trim();
+                    String cleanGen = gen.trim();
+                    if (snapshotCache.containsKey(new GenerationCacheKey(cleanRepo, cleanGen))) {
+                        continue;
+                    }
+                    try {
+                        getOrLoadSnapshot(cleanRepo, cleanGen);
+                    } catch (GenerationUnavailableException e) {
+                        log.debug("Skipping startup warm for superseded generation '{}'@{} ({})",
+                                cleanRepo, cleanGen, e.getMessage());
+                    } catch (Exception e) {
+                        log.debug("Best-effort startup snapshot warm failed for '{}'@{} ({})",
+                                cleanRepo, cleanGen, e.getMessage());
+                    }
+                }
+            }, snapshotWarmExecutor);
+        } catch (RejectedExecutionException e) {
+            return CompletableFuture.completedFuture(null);
+        }
+    }
+
+    /**
+     * Triggers best-effort asynchronous snapshot warming for the active coherent generation of
+     * {@code repositoryId}, even before any traversal query reaches {@link #traverseGeneration}.
+     */
+    public CompletableFuture<Void> warmActiveGenerationForRepositoryAsync(String repositoryId) {
+        if (repositoryId == null
+                || repositoryId.isBlank()
+                || jdbcTemplate == null
+                || jdbcTemplate.getDataSource() == null
+                || warmerShutdown.get()
+                || snapshotWarmExecutor.isShutdown()) {
+            return CompletableFuture.completedFuture(null);
+        }
+        String cleanRepo = repositoryId.trim();
+        if (hasAnyCachedSnapshotForRepo(cleanRepo)) {
+            return CompletableFuture.completedFuture(null);
+        }
+        try {
+            return CompletableFuture.runAsync(() -> {
+                if (warmerShutdown.get()) {
+                    return;
+                }
+                try {
+                    List<String> gens = jdbcTemplate.queryForList(
+                            """
+                            SELECT generation_id FROM code_graph_generations
+                            WHERE repository_id = ? AND status = 'ACTIVE' AND is_active = TRUE AND coherent = TRUE
+                            ORDER BY generation_seq DESC
+                            LIMIT 1
+                            """,
+                            String.class,
+                            cleanRepo
+                    );
+                    if (!gens.isEmpty() && gens.get(0) != null && !gens.get(0).isBlank() && !warmerShutdown.get()) {
+                        getOrLoadSnapshot(cleanRepo, gens.get(0).trim());
+                    }
+                } catch (GenerationUnavailableException e) {
+                    log.debug("Skipping early graph snapshot warm for '{}' ({})", cleanRepo, e.getMessage());
+                } catch (Exception e) {
+                    log.debug("Best-effort early graph snapshot warm skipped for '{}': {}", cleanRepo, e.getMessage());
+                }
+            }, snapshotWarmExecutor);
+        } catch (RejectedExecutionException e) {
+            return CompletableFuture.completedFuture(null);
+        }
+    }
+
     /**
      * Triggers best-effort asynchronous snapshot warming for an active generation, coalescing concurrent callers
      * and never failing callers on SQL or supersession errors.
      */
     CompletableFuture<Void> warmSnapshotAsync(String repo, String gen) {
-        if (repo == null || repo.isBlank() || gen == null || gen.isBlank() || jdbcTemplate == null) {
+        if (repo == null || repo.isBlank() || gen == null || gen.isBlank()
+                || jdbcTemplate == null || warmerShutdown.get() || snapshotWarmExecutor.isShutdown()) {
             return CompletableFuture.completedFuture(null);
         }
         String cleanRepo = repo.trim();
@@ -1263,16 +1405,23 @@ public class CodeGraphStore {
         if (snapshotCache.containsKey(key)) {
             return CompletableFuture.completedFuture(null);
         }
-        return CompletableFuture.runAsync(() -> {
-            try {
-                getOrLoadSnapshot(cleanRepo, cleanGen);
-            } catch (GenerationUnavailableException e) {
-                log.debug("Skipping async snapshot warming for '{}'@{} ({})", cleanRepo, cleanGen, e.getMessage());
-            } catch (Exception e) {
-                log.warn("Best-effort async snapshot warming failed for '{}'@{} ({}); queries will use indexed SQL",
-                        cleanRepo, cleanGen, e.getMessage());
-            }
-        }, snapshotWarmExecutor);
+        try {
+            return CompletableFuture.runAsync(() -> {
+                if (warmerShutdown.get()) {
+                    return;
+                }
+                try {
+                    getOrLoadSnapshot(cleanRepo, cleanGen);
+                } catch (GenerationUnavailableException e) {
+                    log.debug("Skipping async snapshot warming for '{}'@{} ({})", cleanRepo, cleanGen, e.getMessage());
+                } catch (Exception e) {
+                    log.warn("Best-effort async snapshot warming failed for '{}'@{} ({}); queries will use indexed SQL",
+                            cleanRepo, cleanGen, e.getMessage());
+                }
+            }, snapshotWarmExecutor);
+        } catch (RejectedExecutionException e) {
+            return CompletableFuture.completedFuture(null);
+        }
     }
 
     GenerationGraphSnapshot getOrLoadSnapshot(String repo, String gen) {
@@ -1457,6 +1606,7 @@ public class CodeGraphStore {
         Set<String> loadedAdjacencyNodes = new HashSet<>();
         Map<String, List<IncidentEdge>> incidentEdges = new HashMap<>();
         Set<String> seenIncidentKeys = new HashSet<>();
+        Map<String, Integer> nodeDegrees = new HashMap<>();
 
         Comparator<TraversalState> stateOrder = Comparator
                 .comparingDouble(TraversalState::score).reversed()
@@ -1498,7 +1648,7 @@ public class CodeGraphStore {
                         batch.add(queued.nodeId());
                     }
                 }
-                loadAdjacencyBatch(repo, gen, options, batch, loadedAdjacencyNodes, seenIncidentKeys, incidentEdges);
+                loadAdjacencyBatch(repo, gen, options, batch, loadedAdjacencyNodes, seenIncidentKeys, incidentEdges, nodeDegrees);
             }
 
             TraversalState current = pq.poll();
@@ -1520,12 +1670,13 @@ public class CodeGraphStore {
             }
 
             List<IncidentEdge> rawNodeEdges = incidentEdges.getOrDefault(current.nodeId(), List.of());
-            int sourceDegree = countTierFilteredDistinctNeighbors(rawNodeEdges, options);
             List<IncidentEdge> topFanout = selectTopFanoutEdges(
-                    rawNodeEdges, options, resolvedSeeds, current.pathNodeIds(), sourceDegree);
+                    rawNodeEdges, options, resolvedSeeds, current.pathNodeIds(),
+                    nid -> resolveNodeDegree(nid, incidentEdges, nodeDegrees, options));
             for (IncidentEdge incident : topFanout) {
                 String neighborId = incident.neighborNodeId();
-                double effectiveWeight = computeEffectiveEdgeWeight(incident, sourceDegree);
+                int neighborDegree = resolveNodeDegree(neighborId, incidentEdges, nodeDegrees, options);
+                double effectiveWeight = computeEffectiveEdgeWeight(incident, neighborDegree, options.profile());
                 double nextScore = current.score() * effectiveWeight * options.hopDecay();
                 if (nextScore + 1e-12 < options.minScoreThreshold()) {
                     continue;
@@ -1581,7 +1732,7 @@ public class CodeGraphStore {
                 }
             }
         }
-        return runBoundedTraversal(nodesById, incidentEdges, resolvedSeeds, options);
+        return runBoundedTraversal(nodesById, incidentEdges, resolvedSeeds, options, nodeDegrees);
     }
 
     private void loadAdjacencyBatch(String repo,
@@ -1590,7 +1741,8 @@ public class CodeGraphStore {
                                     Set<String> batch,
                                     Set<String> loadedAdjacencyNodes,
                                     Set<String> seenIncidentKeys,
-                                    Map<String, List<IncidentEdge>> incidentEdges) {
+                                    Map<String, List<IncidentEdge>> incidentEdges,
+                                    Map<String, Integer> nodeDegrees) {
         if (batch.isEmpty()) {
             return;
         }
@@ -1615,6 +1767,7 @@ public class CodeGraphStore {
                 this::mapEdgeRow
         );
 
+        Set<String> candidateNeighbors = new LinkedHashSet<>();
         for (GraphEdgeRecord edge : hopEdges) {
             if (edge == null || edge.sourceNodeId() == null || edge.targetNodeId() == null) {
                 continue;
@@ -1622,10 +1775,14 @@ public class CodeGraphStore {
             if (edge.sourceNodeId().equals(edge.targetNodeId())) {
                 continue;
             }
+            boolean contributesToDegree = edge.edgeTier() <= options.maxTier() && edge.edgeWeight() > 0.0;
             if (batch.contains(edge.sourceNodeId())) {
                 if (seenIncidentKeys.add(edge.sourceNodeId() + "|" + edge.edgeId() + "|" + edge.targetNodeId() + "|OUT")) {
                     incidentEdges.computeIfAbsent(edge.sourceNodeId(), k -> new ArrayList<>())
                             .add(new IncidentEdge(edge.targetNodeId(), edge, EdgeDirection.OUTGOING));
+                }
+                if (contributesToDegree) {
+                    candidateNeighbors.add(edge.targetNodeId());
                 }
             }
             if (batch.contains(edge.targetNodeId())) {
@@ -1633,9 +1790,77 @@ public class CodeGraphStore {
                     incidentEdges.computeIfAbsent(edge.targetNodeId(), k -> new ArrayList<>())
                             .add(new IncidentEdge(edge.sourceNodeId(), edge, EdgeDirection.INCOMING));
                 }
+                if (contributesToDegree) {
+                    candidateNeighbors.add(edge.sourceNodeId());
+                }
             }
         }
         loadedAdjacencyNodes.addAll(batch);
+        for (String loadedNode : batch) {
+            nodeDegrees.put(loadedNode, countTierFilteredDistinctNeighbors(incidentEdges.get(loadedNode), options));
+        }
+
+        List<String> missingDegreeNodes = new ArrayList<>();
+        for (String nid : candidateNeighbors) {
+            if (!nodeDegrees.containsKey(nid)) {
+                missingDegreeNodes.add(nid);
+            }
+        }
+        if (!missingDegreeNodes.isEmpty()) {
+            loadNodeDegreesBatch(repo, gen, options.maxTier(), missingDegreeNodes, nodeDegrees);
+        }
+    }
+
+    private void loadNodeDegreesBatch(String repo,
+                                      String gen,
+                                      int maxTier,
+                                      List<String> nodeIds,
+                                      Map<String, Integer> nodeDegrees) {
+        if (nodeIds == null || nodeIds.isEmpty()) {
+            return;
+        }
+        String[] idArr = nodeIds.toArray(new String[0]);
+        List<Map.Entry<String, Integer>> rows = jdbcTemplate.query(
+                """
+                SELECT node_id, COUNT(DISTINCT other_id) AS neighbor_degree
+                FROM (
+                    SELECT source_node_id AS node_id, target_node_id AS other_id
+                    FROM code_graph_edges
+                    WHERE repository_id = ? AND generation_id = ? AND edge_tier <= ? AND edge_weight > 0
+                      AND source_node_id <> target_node_id AND source_node_id = ANY (?)
+                    UNION ALL
+                    SELECT target_node_id AS node_id, source_node_id AS other_id
+                    FROM code_graph_edges
+                    WHERE repository_id = ? AND generation_id = ? AND edge_tier <= ? AND edge_weight > 0
+                      AND source_node_id <> target_node_id AND target_node_id = ANY (?)
+                ) deg_edges
+                GROUP BY node_id
+                """,
+                ps -> {
+                    var arr = ps.getConnection().createArrayOf("text", idArr);
+                    ps.setString(1, repo);
+                    ps.setString(2, gen);
+                    ps.setInt(3, maxTier);
+                    ps.setArray(4, arr);
+                    ps.setString(5, repo);
+                    ps.setString(6, gen);
+                    ps.setInt(7, maxTier);
+                    ps.setArray(8, arr);
+                },
+                (rs, rowNum) -> {
+                    String nodeId = rs.getString("node_id");
+                    int deg = rs.getInt("neighbor_degree");
+                    return (nodeId != null) ? Map.entry(nodeId, deg) : null;
+                }
+        );
+        for (Map.Entry<String, Integer> entry : rows) {
+            if (entry != null && entry.getKey() != null) {
+                nodeDegrees.put(entry.getKey(), entry.getValue());
+            }
+        }
+        for (String nid : nodeIds) {
+            nodeDegrees.putIfAbsent(nid, 0);
+        }
     }
 
     private static Map<String, List<IncidentEdge>> freezeIncidentLists(Map<String, List<IncidentEdge>> raw) {
@@ -1650,9 +1875,20 @@ public class CodeGraphStore {
                                                          Map<String, List<IncidentEdge>> incidentEdgesByNode,
                                                          Set<String> resolvedSeeds,
                                                          GraphTraversalOptions options) {
+        return runBoundedTraversal(nodesById, incidentEdgesByNode, resolvedSeeds, options, null);
+    }
+
+    static List<GraphTraversalHit> runBoundedTraversal(Map<String, GraphNodeRecord> nodesById,
+                                                         Map<String, List<IncidentEdge>> incidentEdgesByNode,
+                                                         Set<String> resolvedSeeds,
+                                                         GraphTraversalOptions options,
+                                                         Map<String, Integer> precomputedNodeDegrees) {
         if (resolvedSeeds == null || resolvedSeeds.isEmpty()) {
             return List.of();
         }
+        Map<String, Integer> degreeCache = (precomputedNodeDegrees != null)
+                ? precomputedNodeDegrees
+                : new HashMap<>();
         Comparator<TraversalState> stateOrder = Comparator
                 .comparingDouble(TraversalState::score).reversed()
                 .thenComparingInt(TraversalState::hops)
@@ -1696,12 +1932,13 @@ public class CodeGraphStore {
             }
 
             List<IncidentEdge> rawNodeEdges = incidentEdgesByNode.getOrDefault(current.nodeId(), List.of());
-            int sourceDegree = countTierFilteredDistinctNeighbors(rawNodeEdges, options);
             List<IncidentEdge> topFanout = selectTopFanoutEdges(
-                    rawNodeEdges, options, resolvedSeeds, current.pathNodeIds(), sourceDegree);
+                    rawNodeEdges, options, resolvedSeeds, current.pathNodeIds(),
+                    nid -> resolveNodeDegree(nid, incidentEdgesByNode, degreeCache, options));
             for (IncidentEdge incident : topFanout) {
                 String neighborId = incident.neighborNodeId();
-                double effectiveWeight = computeEffectiveEdgeWeight(incident, sourceDegree);
+                int neighborDegree = resolveNodeDegree(neighborId, incidentEdgesByNode, degreeCache, options);
+                double effectiveWeight = computeEffectiveEdgeWeight(incident, neighborDegree, options.profile());
                 double nextScore = current.score() * effectiveWeight * options.hopDecay();
                 if (nextScore + 1e-12 < options.minScoreThreshold()) {
                     continue;
@@ -1756,17 +1993,21 @@ public class CodeGraphStore {
                                                             GraphTraversalOptions options,
                                                             Set<String> resolvedSeeds,
                                                             Set<String> pathNodeIds,
-                                                            int sourceDegree) {
+                                                            java.util.function.ToIntFunction<String> neighborDegreeLookup) {
         if (rawEdges == null || rawEdges.isEmpty()) {
             return List.of();
         }
+        EdgeTraversalProfile profile = (options != null && options.profile() != null)
+                ? options.profile()
+                : EdgeTraversalProfile.BALANCED;
         Comparator<IncidentEdge> edgeOrder = Comparator
-                .comparingDouble((IncidentEdge ie) -> computeEffectiveEdgeWeight(ie, sourceDegree)).reversed()
+                .comparingDouble((IncidentEdge ie) -> computeEffectiveEdgeWeight(
+                        ie, neighborDegreeLookup.applyAsInt(ie.neighborNodeId()), profile)).reversed()
                 .thenComparingInt(ie -> ie.edge().edgeTier())
-                .thenComparing(ie -> ie.direction() != null ? ie.direction().ordinal() : 0)
                 .thenComparing(ie -> ie.edge().edgeKind().name())
                 .thenComparing(IncidentEdge::neighborNodeId)
-                .thenComparing(ie -> ie.edge().edgeId());
+                .thenComparing(ie -> ie.edge().edgeId())
+                .thenComparing(ie -> ie.direction() != null ? ie.direction().ordinal() : 0);
 
         List<IncidentEdge> filtered = new ArrayList<>();
         for (IncidentEdge ie : rawEdges) {
@@ -1781,7 +2022,8 @@ public class CodeGraphStore {
                     || (pathNodeIds != null && pathNodeIds.contains(neighborId))) {
                 continue;
             }
-            if (ie.edge().edgeTier() <= options.maxTier() && computeEffectiveEdgeWeight(ie, sourceDegree) > 0.0) {
+            if (ie.edge().edgeTier() <= options.maxTier()
+                    && computeEffectiveEdgeWeight(ie, neighborDegreeLookup.applyAsInt(neighborId), profile) > 0.0) {
                 filtered.add(ie);
             }
         }
@@ -1799,6 +2041,22 @@ public class CodeGraphStore {
             }
         }
         return List.copyOf(bestPerNeighbor.values());
+    }
+
+    private static int resolveNodeDegree(String nodeId,
+                                         Map<String, List<IncidentEdge>> incidentEdgesByNode,
+                                         Map<String, Integer> degreeCache,
+                                         GraphTraversalOptions options) {
+        if (nodeId == null) {
+            return 0;
+        }
+        Integer cached = degreeCache.get(nodeId);
+        if (cached != null) {
+            return cached;
+        }
+        int computed = countTierFilteredDistinctNeighbors(incidentEdgesByNode.get(nodeId), options);
+        degreeCache.put(nodeId, computed);
+        return computed;
     }
 
     static int countTierFilteredDistinctNeighbors(List<IncidentEdge> rawEdges, GraphTraversalOptions options) {
@@ -1820,7 +2078,13 @@ public class CodeGraphStore {
         return distinctNeighbors.size();
     }
 
-    static double computeEffectiveEdgeWeight(IncidentEdge incident, int sourceDegree) {
+    static double computeEffectiveEdgeWeight(IncidentEdge incident, int neighborDegree) {
+        return computeEffectiveEdgeWeight(incident, neighborDegree, EdgeTraversalProfile.BALANCED);
+    }
+
+    static double computeEffectiveEdgeWeight(IncidentEdge incident,
+                                             int neighborDegree,
+                                             EdgeTraversalProfile profile) {
         if (incident == null || incident.edge() == null) {
             return 0.0;
         }
@@ -1828,17 +2092,14 @@ public class CodeGraphStore {
         if (base <= 0.0) {
             return 0.0;
         }
-        double dirMultiplier = 1.0;
-        if (incident.direction() == EdgeDirection.INCOMING) {
-            GraphEdgeKind kind = incident.edge().edgeKind();
-            if (kind == GraphEdgeKind.EXTENDS || kind == GraphEdgeKind.IMPLEMENTS || kind == GraphEdgeKind.OVERRIDES) {
-                dirMultiplier = INCOMING_HIERARCHY_MULTIPLIER;
-            } else {
-                dirMultiplier = INCOMING_CALL_MULTIPLIER;
-            }
-        }
-        double hubMultiplier = (sourceDegree > HUB_DEGREE_PIVOT)
-                ? Math.sqrt((double) HUB_DEGREE_PIVOT / sourceDegree)
+        EdgeTraversalProfile effectiveProfile = (profile != null) ? profile : EdgeTraversalProfile.BALANCED;
+        double dirMultiplier = effectiveProfile.directionalMultiplier(
+                incident.edge().edgeKind(),
+                incident.direction() == EdgeDirection.INCOMING
+        );
+        // Gentle target-hub dampening keeps central seed nodes from pruning 1-hop edges below minScoreThreshold
+        double hubMultiplier = (neighborDegree > HUB_DEGREE_PIVOT)
+                ? Math.max(0.45, 1.0 / (1.0 + 0.15 * Math.log1p(neighborDegree - HUB_DEGREE_PIVOT)))
                 : 1.0;
         return clampWeight(base * dirMultiplier * hubMultiplier);
     }

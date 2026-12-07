@@ -10,10 +10,34 @@ public record GraphTraversalOptions(
         int maxTier,
         int maxFanoutPerNode,
         int maxVisitedNodes,
-        int maxCandidates
+        int maxCandidates,
+        EdgeTraversalProfile profile
 ) {
+    /**
+     * Backward-compatible 7-argument constructor defaulting to {@link EdgeTraversalProfile#BALANCED}.
+     */
+    public GraphTraversalOptions(
+            int maxHops,
+            double hopDecay,
+            double minScoreThreshold,
+            int maxTier,
+            int maxFanoutPerNode,
+            int maxVisitedNodes,
+            int maxCandidates
+    ) {
+        this(maxHops, hopDecay, minScoreThreshold, maxTier, maxFanoutPerNode, maxVisitedNodes, maxCandidates,
+                EdgeTraversalProfile.BALANCED);
+    }
+
     public static GraphTraversalOptions defaults() {
-        return new GraphTraversalOptions(2, 0.85, 0.25, 2, 32, 200, 20);
+        return new GraphTraversalOptions(2, 0.85, 0.25, 2, 32, 200, 20, EdgeTraversalProfile.BALANCED);
+    }
+
+    public GraphTraversalOptions withProfile(EdgeTraversalProfile targetProfile) {
+        return new GraphTraversalOptions(
+                maxHops, hopDecay, minScoreThreshold, maxTier, maxFanoutPerNode, maxVisitedNodes, maxCandidates,
+                targetProfile != null ? targetProfile : EdgeTraversalProfile.BALANCED
+        );
     }
 
     public GraphTraversalOptions {
@@ -38,5 +62,6 @@ public record GraphTraversalOptions(
         if (maxCandidates < 1) {
             throw new IllegalArgumentException("maxCandidates must be >= 1");
         }
+        profile = (profile != null) ? profile : EdgeTraversalProfile.BALANCED;
     }
 }

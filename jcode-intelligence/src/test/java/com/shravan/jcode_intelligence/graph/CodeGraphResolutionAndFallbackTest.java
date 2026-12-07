@@ -786,6 +786,25 @@ class CodeGraphResolutionAndFallbackTest {
                     when(ps.getConnection()).thenReturn(c);
                     pss.setValues(ps);
                     Set<String> ids = capturedArrays.isEmpty() ? Set.of() : Set.of(capturedArrays.get(0));
+                    if (sql != null && sql.contains("AS neighbor_degree")) {
+                        Map<String, Set<String>> degMap = new HashMap<>();
+                        for (GraphEdgeRecord e : allEdges) {
+                            if (e.sourceNodeId() != null && e.targetNodeId() != null
+                                    && !e.sourceNodeId().equals(e.targetNodeId())) {
+                                if (ids.contains(e.sourceNodeId())) {
+                                    degMap.computeIfAbsent(e.sourceNodeId(), k -> new HashSet<>()).add(e.targetNodeId());
+                                }
+                                if (ids.contains(e.targetNodeId())) {
+                                    degMap.computeIfAbsent(e.targetNodeId(), k -> new HashSet<>()).add(e.sourceNodeId());
+                                }
+                            }
+                        }
+                        List<Map.Entry<String, Integer>> degRows = new ArrayList<>();
+                        degMap.forEach((k, v) -> degRows.add(Map.entry(k, v.size())));
+                        @SuppressWarnings("unchecked")
+                        List<T> matched = (List<T>) degRows;
+                        return matched;
+                    }
                     if (sql != null && sql.contains("FROM code_graph_edges")) {
                         @SuppressWarnings("unchecked")
                         List<T> matched = (List<T>) allEdges.stream()
@@ -880,6 +899,23 @@ class CodeGraphResolutionAndFallbackTest {
                     when(ps.getConnection()).thenReturn(c);
                     pss.setValues(ps);
                     Set<String> ids = captured.isEmpty() ? Set.of() : Set.of(captured.get(0));
+                    if (sql != null && sql.contains("AS neighbor_degree")) {
+                        Map<String, Set<String>> degMap = new HashMap<>();
+                        for (GraphEdgeRecord e : edges) {
+                            if (e.sourceNodeId() != null && e.targetNodeId() != null
+                                    && !e.sourceNodeId().equals(e.targetNodeId())) {
+                                if (ids.contains(e.sourceNodeId())) {
+                                    degMap.computeIfAbsent(e.sourceNodeId(), k -> new HashSet<>()).add(e.targetNodeId());
+                                }
+                                if (ids.contains(e.targetNodeId())) {
+                                    degMap.computeIfAbsent(e.targetNodeId(), k -> new HashSet<>()).add(e.sourceNodeId());
+                                }
+                            }
+                        }
+                        List<Map.Entry<String, Integer>> degRows = new ArrayList<>();
+                        degMap.forEach((k, v) -> degRows.add(Map.entry(k, v.size())));
+                        return (List<T>) degRows;
+                    }
                     if (sql != null && sql.contains("FROM code_graph_edges")) {
                         return (List<T>) edges.stream()
                                 .filter(e -> ids.contains(e.sourceNodeId()) || ids.contains(e.targetNodeId()))
@@ -974,6 +1010,179 @@ class CodeGraphResolutionAndFallbackTest {
         } finally {
             pool.shutdownNow();
         }
+    }
+
+    @Test
+    @DisplayName("(a)(b)(c) Startup and early repository warming populate snapshotCache non-blockingly, survive uninitialized schemas, and fence superseded generations")
+    void testStartupAndEarlyWarmingNonBlockingUninitializedGracefulAndEpochFenced() throws Exception {
+        String repo = "warm-early-repo";
+        String gen1 = "g-1";
+        List<GraphNodeRecord> nodes = List.of(
+                new GraphNodeRecord(repo, gen1, "S", "S::C", "S::L", null,
+                        "CLASS", "com.acme", "S", "S", "S", "S", "S.java", 1, 10, null, List.of(), List.of("public")),
+                new GraphNodeRecord(repo, gen1, "N", "N::C", "N::L", null,
+                        "METHOD", "com.acme", "S", "run", "run()", "run()", "S.java", 12, 20, null, List.of(), List.of("public"))
+        );
+        List<GraphEdgeRecord> edges = List.of(
+                new GraphEdgeRecord(repo, gen1, "e1", "S", "N", GraphEdgeKind.CALLS, "EXACT",
+                        "S::C", "N::C", "S.java", 15, 4, "S", "S::run", "run()", 1, 1.0)
+        );
+
+        // (a) Delayed SQL scan proves onApplicationReady() / warmActiveGenerationAsync returns immediately (non-blocking)
+        // and populates snapshotCache so subsequent WORKFLOW traversal runs with 0 SQL round-trips
+        javax.sql.DataSource mockDs = mock(javax.sql.DataSource.class);
+        java.util.concurrent.CountDownLatch scanStarted = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch releaseScan = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicInteger fullScanSqlCalls = new java.util.concurrent.atomic.AtomicInteger(0);
+
+        JdbcTemplate gatedJdbc = new JdbcTemplate() {
+            @Override public javax.sql.DataSource getDataSource() { return mockDs; }
+            @Override public void execute(String sql) {}
+
+            @Override
+            @SuppressWarnings("unchecked")
+            public <T> List<T> query(String sql, org.springframework.jdbc.core.RowMapper<T> rm, Object... args) {
+                if (sql != null && sql.contains("SELECT repository_id, generation_id")) {
+                    return (List<T>) List.of(Map.entry(repo, gen1));
+                }
+                if (sql != null && sql.contains("SELECT 1 FROM code_graph_generations")) {
+                    return (List<T>) List.of(1);
+                }
+                if (sql != null && sql.contains("FROM code_graph_nodes")) {
+                    fullScanSqlCalls.incrementAndGet();
+                    scanStarted.countDown();
+                    try { assertTrue(releaseScan.await(5, java.util.concurrent.TimeUnit.SECONDS)); } catch (InterruptedException ignored) {}
+                    return (List<T>) nodes;
+                }
+                if (sql != null && sql.contains("FROM code_graph_edges")) {
+                    return (List<T>) edges;
+                }
+                return List.of();
+            }
+
+            @Override
+            @SuppressWarnings("unchecked")
+            public <T> List<T> queryForList(String sql, Class<T> elementType, Object... args) {
+                if (sql != null && sql.contains("SELECT generation_id FROM code_graph_generations")) {
+                    return (List<T>) List.of(gen1);
+                }
+                return List.of();
+            }
+        };
+
+        org.springframework.transaction.PlatformTransactionManager stubTxMgr =
+                new org.springframework.transaction.support.AbstractPlatformTransactionManager() {
+                    @Override protected Object doGetTransaction() { return new Object(); }
+                    @Override protected void doBegin(Object transaction, org.springframework.transaction.TransactionDefinition definition) {}
+                    @Override protected void doCommit(org.springframework.transaction.support.DefaultTransactionStatus status) {}
+                    @Override protected void doRollback(org.springframework.transaction.support.DefaultTransactionStatus status) {}
+                };
+        CodeGraphStore store = new CodeGraphStore(gatedJdbc, stubTxMgr);
+        com.shravan.jcode_intelligence.config.RetrievalConfig retCfg =
+                new com.shravan.jcode_intelligence.config.RetrievalConfig();
+        retCfg.setGraphEnabled(true);
+        CodeGraphService service = new CodeGraphService(new CodeGraphExtractor(), store, null, retCfg);
+
+        // Non-blocking startup event returns immediately before DB scan finishes
+        long t0 = System.nanoTime();
+        var startupFuture = service.warmActiveRepositoriesOnStartupAsync();
+        long elapsedMs = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0);
+        assertTrue(scanStarted.await(5, java.util.concurrent.TimeUnit.SECONDS));
+        assertFalse(startupFuture.isDone(), "Startup warmer must run asynchronously without blocking caller");
+        assertTrue(elapsedMs < 1000, "Startup warmer return must be non-blocking, took " + elapsedMs + "ms");
+
+        // Trigger early SKIPPED_BY_INTENT-like warm concurrently: coalesces cleanly into the same in-flight load
+        var earlyFuture = service.warmActiveGenerationAsync(repo);
+        releaseScan.countDown();
+        startupFuture.get(5, java.util.concurrent.TimeUnit.SECONDS);
+        earlyFuture.get(5, java.util.concurrent.TimeUnit.SECONDS);
+
+        assertEquals(1, fullScanSqlCalls.get(), "Startup + early warm must coalesce into a single node scan");
+        assertTrue(store.hasCachedSnapshot(repo, gen1), "snapshotCache must contain warmed generation before first WORKFLOW query");
+
+        // Traversal after warming incurs 0 extra SQL queries
+        fullScanSqlCalls.set(0);
+        List<GraphTraversalHit> hits = store.traverseGeneration(
+                repo, gen1, Set.of("S"), List.of(), GraphTraversalOptions.defaults(), true);
+        assertEquals(List.of("N"), hits.stream().map(GraphTraversalHit::nodeId).toList());
+        assertEquals(0, fullScanSqlCalls.get());
+
+        // (b) Mocked/null DataSource and uninitialized DB schema fail gracefully without throwing on ApplicationReady
+        CodeGraphStore nullDsStore = new CodeGraphStore(new JdbcTemplate() {
+            @Override public javax.sql.DataSource getDataSource() { return null; }
+        });
+        CodeGraphService nullDsService = new CodeGraphService(new CodeGraphExtractor(), nullDsStore, null, retCfg);
+        assertDoesNotThrow(nullDsService::onApplicationReady);
+        assertDoesNotThrow(() -> nullDsService.warmActiveGenerationAsync(repo).get(5, java.util.concurrent.TimeUnit.SECONDS));
+
+        CodeGraphStore uninitSchemaStore = new CodeGraphStore(new JdbcTemplate() {
+            @Override public javax.sql.DataSource getDataSource() { return mockDs; }
+            @Override
+            public <T> List<T> query(String sql, org.springframework.jdbc.core.RowMapper<T> rm, Object... args) {
+                throw new org.springframework.jdbc.BadSqlGrammarException("startup", sql,
+                        new java.sql.SQLException("ERROR: relation \"code_graph_generations\" does not exist"));
+            }
+            @Override
+            public <T> List<T> queryForList(String sql, Class<T> elementType, Object... args) {
+                throw new org.springframework.jdbc.BadSqlGrammarException("early", sql,
+                        new java.sql.SQLException("ERROR: relation \"code_graph_generations\" does not exist"));
+            }
+        });
+        CodeGraphService uninitService = new CodeGraphService(new CodeGraphExtractor(), uninitSchemaStore, null, retCfg);
+        assertDoesNotThrow(uninitService::onApplicationReady);
+        assertDoesNotThrow(() -> uninitService.warmActiveRepositoriesOnStartupAsync().get(5, java.util.concurrent.TimeUnit.SECONDS));
+        assertDoesNotThrow(() -> uninitService.warmActiveGenerationAsync(repo).get(5, java.util.concurrent.TimeUnit.SECONDS));
+
+        // (c) Concurrent warming + evictCache supersession respects repoCacheEpochs and never caches stale snapshot
+        java.util.concurrent.CountDownLatch raceStarted = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch raceRelease = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicBoolean isGen1Active = new java.util.concurrent.atomic.AtomicBoolean(true);
+        CodeGraphStore racingStore = new CodeGraphStore(new JdbcTemplate() {
+            @Override public javax.sql.DataSource getDataSource() { return mockDs; }
+            @Override public void execute(String sql) {}
+            @Override
+            @SuppressWarnings("unchecked")
+            public <T> List<T> query(String sql, org.springframework.jdbc.core.RowMapper<T> rm, Object... args) {
+                if (sql != null && sql.contains("SELECT 1 FROM code_graph_generations")) {
+                    return isGen1Active.get() ? (List<T>) List.of(1) : List.of();
+                }
+                if (sql != null && sql.contains("FROM code_graph_nodes")) {
+                    raceStarted.countDown();
+                    try { assertTrue(raceRelease.await(5, java.util.concurrent.TimeUnit.SECONDS)); } catch (InterruptedException ignored) {}
+                    return (List<T>) nodes;
+                }
+                if (sql != null && sql.contains("FROM code_graph_edges")) {
+                    return (List<T>) edges;
+                }
+                return List.of();
+            }
+            @Override
+            @SuppressWarnings("unchecked")
+            public <T> List<T> queryForList(String sql, Class<T> elementType, Object... args) {
+                return (List<T>) List.of(gen1);
+            }
+        }, stubTxMgr);
+        racingStore.initializeSchema();
+        long epochBefore = racingStore.getCacheEpoch(repo);
+        var racingWarm = racingStore.warmActiveGenerationForRepositoryAsync(repo);
+        assertTrue(raceStarted.await(5, java.util.concurrent.TimeUnit.SECONDS));
+
+        // Supersede generation and bump repoCacheEpochs mid-warm
+        isGen1Active.set(false);
+        racingStore.evictCache(repo);
+        assertTrue(racingStore.getCacheEpoch(repo) > epochBefore);
+        raceRelease.countDown();
+        racingWarm.get(5, java.util.concurrent.TimeUnit.SECONDS);
+
+        assertFalse(racingStore.hasCachedSnapshot(repo, gen1),
+                "Superseded generation warmed concurrently with evictCache must NOT be inserted into snapshotCache");
+
+        // Clean @PreDestroy shutdown prevents post-shutdown task rejections
+        store.shutdownSnapshotWarmer();
+        assertDoesNotThrow(() -> service.warmActiveGenerationAsync(repo).get(5, java.util.concurrent.TimeUnit.SECONDS));
+        nullDsStore.shutdownSnapshotWarmer();
+        uninitSchemaStore.shutdownSnapshotWarmer();
+        racingStore.shutdownSnapshotWarmer();
     }
 
     private static void writeJava(Path root, String relativePath, String content) throws IOException {

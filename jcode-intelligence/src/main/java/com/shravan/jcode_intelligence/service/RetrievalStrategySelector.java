@@ -3,6 +3,7 @@ package com.shravan.jcode_intelligence.service;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.ObjectReader;
 import com.shravan.jcode_intelligence.graph.CodeGraphService;
+import com.shravan.jcode_intelligence.graph.EdgeTraversalProfile;
 import com.shravan.jcode_intelligence.graph.GraphTraversalHit;
 import com.shravan.jcode_intelligence.graph.GraphTraversalOptions;
 import com.shravan.jcode_intelligence.model.calls.CallSiteRecord;
@@ -78,6 +79,7 @@ public class RetrievalStrategySelector {
     private final String targetTableName;
     private final ThreadLocal<CodeGraphService.GraphRetrievalOutcome> lastGraphOutcome = new ThreadLocal<>();
     private final ThreadLocal<Integer> requestedTopKOverride = new ThreadLocal<>();
+    private final Set<String> earlyWarmRequestedRepos = ConcurrentHashMap.newKeySet();
 
     @Autowired
     public RetrievalStrategySelector(VectorStore vectorStore,
@@ -313,6 +315,7 @@ public class RetrievalStrategySelector {
      */
     public RetrievalOutcome retrieveWithOutcome(
             String query, QueryIntent intent, String repositoryId, RetrievalStrategy strategy, int requestedTopK) {
+        triggerBestEffortGraphWarm(repositoryId);
         int rawTopK = resolveEffectiveRawTopK(intent, requestedTopK);
         RetrievalStrategy effectiveStrategy = resolveStrategy(strategy);
         AtomicReference<CodeGraphService.GraphRetrievalOutcome> queryGraphOutcome = new AtomicReference<>();
@@ -453,7 +456,7 @@ public class RetrievalStrategySelector {
         // 3. Fusion branch
         long rrfStart = System.currentTimeMillis();
         List<Document> graphCandidates = (effectiveStrategy == RetrievalStrategy.HYBRID && retrievalConfig.isGraphEnabled())
-                ? fetchGraphCandidates(query, combineSeedDocs(denseCandidates, sparseCandidates), repositoryId, candidateDepth, null)
+                ? fetchGraphCandidates(query, intent, combineSeedDocs(denseCandidates, sparseCandidates), repositoryId, candidateDepth, null)
                 : List.of();
         List<Document> rrfCandidates;
         if (effectiveStrategy == RetrievalStrategy.DENSE) {
@@ -655,11 +658,39 @@ public class RetrievalStrategySelector {
         return Math.min(target, maxDepth);
     }
 
-    private static int resolveGraphCandidateBudget(QueryIntent intent, int rawTopK) {
+    private static final int WORKFLOW_BRANCH_SEED_LIMIT = 12;
+    private static final int WORKFLOW_GRAPH_CANDIDATE_CAP = 12;
+    private static final int WORKFLOW_GRAPH_MAX_TIER = 1;
+    private static final int SELECTIVE_CLASS_METHOD_MAX_HOPS = 1;
+    private static final int SELECTIVE_CLASS_METHOD_MAX_TIER = 1;
+    private static final int SELECTIVE_CLASS_METHOD_MAX_CANDIDATES = 6;
+
+    private static final Pattern PURE_DEFINITION_OR_LOCATION_PATTERN = Pattern.compile(
+            "^\\s*(?:where\\s+is\\s+\\S+(?:\\s+\\S+)?\\s+(?:located|implemented|defined)\\??"
+                    + "|what\\s+is\\s+\\S+(?:\\s+class|\\s+interface)?\\??"
+                    + "|explain\\s+\\S+\\s+class\\s+responsibilit\\w*\\??"
+                    + "|which\\s+class\\s+represents\\b.*)\\s*$",
+            Pattern.CASE_INSENSITIVE
+    );
+
+    private static final Pattern RELATIONAL_OR_BEHAVIORAL_CUE_PATTERN = Pattern.compile(
+            "\\b(when\\s+is\\s+it\\s+thrown|thrown?|comput\\w*|resolv\\w*|resolution|delegat\\w*"
+                    + "|implements?|implementing|implemented|extends?|extending|extended"
+                    + "|calls?|uses?|used|contain\\w*|caller\\w*|invok\\w*)\\b",
+            Pattern.CASE_INSENSITIVE
+    );
+
+    private static int resolveGraphCandidateBudget(QueryIntent intent, int rawTopK, boolean selectiveClassOrMethod) {
+        if (selectiveClassOrMethod) {
+            return SELECTIVE_CLASS_METHOD_MAX_CANDIDATES;
+        }
         if (intent == QueryIntent.RELATIONSHIP) {
             return Math.max(rawTopK, 15);
         }
-        if (intent == QueryIntent.METHOD || intent == QueryIntent.CLASS || intent == QueryIntent.WORKFLOW) {
+        if (intent == QueryIntent.WORKFLOW) {
+            return Math.min(Math.max(rawTopK, 10), WORKFLOW_GRAPH_CANDIDATE_CAP);
+        }
+        if (intent == QueryIntent.METHOD || intent == QueryIntent.CLASS) {
             return Math.max(rawTopK, 10);
         }
         return rawTopK;
@@ -733,11 +764,27 @@ public class RetrievalStrategySelector {
                     boolean sparseStale = !sparseRes.documents().isEmpty() && filteredSparse.isEmpty();
                     boolean sparseFailed = !sparseReady || sparseRes.failed() || sparseStale;
 
-                    boolean allowGraph = includeGraphExpansion
-                            && retrievalConfig.isGraphEnabled()
-                            && retrievalConfig.getGraphWeight(intent) > 0.0;
-                    int graphBudget = resolveGraphCandidateBudget(intent, rawTopK);
-                    List<Document> extraSeeds = allowGraph ? resolveExtraSeeds(extraSeedFuture) : List.of();
+                    double configuredIntentGraphWeight = retrievalConfig.getGraphWeight(intent);
+                    List<String> querySymbols = (symbolExtractor != null && query != null)
+                            ? symbolExtractor.extractAll(query)
+                            : List.of();
+                    boolean graphFeatureActive = includeGraphExpansion && retrievalConfig.isGraphEnabled();
+                    List<Document> extraSeeds = graphFeatureActive ? resolveExtraSeeds(extraSeedFuture) : List.of();
+
+                    List<Document> activeDenseForGate = denseFailed ? List.of() : filteredDense;
+                    List<Document> activeSparseForGate = sparseFailed ? List.of() : filteredSparse;
+                    List<Document> gateSeedDocs = combineGraphSeeds(intent, extraSeeds, activeDenseForGate, activeSparseForGate);
+                    boolean selectiveClassOrMethod = graphFeatureActive
+                            && configuredIntentGraphWeight <= 0.0
+                            && shouldActivateSelectiveClassOrMethodGraph(query, intent, gateSeedDocs, querySymbols);
+
+                    double effectiveGraphWeight = (configuredIntentGraphWeight > 0.0)
+                            ? configuredIntentGraphWeight
+                            : (selectiveClassOrMethod ? RetrievalConfig.SELECTIVE_CLASS_METHOD_GRAPH_WEIGHT : 0.0);
+                    boolean allowGraph = graphFeatureActive && effectiveGraphWeight > 0.0;
+                    int graphBudget = resolveGraphCandidateBudget(intent, rawTopK, selectiveClassOrMethod);
+                    double denseWeight = retrievalConfig.getDenseWeight(intent);
+                    double sparseWeight = retrievalConfig.getSparseWeight(intent);
 
                     if (sparseFailed && !denseFailed) {
                         log.warn("Sparse index unready or failed for repository '{}'; reporting degraded dense-only retrieval", repositoryId);
@@ -746,14 +793,14 @@ public class RetrievalStrategySelector {
                             degradedCarrier[0] = RetrievalConstants.STATUS_DEGRADED_SPARSE_UNAVAILABLE;
                             degradedCarrier[1] = reason;
                         }
-                        List<Document> seedDocs = combineSeedDocs(extraSeeds, filteredDense, List.of());
+                        List<Document> seedDocs = combineGraphSeeds(intent, extraSeeds, filteredDense, List.of());
                         List<Document> graphDocs = allowGraph
-                                ? fetchGraphCandidates(query, seedDocs, repositoryId, graphBudget, queryGraphOutcome)
+                                ? fetchGraphCandidates(query, intent, seedDocs, repositoryId, graphBudget, selectiveClassOrMethod, queryGraphOutcome)
                                 : List.of();
                         boolean graphContributes = allowGraph && !graphDocs.isEmpty();
                         int fusionLimit = resolveFusionLimit(rawTopK, graphDocs.size(), graphContributes);
                         List<Document> base = graphContributes
-                                ? rrf.fuse(filteredDense, List.of(), graphDocs, intent, fusionLimit)
+                                ? rrf.fuse(filteredDense, List.of(), graphDocs, denseWeight, sparseWeight, effectiveGraphWeight, fusionLimit)
                                 : filteredDense;
                         List<Document> degraded = new ArrayList<>(base.size());
                         for (Document d : base) {
@@ -770,14 +817,14 @@ public class RetrievalStrategySelector {
                             degradedCarrier[0] = RetrievalConstants.STATUS_DEGRADED_DENSE_FAILED;
                             degradedCarrier[1] = reason;
                         }
-                        List<Document> seedDocs = combineSeedDocs(extraSeeds, List.of(), filteredSparse);
+                        List<Document> seedDocs = combineGraphSeeds(intent, extraSeeds, List.of(), filteredSparse);
                         List<Document> graphDocs = allowGraph
-                                ? fetchGraphCandidates(query, seedDocs, repositoryId, graphBudget, queryGraphOutcome)
+                                ? fetchGraphCandidates(query, intent, seedDocs, repositoryId, graphBudget, selectiveClassOrMethod, queryGraphOutcome)
                                 : List.of();
                         boolean graphContributes = allowGraph && !graphDocs.isEmpty();
                         int fusionLimit = resolveFusionLimit(rawTopK, graphDocs.size(), graphContributes);
                         List<Document> base = graphContributes
-                                ? rrf.fuse(List.of(), filteredSparse, graphDocs, intent, fusionLimit)
+                                ? rrf.fuse(List.of(), filteredSparse, graphDocs, denseWeight, sparseWeight, effectiveGraphWeight, fusionLimit)
                                 : filteredSparse;
                         List<Document> degraded = new ArrayList<>(base.size());
                         for (Document d : base) {
@@ -791,14 +838,14 @@ public class RetrievalStrategySelector {
                         log.warn("Both dense and sparse branches failed in hybrid search for repository '{}'", repositoryId);
                         return List.of();
                     } else {
-                        List<Document> seedDocs = combineSeedDocs(extraSeeds, filteredDense, filteredSparse);
+                        List<Document> seedDocs = combineGraphSeeds(intent, extraSeeds, filteredDense, filteredSparse);
                         List<Document> graphDocs = allowGraph
-                                ? fetchGraphCandidates(query, seedDocs, repositoryId, graphBudget, queryGraphOutcome)
+                                ? fetchGraphCandidates(query, intent, seedDocs, repositoryId, graphBudget, selectiveClassOrMethod, queryGraphOutcome)
                                 : List.of();
                         boolean graphContributes = allowGraph && !graphDocs.isEmpty();
                         int fusionLimit = resolveFusionLimit(rawTopK, graphDocs.size(), graphContributes);
                         List<Document> fused = graphContributes
-                                ? rrf.fuse(filteredDense, filteredSparse, graphDocs, intent, fusionLimit)
+                                ? rrf.fuse(filteredDense, filteredSparse, graphDocs, denseWeight, sparseWeight, effectiveGraphWeight, fusionLimit)
                                 : rrf.fuse(filteredDense, filteredSparse, intent, fusionLimit);
                         List<Document> tagged = new ArrayList<>(fused.size());
                         for (Document d : fused) {
@@ -1100,28 +1147,46 @@ public class RetrievalStrategySelector {
                                                AtomicReference<CodeGraphService.GraphRetrievalOutcome> queryGraphOutcome) {
         List<String> symbols = symbolExtractor.extractAll(query);
 
-        CompletableFuture<List<Document>> metadataFuture = CompletableFuture.supplyAsync(
+        List<String> boundedSymbols = symbols.stream().limit(3).toList();
+
+        CompletableFuture<List<Document>> exactMetadataFuture = CompletableFuture.supplyAsync(
                 () -> {
-                    List<Document> metaDocs = new ArrayList<>();
-                    // Symbol lookup and declared member methods for all detected symbols (bounded to top 3)
-                    for (String s : symbols.stream().limit(3).toList()) {
-                        metaDocs.addAll(lookupByMetadata(s, repositoryId));
-                        metaDocs.addAll(lookupClassMembers(s, repositoryId));
+                    List<Document> exactDocs = new ArrayList<>();
+                    for (String s : boundedSymbols) {
+                        exactDocs.addAll(lookupByMetadata(s, repositoryId));
                     }
-                    return metaDocs;
+                    return exactDocs;
+                },
+                retrievalExecutor
+        );
+
+        CompletableFuture<List<Document>> classMembersFuture = CompletableFuture.supplyAsync(
+                () -> {
+                    List<Document> memberDocs = new ArrayList<>();
+                    for (String s : boundedSymbols) {
+                        memberDocs.addAll(lookupClassMembers(s, repositoryId));
+                    }
+                    return memberDocs;
                 },
                 retrievalExecutor
         );
 
         String[] degradedCarrier = new String[2];
+        // Seed WORKFLOW graph traversal only from exact symbol declarations + top dense/sparse hits,
+        // avoiding broad class-member fan-out that draws in unrelated AST hubs.
         CompletableFuture<List<Document>> candidateFuture = fetchCandidatesAsync(
-                query, rawTopK, repositoryId, strategy, QueryIntent.WORKFLOW, true, metadataFuture, degradedCarrier, queryGraphOutcome);
+                query, rawTopK, repositoryId, strategy, QueryIntent.WORKFLOW, true, exactMetadataFuture, degradedCarrier, queryGraphOutcome);
 
         List<Document> results = new ArrayList<>();
         try {
-            results.addAll(metadataFuture.join());
+            results.addAll(exactMetadataFuture.join());
         } catch (Exception e) {
             log.warn("Concurrent metadata lookup failed in WORKFLOW strategy: {}", e.getMessage());
+        }
+        try {
+            results.addAll(classMembersFuture.join());
+        } catch (Exception e) {
+            log.warn("Concurrent class-member lookup failed in WORKFLOW strategy: {}", e.getMessage());
         }
         try {
             results.addAll(candidateFuture.join());
@@ -1848,6 +1913,20 @@ public class RetrievalStrategySelector {
         return lastGraphOutcome.get();
     }
 
+    private void triggerBestEffortGraphWarm(String repositoryId) {
+        if (codeGraphService == null
+                || retrievalConfig == null
+                || !retrievalConfig.isGraphEnabled()
+                || repositoryId == null
+                || repositoryId.isBlank()) {
+            return;
+        }
+        String cleanRepo = repositoryId.trim();
+        if (earlyWarmRequestedRepos.add(cleanRepo)) {
+            codeGraphService.warmActiveGenerationAsync(cleanRepo);
+        }
+    }
+
     private void recordGraphOutcome(AtomicReference<CodeGraphService.GraphRetrievalOutcome> queryGraphOutcome,
                                     CodeGraphService.GraphRetrievalOutcome outcome) {
         if (queryGraphOutcome != null) {
@@ -1884,28 +1963,131 @@ public class RetrievalStrategySelector {
         return combined;
     }
 
-    private GraphTraversalOptions buildGraphTraversalOptions(int maxCandidatesOverride) {
+    private static List<Document> combineGraphSeeds(QueryIntent intent,
+                                                    List<Document> extraSeeds,
+                                                    List<Document> denseDocs,
+                                                    List<Document> sparseDocs) {
+        if (intent != QueryIntent.WORKFLOW) {
+            List<Document> filtered = new ArrayList<>();
+            appendFilteredSeeds(filtered, extraSeeds, Integer.MAX_VALUE);
+            appendFilteredSeeds(filtered, denseDocs, Integer.MAX_VALUE);
+            appendFilteredSeeds(filtered, sparseDocs, Integer.MAX_VALUE);
+            return filtered;
+        }
+        List<Document> highSignal = new ArrayList<>();
+        appendFilteredSeeds(highSignal, extraSeeds, Integer.MAX_VALUE);
+        appendFilteredSeeds(highSignal, denseDocs, WORKFLOW_BRANCH_SEED_LIMIT);
+        appendFilteredSeeds(highSignal, sparseDocs, WORKFLOW_BRANCH_SEED_LIMIT);
+        return highSignal;
+    }
+
+    private static void appendFilteredSeeds(List<Document> dest, List<Document> source, int limit) {
+        if (source == null || source.isEmpty() || limit <= 0) {
+            return;
+        }
+        int added = 0;
+        for (Document doc : source) {
+            if (doc == null || isFieldChunk(doc) || isTestDocumentPath(doc)) {
+                continue;
+            }
+            dest.add(doc);
+            added++;
+            if (added >= limit) {
+                break;
+            }
+        }
+    }
+
+    private static boolean isTestDocumentPath(Document doc) {
+        if (doc == null || doc.getMetadata() == null) {
+            return false;
+        }
+        Object rawPath = doc.getMetadata().get("filePath");
+        if (rawPath == null) {
+            return false;
+        }
+        String norm = String.valueOf(rawPath).toLowerCase(Locale.ROOT).replace('\\', '/');
+        return norm.contains("src/test/")
+                || norm.contains("/test/")
+                || norm.contains("test_sourcecode")
+                || norm.contains("-testing/");
+    }
+
+    private static boolean isFieldChunk(Document doc) {
+        if (doc == null || doc.getMetadata() == null) {
+            return false;
+        }
+        Object type = doc.getMetadata().get("type");
+        return type != null && "FIELD".equalsIgnoreCase(String.valueOf(type).trim());
+    }
+
+    static boolean shouldActivateSelectiveClassOrMethodGraph(String query,
+                                                             QueryIntent intent,
+                                                             List<Document> seedDocs,
+                                                             List<String> querySymbols) {
+        if (intent != QueryIntent.CLASS && intent != QueryIntent.METHOD) {
+            return false;
+        }
+        String normalized = (query != null) ? query.trim() : "";
+        if (!normalized.isEmpty() && PURE_DEFINITION_OR_LOCATION_PATTERN.matcher(normalized).matches()) {
+            return false;
+        }
+        if (!normalized.isEmpty() && RELATIONAL_OR_BEHAVIORAL_CUE_PATTERN.matcher(normalized).find()) {
+            return true;
+        }
+        return seedsInterfaceOrAbstractType(seedDocs, querySymbols);
+    }
+
+    private GraphTraversalOptions buildGraphTraversalOptions(QueryIntent intent,
+                                                             int maxCandidatesOverride,
+                                                             EdgeTraversalProfile profile,
+                                                             boolean selectiveClassOrMethod) {
         int configuredMaxCandidates = retrievalConfig.getGraphMaxCandidates();
         int configuredMaxVisited = retrievalConfig.getGraphMaxVisitedNodes();
         int maxCand = maxCandidatesOverride > 0
                 ? Math.min(maxCandidatesOverride, configuredMaxCandidates)
                 : configuredMaxCandidates;
+        if (selectiveClassOrMethod) {
+            maxCand = Math.min(maxCand, SELECTIVE_CLASS_METHOD_MAX_CANDIDATES);
+        } else if (intent == QueryIntent.WORKFLOW) {
+            maxCand = Math.min(maxCand, WORKFLOW_GRAPH_CANDIDATE_CAP);
+        }
         maxCand = Math.min(maxCand, configuredMaxVisited);
+        int maxHops = selectiveClassOrMethod
+                ? SELECTIVE_CLASS_METHOD_MAX_HOPS
+                : retrievalConfig.getGraphMaxHops();
+        int maxTier = selectiveClassOrMethod
+                ? Math.min(retrievalConfig.getGraphMaxTier(), SELECTIVE_CLASS_METHOD_MAX_TIER)
+                : (intent == QueryIntent.WORKFLOW
+                        ? Math.min(retrievalConfig.getGraphMaxTier(), WORKFLOW_GRAPH_MAX_TIER)
+                        : retrievalConfig.getGraphMaxTier());
         return new GraphTraversalOptions(
-                retrievalConfig.getGraphMaxHops(),
+                maxHops,
                 retrievalConfig.getGraphHopDecay(),
                 retrievalConfig.getGraphMinScoreThreshold(),
-                retrievalConfig.getGraphMaxTier(),
+                maxTier,
                 retrievalConfig.getGraphMaxFanoutPerNode(),
                 configuredMaxVisited,
-                maxCand
+                maxCand,
+                profile
         );
     }
 
     private List<Document> fetchGraphCandidates(String query,
+                                                QueryIntent intent,
                                                 List<Document> seedDocs,
                                                 String repositoryId,
                                                 int maxGraphDocs,
+                                                AtomicReference<CodeGraphService.GraphRetrievalOutcome> queryGraphOutcome) {
+        return fetchGraphCandidates(query, intent, seedDocs, repositoryId, maxGraphDocs, false, queryGraphOutcome);
+    }
+
+    private List<Document> fetchGraphCandidates(String query,
+                                                QueryIntent intent,
+                                                List<Document> seedDocs,
+                                                String repositoryId,
+                                                int maxGraphDocs,
+                                                boolean selectiveClassOrMethod,
                                                 AtomicReference<CodeGraphService.GraphRetrievalOutcome> queryGraphOutcome) {
         if (!retrievalConfig.isGraphEnabled()
                 || codeGraphService == null
@@ -1917,9 +2099,12 @@ public class RetrievalStrategySelector {
         List<String> querySymbols = (symbolExtractor != null && query != null)
                 ? symbolExtractor.extractAll(query)
                 : List.of();
+        EdgeTraversalProfile profile = EdgeTraversalProfile.resolve(
+                query, intent, seedsInterfaceOrAbstractType(seedDocs, querySymbols));
 
         CodeGraphService.GraphRetrievalOutcome outcome = codeGraphService.expandConnectedNodes(
-                repositoryId, seedNodeIds, querySymbols, buildGraphTraversalOptions(maxGraphDocs));
+                repositoryId, seedNodeIds, querySymbols,
+                buildGraphTraversalOptions(intent, maxGraphDocs, profile, selectiveClassOrMethod));
         recordGraphOutcome(queryGraphOutcome, outcome);
 
         if (!outcome.isUsable()) {
@@ -2084,6 +2269,55 @@ public class RetrievalStrategySelector {
         } catch (Exception e) {
             return true;
         }
+    }
+
+    private static boolean seedsInterfaceOrAbstractType(List<Document> seedDocs, List<String> querySymbols) {
+        if (seedDocs == null || seedDocs.isEmpty()) {
+            return false;
+        }
+        Set<String> symSet = new HashSet<>();
+        if (querySymbols != null) {
+            for (String s : querySymbols) {
+                if (s != null && !s.isBlank()) {
+                    symSet.add(s.trim().toLowerCase(Locale.ROOT));
+                }
+            }
+        }
+        int inspected = 0;
+        for (Document doc : seedDocs) {
+            if (doc == null || doc.getMetadata() == null) {
+                continue;
+            }
+            Map<String, Object> meta = doc.getMetadata();
+            String className = meta.get("className") != null ? String.valueOf(meta.get("className")).trim().toLowerCase(Locale.ROOT) : "";
+            String elementName = meta.get("elementName") != null ? String.valueOf(meta.get("elementName")).trim().toLowerCase(Locale.ROOT) : "";
+            boolean matchesQuerySym = symSet.contains(className) || symSet.contains(elementName);
+            if (inspected >= 3 && !matchesQuerySym) {
+                continue;
+            }
+            inspected++;
+            String type = meta.get("type") != null ? String.valueOf(meta.get("type")).trim() : "";
+            boolean isAbstract = hasAbstractModifier(meta.get("modifiers"));
+            if ("INTERFACE".equalsIgnoreCase(type) || isAbstract) {
+                if (symSet.isEmpty() || matchesQuerySym) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasAbstractModifier(Object modifiersObj) {
+        if (modifiersObj instanceof Collection<?> coll) {
+            for (Object item : coll) {
+                if (item != null && "abstract".equalsIgnoreCase(String.valueOf(item).trim())) {
+                    return true;
+                }
+            }
+        } else if (modifiersObj instanceof String s) {
+            return s.toLowerCase(Locale.ROOT).contains("abstract");
+        }
+        return false;
     }
 
     public static List<String> extractSeedIds(List<Document> docs) {

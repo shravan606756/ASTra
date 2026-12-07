@@ -13,6 +13,7 @@ import com.shravan.jcode_intelligence.dto.response.QueryBenchmarkResultDTO.Query
 import com.shravan.jcode_intelligence.dto.response.QueryBenchmarkResultDTO.QueryQualityMetricsDTO;
 import com.shravan.jcode_intelligence.dto.response.QueryBenchmarkResultDTO.RetrievedChunkDTO;
 import com.shravan.jcode_intelligence.exception.BenchmarkConflictException;
+import com.shravan.jcode_intelligence.graph.CodeGraphService;
 import com.shravan.jcode_intelligence.model.QueryIntent;
 import com.shravan.jcode_intelligence.model.benchmark.BenchmarkQueryDefinition;
 import com.shravan.jcode_intelligence.model.benchmark.BenchmarkSuite;
@@ -58,6 +59,7 @@ public class RetrievalBenchmark {
     private final String historyDir;
     private final RetrievalConfig retrievalConfig;
     private final GenerationBenchmarkRunner generationBenchmarkRunner;
+    private final CodeGraphService codeGraphService;
     private boolean evaluationEnabled;
 
     private final AtomicBoolean isRunning = new AtomicBoolean(false);
@@ -72,7 +74,8 @@ public class RetrievalBenchmark {
             @Value("${astra.benchmark.history-dir:target/benchmark-runs/}") String historyDir,
             @Autowired(required = false) RetrievalConfig retrievalConfig,
             @Autowired(required = false) GenerationBenchmarkRunner generationBenchmarkRunner,
-            @Value("${astra.evaluation.enabled:false}") boolean evaluationEnabled) {
+            @Value("${astra.evaluation.enabled:false}") boolean evaluationEnabled,
+            @Autowired(required = false) CodeGraphService codeGraphService) {
         this.retrievalService = retrievalService;
         this.intentClassifier = intentClassifier;
         this.datasetProvider = (datasetProvider != null) ? datasetProvider : new BenchmarkDatasetProvider(objectMapper);
@@ -84,6 +87,21 @@ public class RetrievalBenchmark {
         this.retrievalConfig = retrievalConfig;
         this.generationBenchmarkRunner = generationBenchmarkRunner;
         this.evaluationEnabled = evaluationEnabled;
+        this.codeGraphService = codeGraphService;
+    }
+
+    public RetrievalBenchmark(RetrievalService retrievalService,
+            QueryIntentClassifier intentClassifier,
+            BenchmarkDatasetProvider datasetProvider,
+            RetrievalEvaluator evaluator,
+            RepositoryManagementService repositoryManagementService,
+            ObjectMapper objectMapper,
+            String historyDir,
+            RetrievalConfig retrievalConfig,
+            GenerationBenchmarkRunner generationBenchmarkRunner,
+            boolean evaluationEnabled) {
+        this(retrievalService, intentClassifier, datasetProvider, evaluator, repositoryManagementService,
+                objectMapper, historyDir, retrievalConfig, generationBenchmarkRunner, evaluationEnabled, null);
     }
 
     public RetrievalBenchmark(RetrievalService retrievalService,
@@ -247,6 +265,9 @@ public class RetrievalBenchmark {
             boolean effectiveGraphEnabled = request.getGraphEnabled() != null
                     ? request.getGraphEnabled()
                     : (retrievalConfig != null && retrievalConfig.isGraphEnabled());
+            if (effectiveGraphEnabled && codeGraphService != null) {
+                codeGraphService.warmActiveGenerationAsync(resolvedRepo);
+            }
             boolean evaluateGen = evaluationEnabled && request.isEvaluateGeneration() && (generationBenchmarkRunner != null);
             log.info("Starting retrieval benchmark (mode={}, suite='{}', evaluateGen={}, evaluationEnabled={}) with {} queries against repo '{}' at topK={}",
                     isCustom ? "CUSTOM_QUESTIONS" : "DATASET", suiteName, evaluateGen, evaluationEnabled, queries.size(), resolvedRepo, effectiveTopK);

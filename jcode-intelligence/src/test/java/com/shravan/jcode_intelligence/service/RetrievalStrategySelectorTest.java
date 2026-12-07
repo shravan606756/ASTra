@@ -2360,6 +2360,273 @@ class RetrievalStrategySelectorTest {
                 "Relational DataSource must never run id::text = ANY (?) scan on non-UUID IDs");
     }
 
+    @Test
+    @DisplayName("(a) WORKFLOW graph traversal excludes lookupClassMembers and FIELD chunks while retaining high-signal dense/sparse and exact seeds")
+    void testWorkflowGraphSeedingExcludesClassMembersAndFields() throws Exception {
+        String repoId = "repo-wf-seeds";
+        RetrievalConfig retConfig = new RetrievalConfig();
+        retConfig.setSparseEnabled(true);
+        retConfig.setGraphEnabled(true);
+        retConfig.setGraphMaxCandidates(20);
+        retConfig.setGraphMaxTier(2);
+        retConfig.setIndexDir(tempDir.resolve("wf-seed-lucene").toString());
+
+        LuceneGenerationStore lucene = new LuceneGenerationStore(
+                retConfig, new LuceneDocumentMapper(), new LuceneQueryBuilder(retConfig));
+        var sess = lucene.stageGeneration(repoId);
+        String genId = sess.getGenerationName();
+
+        List<Document> denseHits = new ArrayList<>();
+        List<Document> sparseDocs = new ArrayList<>();
+        // Top-15 dense hits (1 FIELD at index 0 plus 14 METHOD hits) -> graph seeds must exclude FIELD and cap per branch
+        denseHits.add(Document.builder().id("dense-field-0").text("ParseProblem field;")
+                .metadata(Map.of("repositoryId", repoId, "type", "FIELD", "chunkId", "D_F0",
+                        "className", "ParseProblem", "elementName", "problem", "generationId", genId))
+                .score(0.95).build());
+        for (int i = 1; i <= 20; i++) {
+            Document d = Document.builder().id("dense-" + i).text("void ParseProblemStep" + i + "() {}")
+                    .metadata(Map.of("repositoryId", repoId, "type", "METHOD", "chunkId", "D_" + i,
+                            "className", "ParseResult", "elementName", "step" + i, "generationId", genId))
+                    .score(0.90 - i * 0.01).build();
+            denseHits.add(d);
+            sparseDocs.add(Document.builder().id("sparse-" + i).text("ParseProblem ParseResult sparseStep" + i)
+                    .metadata(Map.of("repositoryId", repoId, "type", "METHOD", "chunkId", "S_" + i,
+                            "className", "SourceRoot", "elementName", "sparseStep" + i, "generationId", genId))
+                    .build());
+        }
+        sparseDocs.add(0, Document.builder().id("sparse-field-0").text("ParseProblem sparseField;")
+                .metadata(Map.of("repositoryId", repoId, "type", "FIELD", "chunkId", "S_F0",
+                        "className", "ParseProblem", "elementName", "sparseField", "generationId", genId))
+                .build());
+        sess.writeDocuments(sparseDocs);
+        lucene.publishGeneration(sess);
+
+        testVectorStore.defaultSearchResults = denseHits;
+
+        Document exactDecl = Document.builder().id("exact-decl-1").text("class ParseProblem {}")
+                .metadata(Map.of("repositoryId", repoId, "type", "CLASS", "chunkId", "EX_DECL",
+                        "className", "ParseProblem", "elementName", "ParseProblem", "generationId", genId))
+                .build();
+        Document memberHelper = Document.builder().id("member-helper-99").text("void unrelatedMember() {}")
+                .metadata(Map.of("repositoryId", repoId, "type", "METHOD", "chunkId", "MEM_99",
+                        "className", "ParseProblem", "elementName", "unrelatedMember", "generationId", genId))
+                .build();
+
+        JdbcTemplate wfJdbc = new TestJdbcTemplate() {
+            @Override
+            public <T> List<T> queryForList(String sql, Class<T> elementType, Object... args) {
+                return List.of();
+            }
+
+            @Override
+            @SuppressWarnings("unchecked")
+            public <T> List<T> query(String sql, Object[] args, RowMapper<T> rowMapper) {
+                if (sql != null && sql.contains("elementName") && sql.contains("className")) {
+                    return (List<T>) List.of(exactDecl);
+                }
+                if (sql != null && sql.contains("IN ('METHOD', 'CONSTRUCTOR')")) {
+                    return (List<T>) List.of(memberHelper);
+                }
+                return super.query(sql, args, rowMapper);
+            }
+        };
+
+        List<String> capturedSeeds = new ArrayList<>();
+        com.shravan.jcode_intelligence.graph.GraphTraversalOptions[] capturedOpts = new com.shravan.jcode_intelligence.graph.GraphTraversalOptions[1];
+        com.shravan.jcode_intelligence.graph.CodeGraphService mockGraph =
+                mock(com.shravan.jcode_intelligence.graph.CodeGraphService.class);
+        when(mockGraph.expandConnectedNodes(
+                org.mockito.ArgumentMatchers.eq(repoId), any(), any(),
+                any(com.shravan.jcode_intelligence.graph.GraphTraversalOptions.class)))
+                .thenAnswer(inv -> {
+                    Collection<String> seeds = inv.getArgument(1);
+                    capturedSeeds.addAll(seeds);
+                    capturedOpts[0] = inv.getArgument(3);
+                    return new com.shravan.jcode_intelligence.graph.CodeGraphService.GraphRetrievalOutcome(
+                            com.shravan.jcode_intelligence.graph.GraphCoherenceResult.coherent("gg1", genId),
+                            List.of(), List.of());
+                });
+
+        RetrievalStrategySelector wfSelector = new RetrievalStrategySelector(
+                testVectorStore, wfJdbc, symbolExtractor, config, archBuilder,
+                new ObjectMapper(), Runnable::run, lucene, new ReciprocalRankFusion(retConfig),
+                retConfig, null, null, null, mockGraph);
+
+        wfSelector.retrieve("How are ParseProblem instances collected during parsing?",
+                QueryIntent.WORKFLOW, repoId, RetrievalStrategy.HYBRID, 50);
+
+        assertFalse(capturedSeeds.isEmpty());
+        assertTrue(capturedSeeds.contains("exact-decl-1"), "Exact symbol declaration must seed WORKFLOW graph traversal");
+        assertTrue(capturedSeeds.contains("dense-1"), "Top dense hit must seed WORKFLOW graph traversal");
+        assertFalse(capturedSeeds.contains("member-helper-99"),
+                "Broad lookupClassMembers helper must NOT seed WORKFLOW graph traversal");
+        assertFalse(capturedSeeds.contains("dense-field-0"),
+                "Dense FIELD chunk must be excluded from WORKFLOW graph seeds");
+        assertFalse(capturedSeeds.contains("sparse-field-0"),
+                "Sparse FIELD chunk must be excluded from WORKFLOW graph seeds");
+        assertFalse(capturedSeeds.contains("dense-20"),
+                "Tail dense hits beyond top-12 per branch must be excluded from WORKFLOW graph seeds");
+
+        assertNotNull(capturedOpts[0]);
+        assertTrue(capturedOpts[0].maxCandidates() <= 12,
+                "WORKFLOW graph traversal budget must be capped <= 12 even when configuredMaxCandidates=20");
+        assertEquals(1, capturedOpts[0].maxTier(),
+                "WORKFLOW graph traversal must restrict edges to edge_tier <= 1");
+        assertEquals(com.shravan.jcode_intelligence.graph.EdgeTraversalProfile.WORKFLOW_FLOW, capturedOpts[0].profile());
+    }
+
+    @Test
+    @DisplayName("(a)(b) Selective CLASS/METHOD 1-hop graph expansion activates for behavioral/interface queries while pure definition queries stay SKIPPED_BY_INTENT")
+    void testSelectiveClassAndMethodGraphExpansionAndSkippedDefinitions() {
+        String repoId = "repo-selective-cm";
+        RetrievalConfig retConfig = new RetrievalConfig();
+        retConfig.setGraphEnabled(true);
+        retConfig.setSparseEnabled(false);
+        assertEquals(0.0, retConfig.getGraphWeight(QueryIntent.CLASS), 1e-9);
+        assertEquals(0.0, retConfig.getGraphWeight(QueryIntent.METHOD), 1e-9);
+
+        Document abstractNodeDoc = Document.builder().id("node-abs").text("public abstract class Node {}")
+                .metadata(Map.of("repositoryId", repoId, "type", "CLASS", "chunkId", "C_NODE",
+                        "className", "Node", "elementName", "Node", "modifiers", List.of("public", "abstract")))
+                .score(0.92).build();
+        Document typeSolverDoc = Document.builder().id("ts-iface").text("public interface TypeSolver {}")
+                .metadata(Map.of("repositoryId", repoId, "type", "INTERFACE", "chunkId", "C_TS",
+                        "className", "TypeSolver", "elementName", "TypeSolver", "modifiers", List.of("public")))
+                .score(0.91).build();
+        Document combinedTsDoc = Document.builder().id("ts-impl").text("class CombinedTypeSolver implements TypeSolver { ResolvedReferenceTypeDeclaration tryToSolveType() {} }")
+                .metadata(Map.of("repositoryId", repoId, "type", "CLASS", "chunkId", "C_CTS",
+                        "className", "CombinedTypeSolver", "elementName", "CombinedTypeSolver"))
+                .build();
+
+        testVectorStore.defaultSearchResults = List.of(abstractNodeDoc, typeSolverDoc);
+
+        JdbcTemplate selectiveJdbc = new TestJdbcTemplate() {
+            @Override
+            @SuppressWarnings("unchecked")
+            public <T> List<T> query(String sql, Object[] args, RowMapper<T> rowMapper) {
+                if (sql != null && sql.contains("WHERE id::text = ANY (?)")) {
+                    return (List<T>) List.of(combinedTsDoc);
+                }
+                if (sql != null && sql.contains("metadata->>'className' = ?")) {
+                    Object sym = (args != null && args.length > 0) ? args[0] : null;
+                    if ("Node".equals(sym)) return (List<T>) List.of(abstractNodeDoc);
+                    if ("TypeSolver".equals(sym)) return (List<T>) List.of(typeSolverDoc);
+                }
+                return super.query(sql, args, rowMapper);
+            }
+        };
+
+        List<com.shravan.jcode_intelligence.graph.GraphTraversalOptions> recordedOpts = new ArrayList<>();
+        com.shravan.jcode_intelligence.graph.CodeGraphService mockGraph =
+                mock(com.shravan.jcode_intelligence.graph.CodeGraphService.class);
+        when(mockGraph.expandConnectedNodes(
+                org.mockito.ArgumentMatchers.eq(repoId), any(), any(),
+                any(com.shravan.jcode_intelligence.graph.GraphTraversalOptions.class)))
+                .thenAnswer(inv -> {
+                    recordedOpts.add(inv.getArgument(3));
+                    return new com.shravan.jcode_intelligence.graph.CodeGraphService.GraphRetrievalOutcome(
+                            com.shravan.jcode_intelligence.graph.GraphCoherenceResult.coherent("gen-sel", "gen-sel"),
+                            List.of("ts-impl"),
+                            List.of(new com.shravan.jcode_intelligence.graph.GraphTraversalHit(
+                                    "ts-impl", 0.90, 1, null, List.of("CombinedTypeSolver -[IMPLEMENTS]-> TypeSolver"))));
+                });
+
+        RetrievalStrategySelector sel = new RetrievalStrategySelector(
+                testVectorStore, selectiveJdbc, symbolExtractor, config, archBuilder,
+                new ObjectMapper(), Runnable::run, null, new ReciprocalRankFusion(retConfig),
+                retConfig, null, null, null, mockGraph);
+
+        // (a) Pure definition/location queries Q01-Q05 -> SKIPPED_BY_INTENT with 0 graph calls (even abstract Node!)
+        for (String pureDef : List.of(
+                "Where is LexicalPreservingPrinter implemented?",
+                "Explain Node class responsibilities",
+                "Which class represents a compilation unit in JavaParser?",
+                "Where is MethodDeclaration located?",
+                "What is ClassOrInterfaceDeclaration?")) {
+            RetrievalStrategySelector.RetrievalOutcome out = sel.retrieveWithOutcome(
+                    pureDef, QueryIntent.CLASS, repoId, RetrievalStrategy.HYBRID);
+            assertEquals("SKIPPED_BY_INTENT", out.graphOutcome().coherence().status(),
+                    "Pure definition query must stay SKIPPED_BY_INTENT: " + pureDef);
+        }
+        org.mockito.Mockito.verify(mockGraph, org.mockito.Mockito.never())
+                .expandConnectedNodes(any(), any(), any(), any());
+        org.mockito.Mockito.verify(mockGraph, org.mockito.Mockito.times(1))
+                .warmActiveGenerationAsync(repoId);
+
+        // (b1) Interface CLASS query Q38 ("Explain type resolution logic in TypeSolver") -> 1-hop, tier=1, maxCandidates=6, HIERARCHY, fused via RRF
+        RetrievalStrategySelector.RetrievalOutcome q38 = sel.retrieveWithOutcome(
+                "Explain type resolution logic in TypeSolver", QueryIntent.CLASS, repoId, RetrievalStrategy.HYBRID);
+        assertEquals("COHERENT", q38.graphOutcome().coherence().status());
+        assertTrue(q38.documents().stream().anyMatch(d -> "ts-impl".equals(d.getId())),
+                "1-hop IMPLEMENTS neighbor CombinedTypeSolver must enter Q38 fused candidates");
+        Document fusedImpl = q38.documents().stream().filter(d -> "ts-impl".equals(d.getId())).findFirst().orElseThrow();
+        assertNotNull(fusedImpl.getMetadata().get(RetrievalConstants.METADATA_RRF_SCORE),
+                "Selective CLASS graph hit must receive non-zero conservative 3-list RRF score");
+
+        // (b2) Behavioral CLASS query Q31 ("Where is ParseProblemException defined and when is it thrown?") -> CALLERS
+        RetrievalStrategySelector.RetrievalOutcome q31 = sel.retrieveWithOutcome(
+                "Where is ParseProblemException defined and when is it thrown?", QueryIntent.CLASS, repoId, RetrievalStrategy.HYBRID);
+        assertEquals("COHERENT", q31.graphOutcome().coherence().status());
+
+        // (b3) Behavioral METHOD query Q39 ("How does MethodCallExpr compute its argument types?") -> WORKFLOW_FLOW
+        RetrievalStrategySelector.RetrievalOutcome q39 = sel.retrieveWithOutcome(
+                "How does MethodCallExpr compute its argument types?", QueryIntent.METHOD, repoId, RetrievalStrategy.HYBRID);
+        assertEquals("COHERENT", q39.graphOutcome().coherence().status());
+
+        assertEquals(3, recordedOpts.size());
+        for (var opts : recordedOpts) {
+            assertEquals(1, opts.maxHops(), "Selective CLASS/METHOD graph expansion must be 1-hop");
+            assertEquals(1, opts.maxTier(), "Selective CLASS/METHOD graph expansion must use edge_tier <= 1");
+            assertTrue(opts.maxCandidates() <= 6, "Selective CLASS/METHOD graph expansion must cap maxCandidates <= 6");
+        }
+        assertEquals(com.shravan.jcode_intelligence.graph.EdgeTraversalProfile.HIERARCHY, recordedOpts.get(0).profile());
+        assertEquals(com.shravan.jcode_intelligence.graph.EdgeTraversalProfile.CALLERS, recordedOpts.get(1).profile());
+        assertEquals(com.shravan.jcode_intelligence.graph.EdgeTraversalProfile.WORKFLOW_FLOW, recordedOpts.get(2).profile());
+        assertEquals(0.0, retConfig.getGraphWeight(QueryIntent.CLASS), 1e-9,
+                "Selective activation must not mutate shared RetrievalConfig graph weight");
+
+        // (c) "method implementation" (Q09 style) must stay SKIPPED_BY_INTENT and FIELD/src/test seeds must be excluded
+        RetrievalStrategySelector.RetrievalOutcome q09 = sel.retrieveWithOutcome(
+                "Explain findAll() method implementation", QueryIntent.METHOD, repoId, RetrievalStrategy.HYBRID);
+        assertEquals("SKIPPED_BY_INTENT", q09.graphOutcome().coherence().status(),
+                "'method implementation' must NOT trigger selective hierarchy/graph expansion");
+
+        // Verify combineGraphSeeds filters FIELD & src/test documents across non-WORKFLOW intents too
+        @SuppressWarnings("unchecked")
+        List<String>[] relSeedCapture = new List[1];
+        com.shravan.jcode_intelligence.graph.CodeGraphService seedSpyGraph =
+                mock(com.shravan.jcode_intelligence.graph.CodeGraphService.class);
+        when(seedSpyGraph.expandConnectedNodes(org.mockito.ArgumentMatchers.eq(repoId), any(), any(), any()))
+                .thenAnswer(inv -> {
+                    relSeedCapture[0] = inv.getArgument(1);
+                    return new com.shravan.jcode_intelligence.graph.CodeGraphService.GraphRetrievalOutcome(
+                            com.shravan.jcode_intelligence.graph.GraphCoherenceResult.coherent("gen-rel", "gen-rel"),
+                            List.of(), List.of());
+                });
+        Document prodClass = Document.builder().id("prod-1").text("class Node {}")
+                .metadata(Map.of("repositoryId", repoId, "type", "CLASS", "className", "Node", "elementName", "Node",
+                        "filePath", "javaparser-core/src/main/java/com/github/javaparser/ast/Node.java"))
+                .score(0.95).build();
+        Document fieldNoise = Document.builder().id("field-noise").text("Node node;")
+                .metadata(Map.of("repositoryId", repoId, "type", "FIELD", "className", "Wrapper", "elementName", "node",
+                        "filePath", "javaparser-core/src/main/java/Wrapper.java"))
+                .score(0.94).build();
+        Document testFixture = Document.builder().id("test-fixture").text("class NodeTest {}")
+                .metadata(Map.of("repositoryId", repoId, "type", "CLASS", "className", "NodeTest", "elementName", "NodeTest",
+                        "filePath", "javaparser-core-testing/src/test/java/NodeTest.java"))
+                .score(0.93).build();
+        testVectorStore.defaultSearchResults = List.of(prodClass, fieldNoise, testFixture);
+        RetrievalStrategySelector relSel = new RetrievalStrategySelector(
+                testVectorStore, selectiveJdbc, symbolExtractor, config, archBuilder,
+                new ObjectMapper(), Runnable::run, null, new ReciprocalRankFusion(retConfig),
+                retConfig, null, null, null, seedSpyGraph);
+        relSel.retrieveWithOutcome("Which classes extend Node?", QueryIntent.RELATIONSHIP, repoId, RetrievalStrategy.HYBRID);
+        assertNotNull(relSeedCapture[0]);
+        assertTrue(relSeedCapture[0].contains("prod-1"));
+        assertFalse(relSeedCapture[0].contains("field-noise"), "FIELD chunk must be excluded from RELATIONSHIP seeds");
+        assertFalse(relSeedCapture[0].contains("test-fixture"), "src/test/ chunk must be excluded from RELATIONSHIP seeds");
+    }
+
     // ── Test doubles ──────────────────────────────────────────
 
     private static class RetrievalStrategyStrategyWrapper extends RetrievalStrategySelector {

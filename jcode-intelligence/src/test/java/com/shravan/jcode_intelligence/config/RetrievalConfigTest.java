@@ -150,8 +150,11 @@ class RetrievalConfigTest {
         assertEquals(0.0, config.getGraphWeight(com.shravan.jcode_intelligence.model.QueryIntent.METHOD), 1e-9);
         assertEquals(0.0, config.getGraphWeight(com.shravan.jcode_intelligence.model.QueryIntent.SEARCH), 1e-9);
 
-        // Multi-hop / structural intents retain calibrated positive weights
-        assertTrue(config.getGraphWeight(com.shravan.jcode_intelligence.model.QueryIntent.WORKFLOW) > 0.0);
+        // Multi-hop / structural intents retain calibrated positive weights;
+        // WORKFLOW graph weight stays strictly below sparseWeight (0.40) so peripheral graph hubs do not outvote sparse matches
+        assertEquals(0.30, config.getGraphWeight(com.shravan.jcode_intelligence.model.QueryIntent.WORKFLOW), 1e-9);
+        assertTrue(config.getGraphWeight(com.shravan.jcode_intelligence.model.QueryIntent.WORKFLOW)
+                < config.getSparseWeight(com.shravan.jcode_intelligence.model.QueryIntent.WORKFLOW));
         assertTrue(config.getGraphWeight(com.shravan.jcode_intelligence.model.QueryIntent.RELATIONSHIP) > 0.0);
         assertTrue(config.getGraphWeight(com.shravan.jcode_intelligence.model.QueryIntent.DESIGN) > 0.0);
         assertTrue(config.getGraphWeight(com.shravan.jcode_intelligence.model.QueryIntent.ARCHITECTURE) > 0.0);

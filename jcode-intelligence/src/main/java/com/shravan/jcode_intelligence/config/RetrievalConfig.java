@@ -28,9 +28,10 @@ public class RetrievalConfig {
     public static final double BASELINE_GRAPH_WEIGHT_PACKAGE = 0.25;
     public static final double BASELINE_GRAPH_WEIGHT_ARCHITECTURE = 0.30;
     public static final double BASELINE_GRAPH_WEIGHT_DESIGN = 0.35;
-    public static final double BASELINE_GRAPH_WEIGHT_WORKFLOW = 0.45;
+    public static final double BASELINE_GRAPH_WEIGHT_WORKFLOW = 0.30;
     public static final double BASELINE_GRAPH_WEIGHT_RELATIONSHIP = 0.50;
     public static final double BASELINE_GRAPH_WEIGHT_UNKNOWN = 0.20;
+    public static final double SELECTIVE_CLASS_METHOD_GRAPH_WEIGHT = 0.20;
     public static final int BASELINE_MAX_CANDIDATE_DEPTH = 100;
     public static final float BASELINE_PACKAGE_NAME_BOOST = 1.0f;
     public static final int BASELINE_GRAPH_MAX_HOPS = 2;
@@ -180,7 +181,7 @@ public class RetrievalConfig {
         graphIntentWeights.put(QueryIntent.DESIGN, weight);
     }
 
-    @Value("${astra.retrieval.rrf.weight.graph.workflow:0.45}")
+    @Value("${astra.retrieval.rrf.weight.graph.workflow:0.30}")
     public void setWorkflowGraphWeight(double weight) {
         graphIntentWeights.put(QueryIntent.WORKFLOW, weight);
     }

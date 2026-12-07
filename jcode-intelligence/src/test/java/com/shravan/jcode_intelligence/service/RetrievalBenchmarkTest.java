@@ -732,6 +732,26 @@ class RetrievalBenchmarkTest {
         org.mockito.Mockito.verify(mockGraph, org.mockito.Mockito.times(1)).expandConnectedNodes(
                 org.mockito.ArgumentMatchers.eq(repoId), org.mockito.ArgumentMatchers.any(),
                 org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any());
+
+        // 3. Mixed suite with pure definition CLASS (SKIPPED_BY_INTENT) + selective behavioral CLASS/METHOD (COHERENT) -> 0 fallbacks
+        org.mockito.Mockito.clearInvocations(mockGraph);
+        BenchmarkRequest selectiveMixedReq = new BenchmarkRequest(repoId, List.of(
+                "Explain Foo class",
+                "Where is ParseProblemException defined and when is it thrown?",
+                "How does MethodCallExpr compute its argument types?"));
+        selectiveMixedReq.setRetrievalConfiguration("HYBRID_RRF");
+        selectiveMixedReq.setGraphEnabled(true);
+
+        BenchmarkResponse selectiveMixedResp = benchmark.runBenchmark(selectiveMixedReq);
+        assertEquals(0, selectiveMixedResp.getSummary().getGraphFallbackCount(),
+                "Mixed SKIPPED_BY_INTENT + selective COHERENT CLASS/METHOD suite must report 0 fallbacks");
+        assertEquals("COHERENT_NO_HITS", selectiveMixedResp.getGraphStatus());
+        assertEquals("SKIPPED_BY_INTENT", selectiveMixedResp.getResults().get(0).getGraphStatus());
+        assertEquals("COHERENT", selectiveMixedResp.getResults().get(1).getGraphStatus());
+        assertEquals("COHERENT", selectiveMixedResp.getResults().get(2).getGraphStatus());
+        org.mockito.Mockito.verify(mockGraph, org.mockito.Mockito.times(2)).expandConnectedNodes(
+                org.mockito.ArgumentMatchers.eq(repoId), org.mockito.ArgumentMatchers.any(),
+                org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any());
     }
 
     // ── Stub Retrieval Service ────────────────────────────────

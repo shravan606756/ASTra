@@ -217,6 +217,16 @@ public class CodeGraphService {
         String detail = cause != null && cause.getMessage() != null ? cause.getMessage() : "source discovery failure";
         handle.incoherenceReason = "Code graph initialization failed for generation '" + gen + "': " + detail;
         log.warn("[CODE-GRAPH INIT INCOHERENT] {} (repo='{}')", handle.incoherenceReason, repo, cause);
+        try {
+            // Establish a monotonic generation fence before discarding staged rows so post-publication
+            // incoherence recording is never skipped when an earlier completed generation already exists.
+            GraphStagingSession fenced = store.beginStaging(repo, gen, job, sparseGenerationId, revision);
+            handle.initialGenerationSeq = fenced.getGenerationSeq();
+            store.discardStagingGeneration(fenced, handle.incoherenceReason);
+        } catch (Exception fenceEx) {
+            log.warn("Could not pre-fence failed whole-repository graph session '{}'@{} ({})",
+                    repo, gen, fenceEx.getMessage());
+        }
         return handle;
     }
 
@@ -378,18 +388,19 @@ public class CodeGraphService {
         }
         try {
             List<GraphNodeRecord> nodes = extractor.toGraphNodes(session.repositoryId, session.generationId, documents);
-            long batchCost = estimateNodesBytes(nodes);
             synchronized (session) {
                 if (!session.isCoherentSoFar()) {
                     return;
                 }
                 for (GraphNodeRecord n : nodes) {
-                    GraphNodeRecord prev = session.nodesById.put(n.nodeId(), n);
-                    if (prev == null) {
-                        session.estimatedRetainedBytes += 256L;
+                    if (n == null || n.nodeId() == null) {
+                        continue;
                     }
+                    GraphNodeRecord prev = session.nodesById.put(n.nodeId(), n);
+                    long nodeCost = estimateNodeBytes(n);
+                    long delta = nodeCost - (prev != null ? estimateNodeBytes(prev) : 0L);
+                    session.estimatedRetainedBytes = Math.max(0L, session.estimatedRetainedBytes + delta);
                 }
-                session.estimatedRetainedBytes = Math.max(session.estimatedRetainedBytes, batchCost);
                 if (session.nodesById.size() > maxStreamingNodes
                         || session.estimatedRetainedBytes > streamingMemoryBudgetBytes) {
                     String reason = "Streaming graph slice budget exceeded (nodes=" + session.nodesById.size()
@@ -514,18 +525,75 @@ public class CodeGraphService {
         if (obs == null) {
             return 0L;
         }
-        return 128L
-                + (obs.typeHierarchies().size() * 128L)
-                + (obs.callableModifiers().size() * 64L)
-                + (obs.invocations().size() * 192L)
-                + (obs.overrideRelations().size() * 96L);
+        long bytes = 128L + estimateStringBytes(obs.filePath());
+        for (CodeGraphExtractor.TypeHierarchyObservation th : obs.typeHierarchies()) {
+            bytes += 96L
+                    + estimateStringBytes(th.typeFqn())
+                    + estimateStringBytes(th.directSuperClassFqn())
+                    + estimateStringBytes(th.filePath())
+                    + estimateStringListBytes(th.directInterfaceFqns())
+                    + estimateStringListBytes(th.allAncestorFqns());
+        }
+        for (CodeGraphExtractor.CallableModifiersObservation mod : obs.callableModifiers()) {
+            bytes += 48L + estimateStringBytes(mod.logicalChunkId());
+        }
+        for (CodeGraphExtractor.InvocationObservation inv : obs.invocations()) {
+            bytes += 128L
+                    + estimateStringBytes(inv.sourceLogicalChunkId())
+                    + estimateStringBytes(inv.sourceTypeFqn())
+                    + estimateStringBytes(inv.filePath())
+                    + estimateStringBytes(inv.calleeOwnerFqn())
+                    + estimateStringBytes(inv.calleeIdentityKey())
+                    + estimateStringBytes(inv.receiverTypeFqn())
+                    + estimateStringBytes(inv.snippet());
+        }
+        for (CodeGraphExtractor.OverrideRelationObservation rel : obs.overrideRelations()) {
+            bytes += 64L
+                    + estimateStringBytes(rel.subMethodLogicalId())
+                    + estimateStringBytes(rel.subTypeFqn())
+                    + estimateStringBytes(rel.ancOwnerFqn())
+                    + estimateStringBytes(rel.ancIdentityKey())
+                    + estimateStringBytes(rel.filePath());
+        }
+        return bytes;
     }
 
-    private static long estimateNodesBytes(Collection<GraphNodeRecord> nodes) {
-        if (nodes == null) {
+    private static long estimateNodeBytes(GraphNodeRecord node) {
+        if (node == null) {
             return 0L;
         }
-        return nodes.size() * 256L;
+        return 192L
+                + estimateStringBytes(node.nodeId())
+                + estimateStringBytes(node.chunkId())
+                + estimateStringBytes(node.logicalId())
+                + estimateStringBytes(node.parentChunkId())
+                + estimateStringBytes(node.packageName())
+                + estimateStringBytes(node.className())
+                + estimateStringBytes(node.elementName())
+                + estimateStringBytes(node.signature())
+                + estimateStringBytes(node.identityKey())
+                + estimateStringBytes(node.filePath())
+                + estimateStringBytes(node.superClass())
+                + estimateStringListBytes(node.interfaces())
+                + estimateStringListBytes(node.modifiers());
+    }
+
+    private static long estimateStringBytes(String value) {
+        if (value == null || value.isEmpty()) {
+            return 0L;
+        }
+        return 32L + (value.length() * 2L);
+    }
+
+    private static long estimateStringListBytes(Collection<String> values) {
+        if (values == null || values.isEmpty()) {
+            return 0L;
+        }
+        long sum = 24L;
+        for (String v : values) {
+            sum += 16L + estimateStringBytes(v);
+        }
+        return sum;
     }
 
     // ── Retrieval & Cleanup ───────────────────────────────────

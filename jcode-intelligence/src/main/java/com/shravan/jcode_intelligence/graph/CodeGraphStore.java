@@ -1613,20 +1613,21 @@ public class CodeGraphStore {
                 .thenComparingInt(TraversalState::hops)
                 .thenComparing(TraversalState::nodeId);
         PriorityQueue<TraversalState> pq = new PriorityQueue<>(stateOrder);
-        Map<String, NavigableMap<Integer, TraversalState>> bestStatesByNode = new HashMap<>();
+        Map<String, NavigableMap<Integer, List<TraversalState>>> bestStatesByNode = new HashMap<>();
         List<String> sortedSeeds = new ArrayList<>(resolvedSeeds);
         Collections.sort(sortedSeeds);
         for (String seedId : sortedSeeds) {
             TraversalState initial = new TraversalState(seedId, 1.0, 0, Set.of(seedId), List.of());
-            bestStatesByNode.computeIfAbsent(seedId, k -> new TreeMap<>()).put(0, initial);
+            bestStatesByNode.computeIfAbsent(seedId, k -> new TreeMap<>())
+                    .computeIfAbsent(0, h -> new ArrayList<>())
+                    .add(initial);
             pq.add(initial);
         }
         Map<String, TraversalState> settledNonSeeds = new LinkedHashMap<>();
 
         while (!pq.isEmpty()) {
             TraversalState top = pq.peek();
-            TraversalState recordedBestAtHop = getRecordedState(bestStatesByNode, top.nodeId(), top.hops());
-            if (recordedBestAtHop == null || isStrictlyBetter(recordedBestAtHop, top)) {
+            if (!isStateActive(bestStatesByNode, top)) {
                 pq.poll();
                 continue;
             }
@@ -1691,12 +1692,12 @@ public class CodeGraphStore {
                 nextPathNodes.add(neighborId);
 
                 TraversalState candidate = new TraversalState(neighborId, nextScore, nextHops, nextPathNodes, nextEdges);
-                if (!isDominated(bestStatesByNode, candidate)) {
+                if (!isDominated(bestStatesByNode, candidate, resolvedSeeds, options)) {
                     if (!settledNonSeeds.containsKey(neighborId)
                             && settledNonSeeds.size() >= options.maxVisitedNodes()) {
                         continue;
                     }
-                    recordNonDominatedState(bestStatesByNode, candidate);
+                    recordNonDominatedState(bestStatesByNode, candidate, resolvedSeeds, options);
                     pq.add(candidate);
                 }
             }
@@ -1895,13 +1896,15 @@ public class CodeGraphStore {
                 .thenComparing(TraversalState::nodeId);
 
         PriorityQueue<TraversalState> pq = new PriorityQueue<>(stateOrder);
-        Map<String, NavigableMap<Integer, TraversalState>> bestStatesByNode = new HashMap<>();
+        Map<String, NavigableMap<Integer, List<TraversalState>>> bestStatesByNode = new HashMap<>();
 
         List<String> sortedSeeds = new ArrayList<>(resolvedSeeds);
         Collections.sort(sortedSeeds);
         for (String seedId : sortedSeeds) {
             TraversalState initial = new TraversalState(seedId, 1.0, 0, Set.of(seedId), List.of());
-            bestStatesByNode.computeIfAbsent(seedId, k -> new TreeMap<>()).put(0, initial);
+            bestStatesByNode.computeIfAbsent(seedId, k -> new TreeMap<>())
+                    .computeIfAbsent(0, h -> new ArrayList<>())
+                    .add(initial);
             pq.add(initial);
         }
 
@@ -1909,8 +1912,7 @@ public class CodeGraphStore {
 
         while (!pq.isEmpty()) {
             TraversalState current = pq.poll();
-            TraversalState recordedBestAtHop = getRecordedState(bestStatesByNode, current.nodeId(), current.hops());
-            if (recordedBestAtHop == null || isStrictlyBetter(recordedBestAtHop, current)) {
+            if (!isStateActive(bestStatesByNode, current)) {
                 continue;
             }
             if (current.hops() > 0) {
@@ -1953,11 +1955,11 @@ public class CodeGraphStore {
                 nextPathNodes.add(neighborId);
 
                 TraversalState candidate = new TraversalState(neighborId, nextScore, nextHops, nextPathNodes, nextEdges);
-                if (!isDominated(bestStatesByNode, candidate)) {
+                if (!isDominated(bestStatesByNode, candidate, resolvedSeeds, options)) {
                     if (!settledNonSeeds.containsKey(neighborId) && settledNonSeeds.size() >= options.maxVisitedNodes()) {
                         continue;
                     }
-                    recordNonDominatedState(bestStatesByNode, candidate);
+                    recordNonDominatedState(bestStatesByNode, candidate, resolvedSeeds, options);
                     pq.add(candidate);
                 }
             }
@@ -2104,38 +2106,99 @@ public class CodeGraphStore {
         return clampWeight(base * dirMultiplier * hubMultiplier);
     }
 
-    private static TraversalState getRecordedState(Map<String, NavigableMap<Integer, TraversalState>> bestStatesByNode,
-                                                 String nodeId,
-                                                 int hops) {
-        NavigableMap<Integer, TraversalState> byHop = bestStatesByNode.get(nodeId);
-        return byHop != null ? byHop.get(hops) : null;
-    }
+    private static final int MAX_NON_DOMINATED_STATES_PER_HOP = 8;
 
-    private static boolean isDominated(Map<String, NavigableMap<Integer, TraversalState>> bestStatesByNode,
-                                       TraversalState candidate) {
-        NavigableMap<Integer, TraversalState> byHop = bestStatesByNode.get(candidate.nodeId());
-        if (byHop == null || byHop.isEmpty()) {
+    private static boolean isStateActive(Map<String, NavigableMap<Integer, List<TraversalState>>> bestStatesByNode,
+                                        TraversalState state) {
+        if (state == null) {
             return false;
         }
-        // Only an existing state with <= hops (at least as many remaining hops) and >= score can prune candidate
-        for (Map.Entry<Integer, TraversalState> entry : byHop.headMap(candidate.hops(), true).entrySet()) {
-            TraversalState existing = entry.getValue();
-            if (!isStrictlyBetter(candidate, existing)) {
+        NavigableMap<Integer, List<TraversalState>> byHop = bestStatesByNode.get(state.nodeId());
+        if (byHop == null) {
+            return false;
+        }
+        List<TraversalState> statesAtHop = byHop.get(state.hops());
+        if (statesAtHop == null || statesAtHop.isEmpty()) {
+            return false;
+        }
+        for (TraversalState recorded : statesAtHop) {
+            if (recorded == state) {
                 return true;
             }
         }
         return false;
     }
 
-    private static void recordNonDominatedState(Map<String, NavigableMap<Integer, TraversalState>> bestStatesByNode,
-                                                TraversalState candidate) {
-        NavigableMap<Integer, TraversalState> byHop =
+    private static boolean hasEquivalentOrBroaderContinuations(TraversalState stronger,
+                                                                TraversalState weaker,
+                                                                Set<String> resolvedSeeds,
+                                                                GraphTraversalOptions options) {
+        if (weaker.hops() >= options.maxHops()) {
+            return true;
+        }
+        // stronger can only prune weaker if every non-seed node excluded by stronger is also excluded by weaker,
+        // so weaker has no extra admissible continuations beyond stronger.
+        for (String nodeId : stronger.pathNodeIds()) {
+            if (resolvedSeeds != null && resolvedSeeds.contains(nodeId)) {
+                continue;
+            }
+            if (!weaker.pathNodeIds().contains(nodeId)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean isDominated(Map<String, NavigableMap<Integer, List<TraversalState>>> bestStatesByNode,
+                                       TraversalState candidate,
+                                       Set<String> resolvedSeeds,
+                                       GraphTraversalOptions options) {
+        NavigableMap<Integer, List<TraversalState>> byHop = bestStatesByNode.get(candidate.nodeId());
+        if (byHop == null || byHop.isEmpty()) {
+            return false;
+        }
+        // Only an existing state with <= hops (at least as many remaining hops), >= score (or tie-break),
+        // and no extra excluded path nodes beyond candidate can safely prune candidate.
+        for (Map.Entry<Integer, List<TraversalState>> entry : byHop.headMap(candidate.hops(), true).entrySet()) {
+            for (TraversalState existing : entry.getValue()) {
+                if (!isStrictlyBetter(candidate, existing)
+                        && hasEquivalentOrBroaderContinuations(existing, candidate, resolvedSeeds, options)) {
+                    return true;
+                }
+            }
+        }
+        List<TraversalState> sameHop = byHop.get(candidate.hops());
+        if (sameHop != null && sameHop.size() >= MAX_NON_DOMINATED_STATES_PER_HOP) {
+            TraversalState worstSameHop = sameHop.get(sameHop.size() - 1);
+            if (!isStrictlyBetter(candidate, worstSameHop)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void recordNonDominatedState(Map<String, NavigableMap<Integer, List<TraversalState>>> bestStatesByNode,
+                                                TraversalState candidate,
+                                                Set<String> resolvedSeeds,
+                                                GraphTraversalOptions options) {
+        NavigableMap<Integer, List<TraversalState>> byHop =
                 bestStatesByNode.computeIfAbsent(candidate.nodeId(), k -> new TreeMap<>());
-        byHop.put(candidate.hops(), candidate);
+        List<TraversalState> sameHop = byHop.computeIfAbsent(candidate.hops(), h -> new ArrayList<>(2));
+        sameHop.removeIf(existing ->
+                isStrictlyBetter(candidate, existing)
+                        && hasEquivalentOrBroaderContinuations(candidate, existing, resolvedSeeds, options));
+        sameHop.add(candidate);
+        sameHop.sort((a, b) -> isStrictlyBetter(a, b) ? -1 : (isStrictlyBetter(b, a) ? 1 : 0));
+        if (sameHop.size() > MAX_NON_DOMINATED_STATES_PER_HOP) {
+            sameHop.subList(MAX_NON_DOMINATED_STATES_PER_HOP, sameHop.size()).clear();
+        }
         var tailIter = byHop.tailMap(candidate.hops(), false).entrySet().iterator();
         while (tailIter.hasNext()) {
-            TraversalState worseOrEqualHops = tailIter.next().getValue();
-            if (!isStrictlyBetter(worseOrEqualHops, candidate)) {
+            List<TraversalState> worseHops = tailIter.next().getValue();
+            worseHops.removeIf(existing ->
+                    !isStrictlyBetter(existing, candidate)
+                            && hasEquivalentOrBroaderContinuations(candidate, existing, resolvedSeeds, options));
+            if (worseHops.isEmpty()) {
                 tailIter.remove();
             }
         }

@@ -104,8 +104,16 @@ public class CodeGraphExtractor {
             String subMethodLogicalId,
             String subTypeFqn,
             String ancOwnerFqn,
-            String ancIdentityKey
+            String ancIdentityKey,
+            String filePath
     ) {
+        public OverrideRelationObservation(
+                String subMethodLogicalId,
+                String subTypeFqn,
+                String ancOwnerFqn,
+                String ancIdentityKey) {
+            this(subMethodLogicalId, subTypeFqn, ancOwnerFqn, ancIdentityKey, null);
+        }
     }
 
     public record TypeHierarchyObservation(
@@ -298,7 +306,7 @@ public class CodeGraphExtractor {
                     continue;
                 }
                 collectTypeHierarchy(type, packageName, relPath, hierarchies);
-                collectCallableModifiersAndOverrides(type, packageName, callableMods, overrideRelations);
+                collectCallableModifiersAndOverrides(type, packageName, relPath, callableMods, overrideRelations);
             }
 
             for (MethodCallExpr call : cu.findAll(MethodCallExpr.class)) {
@@ -360,13 +368,19 @@ public class CodeGraphExtractor {
                 callableModMap.put(mod.logicalChunkId(), mod);
             }
             allInvocations.addAll(obs.invocations());
+            String obsPath = DocumentIdGenerator.normalizeFilePath(obs.filePath());
             for (OverrideRelationObservation rel : obs.overrideRelations()) {
+                String relPath = firstNonBlank(DocumentIdGenerator.normalizeFilePath(rel.filePath()), obsPath);
+                OverrideRelationObservation scopedRel = (relPath != null && !relPath.equals(rel.filePath()))
+                        ? new OverrideRelationObservation(
+                                rel.subMethodLogicalId(), rel.subTypeFqn(), rel.ancOwnerFqn(), rel.ancIdentityKey(), relPath)
+                        : rel;
                 genericOverridesBySubLogicalId
-                        .computeIfAbsent(rel.subMethodLogicalId(), k -> new ArrayList<>())
-                        .add(rel);
+                        .computeIfAbsent(scopedRel.subMethodLogicalId(), k -> new ArrayList<>())
+                        .add(scopedRel);
                 genericOverridesByAncKey
-                        .computeIfAbsent(rel.ancOwnerFqn() + "::" + rel.ancIdentityKey(), k -> new ArrayList<>())
-                        .add(rel);
+                        .computeIfAbsent(scopedRel.ancOwnerFqn() + "::" + scopedRel.ancIdentityKey(), k -> new ArrayList<>())
+                        .add(scopedRel);
             }
         }
 
@@ -404,7 +418,7 @@ public class CodeGraphExtractor {
 
         // 1. Type hierarchy edges (EXTENDS, IMPLEMENTS)
         for (TypeHierarchyObservation th : allHierarchies) {
-            GraphNodeRecord subTypeNode = catalog.firstTypeNode(th.typeFqn());
+            GraphNodeRecord subTypeNode = catalog.findTypeNode(th.typeFqn(), th.filePath());
             if (subTypeNode == null) {
                 continue;
             }
@@ -458,6 +472,9 @@ public class CodeGraphExtractor {
                     }
                 }
                 for (OverrideRelationObservation rel : genericOverridesBySubLogicalId.getOrDefault(logicalId, List.of())) {
+                    if (!matchesOverridePath(subMethod, rel)) {
+                        continue;
+                    }
                     GraphNodeRecord ancMethod = catalog.findCallableNode(
                             rel.ancOwnerFqn(), ChunkType.METHOD.name(), rel.ancIdentityKey());
                     if (ancMethod == null || ancMethod.nodeId().equals(subMethod.nodeId())) {
@@ -531,7 +548,8 @@ public class CodeGraphExtractor {
                         inv.calleeOwnerFqn() + "::" + inv.calleeIdentityKey(), List.of())) {
                     if (allowedReceiverSubtypes.contains(rel.subTypeFqn())) {
                         for (GraphNodeRecord candidate : catalog.byLogicalId.getOrDefault(rel.subMethodLogicalId(), List.of())) {
-                            if (!ChunkType.METHOD_FRAGMENT.name().equals(candidate.nodeType())) {
+                            if (!ChunkType.METHOD_FRAGMENT.name().equals(candidate.nodeType())
+                                    && matchesOverridePath(candidate, rel)) {
                                 concreteCandidates.putIfAbsent(candidate.nodeId(), candidate);
                             }
                         }
@@ -657,6 +675,7 @@ public class CodeGraphExtractor {
 
     private void collectCallableModifiersAndOverrides(TypeDeclaration<?> type,
                                                       String packageName,
+                                                      String filePath,
                                                       List<CallableModifiersObservation> out,
                                                       List<OverrideRelationObservation> overrideOut) {
         String typeFqn = buildTypeFqn(type, packageName);
@@ -676,7 +695,7 @@ public class CodeGraphExtractor {
             out.add(new CallableModifiersObservation(logicalId, m.isStatic(), m.isPrivate(), m.isFinal(), isPkgPrivate));
 
             if (!m.isStatic() && !m.isPrivate() && typeResolved != null) {
-                collectGenericOverridesForMethod(m, logicalId, typeFqn, typeResolved, overrideOut);
+                collectGenericOverridesForMethod(m, logicalId, typeFqn, filePath, typeResolved, overrideOut);
             }
         }
         for (ConstructorDeclaration c : type.getConstructors()) {
@@ -698,6 +717,7 @@ public class CodeGraphExtractor {
     private void collectGenericOverridesForMethod(MethodDeclaration m,
                                                   String subLogicalId,
                                                   String subTypeFqn,
+                                                  String filePath,
                                                   ResolvedReferenceTypeDeclaration subTypeResolved,
                                                   List<OverrideRelationObservation> overrideOut) {
         try {
@@ -737,7 +757,7 @@ public class CodeGraphExtractor {
                         declOwner = ancOwnerFqn;
                     }
                     overrideOut.add(new OverrideRelationObservation(
-                            subLogicalId, subTypeFqn, declOwner, buildErasedMethodIdentityKey(ancDecl)));
+                            subLogicalId, subTypeFqn, declOwner, buildErasedMethodIdentityKey(ancDecl), filePath));
                 }
             }
         } catch (Exception | StackOverflowError ignored) {
@@ -1789,6 +1809,23 @@ public class CodeGraphExtractor {
             List<GraphNodeRecord> list = typeNodesByFqn.get(fqn);
             return (list != null && !list.isEmpty()) ? list.get(0) : null;
         }
+
+        GraphNodeRecord findTypeNode(String fqn, String filePath) {
+            List<GraphNodeRecord> list = typeNodesByFqn.get(fqn);
+            if (list == null || list.isEmpty()) {
+                return null;
+            }
+            if (filePath == null || filePath.isBlank()) {
+                return list.get(0);
+            }
+            String normPath = DocumentIdGenerator.normalizeFilePath(filePath);
+            for (GraphNodeRecord node : list) {
+                if (matchesObservationPath(node, normPath)) {
+                    return node;
+                }
+            }
+            return null;
+        }
     }
 
     private NodeCatalog buildCatalog(Collection<GraphNodeRecord> nodes) {
@@ -1894,6 +1931,13 @@ public class CodeGraphExtractor {
             }
         }
         return null;
+    }
+
+    private static boolean matchesOverridePath(GraphNodeRecord node, OverrideRelationObservation rel) {
+        if (rel == null || rel.filePath() == null || rel.filePath().isBlank()) {
+            return true;
+        }
+        return matchesObservationPath(node, DocumentIdGenerator.normalizeFilePath(rel.filePath()));
     }
 
     private static boolean matchesObservationPath(GraphNodeRecord node, String normInvPath) {

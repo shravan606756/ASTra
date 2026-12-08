@@ -652,6 +652,43 @@ class CodeGraphTraversalTest {
                 "Ultra-hub target UtilsHub must stay >= 0.25 yet be dampened below un-dampened edge: " + utilsScore);
     }
 
+    @Test
+    @DisplayName("Higher-scoring longer-hop path does not dominate shorter-hop path needed to reach maxHops target (SQL & cache parity)")
+    void testShorterHopPathNotDominatedByHigherScoreLongerHopPath() {
+        List<GraphNodeRecord> allNodes = List.of(
+                node("S", "S", "seed"),
+                node("P1", "P1", "relay"),
+                node("X", "X", "pivot"),
+                node("Y", "Y", "bridge"),
+                node("Goal", "Goal", "target")
+        );
+        // S -> P1 -> X has higher score (0.95 * 0.95 * 0.85 = 0.767 at hops=2),
+        // while S -> X has lower score (0.35 at hops=1) but leaves 2 hops to reach Goal via X -> Y -> Goal at maxHops=3.
+        List<GraphEdgeRecord> allEdges = List.of(
+                edge("e-s-p1", "S", "P1", GraphEdgeKind.CALLS, "EXACT", 1, 0.95),
+                edge("e-p1-x", "P1", "X", GraphEdgeKind.CALLS, "EXACT", 1, 0.95),
+                edge("e-s-x", "S", "X", GraphEdgeKind.CALLS, "EXACT", 1, 0.35),
+                edge("e-x-y", "X", "Y", GraphEdgeKind.CALLS, "EXACT", 1, 0.95),
+                edge("e-y-goal", "Y", "Goal", GraphEdgeKind.CALLS, "EXACT", 1, 0.95)
+        );
+        Map<String, GraphNodeRecord> nodeById = new HashMap<>();
+        allNodes.forEach(n -> nodeById.put(n.nodeId(), n));
+
+        CodeGraphStore store = new CodeGraphStore(mockParityJdbcTemplate(allNodes, allEdges, nodeById));
+        GraphTraversalOptions opts = new GraphTraversalOptions(
+                3, 0.85, 0.05, 1, 20, 10, 10, EdgeTraversalProfile.BALANCED);
+
+        store.clearCache();
+        List<GraphTraversalHit> cached = store.traverseGeneration(
+                REPO, GEN, Set.of("S"), List.of(), opts, true);
+        List<GraphTraversalHit> uncached = store.traverseGeneration(
+                REPO, GEN, Set.of("S"), List.of(), opts, false);
+
+        assertEquals(cached, uncached, "SQL and cached traversal must both preserve non-dominated shorter-hop path");
+        assertTrue(cached.stream().anyMatch(h -> "Goal".equals(h.nodeId()) && h.hops() == 3),
+                "Shorter-hop S -> X -> Y -> Goal must survive higher-scoring S -> P1 -> X at hops=2: " + cached);
+    }
+
     @SuppressWarnings("unchecked")
     private static org.springframework.jdbc.core.JdbcTemplate mockParityJdbcTemplate(
             List<GraphNodeRecord> allNodes,

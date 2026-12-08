@@ -1185,6 +1185,202 @@ class CodeGraphResolutionAndFallbackTest {
         racingStore.shutdownSnapshotWarmer();
     }
 
+    @Test
+    @DisplayName("Multi-module duplicate logical IDs isolate generic overrides, polymorphic fan-out, and hierarchy edges by source file path")
+    void testMultiModuleDuplicateLogicalIdsIsolatedByFilePath() {
+        CodeGraphExtractor extractor = new CodeGraphExtractor();
+        String repo = "multi-mod-repo";
+        String gen = "gen-mm-1";
+        // Put module-0 first in line/chunkId sort order so list.get(0) would pick module-0 without filePath matching
+        String pathB = "module-0/src/main/java/com/acme/Box.java";
+        String pathA = "module-a/src/main/java/com/acme/Box.java";
+        String callerPath = "module-a/src/main/java/com/acme/Caller.java";
+
+        String baseTypeChunkId = "com.acme.BaseBox::INTERFACE::BaseBox";
+        String boxTypeChunkId = "com.acme.Box::CLASS::Box";
+        GraphNodeRecord superA = new GraphNodeRecord(
+                repo, gen, "node-super-a", baseTypeChunkId, baseTypeChunkId, null,
+                "INTERFACE", "com.acme", "BaseBox", "BaseBox",
+                "public interface BaseBox<T>", null, pathA, 10, 15, null, List.of(), List.of("public"));
+        GraphNodeRecord superB = new GraphNodeRecord(
+                repo, gen, "node-super-b", baseTypeChunkId, baseTypeChunkId, null,
+                "INTERFACE", "com.acme", "BaseBox", "BaseBox",
+                "public interface BaseBox<T>", null, pathB, 1, 5, null, List.of(), List.of("public"));
+        GraphNodeRecord subTypeA = new GraphNodeRecord(
+                repo, gen, "node-sub-a", boxTypeChunkId, boxTypeChunkId, null,
+                "CLASS", "com.acme", "Box", "Box",
+                "public class Box implements BaseBox<String>", null, pathA, 17, 25,
+                null, List.of("com.acme.BaseBox"), List.of("public"));
+        GraphNodeRecord subTypeB = new GraphNodeRecord(
+                repo, gen, "node-sub-b", boxTypeChunkId, boxTypeChunkId, null,
+                "CLASS", "com.acme", "Box", "Box",
+                "public class Box implements BaseBox<String>", null, pathB, 7, 15,
+                null, List.of("com.acme.BaseBox"), List.of("public"));
+
+        // Intentionally reuse identical logicalId/chunkId across module 0 and module A
+        String sharedSubMethodLogicalId = "com.acme.Box::METHOD::get(java.lang.String)";
+        String baseMethodChunkId = "com.acme.BaseBox::METHOD::get(java.lang.Object)";
+        GraphNodeRecord baseMethodA = new GraphNodeRecord(
+                repo, gen, "node-base-m-a", baseMethodChunkId, baseMethodChunkId,
+                superA.chunkId(), "METHOD", "com.acme", "BaseBox", "get",
+                "T get(T value)", "get(java.lang.Object)", pathA, 11, 14, null, List.of(), List.of("public"));
+        GraphNodeRecord subMethodA = new GraphNodeRecord(
+                repo, gen, "node-sub-m-a", sharedSubMethodLogicalId, sharedSubMethodLogicalId,
+                subTypeA.chunkId(), "METHOD", "com.acme", "Box", "get",
+                "public String get(String value)", "get(java.lang.String)", pathA, 18, 22,
+                null, List.of(), List.of("public"));
+        GraphNodeRecord subMethodB = new GraphNodeRecord(
+                repo, gen, "node-sub-m-b", sharedSubMethodLogicalId, sharedSubMethodLogicalId,
+                subTypeB.chunkId(), "METHOD", "com.acme", "Box", "get",
+                "public String get(String value)", "get(java.lang.String)", pathB, 8, 12,
+                null, List.of(), List.of("public"));
+        String callerChunkId = "com.acme.Caller::METHOD::run()";
+        GraphNodeRecord callerMethod = new GraphNodeRecord(
+                repo, gen, "node-caller", callerChunkId, callerChunkId,
+                "com.acme.Caller::CLASS::Caller", "METHOD", "com.acme", "Caller", "run",
+                "void run()", "run()", callerPath, 3, 6, null, List.of(), List.of("public"));
+
+        CodeGraphExtractor.FileObservations obsA = new CodeGraphExtractor.FileObservations(
+                pathA,
+                List.of(new CodeGraphExtractor.TypeHierarchyObservation(
+                        "com.acme.Box", false, null, List.of("com.acme.BaseBox"), List.of("com.acme.BaseBox"), pathA, 7)),
+                List.of(),
+                List.of(),
+                List.of(new CodeGraphExtractor.OverrideRelationObservation(
+                        sharedSubMethodLogicalId, "com.acme.Box", "com.acme.BaseBox", "get(java.lang.Object)", pathA))
+        );
+        CodeGraphExtractor.FileObservations callerObs = new CodeGraphExtractor.FileObservations(
+                callerPath,
+                List.of(),
+                List.of(),
+                List.of(new CodeGraphExtractor.InvocationObservation(
+                        callerMethod.logicalId(), "com.acme.Caller", callerPath, 4, 8,
+                        GraphEdgeKind.CALLS, "EXACT_SYMBOL_SOLVER",
+                        "com.acme.BaseBox", "get(java.lang.Object)", "METHOD",
+                        "com.acme.BaseBox", false, false, true, false, false, "box.get(x)")),
+                List.of()
+        );
+
+        List<GraphEdgeRecord> edges = extractor.resolveEdges(
+                repo, gen,
+                List.of(superA, superB, subTypeA, subTypeB, baseMethodA, subMethodA, subMethodB, callerMethod),
+                List.of(obsA, callerObs));
+
+        assertTrue(edges.stream().anyMatch(e ->
+                        e.edgeKind() == GraphEdgeKind.IMPLEMENTS && subTypeA.nodeId().equals(e.sourceNodeId())),
+                "Module A Box must keep its IMPLEMENTS edge");
+        assertFalse(edges.stream().anyMatch(e -> subMethodB.nodeId().equals(e.sourceNodeId())
+                        || subMethodB.nodeId().equals(e.targetNodeId())
+                        || subTypeB.nodeId().equals(e.sourceNodeId())),
+                "Module B duplicate nodes must never receive module A's hierarchy, override, or dispatch edges: " + edges);
+        assertTrue(edges.stream().anyMatch(e ->
+                        e.edgeKind() == GraphEdgeKind.OVERRIDES
+                                && subMethodA.nodeId().equals(e.sourceNodeId())
+                                && baseMethodA.nodeId().equals(e.targetNodeId())),
+                "Module A override edge must resolve to module A method node");
+        assertTrue(edges.stream().anyMatch(e ->
+                        e.edgeKind() == GraphEdgeKind.INTERFACE_DISPATCH
+                                && callerMethod.nodeId().equals(e.sourceNodeId())
+                                && subMethodA.nodeId().equals(e.targetNodeId())),
+                "Polymorphic dispatch must fan out only to module A's override node");
+    }
+
+    @Test
+    @DisplayName("Streaming retention accounting charges variable observation/node payload sizes without double-counting updates")
+    void testStreamingMemoryBudgetVariableStringSizingAndReplacementDelta() throws IOException {
+        Path projectRoot = tempDir.resolve("streaming-budget-proj");
+        Path javaFile = projectRoot.resolve("src/main/java/com/acme/Worker.java");
+        Files.createDirectories(javaFile.getParent());
+        StringBuilder calls = new StringBuilder();
+        for (int i = 0; i < 16; i++) {
+            calls.append("        helper(\"payload-")
+                    .append(i)
+                    .append("-")
+                    .append("a".repeat(160))
+                    .append("\");\n");
+        }
+        Files.writeString(javaFile, """
+                package com.acme;
+                public class Worker {
+                    void helper(String s) {}
+                    void run() {
+                """ + calls + """
+                    }
+                }
+                """, StandardCharsets.UTF_8);
+
+        CodeGraphStore mockStore = mock(CodeGraphStore.class);
+        when(mockStore.beginStaging(anyString(), anyString(), anyString(), any(), any()))
+                .thenReturn(new GraphStagingSession("repo-stream", "gen-1", "job-1", "sparse-1", "rev-1", 1L));
+
+        CodeGraphService service = new CodeGraphService(new CodeGraphExtractor(), mockStore);
+        service.setStreamingMemoryBudgetBytes(4096L);
+
+        // 1. Re-staging the same node ID 20 times (~2.6KB each) must charge delta ~0 on overwrites and stay within 4KB
+        CodeGraphService.StreamingGraphSession nodeSession = service.startStreamingSession(
+                "repo-stream", "gen-1", "job-1", "sparse-1", "rev-1", projectRoot, List.of(javaFile));
+        Document mediumDoc = new Document("doc-stable", "content", Map.of(
+                "chunkId", "doc-stable",
+                "type", "METHOD",
+                "packageName", "com.acme",
+                "className", "Worker",
+                "elementName", "helper",
+                "signature", "void helper(" + "S".repeat(1100) + ")",
+                "filePath", "src/main/java/com/acme/Worker.java"
+        ));
+        for (int i = 0; i < 20; i++) {
+            service.stageStreamingDocumentsSlice(nodeSession, List.of(mediumDoc));
+        }
+        assertTrue(nodeSession.isCoherentSoFar(),
+                "Updating existing node in place must not double-count retained bytes");
+
+        // 2. A single slice exceeding variable-size byte budget (signature ~6KB UTF-16) must trip budget cleanly
+        Document hugeDoc = new Document("doc-huge", "content", Map.of(
+                "chunkId", "doc-huge",
+                "type", "METHOD",
+                "signature", "void huge(" + "X".repeat(3000) + ")"
+        ));
+        service.stageStreamingDocumentsSlice(nodeSession, List.of(hugeDoc));
+        assertFalse(nodeSession.isCoherentSoFar(),
+                "Large variable-size metadata on GraphNodeRecord must trip streaming memory budget");
+        assertTrue(nodeSession.getIncoherenceReason().contains("budget exceeded"),
+                nodeSession.getIncoherenceReason());
+        verify(mockStore, atLeastOnce()).discardStagingGeneration(any(), contains("budget exceeded"));
+
+        // 3. Large invocation snippets across AST observations must likewise trigger observation byte budget
+        CodeGraphService.StreamingGraphSession astSession = service.startStreamingSession(
+                "repo-stream", "gen-2", "job-2", "sparse-2", "rev-2", projectRoot, List.of(javaFile));
+        service.recordStreamingFileAst(astSession, javaFile);
+        assertFalse(astSession.isCoherentSoFar(),
+                "Large FileObservations snippets must trip streaming memory budget");
+        assertTrue(astSession.getIncoherenceReason().contains("budget exceeded"),
+                astSession.getIncoherenceReason());
+    }
+
+    @Test
+    @DisplayName("Whole-repo pre-staging discovery failure acquires and passes generationSeq fence when recording incoherence")
+    void testFailWholeRepositorySessionAcquiresGenerationSeqFence() {
+        CodeGraphStore mockStore = mock(CodeGraphStore.class);
+        GraphStagingSession fencedStaging = new GraphStagingSession(
+                "repo-fence", "gen-failed", "job-failed", "sparse-failed", "rev-failed", 42L);
+        when(mockStore.beginStaging("repo-fence", "gen-failed", "job-failed", "sparse-failed", "rev-failed"))
+                .thenReturn(fencedStaging);
+
+        CodeGraphService service = new CodeGraphService(new CodeGraphExtractor(), mockStore);
+        CodeGraphService.WholeRepoSession handle = service.failWholeRepositorySession(
+                "repo-fence", "gen-failed", "job-failed", "sparse-failed", "rev-failed",
+                new IllegalStateException("file discovery failed"));
+
+        InOrder order = inOrder(mockStore);
+        order.verify(mockStore).beginStaging("repo-fence", "gen-failed", "job-failed", "sparse-failed", "rev-failed");
+        order.verify(mockStore).discardStagingGeneration(eq(fencedStaging), contains("file discovery failed"));
+
+        service.completeWholeRepositoryPublication(handle);
+        verify(mockStore).recordIncoherentGeneration(
+                eq("repo-fence"), eq("gen-failed"), eq("job-failed"), eq("sparse-failed"), eq("rev-failed"),
+                contains("file discovery failed"), eq(42L));
+    }
+
     private static void writeJava(Path root, String relativePath, String content) throws IOException {
         Path file = root.resolve(relativePath);
         java.nio.file.Files.createDirectories(file.getParent());

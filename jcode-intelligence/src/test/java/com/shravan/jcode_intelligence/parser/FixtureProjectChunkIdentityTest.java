@@ -466,6 +466,123 @@ class FixtureProjectChunkIdentityTest {
                 "p.Process and java.lang.Process overloads must yield distinct chunk IDs");
     }
 
+    @Test
+    void testDefaultPackageShadowsJavaLangWithoutLeadingDot() throws IOException {
+        Path project = Files.createTempDirectory("default-pkg-identity");
+        writeJava(project, "src/main/java/Process.java", """
+                public class Process {
+                }
+                """);
+        writeJava(project, "src/main/java/DefaultConsumer.java", """
+                public class DefaultConsumer {
+                    public void handle(Process p) {}
+                    public void count(Integer n) {}
+                }
+                """);
+
+        Pipeline pipeline = createPipeline(new ChunkingConfig());
+        List<CodeChunk> chunks = parseProjectChunks(pipeline, project, "default-pkg-repo");
+
+        CodeChunk localProcessMethod = chunks.stream()
+                .filter(c -> "METHOD".equals(c.getType()) && "handle".equals(c.getElementName()))
+                .findFirst().orElse(null);
+        assertNotNull(localProcessMethod);
+        assertEquals("handle(Process)", localProcessMethod.getIdentityKey(),
+                "Default-package Process must shadow java.lang.Process without emitting a leading dot");
+
+        CodeChunk jdkIntegerMethod = chunks.stream()
+                .filter(c -> "METHOD".equals(c.getType()) && "count".equals(c.getElementName()))
+                .findFirst().orElse(null);
+        assertNotNull(jdkIntegerMethod);
+        assertEquals("count(java.lang.Integer)", jdkIntegerMethod.getIdentityKey(),
+                "Undeclared Integer in default package must fall back cleanly to java.lang.Integer");
+    }
+
+    @Test
+    void testPrivateInheritedMemberRejectedWhileSameCuQualifiedNestedAccepted() throws IOException {
+        Path project = Files.createTempDirectory("inherited-visibility-identity");
+        writeJava(project, "src/main/java/com/acme/Hidden.java", """
+                package com.acme;
+                public class Hidden {
+                }
+                """);
+        writeJava(project, "src/main/java/com/acme/Base.java", """
+                package com.acme;
+                public class Base {
+                    private static class Hidden {}
+                    protected static class Visible {}
+                }
+                """);
+        writeJava(project, "src/main/java/com/acme/Sub.java", """
+                package com.acme;
+                public class Sub extends Base {
+                    public void takeHidden(Hidden h) {}
+                    public void takeVisible(Visible v) {}
+                }
+                """);
+        writeJava(project, "src/main/java/com/acme/Nest.java", """
+                package com.acme;
+                public class Nest {
+                    public static class Base {
+                        private static class Item {}
+                    }
+                    public void takeQualifiedPrivate(Nest.Base.Item item) {}
+                }
+                """);
+        writeJava(project, "src/main/java/com/acme/Widget.java", """
+                package com.acme;
+                public class Widget {
+                }
+                """);
+        writeJava(project, "src/main/java/com/acme/PeerA.java", """
+                package com.acme;
+                public class PeerA {
+                    public void accept(Widget w) {}
+                }
+                """);
+        writeJava(project, "src/main/java/com/acme/PeerB.java", """
+                package com.acme;
+                public class PeerB {
+                    public void accept(Widget w) {}
+                }
+                """);
+
+        Pipeline pipeline = createPipeline(new ChunkingConfig());
+        List<CodeChunk> chunks = parseProjectChunks(pipeline, project, "vis-repo");
+
+        CodeChunk takeHidden = chunks.stream()
+                .filter(c -> "METHOD".equals(c.getType()) && "Sub".equals(c.getClassName()) && "takeHidden".equals(c.getElementName()))
+                .findFirst().orElse(null);
+        assertNotNull(takeHidden);
+        assertEquals("takeHidden(com.acme.Hidden)", takeHidden.getIdentityKey(),
+                "Private Base.Hidden must NOT be inherited by Sub; top-level com.acme.Hidden must resolve");
+
+        CodeChunk takeVisible = chunks.stream()
+                .filter(c -> "METHOD".equals(c.getType()) && "Sub".equals(c.getClassName()) && "takeVisible".equals(c.getElementName()))
+                .findFirst().orElse(null);
+        assertNotNull(takeVisible);
+        assertEquals("takeVisible(com.acme.Base.Visible)", takeVisible.getIdentityKey(),
+                "Protected Base.Visible must remain inherited by Sub");
+
+        CodeChunk takeQualifiedPrivate = chunks.stream()
+                .filter(c -> "METHOD".equals(c.getType()) && "Nest".equals(c.getClassName()) && "takeQualifiedPrivate".equals(c.getElementName()))
+                .findFirst().orElse(null);
+        assertNotNull(takeQualifiedPrivate);
+        assertEquals("takeQualifiedPrivate(com.acme.Nest.Base.Item)", takeQualifiedPrivate.getIdentityKey(),
+                "Qualified Nest.Base.Item inside the same CompilationUnit must preserve private nested resolution");
+
+        CodeChunk peerA = chunks.stream()
+                .filter(c -> "METHOD".equals(c.getType()) && "PeerA".equals(c.getClassName()) && "accept".equals(c.getElementName()))
+                .findFirst().orElse(null);
+        CodeChunk peerB = chunks.stream()
+                .filter(c -> "METHOD".equals(c.getType()) && "PeerB".equals(c.getClassName()) && "accept".equals(c.getElementName()))
+                .findFirst().orElse(null);
+        assertNotNull(peerA);
+        assertNotNull(peerB);
+        assertEquals("accept(com.acme.Widget)", peerA.getIdentityKey());
+        assertEquals("accept(com.acme.Widget)", peerB.getIdentityKey());
+    }
+
     private static Map<String, String> toChunkToDocIdMap(List<Document> docs) {
         Map<String, String> map = new LinkedHashMap<>();
         Set<String> seenIds = docs.stream().map(Document::getId).collect(Collectors.toSet());

@@ -45,6 +45,7 @@ public class IndexableJavaFileFilter implements Predicate<Path> {
         }
         if (normalized.contains("/target/")
                 || normalized.contains("/build/")
+                || normalized.contains("/.mvn/")
                 || normalized.contains("/.git/")
                 || normalized.contains("/generated-sources/")
                 || normalized.contains("/generated-test-sources/")
@@ -53,7 +54,9 @@ public class IndexableJavaFileFilter implements Predicate<Path> {
                 || normalized.contains("/.m2/")) {
             return false;
         }
-        if (normalized.contains("/src/test/resources/") || normalized.contains("/test-resources/")) {
+        if (normalized.contains("/test_sourcecode/")
+                || normalized.contains("/src/test/resources/")
+                || normalized.contains("/test-resources/")) {
             log.debug("Skipping test fixture resource file: {}", path);
             return false;
         }

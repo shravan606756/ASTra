@@ -13,6 +13,7 @@ import com.shravan.jcode_intelligence.dto.response.QueryBenchmarkResultDTO.Query
 import com.shravan.jcode_intelligence.dto.response.QueryBenchmarkResultDTO.QueryQualityMetricsDTO;
 import com.shravan.jcode_intelligence.dto.response.QueryBenchmarkResultDTO.RetrievedChunkDTO;
 import com.shravan.jcode_intelligence.exception.BenchmarkConflictException;
+import com.shravan.jcode_intelligence.graph.CodeGraphService;
 import com.shravan.jcode_intelligence.model.QueryIntent;
 import com.shravan.jcode_intelligence.model.benchmark.BenchmarkQueryDefinition;
 import com.shravan.jcode_intelligence.model.benchmark.BenchmarkSuite;
@@ -58,6 +59,7 @@ public class RetrievalBenchmark {
     private final String historyDir;
     private final RetrievalConfig retrievalConfig;
     private final GenerationBenchmarkRunner generationBenchmarkRunner;
+    private final CodeGraphService codeGraphService;
     private boolean evaluationEnabled;
 
     private final AtomicBoolean isRunning = new AtomicBoolean(false);
@@ -72,7 +74,8 @@ public class RetrievalBenchmark {
             @Value("${astra.benchmark.history-dir:target/benchmark-runs/}") String historyDir,
             @Autowired(required = false) RetrievalConfig retrievalConfig,
             @Autowired(required = false) GenerationBenchmarkRunner generationBenchmarkRunner,
-            @Value("${astra.evaluation.enabled:false}") boolean evaluationEnabled) {
+            @Value("${astra.evaluation.enabled:false}") boolean evaluationEnabled,
+            @Autowired(required = false) CodeGraphService codeGraphService) {
         this.retrievalService = retrievalService;
         this.intentClassifier = intentClassifier;
         this.datasetProvider = (datasetProvider != null) ? datasetProvider : new BenchmarkDatasetProvider(objectMapper);
@@ -84,6 +87,21 @@ public class RetrievalBenchmark {
         this.retrievalConfig = retrievalConfig;
         this.generationBenchmarkRunner = generationBenchmarkRunner;
         this.evaluationEnabled = evaluationEnabled;
+        this.codeGraphService = codeGraphService;
+    }
+
+    public RetrievalBenchmark(RetrievalService retrievalService,
+            QueryIntentClassifier intentClassifier,
+            BenchmarkDatasetProvider datasetProvider,
+            RetrievalEvaluator evaluator,
+            RepositoryManagementService repositoryManagementService,
+            ObjectMapper objectMapper,
+            String historyDir,
+            RetrievalConfig retrievalConfig,
+            GenerationBenchmarkRunner generationBenchmarkRunner,
+            boolean evaluationEnabled) {
+        this(retrievalService, intentClassifier, datasetProvider, evaluator, repositoryManagementService,
+                objectMapper, historyDir, retrievalConfig, generationBenchmarkRunner, evaluationEnabled, null);
     }
 
     public RetrievalBenchmark(RetrievalService retrievalService,
@@ -216,6 +234,10 @@ public class RetrievalBenchmark {
         }
 
         long startTime = System.currentTimeMillis();
+        Boolean previousGraphOverride = (retrievalConfig != null) ? retrievalConfig.getGraphEnabledOverride() : null;
+        if (retrievalConfig != null && request.getGraphEnabled() != null) {
+            retrievalConfig.setGraphEnabledOverride(request.getGraphEnabled());
+        }
         try {
             boolean isCustom = request.isCustomQuestionMode();
             List<BenchmarkQueryDefinition> queries;
@@ -235,6 +257,17 @@ public class RetrievalBenchmark {
             }
 
             int effectiveTopK = (request.getTopK() > 0) ? request.getTopK() : 5;
+            RetrievalStrategy effectiveStrategy = strategyOverride != null
+                    ? strategyOverride
+                    : (retrievalConfig != null && retrievalConfig.getStrategy() != null
+                            ? retrievalConfig.getStrategy()
+                            : RetrievalStrategy.DENSE);
+            boolean effectiveGraphEnabled = request.getGraphEnabled() != null
+                    ? request.getGraphEnabled()
+                    : (retrievalConfig != null && retrievalConfig.isGraphEnabled());
+            if (effectiveGraphEnabled && codeGraphService != null) {
+                codeGraphService.warmActiveGenerationAsync(resolvedRepo);
+            }
             boolean evaluateGen = evaluationEnabled && request.isEvaluateGeneration() && (generationBenchmarkRunner != null);
             log.info("Starting retrieval benchmark (mode={}, suite='{}', evaluateGen={}, evaluationEnabled={}) with {} queries against repo '{}' at topK={}",
                     isCustom ? "CUSTOM_QUESTIONS" : "DATASET", suiteName, evaluateGen, evaluationEnabled, queries.size(), resolvedRepo, effectiveTopK);
@@ -246,7 +279,7 @@ public class RetrievalBenchmark {
 
             for (BenchmarkQueryDefinition bq : queries) {
                 SingleQueryEvaluation eval = evaluateSingleQuery(bq, resolvedRepo, effectiveTopK, chatMode,
-                        strategyOverride, rerankingStrategy);
+                        strategyOverride, effectiveStrategy, effectiveGraphEnabled, rerankingStrategy);
                 QueryBenchmarkResultDTO result = eval.result();
                 if ("FAILED".equalsIgnoreCase(result.getStatus()) && isTimeout(result.getErrorMessage())) {
                     timeoutCount++;
@@ -288,10 +321,9 @@ public class RetrievalBenchmark {
                 response.setRerankingStrategy(rerankingStrategy.trim());
             }
 
-            RetrievalStrategy effectiveStrategy = strategyOverride != null
-                    ? strategyOverride
-                    : (retrievalConfig != null ? retrievalConfig.getStrategy() : RetrievalStrategy.DENSE);
             response.setEffectiveStrategy(effectiveStrategy.name());
+            response.setGraphEnabled(effectiveGraphEnabled);
+            populateRunGraphOutcome(results, summary, response, effectiveStrategy, effectiveGraphEnabled);
 
             if (summary.isHasGroundTruth()) {
                 log.info(
@@ -313,6 +345,9 @@ public class RetrievalBenchmark {
 
             return response;
         } finally {
+            if (retrievalConfig != null) {
+                retrievalConfig.setGraphEnabledOverride(previousGraphOverride);
+            }
             isRunning.set(false);
         }
     }
@@ -380,6 +415,8 @@ public class RetrievalBenchmark {
             int topK,
             ChatMode chatMode,
             RetrievalStrategy strategyOverride,
+            RetrievalStrategy effectiveStrategy,
+            boolean effectiveGraphEnabled,
             String rerankingStrategy) {
         long queryStart = System.currentTimeMillis();
         List<RetrievedChunkDTO> retrievedChunks = new ArrayList<>();
@@ -398,6 +435,16 @@ public class RetrievalBenchmark {
             Integer candidateCount = (diagnostics.rawDocuments() != null) ? diagnostics.rawDocuments().size() : null;
             long candidateRetrievalLatency = diagnostics.candidateRetrievalLatencyMs();
             long rerankLatency = diagnostics.rerankingLatencyMs();
+            RetrievalStrategy queryStrategy = diagnostics.retrievalStrategy() != null
+                    ? diagnostics.retrievalStrategy()
+                    : effectiveStrategy;
+            int graphHits = (diagnostics.candidateCountsPerRoute() != null)
+                    ? diagnostics.candidateCountsPerRoute().getOrDefault(RetrievalConstants.ROUTE_GRAPH, 0)
+                    : 0;
+            String queryGraphStatus = resolveQueryGraphStatus(
+                    effectiveGraphEnabled, queryStrategy, diagnostics.graphStatus());
+            String queryGraphReason = resolveQueryGraphReason(
+                    effectiveGraphEnabled, queryStrategy, queryGraphStatus, diagnostics.graphFallbackReason());
 
             boolean intentMatch = false;
             if (bq.getExpectedIntent() != null) {
@@ -440,6 +487,11 @@ public class RetrievalBenchmark {
                     operationalMetrics);
             result.setCandidateCount(candidateCount);
             result.setHasGroundTruth(hasGroundTruth);
+            result.setGraphStatus(queryGraphStatus);
+            result.setGraphFallbackReason(queryGraphReason);
+            if ("COHERENT".equals(queryGraphStatus)) {
+                result.setGraphCandidateCount(graphHits);
+            }
             if (hasGroundTruth) {
                 result.setUnmatchedGroundTruths(evaluator.findUnmatchedGroundTruths(documents, bq.getRelevantChunks()));
             }
@@ -470,7 +522,129 @@ public class RetrievalBenchmark {
                     operationalMetrics);
             result.setCandidateCount(null);
             result.setHasGroundTruth(hasGroundTruth);
+            if (!effectiveGraphEnabled) {
+                result.setGraphStatus("DISABLED");
+            } else if (effectiveStrategy != RetrievalStrategy.HYBRID) {
+                result.setGraphStatus("NOT_RUN");
+                result.setGraphFallbackReason("Graph traversal skipped for strategy " + effectiveStrategy.name());
+            } else {
+                result.setGraphStatus("NOT_RUN");
+                result.setGraphFallbackReason("Query failed before graph outcome was recorded");
+            }
             return new SingleQueryEvaluation(result, List.of(), QueryIntent.UNKNOWN);
+        }
+    }
+
+    private static boolean isIntentSkippedGraphStatus(String status) {
+        return "SKIPPED_BY_INTENT".equals(status) || "NOT_APPLICABLE_FOR_INTENT".equals(status);
+    }
+
+    private static String resolveQueryGraphStatus(boolean effectiveGraphEnabled,
+                                                  RetrievalStrategy queryStrategy,
+                                                  String diagStatus) {
+        if (!effectiveGraphEnabled) {
+            return "DISABLED";
+        }
+        if (queryStrategy != RetrievalStrategy.HYBRID) {
+            return "NOT_RUN";
+        }
+        if (diagStatus == null || diagStatus.isBlank()) {
+            return "NOT_RUN";
+        }
+        return diagStatus.trim().toUpperCase(Locale.ROOT);
+    }
+
+    private static String resolveQueryGraphReason(boolean effectiveGraphEnabled,
+                                                  RetrievalStrategy queryStrategy,
+                                                  String resolvedStatus,
+                                                  String diagReason) {
+        if (!effectiveGraphEnabled || "COHERENT".equals(resolvedStatus) || isIntentSkippedGraphStatus(resolvedStatus)) {
+            return null;
+        }
+        if (queryStrategy != RetrievalStrategy.HYBRID) {
+            return "Graph traversal skipped for strategy " + queryStrategy.name();
+        }
+        if (diagReason != null && !diagReason.isBlank()) {
+            return diagReason;
+        }
+        if ("NOT_RUN".equals(resolvedStatus)) {
+            return "Graph retrieval was not executed for this query";
+        }
+        return null;
+    }
+
+    private static void populateRunGraphOutcome(List<QueryBenchmarkResultDTO> results,
+                                                BenchmarkSummaryDTO summary,
+                                                BenchmarkResponse response,
+                                                RetrievalStrategy effectiveStrategy,
+                                                boolean effectiveGraphEnabled) {
+        if (!effectiveGraphEnabled) {
+            response.setGraphStatus("DISABLED");
+            response.setGraphFallbackReason(null);
+            summary.setGraphFallbackCount(0);
+            return;
+        }
+        if (effectiveStrategy != RetrievalStrategy.HYBRID) {
+            response.setGraphStatus("NOT_RUN");
+            response.setGraphFallbackReason("Graph traversal skipped for strategy " + effectiveStrategy.name());
+            summary.setGraphFallbackCount(0);
+            return;
+        }
+        int coherentCount = 0;
+        int coherentWithHitsCount = 0;
+        int skippedByIntentCount = 0;
+        int fallbackCount = 0;
+        int notRunCount = 0;
+        String singleFallbackStatus = null;
+        boolean mixedFallbackStatuses = false;
+        String firstReason = null;
+
+        for (QueryBenchmarkResultDTO qr : results) {
+            String st = qr.getGraphStatus() != null ? qr.getGraphStatus().trim().toUpperCase(Locale.ROOT) : "NOT_RUN";
+            if ("COHERENT".equals(st)) {
+                coherentCount++;
+                if (qr.getGraphCandidateCount() != null && qr.getGraphCandidateCount() > 0) {
+                    coherentWithHitsCount++;
+                }
+            } else if (isIntentSkippedGraphStatus(st)) {
+                skippedByIntentCount++;
+            } else if ("NOT_RUN".equals(st)) {
+                notRunCount++;
+                if (firstReason == null && qr.getGraphFallbackReason() != null && !qr.getGraphFallbackReason().isBlank()) {
+                    firstReason = qr.getGraphFallbackReason();
+                }
+            } else if (!"DISABLED".equals(st)) {
+                fallbackCount++;
+                if (singleFallbackStatus == null) {
+                    singleFallbackStatus = st;
+                } else if (!singleFallbackStatus.equals(st)) {
+                    mixedFallbackStatuses = true;
+                }
+                if (firstReason == null && qr.getGraphFallbackReason() != null && !qr.getGraphFallbackReason().isBlank()) {
+                    firstReason = qr.getGraphFallbackReason();
+                }
+            }
+        }
+
+        summary.setGraphFallbackCount(fallbackCount + notRunCount);
+        if (fallbackCount > 0 && coherentCount == 0 && notRunCount == 0) {
+            response.setGraphStatus(mixedFallbackStatuses ? "FALLBACK" : singleFallbackStatus);
+            response.setGraphFallbackReason(firstReason);
+        } else if (notRunCount > 0 && coherentCount == 0 && fallbackCount == 0) {
+            response.setGraphStatus("NOT_RUN");
+            response.setGraphFallbackReason(firstReason);
+        } else if (coherentCount > 0 && fallbackCount == 0 && notRunCount == 0) {
+            response.setGraphStatus(coherentWithHitsCount > 0 ? "COHERENT" : "COHERENT_NO_HITS");
+            response.setGraphFallbackReason(null);
+        } else if (skippedByIntentCount > 0 && coherentCount == 0 && fallbackCount == 0 && notRunCount == 0) {
+            response.setGraphStatus("SKIPPED_BY_INTENT");
+            response.setGraphFallbackReason(null);
+        } else if (fallbackCount > 0 || notRunCount > 0) {
+            response.setGraphStatus("PARTIAL_FALLBACK");
+            response.setGraphFallbackReason(firstReason);
+        } else {
+            response.setGraphStatus("NOT_RUN");
+            response.setGraphFallbackReason(null);
         }
     }
 

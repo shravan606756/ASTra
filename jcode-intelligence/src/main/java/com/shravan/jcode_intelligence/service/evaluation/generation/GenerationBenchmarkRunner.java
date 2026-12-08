@@ -87,6 +87,14 @@ public class GenerationBenchmarkRunner {
         this.batchSize = Math.max(1, batchSize);
     }
 
+    public LLMClient getLlmClient() {
+        return llmClient;
+    }
+
+    public GenerationEvaluator getGenerationEvaluator() {
+        return generationEvaluator;
+    }
+
     public GenerationBenchmarkRunner(
             PromptBuilder promptBuilder,
             LLMClient llmClient,
@@ -127,6 +135,11 @@ public class GenerationBenchmarkRunner {
                 totalQueries, batchCount, batchSize);
 
         String sourceRoot = (request != null) ? request.getSourceRoot() : null;
+        Set<String> observedGenModels = new LinkedHashSet<>();
+        Set<String> observedJudgeModels = new LinkedHashSet<>();
+        String pinnedGenModel = llmClient != null ? llmClient.getConfiguredModelName() : null;
+        String pinnedJudgeModel = (generationEvaluator != null && generationEvaluator.getLlmClient() != null)
+                ? generationEvaluator.getLlmClient().getConfiguredModelName() : null;
 
         for (int b = 0; b < batches.size(); b++) {
             List<RetainedBenchmarkQuery> batch = batches.get(b);
@@ -136,20 +149,47 @@ public class GenerationBenchmarkRunner {
                 BenchmarkQueryDefinition bq = retained.queryDefinition();
                 String effectiveRevision = resolveEffectiveRevision(request, bq, suiteSourceRevision);
 
-                evaluateSingleGeneration(retained, sourceRoot, effectiveRevision);
+                ObservedModels models = evaluateSingleGeneration(retained, sourceRoot, effectiveRevision);
+                if (models.generationModel() != null && !models.generationModel().isBlank()) {
+                    observedGenModels.add(models.generationModel().trim());
+                }
+                if (models.judgeModel() != null && !models.judgeModel().isBlank()) {
+                    observedJudgeModels.add(models.judgeModel().trim());
+                }
             }
         }
 
-        return aggregateGenerationSummary(retainedQueries, batchCount, sourceRoot, suiteSourceRevision);
+        BenchmarkGenerationSummaryDTO summary = aggregateGenerationSummary(retainedQueries, batchCount, sourceRoot, suiteSourceRevision);
+        summary.setObservedGenerationModel(resolveObservedModelProvenance(observedGenModels, pinnedGenModel));
+        summary.setObservedJudgeModel(resolveObservedModelProvenance(observedJudgeModels, pinnedJudgeModel));
+        return summary;
     }
 
-    private void evaluateSingleGeneration(
+    private static String resolveObservedModelProvenance(Set<String> observedModels, String configuredFallback) {
+        if (observedModels == null || observedModels.isEmpty()) {
+            return configuredFallback;
+        }
+        if (observedModels.size() == 1) {
+            return observedModels.iterator().next();
+        }
+        return "MIXED(" + String.join(", ", observedModels) + ")";
+    }
+
+    private record ObservedModels(String generationModel, String judgeModel) {}
+
+    private ObservedModels evaluateSingleGeneration(
             RetainedBenchmarkQuery retained,
             String sourceRoot,
             String effectiveRevision
     ) {
         BenchmarkQueryDefinition bq = retained.queryDefinition();
         QueryBenchmarkResultDTO resultDto = retained.resultDto();
+        // Clear any pre-populated retrieval-time token estimates so failed or usage-free generation never leaks into observed averages
+        resultDto.setPromptTokens(null);
+        resultDto.setCompletionTokens(null);
+        resultDto.setTotalTokens(null);
+        String observedGenModel = null;
+        String observedJudgeModel = null;
 
         try {
             // 1. Build prompt context with inline citation instructions
@@ -173,6 +213,7 @@ public class GenerationBenchmarkRunner {
             }
 
             String answerText = genResponse.text();
+            observedGenModel = genResponse.model();
             Long genLatency = genResponse.latencyMs();
             Integer pTokens = genResponse.promptTokens();
             Integer cTokens = genResponse.completionTokens();
@@ -218,6 +259,7 @@ public class GenerationBenchmarkRunner {
             GenerationEvaluationResult evalResult = generationEvaluator.evaluate(
                     bq.getQuery(), promptText, answerText, bq.getReferenceAnswer(), suppliedDocuments
             );
+            observedJudgeModel = evalResult.judgeModel();
 
             resultDto.setJudgeLatencyMs(evalResult.judgeLatencyMs());
 
@@ -246,6 +288,7 @@ public class GenerationBenchmarkRunner {
             QueryGenerationResultDTO genDto = new QueryGenerationResultDTO("FAILED", e.getMessage());
             resultDto.setGenerationResult(genDto);
         }
+        return new ObservedModels(observedGenModel, observedJudgeModel);
     }
 
     private BenchmarkGenerationSummaryDTO aggregateGenerationSummary(
@@ -272,6 +315,7 @@ public class GenerationBenchmarkRunner {
         long sumTotalTokens = 0L;
         boolean hasAnyTokens = false;
         int countQueriesWithTokens = 0;
+        int countQueriesWithPromptTokens = 0;
 
         double sumFaithfulness = 0.0;
         int countFaithfulness = 0;
@@ -340,16 +384,22 @@ public class GenerationBenchmarkRunner {
                 failedGenerations++;
             }
 
+            if (qr.getPromptTokens() != null) {
+                hasAnyTokens = true;
+                sumPromptTokens += qr.getPromptTokens();
+                countQueriesWithPromptTokens++;
+            }
+            if (qr.getCompletionTokens() != null) {
+                hasAnyTokens = true;
+                sumCompletionTokens += qr.getCompletionTokens();
+            }
             if (qr.getTotalTokens() != null) {
                 hasAnyTokens = true;
                 sumTotalTokens += qr.getTotalTokens();
                 countQueriesWithTokens++;
-                if (qr.getPromptTokens() != null) {
-                    sumPromptTokens += qr.getPromptTokens();
-                }
-                if (qr.getCompletionTokens() != null) {
-                    sumCompletionTokens += qr.getCompletionTokens();
-                }
+            } else if (qr.getPromptTokens() != null) {
+                sumTotalTokens += qr.getPromptTokens();
+                countQueriesWithTokens++;
             }
 
             if (cite != null) {
@@ -406,7 +456,10 @@ public class GenerationBenchmarkRunner {
             summary.setTotalPromptTokens(sumPromptTokens);
             summary.setTotalCompletionTokens(sumCompletionTokens);
             summary.setTotalTokens(sumTotalTokens);
-            summary.setAverageTokensPerQuery(countQueriesWithTokens > 0 ? round4((double) sumTotalTokens / countQueriesWithTokens) : null);
+            summary.setAveragePromptTokens(countQueriesWithPromptTokens > 0
+                    ? round4((double) sumPromptTokens / countQueriesWithPromptTokens) : null);
+            summary.setAverageTokensPerQuery(countQueriesWithTokens > 0
+                    ? round4((double) sumTotalTokens / countQueriesWithTokens) : null);
         }
 
         summary.setAverageFaithfulness(countFaithfulness > 0 ? round4(sumFaithfulness / countFaithfulness) : null);

@@ -10,6 +10,7 @@ public class RelevantChunkDefinition {
     private Integer startLine;
     private Integer endLine;
     private int relevance = 2; // 0: irrelevant, 1: partially related, 2: relevant, 3: highly relevant
+    private boolean signatureOnly = false;
 
     public RelevantChunkDefinition() {
     }
@@ -64,6 +65,14 @@ public class RelevantChunkDefinition {
 
     public void setRelevance(int relevance) {
         this.relevance = relevance;
+    }
+
+    public boolean isSignatureOnly() {
+        return signatureOnly;
+    }
+
+    public void setSignatureOnly(boolean signatureOnly) {
+        this.signatureOnly = signatureOnly;
     }
 }
 

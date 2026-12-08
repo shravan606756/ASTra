@@ -18,6 +18,7 @@ public class BenchmarkGenerationSummaryDTO {
     private Long totalPromptTokens;
     private Long totalCompletionTokens;
     private Long totalTokens;
+    private Double averagePromptTokens;
     private Double averageTokensPerQuery;
 
     // ── Semantic Quality Metrics ───────────────────
@@ -35,6 +36,8 @@ public class BenchmarkGenerationSummaryDTO {
     private int totalCitationsValidSyntax;
     private int totalCitationsStructurallyValid;
     private String revisionStatus;
+    private String observedGenerationModel;
+    private String observedJudgeModel;
 
     public BenchmarkGenerationSummaryDTO() {
     }
@@ -213,5 +216,29 @@ public class BenchmarkGenerationSummaryDTO {
 
     public void setRevisionStatus(String revisionStatus) {
         this.revisionStatus = revisionStatus;
+    }
+
+    public Double getAveragePromptTokens() {
+        return averagePromptTokens;
+    }
+
+    public void setAveragePromptTokens(Double averagePromptTokens) {
+        this.averagePromptTokens = averagePromptTokens;
+    }
+
+    public String getObservedGenerationModel() {
+        return observedGenerationModel;
+    }
+
+    public void setObservedGenerationModel(String observedGenerationModel) {
+        this.observedGenerationModel = observedGenerationModel;
+    }
+
+    public String getObservedJudgeModel() {
+        return observedJudgeModel;
+    }
+
+    public void setObservedJudgeModel(String observedJudgeModel) {
+        this.observedJudgeModel = observedJudgeModel;
     }
 }

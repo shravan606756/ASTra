@@ -138,4 +138,47 @@ class RetrievalConfigTest {
         config.setExecutorCorePoolSize(0);
         assertThrows(IllegalArgumentException.class, config::validate);
     }
+
+    @Test
+    @DisplayName("Calibrated per-intent graph weights disable single-entity lookups and validate bounds")
+    void testIntentGraphWeightDefaultsAndValidation() {
+        RetrievalConfig config = new RetrievalConfig();
+        assertDoesNotThrow(config::validate);
+
+        // Single-entity intents disable graph expansion by default
+        assertEquals(0.0, config.getGraphWeight(com.shravan.jcode_intelligence.model.QueryIntent.CLASS), 1e-9);
+        assertEquals(0.0, config.getGraphWeight(com.shravan.jcode_intelligence.model.QueryIntent.METHOD), 1e-9);
+        assertEquals(0.0, config.getGraphWeight(com.shravan.jcode_intelligence.model.QueryIntent.SEARCH), 1e-9);
+
+        // Multi-hop / structural intents retain calibrated positive weights;
+        // WORKFLOW graph weight stays strictly below sparseWeight (0.40) so peripheral graph hubs do not outvote sparse matches
+        assertEquals(0.30, config.getGraphWeight(com.shravan.jcode_intelligence.model.QueryIntent.WORKFLOW), 1e-9);
+        assertTrue(config.getGraphWeight(com.shravan.jcode_intelligence.model.QueryIntent.WORKFLOW)
+                < config.getSparseWeight(com.shravan.jcode_intelligence.model.QueryIntent.WORKFLOW));
+        assertTrue(config.getGraphWeight(com.shravan.jcode_intelligence.model.QueryIntent.RELATIONSHIP) > 0.0);
+        assertTrue(config.getGraphWeight(com.shravan.jcode_intelligence.model.QueryIntent.DESIGN) > 0.0);
+        assertTrue(config.getGraphWeight(com.shravan.jcode_intelligence.model.QueryIntent.ARCHITECTURE) > 0.0);
+
+        // Setter override + snapshot restoration work cleanly
+        config.setMethodGraphWeight(0.35);
+        assertEquals(0.35, config.getGraphWeight(com.shravan.jcode_intelligence.model.QueryIntent.METHOD), 1e-9);
+        assertDoesNotThrow(config::validate);
+
+        // Invalid per-intent graph weights (negative, NaN, Infinity) must fail validate()
+        config.setGraphWeight(com.shravan.jcode_intelligence.model.QueryIntent.CLASS, -0.05);
+        IllegalArgumentException negEx = assertThrows(IllegalArgumentException.class, config::validate);
+        assertTrue(negEx.getMessage().contains("class"));
+
+        config = new RetrievalConfig();
+        config.setGraphWeight(com.shravan.jcode_intelligence.model.QueryIntent.WORKFLOW, Double.NaN);
+        assertThrows(IllegalArgumentException.class, config::validate);
+
+        config = new RetrievalConfig();
+        config.setGraphWeight(com.shravan.jcode_intelligence.model.QueryIntent.RELATIONSHIP, Double.POSITIVE_INFINITY);
+        assertThrows(IllegalArgumentException.class, config::validate);
+
+        config = new RetrievalConfig();
+        config.setDefaultGraphWeight(Double.POSITIVE_INFINITY);
+        assertThrows(IllegalArgumentException.class, config::validate);
+    }
 }

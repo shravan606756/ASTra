@@ -661,4 +661,40 @@ class StreamingIndexingServiceSparseTest {
         // Repository marked inconsistent
         verify(repoMgmtService).markRepositoryInconsistent(eq(repoId), anyString());
     }
+
+    @Test
+    @DisplayName("Closed-admission registerJob failure discards staged graph and sparse sessions cleanly")
+    void testClosedAdmissionRegisterJobFailureDiscardsGraphAndSparseSessions() throws Exception {
+        String repoId = "closed-admission-repo";
+        Path file1 = tempDir.resolve("ClosedAdmission.java");
+        java.nio.file.Files.writeString(file1, "public class ClosedAdmission {}");
+
+        LuceneGenerationStore spyStore = spy(store);
+        com.shravan.jcode_intelligence.graph.CodeGraphService mockGraphService =
+                mock(com.shravan.jcode_intelligence.graph.CodeGraphService.class);
+        com.shravan.jcode_intelligence.graph.CodeGraphService.StreamingGraphSession graphSession =
+                mock(com.shravan.jcode_intelligence.graph.CodeGraphService.StreamingGraphSession.class);
+        when(mockGraphService.startStreamingSession(eq(repoId), anyString(), anyString(), anyString(), any(), any(), any()))
+                .thenReturn(graphSession);
+
+        doThrow(new IllegalStateException("Cannot register job; embedding queue admission is closed"))
+                .when(embeddingQueue).registerJob(anyString(), eq(repoId), anyInt(), anyInt(), anyInt());
+
+        StreamingIndexingService service = new StreamingIndexingService(
+                parser, converter, budgetValidator, summaryGenerator,
+                largeRepoConfig, chunkingConfig, embeddingQueue, modelProvider,
+                repoMgmtService, helper, null, spyStore, null, null, mockGraphService
+        );
+
+        IllegalStateException thrown = assertThrows(
+                IllegalStateException.class,
+                () -> service.index(repoId, java.util.List.of(file1)));
+        assertTrue(thrown.getMessage().contains("admission is closed"));
+
+        verify(mockGraphService, never()).startStreamingSession(any(), any(), any(), any(), any(), any(), any());
+        verify(mockGraphService, never()).completeStreamingPublication(any());
+        verify(spyStore).discardGeneration(any(LuceneGenerationStore.StagingSession.class));
+        verify(embeddingQueue, never()).failJob(anyString(), any());
+        verify(embeddingQueue).cleanupJob(anyString());
+    }
 }

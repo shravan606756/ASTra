@@ -20,6 +20,9 @@ public class QueryBenchmarkResultDTO {
     private boolean hasGroundTruth = true;
     private String status; // "SUCCESS" or "FAILED"
     private String errorMessage;
+    private String graphStatus;
+    private String graphFallbackReason;
+    private Integer graphCandidateCount;
     private List<RetrievedChunkDTO> retrievedChunks = new ArrayList<>();
     private QueryQualityMetricsDTO qualityMetrics;
     private QueryOperationalMetricsDTO operationalMetrics;
@@ -223,6 +226,30 @@ public class QueryBenchmarkResultDTO {
         this.unmatchedGroundTruths = unmatchedGroundTruths;
     }
 
+    public String getGraphStatus() {
+        return graphStatus;
+    }
+
+    public void setGraphStatus(String graphStatus) {
+        this.graphStatus = graphStatus;
+    }
+
+    public String getGraphFallbackReason() {
+        return graphFallbackReason;
+    }
+
+    public void setGraphFallbackReason(String graphFallbackReason) {
+        this.graphFallbackReason = graphFallbackReason;
+    }
+
+    public Integer getGraphCandidateCount() {
+        return graphCandidateCount;
+    }
+
+    public void setGraphCandidateCount(Integer graphCandidateCount) {
+        this.graphCandidateCount = graphCandidateCount;
+    }
+
     // ── Nested DTOs ──────────────────────────────────────────
 
     @JsonInclude(JsonInclude.Include.NON_NULL)
@@ -353,6 +380,17 @@ public class QueryBenchmarkResultDTO {
         private double contextPrecision;
         private double contextRecall;
         private Integer firstRelevantRank;
+        private double hitRateAt10;
+        private double hitRateAt20;
+        private double recallAt10;
+        private double recallAt20;
+        private double ndcgAt10;
+        private double allEvidenceHit;
+        private Double suppliedSpanFraction;
+        private Double suppliedAllEvidenceHit;
+        private Double edgePrecision;
+        private Double edgeRecall;
+        private Integer signatureOnlyMatchedCount;
 
         public QueryQualityMetricsDTO() {
         }
@@ -484,6 +522,29 @@ public class QueryBenchmarkResultDTO {
         public void setContextRecall(double contextRecall) {
             this.contextRecall = contextRecall;
         }
+
+        public double getHitRateAt10() { return hitRateAt10; }
+        public void setHitRateAt10(double hitRateAt10) { this.hitRateAt10 = hitRateAt10; }
+        public double getHitRateAt20() { return hitRateAt20; }
+        public void setHitRateAt20(double hitRateAt20) { this.hitRateAt20 = hitRateAt20; }
+        public double getRecallAt10() { return recallAt10; }
+        public void setRecallAt10(double recallAt10) { this.recallAt10 = recallAt10; }
+        public double getRecallAt20() { return recallAt20; }
+        public void setRecallAt20(double recallAt20) { this.recallAt20 = recallAt20; }
+        public double getNdcgAt10() { return ndcgAt10; }
+        public void setNdcgAt10(double ndcgAt10) { this.ndcgAt10 = ndcgAt10; }
+        public double getAllEvidenceHit() { return allEvidenceHit; }
+        public void setAllEvidenceHit(double allEvidenceHit) { this.allEvidenceHit = allEvidenceHit; }
+        public Double getSuppliedSpanFraction() { return suppliedSpanFraction; }
+        public void setSuppliedSpanFraction(Double suppliedSpanFraction) { this.suppliedSpanFraction = suppliedSpanFraction; }
+        public Double getSuppliedAllEvidenceHit() { return suppliedAllEvidenceHit; }
+        public void setSuppliedAllEvidenceHit(Double suppliedAllEvidenceHit) { this.suppliedAllEvidenceHit = suppliedAllEvidenceHit; }
+        public Double getEdgePrecision() { return edgePrecision; }
+        public void setEdgePrecision(Double edgePrecision) { this.edgePrecision = edgePrecision; }
+        public Double getEdgeRecall() { return edgeRecall; }
+        public void setEdgeRecall(Double edgeRecall) { this.edgeRecall = edgeRecall; }
+        public Integer getSignatureOnlyMatchedCount() { return signatureOnlyMatchedCount; }
+        public void setSignatureOnlyMatchedCount(Integer signatureOnlyMatchedCount) { this.signatureOnlyMatchedCount = signatureOnlyMatchedCount; }
     }
 
     public static class QueryOperationalMetricsDTO {

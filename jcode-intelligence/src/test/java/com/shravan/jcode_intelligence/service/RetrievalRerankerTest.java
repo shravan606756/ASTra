@@ -444,4 +444,608 @@ class RetrievalRerankerTest {
         assertEquals(3, result.size());
         assertEquals("dClass", result.get(0).getId(), "Exact class chunk with both element and class match must rank #1");
     }
+
+    @Test
+    @DisplayName("(a) High un-fused graph_score never compresses RRF consensus range or outranks RRF consensus docs")
+    void testGraphScoreNeverCompressesRrfRangeOrOutranksConsensus() {
+        config.setWRetrieval(10.0);
+        config.setWCompleteness(2.0);
+
+        Document rrfTop = new Document("rrfTop", "top consensus", Map.of(
+                "type", "METHOD",
+                "elementName", "alpha",
+                RetrievalConstants.METADATA_RRF_SCORE, 0.023,
+                RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_DENSE_AND_SPARSE));
+
+        // Has lower RRF score plus full metadata completeness (would overtake rrfTop if RRF spread is compressed by graph_score=0.85)
+        Document rrfSecond = new Document("rrfSecond", "second consensus", Map.of(
+                "type", "METHOD",
+                "elementName", "beta",
+                "javadoc", "full javadoc",
+                "signature", "void beta()",
+                "relationships", Map.of("calls", List.of("x")),
+                RetrievalConstants.METADATA_RRF_SCORE, 0.016,
+                RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_DENSE_AND_SPARSE));
+
+        Document graphNeighbor = new Document("graphOnly", "peripheral neighbor", Map.of(
+                "type", "METHOD",
+                "elementName", "unrelatedHelper",
+                RetrievalConstants.METADATA_GRAPH_SCORE, 0.85,
+                RetrievalConstants.METADATA_GRAPH_HOP, 1,
+                RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_GRAPH)));
+
+        List<Document> ranked = reranker.rerank(
+                List.of(graphNeighbor, rrfSecond, rrfTop),
+                QueryIntent.METHOD, "targetMethod", 3);
+
+        assertEquals(List.of("rrfTop", "rrfSecond", "graphOnly"),
+                ranked.stream().map(Document::getId).toList(),
+                "RRF spread must stay uncompressed and un-fused graph_score=0.85 must stay below both DENSE_AND_SPARSE consensus hits");
+    }
+
+    @Test
+    @DisplayName("(b) Mixed RRF, dense, sparse, graph, and unscored SQL channels preserve monotonic intra-channel ordering")
+    void testMixedChannelsPreserveMonotonicOrderAndNeutralSqlFloor() {
+        config.setWRetrieval(10.0);
+        config.setWCompleteness(0.0);
+        config.setNeutralRetrievalScore(0.5);
+
+        Document rrfHigh = new Document("rrfHigh", "c", Map.of(
+                "type", "METHOD", RetrievalConstants.METADATA_RRF_SCORE, 0.024,
+                RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_DENSE_AND_SPARSE));
+        Document rrfLow = new Document("rrfLow", "c", Map.of(
+                "type", "METHOD", RetrievalConstants.METADATA_RRF_SCORE, 0.012,
+                RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_DENSE_AND_SPARSE));
+
+        Document denseHigh = new Document("denseHigh", "c", Map.of(
+                "type", "METHOD", RetrievalConstants.METADATA_DENSE_SCORE, 0.92));
+        Document denseLow = new Document("denseLow", "c", Map.of(
+                "type", "METHOD", RetrievalConstants.METADATA_DENSE_SCORE, 0.55));
+
+        Document sparseHigh = new Document("sparseHigh", "c", Map.of(
+                "type", "METHOD", RetrievalConstants.METADATA_SPARSE_SCORE, 14.5));
+        Document sparseLow = new Document("sparseLow", "c", Map.of(
+                "type", "METHOD", RetrievalConstants.METADATA_SPARSE_SCORE, 3.2));
+
+        Document sqlUnscored = new Document("sqlUnscored", "c", Map.of(
+                "type", "METHOD",
+                RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_METADATA)));
+
+        Document graphHigh = new Document("graphHigh", "c", Map.of(
+                "type", "METHOD", RetrievalConstants.METADATA_GRAPH_SCORE, 0.90,
+                RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_GRAPH)));
+        Document graphLow = new Document("graphLow", "c", Map.of(
+                "type", "METHOD", RetrievalConstants.METADATA_GRAPH_SCORE, 0.40,
+                RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_GRAPH)));
+
+        List<Document> ranked = reranker.rerank(
+                List.of(graphLow, sparseLow, denseLow, rrfLow, sqlUnscored, graphHigh, sparseHigh, denseHigh, rrfHigh),
+                QueryIntent.METHOD, null, 10);
+
+        List<String> ids = ranked.stream().map(Document::getId).toList();
+        assertTrue(ids.indexOf("rrfHigh") < ids.indexOf("rrfLow"), "Higher RRF score must rank ahead of lower RRF score");
+        assertTrue(ids.indexOf("denseHigh") < ids.indexOf("denseLow"), "Higher dense score must rank ahead of lower dense score");
+        assertTrue(ids.indexOf("sparseHigh") < ids.indexOf("sparseLow"), "Higher sparse score must rank ahead of lower sparse score");
+        assertTrue(ids.indexOf("graphHigh") < ids.indexOf("graphLow"), "Higher graph score must rank ahead of lower graph score");
+        assertTrue(ids.indexOf("sqlUnscored") < ids.indexOf("graphHigh"),
+                "Unscored SQL metadata match (neutral 0.5) must rank ahead of peripheral un-fused graph match (<=0.35)");
+        assertTrue(ids.indexOf("rrfLow") < ids.indexOf("graphHigh"),
+                "Lower-ranked DENSE_AND_SPARSE consensus hit must stay ahead of un-fused graph_score=0.90 neighbor");
+    }
+
+    @Test
+    @DisplayName("(c) Diversity with maxSiblingChunks=2 and finalTopK=50 never drops primary target-class chunks behind peripheral graph neighbors")
+    void testDiversityLargeTopKPreservesTargetClassChunksOverPeripheralGraphNeighbors() {
+        config.setDiversityEnabled(true);
+        config.setMaxSiblingChunks(2);
+        config.setNeutralRetrievalScore(0.5);
+
+        List<Document> candidates = new ArrayList<>();
+        // 6 overloaded/sibling target-class chunks matching primary class "OrderService"
+        for (int i = 1; i <= 6; i++) {
+            candidates.add(new Document("target-" + i, "void process(Arg" + i + ") {}", Map.of(
+                    "type", "METHOD",
+                    "packageName", "com.acme.orders",
+                    "className", "OrderService",
+                    "elementName", "process",
+                    "filePath", "src/main/java/com/acme/orders/OrderService.java",
+                    RetrievalConstants.METADATA_RRF_SCORE, 0.022 - (i * 0.0005),
+                    RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_DENSE_AND_SPARSE,
+                    RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_VECTOR, RetrievalConstants.ROUTE_SPARSE))));
+        }
+
+        // 8 distinct non-target primary dense/sparse docs
+        for (int i = 1; i <= 8; i++) {
+            candidates.add(new Document("primary-" + i, "void helper" + i + "() {}", Map.of(
+                    "type", "METHOD",
+                    "packageName", "com.acme.util" + i,
+                    "className", "Util" + i,
+                    "elementName", "helper" + i,
+                    RetrievalConstants.METADATA_DENSE_SCORE, 0.85 - (i * 0.02),
+                    RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_VECTOR))));
+        }
+
+        // 45 peripheral graph-only neighbors (enough so total candidates = 59 > finalTopK = 50)
+        // Mix both un-fused GRAPH_SCORE docs and 3-list RRF GRAPH_ONLY docs
+        for (int i = 1; i <= 45; i++) {
+            Map<String, Object> meta = new HashMap<>();
+            meta.put("type", "METHOD");
+            meta.put("packageName", "com.acme.peripheral" + i);
+            meta.put("className", "Peripheral" + i);
+            meta.put("elementName", "extra" + i);
+            meta.put(RetrievalConstants.METADATA_GRAPH_SCORE, 0.90 - (i * 0.01));
+            meta.put(RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_GRAPH));
+            if (i % 2 == 0) {
+                meta.put(RetrievalConstants.METADATA_RRF_SCORE, 0.006 - (i * 0.00005));
+                meta.put(RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_GRAPH_ONLY);
+            }
+            candidates.add(new Document("graph-" + i, "void extra" + i + "() {}", meta));
+        }
+
+        List<Document> top50 = reranker.rerankWithSymbols(
+                candidates, QueryIntent.METHOD, "OrderService", List.of("OrderService"), 50);
+
+        assertEquals(50, top50.size());
+        for (int i = 1; i <= 6; i++) {
+            String targetId = "target-" + i;
+            assertTrue(top50.stream().anyMatch(d -> targetId.equals(d.getId())),
+                    "Primary target-class chunk " + targetId + " must not be displaced out of top-50 by peripheral graph neighbors");
+        }
+
+        // Also check RESERVED_SLOT parent policy does not displace deferred target-class chunks
+        config.setParentSlotStrategy("RESERVED_SLOT");
+        config.setMaxParentSlots(1);
+        List<Document> reservedTop50 = reranker.rerankWithSymbols(
+                candidates, QueryIntent.METHOD, "OrderService", List.of("OrderService"), 50);
+        assertEquals(50, reservedTop50.size());
+        for (int i = 1; i <= 6; i++) {
+            String targetId = "target-" + i;
+            assertTrue(reservedTop50.stream().anyMatch(d -> targetId.equals(d.getId())),
+                    "Under RESERVED_SLOT, primary target-class chunk " + targetId + " must remain in top-50");
+        }
+
+        config.setParentSlotStrategy("PREPEND");
+        config.setDiversityEnabled(false);
+    }
+
+    @Test
+    @DisplayName("(d) Handles empty metadata, non-finite values, zero-span pools, and deterministic tie-breaking")
+    void testZeroSpanEmptyMetadataNonFiniteAndDeterministicTies() {
+        config.setDiversityEnabled(true);
+        config.setMaxSiblingChunks(1);
+
+        // Documents with empty metadata + zero-span identical RRF scores + non-finite score fallback
+        Document a = new Document("doc-a", "a", Map.of(
+                RetrievalConstants.METADATA_RRF_SCORE, 0.016));
+        Document b = new Document("doc-b", "b", Map.of(
+                RetrievalConstants.METADATA_RRF_SCORE, 0.016));
+        Document cEmpty = new Document("doc-c", "c", Map.of());
+        Document dNaN = new Document("doc-d", "d", Map.of(
+                RetrievalConstants.METADATA_DENSE_SCORE, Double.NaN));
+
+        // Encounter order must break ties deterministically even with zero-span RRF pool and empty/NaN metadata
+        List<Document> result = reranker.rerank(
+                Arrays.asList(null, a, b, cEmpty, dNaN), QueryIntent.METHOD, null, 4);
+        assertEquals(4, result.size());
+        assertEquals("doc-a", result.get(0).getId());
+        assertEquals("doc-b", result.get(1).getId());
+        // cEmpty and dNaN must keep distinct sibling keys (not collapse into ":::") and stay in encounter order
+        assertEquals("doc-c", result.get(2).getId());
+        assertEquals("doc-d", result.get(3).getId());
+
+        // Single zero-span graph candidate + empty metadata docs must remain finite and deterministic
+        Document gSingle = new Document("doc-g", "g", Map.of(RetrievalConstants.METADATA_GRAPH_SCORE, 0.7));
+        List<Document> singleGraphResult = reranker.rerank(
+                List.of(cEmpty, gSingle), QueryIntent.METHOD, null, 2);
+        assertEquals(List.of("doc-c", "doc-g"), singleGraphResult.stream().map(Document::getId).toList());
+
+        assertTrue(reranker.rerank(List.of(a), QueryIntent.METHOD, null, 0).isEmpty());
+        assertTrue(reranker.rerank(List.of(a), QueryIntent.METHOD, null, -5).isEmpty());
+
+        config.setDiversityEnabled(false);
+    }
+
+    @Test
+    @DisplayName("(a) WORKFLOW/RELATIONSHIP with 60+ non-graph candidates admits top graph-only collaborators in top-10 and top-50")
+    void testMultiHopAdmitsStrongGraphCollaboratorsWithinTopKDespiteNonGraphOverflow() {
+        config.setDiversityEnabled(true);
+        config.setMaxSiblingChunks(2);
+        config.setMaxClassHelperChunks(3);
+        config.setMaxGraphEvidenceSlots(5);
+
+        List<Document> pool = new ArrayList<>();
+        // 65 non-graph candidates across AnchorClass helpers and distinct classes (all beating graph raw score)
+        for (int i = 1; i <= 40; i++) {
+            pool.add(new Document("anchor-" + i, "void helper" + i + "() {}", Map.of(
+                    "type", "METHOD",
+                    "packageName", "com.acme.printer",
+                    "className", "LexicalPreservingPrinter",
+                    "elementName", "helper" + i,
+                    RetrievalConstants.METADATA_RRF_SCORE, 0.025 - (i * 0.0001),
+                    RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_DENSE_AND_SPARSE,
+                    RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_VECTOR, RetrievalConstants.ROUTE_SPARSE))));
+        }
+        for (int i = 1; i <= 25; i++) {
+            pool.add(new Document("dense-" + i, "void extra" + i + "() {}", Map.of(
+                    "type", "METHOD",
+                    "packageName", "com.acme.other" + i,
+                    "className", "OtherClass" + i,
+                    "elementName", "extra" + i,
+                    RetrievalConstants.METADATA_DENSE_SCORE, 0.90 - (i * 0.01),
+                    RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_VECTOR))));
+        }
+
+        // 4 strong distinct graph-only collaborators discovered via ROUTE_GRAPH
+        for (int i = 1; i <= 4; i++) {
+            Map<String, Object> gMeta = new HashMap<>();
+            gMeta.put("type", "METHOD");
+            gMeta.put("packageName", "com.acme.collab" + i);
+            gMeta.put("className", "Collaborator" + i);
+            gMeta.put("elementName", "collaborate" + i);
+            gMeta.put("edge_tier", 1);
+            gMeta.put(RetrievalConstants.METADATA_GRAPH_SCORE, 0.85 - (i * 0.05));
+            gMeta.put(RetrievalConstants.METADATA_GRAPH_HOP, 1);
+            gMeta.put(RetrievalConstants.METADATA_GRAPH_RANK, i);
+            gMeta.put(RetrievalConstants.METADATA_RRF_SCORE, 0.007 - (i * 0.0002));
+            gMeta.put(RetrievalConstants.METADATA_RRF_RANK, 50 + i);
+            gMeta.put(RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_GRAPH_ONLY);
+            gMeta.put(RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_GRAPH));
+            pool.add(new Document("graph-collab-" + i, "void collaborate" + i + "() {}", gMeta));
+        }
+
+        // At top-10 on WORKFLOW: anchor helpers are capped, and strong graph collaborators reserve slots in top-10
+        List<Document> workflowTop10 = reranker.rerankWithSymbols(
+                pool, QueryIntent.WORKFLOW, "LexicalPreservingPrinter", List.of("LexicalPreservingPrinter"), 10);
+        assertEquals(10, workflowTop10.size());
+        long graphInTop10 = workflowTop10.stream().filter(d -> d.getId().startsWith("graph-collab-")).count();
+        assertTrue(graphInTop10 >= 3,
+                "Expected at least 3 strong graph collaborators in WORKFLOW top-10, got " + graphInTop10);
+
+        // At top-50 on RELATIONSHIP: all 4 distinct strong graph collaborators enter top-50 rather than being dropped
+        List<Document> relationshipTop50 = reranker.rerankWithSymbols(
+                pool, QueryIntent.RELATIONSHIP, "LexicalPreservingPrinter", List.of("LexicalPreservingPrinter"), 50);
+        assertEquals(50, relationshipTop50.size());
+        for (int i = 1; i <= 4; i++) {
+            String expectedId = "graph-collab-" + i;
+            assertTrue(relationshipTop50.stream().anyMatch(d -> expectedId.equals(d.getId())),
+                    "Strong graph collaborator " + expectedId + " must enter RELATIONSHIP top-50");
+        }
+
+        config.setDiversityEnabled(false);
+    }
+
+    @Test
+    @DisplayName("(b) Per-class helper cap defers excess same-class helpers and exempts direct member symbol matches")
+    void testPerClassHelperCapPreventsAnchorMonopolyAndPreservesDirectSymbolMatch() {
+        config.setDiversityEnabled(true);
+        config.setMaxSiblingChunks(2);
+        config.setMaxClassHelperChunks(3);
+        config.setMaxGraphEvidenceSlots(5);
+
+        List<Document> pool = new ArrayList<>();
+        // 20 distinct helper methods on AnchorClass "CompilationUnit" (none matching target method "accept")
+        for (int i = 1; i <= 20; i++) {
+            pool.add(new Document("cu-helper-" + i, "void helper" + i + "() {}", Map.of(
+                    "type", "METHOD",
+                    "packageName", "com.github.javaparser.ast",
+                    "className", "CompilationUnit",
+                    "elementName", "helper" + i,
+                    RetrievalConstants.METADATA_RRF_SCORE, 0.025 - (i * 0.0002),
+                    RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_DENSE_AND_SPARSE,
+                    RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_VECTOR, RetrievalConstants.ROUTE_SPARSE))));
+        }
+        // Explicitly extracted target member on the same class ("CompilationUnit#accept") that appears lower in raw score
+        pool.add(new Document("cu-target-method", "void accept() {}", Map.of(
+                "type", "METHOD",
+                "packageName", "com.github.javaparser.ast",
+                "className", "CompilationUnit",
+                "elementName", "accept",
+                RetrievalConstants.METADATA_DENSE_SCORE, 0.70,
+                RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_VECTOR))));
+
+        // Graph-discovered callee interface & implementation
+        Document calleeIface = new Document("graph-iface", "interface VoidVisitor {}", Map.of(
+                "type", "INTERFACE",
+                "packageName", "com.github.javaparser.ast.visitor",
+                "className", "VoidVisitor",
+                "elementName", "VoidVisitor",
+                RetrievalConstants.METADATA_GRAPH_SCORE, 0.85,
+                RetrievalConstants.METADATA_GRAPH_HOP, 1,
+                RetrievalConstants.METADATA_GRAPH_RANK, 1,
+                RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_GRAPH_ONLY,
+                RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_GRAPH)));
+        Document calleeImpl = new Document("graph-impl", "class VoidVisitorAdapter {}", Map.of(
+                "type", "CLASS",
+                "packageName", "com.github.javaparser.ast.visitor",
+                "className", "VoidVisitorAdapter",
+                "elementName", "VoidVisitorAdapter",
+                RetrievalConstants.METADATA_GRAPH_SCORE, 0.72,
+                RetrievalConstants.METADATA_GRAPH_HOP, 1,
+                RetrievalConstants.METADATA_GRAPH_RANK, 2,
+                RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_GRAPH_ONLY,
+                RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_GRAPH)));
+        pool.add(calleeIface);
+        pool.add(calleeImpl);
+
+        List<Document> top10 = reranker.rerankWithSymbols(
+                pool, QueryIntent.WORKFLOW, "CompilationUnit", List.of("CompilationUnit", "accept"), 10);
+
+        assertEquals(10, top10.size());
+        List<String> top6Ids = top10.subList(0, 6).stream().map(Document::getId).toList();
+        assertTrue(top6Ids.contains("cu-target-method"),
+                "Directly matched extracted member cu-target-method must bypass class helper cap: " + top6Ids);
+        assertTrue(top6Ids.contains("graph-iface"),
+                "Graph-discovered interface must enter ranks 1..6 ahead of excess CompilationUnit helpers: " + top6Ids);
+        assertTrue(top6Ids.contains("graph-impl"),
+                "Graph-discovered callee must enter ranks 1..6 ahead of excess CompilationUnit helpers: " + top6Ids);
+
+        config.setDiversityEnabled(false);
+    }
+
+    @Test
+    @DisplayName("(c) CLASS and METHOD single-entity lookups still keep primary targets ahead of all peripheral graph neighbors")
+    void testSingleEntityPrecisionPreservedWithoutPeripheralDisplacement() {
+        config.setDiversityEnabled(true);
+        config.setMaxSiblingChunks(2);
+        config.setMaxClassHelperChunks(3);
+        config.setMaxGraphEvidenceSlots(5);
+
+        List<Document> candidates = new ArrayList<>();
+        // Exact CLASS primary target + 5 member methods of OrderService
+        candidates.add(new Document("order-class", "class OrderService {}", Map.of(
+                "type", "CLASS",
+                "packageName", "com.acme.orders",
+                "className", "OrderService",
+                "elementName", "OrderService",
+                RetrievalConstants.METADATA_DENSE_SCORE, 0.85,
+                RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_VECTOR))));
+        for (int i = 1; i <= 5; i++) {
+            candidates.add(new Document("order-m" + i, "void m" + i + "() {}", Map.of(
+                    "type", "METHOD",
+                    "packageName", "com.acme.orders",
+                    "className", "OrderService",
+                    "elementName", "m" + i,
+                    RetrievalConstants.METADATA_RRF_SCORE, 0.022 - (i * 0.001),
+                    RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_DENSE_AND_SPARSE,
+                    RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_VECTOR, RetrievalConstants.ROUTE_SPARSE))));
+        }
+
+        // High-scoring strong-looking graph-only neighbors (must NOT displace CLASS/METHOD primary target chunks!)
+        for (int i = 1; i <= 4; i++) {
+            Map<String, Object> gMeta = new HashMap<>();
+            gMeta.put("type", "CLASS");
+            gMeta.put("packageName", "com.acme.neighbor" + i);
+            gMeta.put("className", "Neighbor" + i);
+            gMeta.put("elementName", "Neighbor" + i);
+            gMeta.put("edge_tier", 1);
+            gMeta.put(RetrievalConstants.METADATA_GRAPH_SCORE, 0.95);
+            gMeta.put(RetrievalConstants.METADATA_GRAPH_HOP, 1);
+            gMeta.put(RetrievalConstants.METADATA_GRAPH_RANK, i);
+            gMeta.put(RetrievalConstants.METADATA_RRF_SCORE, 0.015);
+            gMeta.put(RetrievalConstants.METADATA_RRF_RANK, i);
+            gMeta.put(RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_GRAPH_ONLY);
+            gMeta.put(RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_GRAPH));
+            candidates.add(new Document("graph-peripheral-" + i, "class Neighbor" + i + " {}", gMeta));
+        }
+
+        List<Document> classTop6 = reranker.rerankWithSymbols(
+                candidates, QueryIntent.CLASS, "OrderService", List.of("OrderService"), 6);
+        assertEquals("order-class", classTop6.get(0).getId());
+        assertFalse(classTop6.stream().anyMatch(d -> d.getId().startsWith("graph-peripheral-")),
+                "CLASS intent must keep all 6 OrderService chunks ahead of peripheral graph neighbors");
+
+        List<Document> methodTop6 = reranker.rerankWithSymbols(
+                candidates, QueryIntent.METHOD, "m1", List.of("m1", "OrderService"), 6);
+        assertEquals("order-m1", methodTop6.get(0).getId());
+        assertFalse(methodTop6.stream().anyMatch(d -> d.getId().startsWith("graph-peripheral-")),
+                "METHOD intent must keep all primary OrderService chunks ahead of peripheral graph neighbors");
+
+        config.setDiversityEnabled(false);
+    }
+
+    @Test
+    @DisplayName("CLASS query with matched declaration demotes FIELD noise (e.g., typeSolver fields) below implementation and method chunks")
+    void testClassQueryDemotesFieldCollisionsBelowDeclarationAndImplementations() {
+        config.setDiversityEnabled(true);
+        config.setMaxSiblingChunks(2);
+
+        List<Document> pool = new ArrayList<>();
+        // Exact interface declaration match for "TypeSolver"
+        pool.add(new Document("ts-iface", "public interface TypeSolver {}", Map.of(
+                "type", "INTERFACE",
+                "packageName", "com.github.javaparser.resolution",
+                "className", "TypeSolver",
+                "elementName", "TypeSolver",
+                RetrievalConstants.METADATA_DENSE_SCORE, 0.90,
+                RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_VECTOR))));
+
+        // 10 colliding FIELD chunks named "typeSolver" across unrelated classes (previously scored +100 elementBonus)
+        for (int i = 1; i <= 10; i++) {
+            pool.add(new Document("field-" + i, "private TypeSolver typeSolver;", Map.of(
+                    "type", "FIELD",
+                    "packageName", "com.github.javaparser.client" + i,
+                    "className", "Client" + i,
+                    "elementName", "typeSolver",
+                    RetrievalConstants.METADATA_RRF_SCORE, 0.022 - (i * 0.0005),
+                    RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_DENSE_AND_SPARSE,
+                    RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_VECTOR, RetrievalConstants.ROUTE_SPARSE))));
+        }
+
+        // Real concrete implementation discovered via 1-hop IMPLEMENTS graph edge
+        pool.add(new Document("combined-ts", "public class CombinedTypeSolver implements TypeSolver {}", Map.of(
+                "type", "CLASS",
+                "packageName", "com.github.javaparser.resolution.typesolvers",
+                "className", "CombinedTypeSolver",
+                "elementName", "CombinedTypeSolver",
+                RetrievalConstants.METADATA_GRAPH_SCORE, 0.90,
+                RetrievalConstants.METADATA_GRAPH_HOP, 1,
+                RetrievalConstants.METADATA_GRAPH_RANK, 1,
+                RetrievalConstants.METADATA_RRF_SCORE, 0.004,
+                RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_GRAPH_ONLY,
+                RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_GRAPH))));
+
+        List<Document> top8 = reranker.rerankWithSymbols(
+                pool, QueryIntent.CLASS, "TypeSolver", List.of("TypeSolver"), 8);
+        List<String> top5Ids = top8.subList(0, 5).stream().map(Document::getId).toList();
+        assertEquals("ts-iface", top8.get(0).getId());
+        assertTrue(top5Ids.contains("combined-ts"),
+                "CombinedTypeSolver must outrank typeSolver FIELD noise and enter top-5: " + top5Ids);
+        assertTrue(top8.indexOf(pool.get(pool.size() - 1)) < top8.indexOf(pool.get(1)),
+                "1-hop CombinedTypeSolver must rank ahead of demoted typeSolver field chunks");
+
+        config.setDiversityEnabled(false);
+    }
+
+    @Test
+    @DisplayName("WORKFLOW without graph preserves CLASS declarations and lowercase query-matched methods (parse/setup/print) ahead of overflow")
+    void testWorkflowWithoutGraphPreservesDeclarationsAndQueryMatchedLowercaseMethods() {
+        config.setDiversityEnabled(true);
+        config.setMaxSiblingChunks(2);
+        config.setMaxClassHelperChunks(3);
+        config.setMaxGraphEvidenceSlots(5);
+
+        List<Document> pool = new ArrayList<>();
+        // CLASS + 2 CONSTRUCTORs on JavaParser (previously consumed maxClassHelperChunks=3!)
+        pool.add(new Document("jp-class", "public class JavaParser {}", Map.of(
+                "type", "CLASS", "packageName", "com.github.javaparser", "className", "JavaParser", "elementName", "JavaParser",
+                RetrievalConstants.METADATA_RRF_SCORE, 0.025,
+                RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_DENSE_AND_SPARSE,
+                RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_VECTOR, RetrievalConstants.ROUTE_SPARSE))));
+        pool.add(new Document("jp-ctor-1", "public JavaParser() {}", Map.of(
+                "type", "CONSTRUCTOR", "packageName", "com.github.javaparser", "className", "JavaParser", "elementName", "JavaParser",
+                RetrievalConstants.METADATA_RRF_SCORE, 0.024,
+                RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_DENSE_AND_SPARSE,
+                RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_VECTOR, RetrievalConstants.ROUTE_SPARSE))));
+        pool.add(new Document("jp-ctor-2", "public JavaParser(ParserConfiguration c) {}", Map.of(
+                "type", "CONSTRUCTOR", "packageName", "com.github.javaparser", "className", "JavaParser", "elementName", "JavaParser",
+                RetrievalConstants.METADATA_RRF_SCORE, 0.023,
+                RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_DENSE_AND_SPARSE,
+                RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_VECTOR, RetrievalConstants.ROUTE_SPARSE))));
+
+        // 55 unrelated OtherClass candidates (NO graph candidates -> simulating --no-graph)
+        for (int i = 1; i <= 55; i++) {
+            pool.add(new Document("other-" + i, "void noise" + i + "() {}", Map.of(
+                    "type", "METHOD", "packageName", "com.acme.other" + i, "className", "OtherClass" + i, "elementName", "noise" + i,
+                    RetrievalConstants.METADATA_DENSE_SCORE, 0.90 - (i * 0.005),
+                    RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_VECTOR))));
+        }
+
+        // Target lowercase method parse() slightly lower in RRF score
+        pool.add(new Document("jp-parse", "public ParseResult<CompilationUnit> parse(String code) {}", Map.of(
+                "type", "METHOD", "packageName", "com.github.javaparser", "className", "JavaParser", "elementName", "parse",
+                RetrievalConstants.METADATA_RRF_SCORE, 0.020,
+                RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_DENSE_AND_SPARSE,
+                RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_VECTOR, RetrievalConstants.ROUTE_SPARSE))));
+
+        List<Document> top20 = reranker.rerank(
+                pool, "How does JavaParser parse a Java source file?", QueryIntent.WORKFLOW, "JavaParser", List.of("JavaParser"), 20);
+        assertTrue(top20.stream().anyMatch(d -> "jp-parse".equals(d.getId())),
+                "Lowercase query-matched method JavaParser.parse must remain in top-20 without graph");
+
+        // Even WITH graph candidates active, CLASS declarations + lowercase query-matched methods bypass maxClassHelperChunks!
+        pool.add(new Document("graph-pr", "public class ParseResult {}", Map.of(
+                "type", "CLASS", "packageName", "com.github.javaparser", "className", "ParseResult", "elementName", "ParseResult",
+                RetrievalConstants.METADATA_GRAPH_SCORE, 0.85, RetrievalConstants.METADATA_GRAPH_HOP, 1,
+                RetrievalConstants.METADATA_GRAPH_RANK, 1, RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_GRAPH_ONLY,
+                RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_GRAPH))));
+        List<Document> top20Graph = reranker.rerank(
+                pool, "How does JavaParser parse a Java source file?", QueryIntent.WORKFLOW, "JavaParser", List.of("JavaParser"), 20);
+        assertTrue(top20Graph.stream().anyMatch(d -> "jp-parse".equals(d.getId())),
+                "Lowercase query-matched method JavaParser.parse must bypass class helper cap when graph is active");
+
+        config.setDiversityEnabled(false);
+    }
+
+    @Test
+    @DisplayName("WORKFLOW and METHOD suppress colliding FIELD symbol bonus (e.g., javaParser fields) when declarations match")
+    void testWorkflowAndMethodSuppressFieldSymbolCollision() {
+        config.setDiversityEnabled(true);
+        config.setMaxSiblingChunks(2);
+
+        Document jpClass = new Document("jp-class", "public class JavaParser {}", Map.of(
+                "type", "CLASS", "packageName", "com.github.javaparser", "className", "JavaParser", "elementName", "JavaParser",
+                RetrievalConstants.METADATA_DENSE_SCORE, 0.90,
+                RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_VECTOR)));
+        Document jpField = new Document("jp-field", "private final JavaParser javaParser;", Map.of(
+                "type", "FIELD", "packageName", "com.github.javaparser.symbolsolver", "className", "JavaParserTypeSolver", "elementName", "javaParser",
+                RetrievalConstants.METADATA_RRF_SCORE, 0.024,
+                RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_DENSE_AND_SPARSE,
+                RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_VECTOR, RetrievalConstants.ROUTE_SPARSE)));
+        Document sourceRootParse = new Document("sr-parse", "public List<ParseResult> tryToParse() {}", Map.of(
+                "type", "METHOD", "packageName", "com.github.javaparser.utils", "className", "SourceRoot", "elementName", "tryToParse",
+                RetrievalConstants.METADATA_RRF_SCORE, 0.020,
+                RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_DENSE_AND_SPARSE,
+                RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_VECTOR, RetrievalConstants.ROUTE_SPARSE)));
+
+        List<Document> wf = reranker.rerank(
+                List.of(jpField, jpClass, sourceRootParse), "How does JavaParser parse a Java source file?",
+                QueryIntent.WORKFLOW, "JavaParser", List.of("JavaParser"), 3);
+        assertEquals("jp-field", wf.get(2).getId(),
+                "Colliding javaParser FIELD chunk must be demoted behind SourceRoot.tryToParse in WORKFLOW: " + wf.stream().map(Document::getId).toList());
+
+        config.setDiversityEnabled(false);
+    }
+
+    @Test
+    @DisplayName("Competitive graph interleaving places strong collaborators inside ranks 5..15 at k=25 and k=50, and calibrates partial graph consensus")
+    void testCompetitiveGraphInterleavingAtTop25And50AndCalibratedPartialConsensus() {
+        config.setDiversityEnabled(true);
+        config.setMaxSiblingChunks(2);
+        config.setMaxClassHelperChunks(4);
+        config.setMaxGraphEvidenceSlots(5);
+
+        List<Document> pool = new ArrayList<>();
+        // 48 non-graph primary docs across distinct classes (previously pushed graph slots to 21..25 / 46..50)
+        for (int i = 1; i <= 48; i++) {
+            pool.add(new Document("primary-" + i, "void step" + i + "() {}", Map.of(
+                    "type", "METHOD", "packageName", "com.acme.p" + i, "className", "Primary" + i, "elementName", "step" + i,
+                    RetrievalConstants.METADATA_RRF_SCORE, 0.030 - (i * 0.0002),
+                    RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_DENSE_AND_SPARSE,
+                    RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_VECTOR, RetrievalConstants.ROUTE_SPARSE))));
+        }
+        // 3 strong distinct graph collaborators
+        for (int i = 1; i <= 3; i++) {
+            pool.add(new Document("graph-col-" + i, "void coop" + i + "() {}", Map.of(
+                    "type", "METHOD", "packageName", "com.acme.g" + i, "className", "GraphCollab" + i, "elementName", "coop" + i,
+                    RetrievalConstants.METADATA_GRAPH_SCORE, 0.85 - (i * 0.05),
+                    RetrievalConstants.METADATA_GRAPH_HOP, 1,
+                    RetrievalConstants.METADATA_GRAPH_RANK, i,
+                    RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_GRAPH_ONLY,
+                    RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_GRAPH))));
+        }
+
+        List<Document> top25 = reranker.rerank(
+                pool, "How does Problem parsing collect problems?", QueryIntent.WORKFLOW, null, List.of(), 25);
+        List<String> top15IdsAt25 = top25.subList(0, 15).stream().map(Document::getId).toList();
+        assertTrue(top15IdsAt25.contains("graph-col-1") && top15IdsAt25.contains("graph-col-2") && top15IdsAt25.contains("graph-col-3"),
+                "Strong graph collaborators must interleave into top-15 (not tail 21..25) at finalTopK=25: " + top15IdsAt25);
+
+        List<Document> top50 = reranker.rerank(
+                pool, "How does Problem parsing collect problems?", QueryIntent.WORKFLOW, null, List.of(), 50);
+        List<String> top15IdsAt50 = top50.subList(0, 15).stream().map(Document::getId).toList();
+        assertTrue(top15IdsAt50.contains("graph-col-1") && top15IdsAt50.contains("graph-col-2") && top15IdsAt50.contains("graph-col-3"),
+                "Strong graph collaborators must interleave into top-15 (not tail 46..50) at finalTopK=50: " + top15IdsAt50);
+
+        // Dual DENSE_AND_SPARSE anchor (Problem) stays ahead of SPARSE_AND_GRAPH with weak/non-tier1 graph score
+        Document problemDoc = new Document("problem-doc", "class Problem {}", Map.of(
+                "type", "CLASS", "className", "Problem", "elementName", "Problem",
+                RetrievalConstants.METADATA_RRF_SCORE, 0.025,
+                RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_DENSE_AND_SPARSE));
+        Document weakSparseGraph = new Document("weak-sg", "class GenericAst {}", Map.of(
+                "type", "CLASS", "className", "GenericAst", "elementName", "GenericAst",
+                RetrievalConstants.METADATA_RRF_SCORE, 0.026,
+                RetrievalConstants.METADATA_GRAPH_SCORE, 0.30,
+                RetrievalConstants.METADATA_GRAPH_HOP, 2,
+                RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_SPARSE_AND_GRAPH));
+        Document tailRrf = new Document("tail-doc", "class Tail {}", Map.of(
+                "type", "CLASS", "className", "Tail", "elementName", "Tail",
+                RetrievalConstants.METADATA_RRF_SCORE, 0.010,
+                RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_DENSE_ONLY));
+        List<Document> consensusOrder = reranker.rerank(
+                List.of(weakSparseGraph, problemDoc, tailRrf), QueryIntent.WORKFLOW, null, 3);
+        assertEquals("problem-doc", consensusOrder.get(0).getId(),
+                "DENSE_AND_SPARSE consensus must outrank SPARSE_AND_GRAPH with weak hop-2 graph hit");
+
+        config.setDiversityEnabled(false);
+    }
 }

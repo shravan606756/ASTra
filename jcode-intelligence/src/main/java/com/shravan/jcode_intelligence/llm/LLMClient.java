@@ -70,6 +70,20 @@ public class LLMClient {
         return generateWithUsage(promptText, null);
     }
 
+    public String getConfiguredModelName() {
+        if (chatModel == null) {
+            return null;
+        }
+        try {
+            ChatOptions opts = chatModel.getOptions();
+            if (opts != null && opts.getModel() != null && !opts.getModel().isBlank()) {
+                return opts.getModel().trim();
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
     /**
      * Delegates to {@link #generateWithUsage(String, ChatOptions)} without changing existing behavior.
      *

@@ -87,23 +87,39 @@ public final class DocumentIdGenerator {
         if (path == null || path.isBlank()) {
             return "";
         }
+        String normalized = path.replace('\\', '/').trim();
         if (checkoutRoot != null) {
+            String rawRoot = checkoutRoot.toString().replace('\\', '/').trim();
+            String slashRoot = normalizeAbsolutePathSpelling(rawRoot);
+            String normInput = normalizeAbsolutePathSpelling(normalized);
+            if (!slashRoot.isEmpty()
+                    && isAbsolutePathSpelling(slashRoot)
+                    && isAbsolutePathSpelling(normInput)
+                    && startsWithRootIgnoreWindowsDriveCase(normInput, slashRoot)) {
+                if (normInput.length() == slashRoot.length()) {
+                    return "";
+                }
+                if (slashRoot.endsWith("/")) {
+                    // Drive root like "C:/" or POSIX "/"
+                    String rel = normInput.substring(slashRoot.length());
+                    return stripLeadingSlashes(normalizeDotSegments(rel));
+                }
+                if (normInput.charAt(slashRoot.length()) == '/') {
+                    String rel = normInput.substring(slashRoot.length() + 1);
+                    return stripLeadingSlashes(normalizeDotSegments(rel));
+                }
+            }
             try {
-                java.nio.file.Path cp = java.nio.file.Path.of(path);
+                java.nio.file.Path cp = java.nio.file.Path.of(normalized);
                 java.nio.file.Path root = checkoutRoot.toAbsolutePath().normalize();
                 java.nio.file.Path abs = cp.isAbsolute() ? cp.normalize() : root.resolve(cp).normalize();
                 if (abs.startsWith(root)) {
-                    java.nio.file.Path rel = root.relativize(abs);
-                    String relStr = rel.toString().replace('\\', '/').trim();
-                    while (relStr.startsWith("/")) {
-                        relStr = relStr.substring(1);
-                    }
-                    return relStr;
+                    String relStr = abs.equals(root) ? "" : root.relativize(abs).toString().replace('\\', '/').trim();
+                    return stripLeadingSlashes(relStr);
                 }
             } catch (Exception ignored) {
             }
         }
-        String normalized = path.replace('\\', '/').trim();
         java.util.regex.Matcher m = KNOWN_CHECKOUT_ROOT_PATTERN.matcher(normalized);
         if (m.matches() && m.group(1) != null && !m.group(1).isBlank()) {
             normalized = m.group(1);
@@ -116,10 +132,85 @@ public final class DocumentIdGenerator {
         if (normalized.length() >= 3 && Character.isLetter(normalized.charAt(0)) && normalized.charAt(1) == ':' && normalized.charAt(2) == '/') {
             normalized = normalized.substring(3);
         }
-        while (normalized.startsWith("/")) {
-            normalized = normalized.substring(1);
+        return stripLeadingSlashes(normalized);
+    }
+
+    private static String normalizeAbsolutePathSpelling(String slashPath) {
+        if (slashPath == null || slashPath.isEmpty()) {
+            return "";
         }
-        return normalized;
+        if (slashPath.length() >= 3
+                && Character.isLetter(slashPath.charAt(0))
+                && slashPath.charAt(1) == ':'
+                && slashPath.charAt(2) == '/') {
+            String prefix = slashPath.substring(0, 3);
+            String rest = normalizeDotSegments(slashPath.substring(3));
+            return rest.isEmpty() ? prefix : prefix + rest;
+        }
+        if (slashPath.startsWith("/")) {
+            String rest = normalizeDotSegments(slashPath.substring(1));
+            return rest.isEmpty() ? "/" : "/" + rest;
+        }
+        return slashPath;
+    }
+
+    private static boolean isAbsolutePathSpelling(String slashPath) {
+        if (slashPath == null || slashPath.isEmpty()) {
+            return false;
+        }
+        if (slashPath.startsWith("/")) {
+            return true;
+        }
+        return slashPath.length() >= 3
+                && Character.isLetter(slashPath.charAt(0))
+                && slashPath.charAt(1) == ':'
+                && slashPath.charAt(2) == '/';
+    }
+
+    private static boolean startsWithRootIgnoreWindowsDriveCase(String normalizedPath, String slashRoot) {
+        if (normalizedPath.startsWith(slashRoot)) {
+            return true;
+        }
+        if (slashRoot.length() >= 3
+                && Character.isLetter(slashRoot.charAt(0))
+                && slashRoot.charAt(1) == ':'
+                && normalizedPath.length() >= slashRoot.length()
+                && Character.toLowerCase(normalizedPath.charAt(0)) == Character.toLowerCase(slashRoot.charAt(0))
+                && normalizedPath.charAt(1) == ':') {
+            return normalizedPath.regionMatches(2, slashRoot, 2, slashRoot.length() - 2);
+        }
+        return false;
+    }
+
+    private static String normalizeDotSegments(String relPath) {
+        if (relPath == null || relPath.isEmpty()) {
+            return "";
+        }
+        String[] parts = relPath.split("/");
+        java.util.List<String> resolved = new java.util.ArrayList<>(parts.length);
+        for (String part : parts) {
+            if (part.isEmpty() || ".".equals(part)) {
+                continue;
+            }
+            if ("..".equals(part)) {
+                if (!resolved.isEmpty() && !"..".equals(resolved.get(resolved.size() - 1))) {
+                    resolved.remove(resolved.size() - 1);
+                } else {
+                    resolved.add("..");
+                }
+            } else {
+                resolved.add(part);
+            }
+        }
+        return String.join("/", resolved);
+    }
+
+    private static String stripLeadingSlashes(String value) {
+        String s = value;
+        while (s.startsWith("/")) {
+            s = s.substring(1);
+        }
+        return s;
     }
 
     /**
@@ -166,7 +257,7 @@ public final class DocumentIdGenerator {
         }
         if (!safeSig.isEmpty()) {
             seed.append(':').append(safeSig);
-        } else if (!lineRange.isEmpty()) {
+        } else if (safeChunkId.isEmpty() && !lineRange.isEmpty()) {
             seed.append(':').append(lineRange);
         }
         if (!frag.isEmpty()) {
@@ -245,32 +336,42 @@ public final class DocumentIdGenerator {
             return name + "()";
         }
 
-        // Split parameters by comma respecting angle brackets (generics)
-        List<String> rawParams = new ArrayList<>();
-        int depth = 0;
-        int start = 0;
-        for (int i = 0; i < paramsInside.length(); i++) {
-            char c = paramsInside.charAt(i);
-            if (c == '<') depth++;
-            else if (c == '>') depth--;
-            else if (c == ',' && depth == 0) {
-                rawParams.add(paramsInside.substring(start, i).trim());
-                start = i + 1;
-            }
+        // Strip annotations across the full parameter list first so quoted literals or commas inside @Ann(...) never break splitting
+        String strippedParamsInside = stripTypeAnnotations(paramsInside).trim();
+        if (strippedParamsInside.isEmpty()) {
+            return name + "()";
         }
-        if (start < paramsInside.length()) {
-            rawParams.add(paramsInside.substring(start).trim());
-        }
+
+        // Split parameters by comma respecting generics, parentheses, braces, and quoted literals
+        List<String> rawParams = splitParametersSafely(strippedParamsInside);
 
         List<String> paramTypes = new ArrayList<>(rawParams.size());
         for (String param : rawParams) {
-            String cleanParam = param.replaceAll("@[A-Za-z0-9_$.]+(?:\\([^)]*\\))?\\s*", "").trim();
+            String cleanParam = param.trim();
             cleanParam = cleanParam.replaceAll("^(?:final|volatile)\\s+", "").trim();
+            if (cleanParam.isEmpty()) {
+                continue;
+            }
+
+            // Capture post-identifier array dimensions such as "String a[]" or "int m [] []"
+            StringBuilder trailingDims = new StringBuilder();
+            String withoutTrailingDims = cleanParam;
+            while (true) {
+                java.util.regex.Matcher dimMatcher = java.util.regex.Pattern
+                        .compile("^(.*?)\\s*(\\[\\s*\\])\\s*$")
+                        .matcher(withoutTrailingDims);
+                if (dimMatcher.matches() && !dimMatcher.group(1).trim().isEmpty()) {
+                    withoutTrailingDims = dimMatcher.group(1).trim();
+                    trailingDims.append("[]");
+                } else {
+                    break;
+                }
+            }
 
             int pDepth = 0;
             int lastSpaceOutsideGenerics = -1;
-            for (int i = 0; i < cleanParam.length(); i++) {
-                char c = cleanParam.charAt(i);
+            for (int i = 0; i < withoutTrailingDims.length(); i++) {
+                char c = withoutTrailingDims.charAt(i);
                 if (c == '<') pDepth++;
                 else if (c == '>') pDepth--;
                 else if (Character.isWhitespace(c) && pDepth == 0) {
@@ -278,20 +379,139 @@ public final class DocumentIdGenerator {
                 }
             }
 
+            String typeOnly;
             if (lastSpaceOutsideGenerics > 0) {
-                String typePart = cleanParam.substring(0, lastSpaceOutsideGenerics).trim();
-                String namePart = cleanParam.substring(lastSpaceOutsideGenerics + 1).trim();
+                String typePart = withoutTrailingDims.substring(0, lastSpaceOutsideGenerics).trim();
+                String namePart = withoutTrailingDims.substring(lastSpaceOutsideGenerics + 1).trim();
                 if (isValidJavaIdentifier(namePart)) {
-                    paramTypes.add(typePart);
+                    typeOnly = typePart + trailingDims;
                 } else {
-                    paramTypes.add(cleanParam);
+                    typeOnly = cleanParam;
                 }
             } else {
-                paramTypes.add(cleanParam);
+                typeOnly = cleanParam;
             }
+            paramTypes.add(eraseRawParameterTypeString(typeOnly));
         }
 
         return name + "(" + String.join(",", paramTypes) + ")";
+    }
+
+    private static List<String> splitParametersSafely(String params) {
+        List<String> rawParams = new ArrayList<>();
+        int angleDepth = 0;
+        int parenDepth = 0;
+        int braceDepth = 0;
+        int start = 0;
+        int len = params.length();
+        for (int i = 0; i < len; i++) {
+            char c = params.charAt(i);
+            if (c == '"' || c == '\'') {
+                i = skipQuotedLiteral(params, i, c) - 1;
+                continue;
+            }
+            if (c == '<') angleDepth++;
+            else if (c == '>' && angleDepth > 0) angleDepth--;
+            else if (c == '(') parenDepth++;
+            else if (c == ')' && parenDepth > 0) parenDepth--;
+            else if (c == '{') braceDepth++;
+            else if (c == '}' && braceDepth > 0) braceDepth--;
+            else if (c == ',' && angleDepth == 0 && parenDepth == 0 && braceDepth == 0) {
+                rawParams.add(params.substring(start, i).trim());
+                start = i + 1;
+            }
+        }
+        if (start < len) {
+            rawParams.add(params.substring(start).trim());
+        }
+        return rawParams;
+    }
+
+    private static int skipQuotedLiteral(String input, int openIndex, char quoteChar) {
+        int i = openIndex + 1;
+        int len = input.length();
+        while (i < len) {
+            char ch = input.charAt(i++);
+            if (ch == '\\' && i < len) {
+                i++;
+            } else if (ch == quoteChar) {
+                break;
+            }
+        }
+        return i;
+    }
+
+    private static String stripTypeAnnotations(String input) {
+        if (input == null || input.indexOf('@') < 0) {
+            return input == null ? "" : input;
+        }
+        StringBuilder out = new StringBuilder(input.length());
+        int i = 0;
+        int len = input.length();
+        while (i < len) {
+            char c = input.charAt(i);
+            if (c == '"' || c == '\'') {
+                int end = skipQuotedLiteral(input, i, c);
+                out.append(input, i, end);
+                i = end;
+                continue;
+            }
+            if (c == '@') {
+                i++;
+                while (i < len && (Character.isJavaIdentifierPart(input.charAt(i)) || input.charAt(i) == '.')) {
+                    i++;
+                }
+                while (i < len && Character.isWhitespace(input.charAt(i))) {
+                    i++;
+                }
+                if (i < len && input.charAt(i) == '(') {
+                    int parenDepth = 1;
+                    i++;
+                    while (i < len && parenDepth > 0) {
+                        char pc = input.charAt(i++);
+                        if (pc == '"' || pc == '\'') {
+                            i = skipQuotedLiteral(input, i - 1, pc);
+                        } else if (pc == '(') {
+                            parenDepth++;
+                        } else if (pc == ')') {
+                            parenDepth--;
+                        }
+                    }
+                }
+                while (i < len && Character.isWhitespace(input.charAt(i))) {
+                    i++;
+                }
+                continue;
+            }
+            out.append(c);
+            i++;
+        }
+        return out.toString();
+    }
+
+    private static String eraseRawParameterTypeString(String typeStr) {
+        if (typeStr == null || typeStr.isEmpty()) {
+            return "";
+        }
+        StringBuilder noGenerics = new StringBuilder(typeStr.length());
+        int angleDepth = 0;
+        for (int i = 0; i < typeStr.length(); i++) {
+            char c = typeStr.charAt(i);
+            if (c == '<') {
+                angleDepth++;
+            } else if (c == '>') {
+                if (angleDepth > 0) {
+                    angleDepth--;
+                }
+            } else if (angleDepth == 0) {
+                noGenerics.append(c);
+            }
+        }
+        String normalized = noGenerics.toString().replaceAll("\\s+", "");
+        if (normalized.endsWith("...")) {
+            normalized = normalized.substring(0, normalized.length() - 3) + "[]";
+        }
+        return normalized;
     }
 
     private static boolean isValidJavaIdentifier(String s) {

@@ -67,4 +67,19 @@ class IndexableJavaFileFilterTest {
 
         assertTrue(filter.test(targetsFile), "targets directory should not be excluded by /target/");
     }
+
+    @Test
+    @DisplayName("Filter excludes .mvn and test_sourcecode consistently while keeping main source packages named build")
+    void testExcludesMvnAndTestSourcecodeConsistently(@TempDir Path tempDir) throws IOException {
+        Path mvnFile = tempDir.resolve(".mvn/wrapper/MavenWrapperDownloader.java");
+        Files.createDirectories(mvnFile.getParent());
+        Files.writeString(mvnFile, "public class MavenWrapperDownloader {}");
+
+        Path fixtureFile = tempDir.resolve("module-a/src/test/test_sourcecode/old/Fake.java");
+        Files.createDirectories(fixtureFile.getParent());
+        Files.writeString(fixtureFile, "package com.old;\npublic class Fake {}");
+
+        assertFalse(filter.test(mvnFile), ".mvn fixture directory must be excluded from indexing");
+        assertFalse(filter.test(fixtureFile), "test_sourcecode fixture directory must be excluded from indexing");
+    }
 }

@@ -1,5 +1,6 @@
 package com.shravan.jcode_intelligence.service.streaming;
 
+import com.shravan.jcode_intelligence.graph.CodeGraphService;
 import com.shravan.jcode_intelligence.model.calls.CallSiteRecord;
 import com.shravan.jcode_intelligence.parser.CallSiteExtractor;
 import com.shravan.jcode_intelligence.sparse.store.CallSiteIndexStore;
@@ -128,6 +129,7 @@ public class StreamingIndexingService {
     private final LuceneGenerationStore luceneGenerationStore;
     private final CallSiteExtractor callSiteExtractor;
     private final CallSiteIndexStore callSiteIndexStore;
+    private final CodeGraphService codeGraphService;
 
     @Autowired
     public StreamingIndexingService(
@@ -144,7 +146,8 @@ public class StreamingIndexingService {
             @Autowired(required = false) MemoryClassificationConfig memoryClassificationConfig,
             @Autowired(required = false) LuceneGenerationStore luceneGenerationStore,
             @Autowired(required = false) CallSiteExtractor callSiteExtractor,
-            @Autowired(required = false) CallSiteIndexStore callSiteIndexStore) {
+            @Autowired(required = false) CallSiteIndexStore callSiteIndexStore,
+            @Autowired(required = false) CodeGraphService codeGraphService) {
         this.parser = Objects.requireNonNull(parser, "parser must not be null");
         this.converter = Objects.requireNonNull(converter, "converter must not be null");
         this.budgetValidator = Objects.requireNonNull(budgetValidator, "budgetValidator must not be null");
@@ -160,6 +163,28 @@ public class StreamingIndexingService {
         this.luceneGenerationStore = luceneGenerationStore;
         this.callSiteExtractor = callSiteExtractor;
         this.callSiteIndexStore = callSiteIndexStore;
+        this.codeGraphService = codeGraphService;
+    }
+
+    public StreamingIndexingService(
+            JavaProjectParser parser,
+            DocumentConverter converter,
+            EmbeddingBudgetValidator budgetValidator,
+            PackageSummaryGenerator packageSummaryGenerator,
+            LargeRepoIndexingConfig largeRepoConfig,
+            ChunkingConfig chunkingConfig,
+            EmbeddingQueue embeddingQueue,
+            ObjectProvider<EmbeddingModel> embeddingModelProvider,
+            RepositoryManagementService repositoryManagementService,
+            BatchEmbeddingHelper batchEmbeddingHelper,
+            MemoryClassificationConfig memoryClassificationConfig,
+            LuceneGenerationStore luceneGenerationStore,
+            CallSiteExtractor callSiteExtractor,
+            CallSiteIndexStore callSiteIndexStore) {
+        this(parser, converter, budgetValidator, packageSummaryGenerator,
+                largeRepoConfig, chunkingConfig, embeddingQueue, embeddingModelProvider,
+                repositoryManagementService, batchEmbeddingHelper, memoryClassificationConfig,
+                luceneGenerationStore, callSiteExtractor, callSiteIndexStore, null);
     }
 
     public StreamingIndexingService(
@@ -326,11 +351,12 @@ public class StreamingIndexingService {
             }
         }
 
-        // Register job with worker and sub-batch hints and an unbounded total hint
-        embeddingQueue.registerJob(jobId, repoId, configuredWorkers, maxSubBatchSize, Integer.MAX_VALUE);
-        log.info(
-                "[LARGE REPO - STREAMING STEP 1] Registered streaming job '{}' for repository '{}' (workers: {}, subBatchSize: {}, pass threshold: {})",
-                jobId, repoId, configuredWorkers, maxSubBatchSize, threshold);
+        String stagedSparseGenId = (sparseSession != null) ? sparseSession.getGenerationName() : null;
+        String graphGenId = (stagedSparseGenId != null)
+                ? stagedSparseGenId
+                : ((callSiteSession != null) ? callSiteSession.getGenerationId() : java.util.UUID.randomUUID().toString());
+        CodeGraphService.StreamingGraphSession graphSession = null;
+        boolean jobRegistered = false;
 
         Semaphore semaphore = new Semaphore(configuredWorkers);
         AtomicReference<Throwable> firstFailureRef = new AtomicReference<>();
@@ -351,6 +377,15 @@ public class StreamingIndexingService {
         int passCounter = 0;
 
         try {
+            embeddingQueue.registerJob(jobId, repoId, configuredWorkers, maxSubBatchSize, Integer.MAX_VALUE);
+            jobRegistered = true;
+            log.info(
+                    "[LARGE REPO - STREAMING STEP 1] Registered streaming job '{}' for repository '{}' (workers: {}, subBatchSize: {}, pass threshold: {})",
+                    jobId, repoId, configuredWorkers, maxSubBatchSize, threshold);
+            if (codeGraphService != null) {
+                graphSession = codeGraphService.startStreamingSession(
+                        repoId, graphGenId, jobId, stagedSparseGenId, revision, projectRoot, eligibleFiles);
+            }
             if (repositoryManagementService != null) {
                 preExistingVectorIds = repositoryManagementService.getRepositoryVectorIds(repoId);
                 if (preExistingVectorIds == null) {
@@ -374,6 +409,9 @@ public class StreamingIndexingService {
                         List<CallSiteRecord> fileCallSites = resolvedCallSiteExtractor.extractFromFile(callSiteCtx, file);
                         callSiteIndexStore.addRecords(callSiteSession, fileCallSites);
                     }
+                    if (graphSession != null) {
+                        codeGraphService.recordStreamingFileAst(graphSession, file);
+                    }
                     processedFiles++;
                     if (fileChunks != null && !fileChunks.isEmpty()) {
                         packageAccumulator.accumulate(fileChunks);
@@ -395,7 +433,7 @@ public class StreamingIndexingService {
                                 passCounter);
                         flushChunkSlice(slice, repoId, jobId, maxSubBatchSize, semaphore, executor,
                                 inFlightFutures, firstFailureRef, helper, totalSubmittedDocs, totalBatchesDispatched,
-                                passCounter, sparseSession);
+                                passCounter, sparseSession, graphSession);
                     }
                 }
             }
@@ -421,7 +459,7 @@ public class StreamingIndexingService {
                         chunkBuffer.size());
                 flushChunkSlice(slice, repoId, jobId, maxSubBatchSize, semaphore, executor,
                         inFlightFutures, firstFailureRef, helper, totalSubmittedDocs, totalBatchesDispatched,
-                        passCounter, sparseSession);
+                        passCounter, sparseSession, graphSession);
             }
 
             // Reclaim all permits to ensure all in-flight worker tasks have finished execution
@@ -445,10 +483,17 @@ public class StreamingIndexingService {
                 persistedRecordIds = Collections.emptySet();
             }
 
+            // Stage cross-file code-graph edges before sparse/call-site publication
+            if (graphSession != null && codeGraphService != null) {
+                codeGraphService.stageStreamingEdgesBeforePublication(graphSession);
+            }
+
             // Publish sparse generation after the persistence wait
+            boolean sparsePublished = false;
             if (sparseSession != null && luceneGenerationStore != null) {
                 try {
                     luceneGenerationStore.publishGeneration(sparseSession);
+                    sparsePublished = true;
                     log.info("[STREAMING SPARSE PUBLISH COMPLETE] Published sparse generation '{}' for repository '{}'",
                             sparseSession.getGenerationName(), repoId);
                     sparseSession = null;
@@ -470,8 +515,18 @@ public class StreamingIndexingService {
                             repoId, e.getMessage(), e);
                     callSiteIndexStore.discardGeneration(callSiteSession);
                     callSiteSession = null;
+                    if (sparsePublished && graphSession != null && codeGraphService != null) {
+                        codeGraphService.discardStreamingSession(graphSession,
+                                "Call-site publish failed: " + e.getMessage());
+                        graphSession = null;
+                    }
                     throw new RuntimeException("Call-site publish failed after streaming persistence: " + e.getMessage(), e);
                 }
+            }
+
+            if (graphSession != null && codeGraphService != null) {
+                codeGraphService.completeStreamingPublication(graphSession);
+                graphSession = null;
             }
 
             // Post-success cleanup for re-indexing: remove obsolete dense rows from previous runs
@@ -516,20 +571,25 @@ public class StreamingIndexingService {
             }
             shutdownAndAwaitTermination(executor);
 
-            // 2. Mark job as failed in queue so writers discard drained batches
-            embeddingQueue.failJob(jobId, firstFailureRef.get());
-
-            // 3. Await in-flight persistence settlement before rolling back
+            // 2. Mark job as failed in queue and await persistence settlement only if job registration succeeded
             boolean settled = false;
-            try {
-                embeddingQueue.awaitJobSettled(jobId, Duration.ofSeconds(30));
-                settled = true;
-            } catch (Exception settleEx) {
-                log.warn("Timed out or interrupted waiting for in-flight persistence to settle for job '{}': {}",
-                        jobId, settleEx.getMessage());
+            if (jobRegistered) {
+                embeddingQueue.failJob(jobId, firstFailureRef.get());
+                try {
+                    embeddingQueue.awaitJobSettled(jobId, Duration.ofSeconds(30));
+                    settled = true;
+                } catch (Exception settleEx) {
+                    log.warn("Timed out or interrupted waiting for in-flight persistence to settle for job '{}': {}",
+                            jobId, settleEx.getMessage());
+                }
             }
 
-            // 4. Discard uncommitted sparse and call-site sessions
+            // 4. Discard uncommitted sparse, call-site, and code-graph sessions
+            if (graphSession != null && codeGraphService != null) {
+                codeGraphService.discardStreamingSession(graphSession,
+                        "Streaming indexing failed before publication: " + t.getMessage());
+                graphSession = null;
+            }
             if (callSiteSession != null && callSiteIndexStore != null) {
                 try {
                     callSiteIndexStore.discardGeneration(callSiteSession);
@@ -661,7 +721,8 @@ public class StreamingIndexingService {
             AtomicInteger totalSubmittedDocs,
             AtomicInteger totalBatchesDispatched,
             int passNumber,
-            LuceneGenerationStore.StagingSession sparseSession
+            LuceneGenerationStore.StagingSession sparseSession,
+            CodeGraphService.StreamingGraphSession graphSession
     ) {
         if (slice == null || slice.isEmpty()) {
             return;
@@ -700,6 +761,9 @@ public class StreamingIndexingService {
             } catch (IOException e) {
                 throw new RuntimeException("Failed to stage sparse documents for pass " + passNumber, e);
             }
+        }
+        if (graphSession != null && codeGraphService != null) {
+            codeGraphService.stageStreamingDocumentsSlice(graphSession, docs);
         }
 
         int docCount = docs.size();

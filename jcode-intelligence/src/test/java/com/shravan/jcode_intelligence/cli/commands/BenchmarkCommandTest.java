@@ -18,6 +18,8 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
@@ -366,9 +368,23 @@ class BenchmarkCommandTest {
 
         BenchmarkCommand cmd = new BenchmarkCommand(mockClient, context, consoleUI,
                 new Scanner(new ByteArrayInputStream(new byte[0])));
-        CommandResult result = cmd.execute(List.of("javaparser", "--suite", "default", "--generate"));
+        PrintStream origOut = System.out;
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        CommandResult result;
+        try {
+            System.setOut(new PrintStream(baos, true, StandardCharsets.UTF_8));
+            result = cmd.execute(List.of("javaparser", "--suite", "default", "--generate", "--details"));
+        } finally {
+            System.setOut(origOut);
+        }
 
         assertEquals(CommandResult.SUCCESS, result);
+        String out = baos.toString(StandardCharsets.UTF_8);
+        assertTrue(out.contains("Generation Quality & Semantic Evaluation"));
+        assertTrue(out.contains("Question Results (1-1 of 1)"));
+        assertTrue(out.contains("Generation Status: SUCCESS"));
+        assertTrue(out.contains("Faithfulness: 95.0%"));
+        assertTrue(out.contains("Citations: 1 attempted, 1 valid syntax, 1 structurally valid"));
     }
 
     @Test
@@ -415,10 +431,23 @@ class BenchmarkCommandTest {
         BenchmarkCommand cmd = new BenchmarkCommand(mockClient, context, consoleUI,
                 new Scanner(new ByteArrayInputStream(new byte[0])));
 
-        // topK = 50 specified in CLI arguments
-        CommandResult result = cmd.execute(List.of("javaparser", "--suite", "default", "--top-k", "50"));
+        // topK = 50 specified in CLI arguments with --details to verify Question Results table rendering
+        PrintStream origOut = System.out;
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        CommandResult result;
+        try {
+            System.setOut(new PrintStream(baos, true, StandardCharsets.UTF_8));
+            result = cmd.execute(List.of("javaparser", "--suite", "default", "--top-k", "50", "--details"));
+        } finally {
+            System.setOut(origOut);
+        }
 
         assertEquals(CommandResult.SUCCESS, result);
+        String out = baos.toString(StandardCharsets.UTF_8);
+        assertTrue(out.contains("Question Results (1-1 of 1)"));
+        assertTrue(out.contains("How are visitors printed?"));
+        assertTrue(out.contains("PrintVisitor.java"));
+        assertTrue(out.contains("visit"));
     }
 
     @Test
@@ -471,7 +500,236 @@ class BenchmarkCommandTest {
         BenchmarkCommand cmd = new BenchmarkCommand(mockClient, context, consoleUI,
                 new Scanner(new ByteArrayInputStream(new byte[0])));
 
-        CommandResult result = cmd.execute(List.of("jp2", "--suite", "default", "--top-k", "50"));
+        PrintStream origOut = System.out;
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        CommandResult result;
+        try {
+            System.setOut(new PrintStream(baos, true, StandardCharsets.UTF_8));
+            result = cmd.execute(List.of("jp2", "--suite", "default", "--top-k", "50", "--details"));
+        } finally {
+            System.setOut(origOut);
+        }
+
         assertEquals(CommandResult.SUCCESS, result);
+        String out = baos.toString(StandardCharsets.UTF_8);
+        assertTrue(out.contains("Question Results (1-2 of 2)"));
+        assertTrue(out.contains("[1/2] Where is LexicalPreservingPrinter implemented?"));
+        assertTrue(out.contains("[2/2] Trace the LexicalPreservingPrinter setup and print workflow"));
+        assertTrue(out.contains("CompleteTest.java"));
+        assertTrue(out.contains("print"));
+    }
+
+    @Test
+    @DisplayName("Interactive HYBRID_RRF prompts y/n for Graph RAG mode and respects both y and n")
+    void testInteractiveHybridRrfPromptsGraphYesAndNo() {
+        AtomicReference<BenchmarkRequest> captured = new AtomicReference<>();
+        ApiClient mockClient = new ApiClient("http://localhost:8080") {
+            @Override
+            public BenchmarkResponse runBenchmark(BenchmarkRequest request) {
+                captured.set(request);
+                BenchmarkSummaryDTO summary = new BenchmarkSummaryDTO();
+                summary.setTotalQueries(1);
+                summary.setSuccessfulQueries(1);
+                return new BenchmarkResponse(request.getRepositoryName(), "default", "HYBRID_RRF", 5, summary, List.of());
+            }
+        };
+
+        // Non-graph selection: repo, mode=1, topK="", strategy="HYBRID_RRF", graph="n", generate=""
+        String inputNoGraph = String.join("\n", "javaparser", "1", "", "HYBRID_RRF", "n", "") + "\n";
+        BenchmarkCommand cmdNo = new BenchmarkCommand(mockClient, context, consoleUI,
+                new Scanner(new ByteArrayInputStream(inputNoGraph.getBytes(StandardCharsets.UTF_8))));
+        assertEquals(CommandResult.SUCCESS, cmdNo.execute(List.of()));
+        assertEquals("HYBRID_RRF", captured.get().getRetrievalConfiguration());
+        assertEquals(Boolean.FALSE, captured.get().getGraphEnabled());
+
+        // With-graph selection: graph="y"
+        String inputWithGraph = String.join("\n", "javaparser", "1", "", "HYBRID_RRF", "y", "") + "\n";
+        BenchmarkCommand cmdYes = new BenchmarkCommand(mockClient, context, consoleUI,
+                new Scanner(new ByteArrayInputStream(inputWithGraph.getBytes(StandardCharsets.UTF_8))));
+        assertEquals(CommandResult.SUCCESS, cmdYes.execute(List.of()));
+        assertEquals("HYBRID_RRF", captured.get().getRetrievalConfiguration());
+        assertEquals(Boolean.TRUE, captured.get().getGraphEnabled());
+
+        // Blank Enter selection: leaves graphEnabled null so server configuration applies
+        String inputServerDefault = String.join("\n", "javaparser", "1", "", "HYBRID_RRF", "", "") + "\n";
+        BenchmarkCommand cmdDefault = new BenchmarkCommand(mockClient, context, consoleUI,
+                new Scanner(new ByteArrayInputStream(inputServerDefault.getBytes(StandardCharsets.UTF_8))));
+        assertEquals(CommandResult.SUCCESS, cmdDefault.execute(List.of()));
+        assertEquals("HYBRID_RRF", captured.get().getRetrievalConfiguration());
+        assertNull(captured.get().getGraphEnabled(),
+                "Blank answer to interactive Graph RAG prompt must leave graphEnabled unset for server default");
+    }
+
+    @Test
+    @DisplayName("Supports --graph, --no-graph, --strategy, and --top-k CLI flags without adding numeric args as questions")
+    void testCliGraphFlagsAndStrategyOptions() {
+        AtomicReference<BenchmarkRequest> captured = new AtomicReference<>();
+        ApiClient mockClient = new ApiClient("http://localhost:8080") {
+            @Override
+            public BenchmarkResponse runBenchmark(BenchmarkRequest request) {
+                captured.set(request);
+                BenchmarkSummaryDTO summary = new BenchmarkSummaryDTO();
+                summary.setTotalQueries(1);
+                summary.setSuccessfulQueries(1);
+                return new BenchmarkResponse(request.getRepositoryName(), "default",
+                        request.getRetrievalConfiguration(), request.getTopK(), summary, List.of());
+            }
+        };
+
+        BenchmarkCommand cmdNoGraph = new BenchmarkCommand(mockClient, context, consoleUI,
+                new Scanner(new ByteArrayInputStream(new byte[0])));
+        cmdNoGraph.execute(List.of("repo-a", "--suite", "default", "--top-k", "15", "--no-graph"));
+        assertEquals("HYBRID_RRF", captured.get().getRetrievalConfiguration());
+        assertEquals(Boolean.FALSE, captured.get().getGraphEnabled());
+        assertEquals(15, captured.get().getTopK());
+        assertTrue(captured.get().getQuestions().isEmpty());
+
+        BenchmarkCommand cmdGraph = new BenchmarkCommand(mockClient, context, consoleUI,
+                new Scanner(new ByteArrayInputStream(new byte[0])));
+        cmdGraph.execute(List.of("repo-a", "--suite", "default", "--strategy", "HYBRID_RRF", "--graph"));
+        assertEquals("HYBRID_RRF", captured.get().getRetrievalConfiguration());
+        assertEquals(Boolean.TRUE, captured.get().getGraphEnabled());
+    }
+
+    @Test
+    @DisplayName("Truncates Question Results behind collapsed dropdown by default and expands via prompt or benchmark details subcommand")
+    void testQuestionResultsCollapsedAndExpandableViaDetailsSubcommand() {
+        List<QueryBenchmarkResultDTO> results = new ArrayList<>();
+        for (int i = 1; i <= 12; i++) {
+            List<RetrievedChunkDTO> chunks = List.of(new RetrievedChunkDTO(
+                    "chunk-" + i,
+                    "src/main/java/com/acme/Service" + i + ".java",
+                    "Service" + i,
+                    "process" + i,
+                    "METHOD",
+                    1,
+                    i % 2 == 0,
+                    3
+            ));
+            QueryBenchmarkResultDTO qr = new QueryBenchmarkResultDTO(
+                    "Q" + i,
+                    "How does Service" + i + " process requests?",
+                    "Category",
+                    "EXPLAIN_METHOD",
+                    "EXPLAIN_METHOD",
+                    true,
+                    "SUCCESS",
+                    null,
+                    chunks,
+                    null,
+                    null
+            );
+            qr.setHasGroundTruth(true);
+            results.add(qr);
+        }
+
+        BenchmarkSummaryDTO summary = new BenchmarkSummaryDTO();
+        summary.setTotalQueries(12);
+        summary.setSuccessfulQueries(12);
+        summary.setHasGroundTruth(true);
+        summary.setHitRateAt5(0.5);
+
+        BenchmarkResponse response = new BenchmarkResponse("repo-x", "default", "HYBRID_RRF", 5, summary, results);
+        response.setGraphEnabled(true);
+
+        ApiClient mockClient = new ApiClient("http://localhost:8080") {
+            @Override
+            public BenchmarkResponse runBenchmark(BenchmarkRequest request) {
+                return response;
+            }
+        };
+
+        PrintStream origOut = System.out;
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        try {
+            System.setOut(new PrintStream(baos, true, StandardCharsets.UTF_8));
+            BenchmarkCommand cmd = new BenchmarkCommand(mockClient, context, consoleUI,
+                    new Scanner(new ByteArrayInputStream(new byte[0])));
+            cmd.execute(List.of("repo-x", "--suite", "default", "--strategy", "HYBRID_RRF", "--graph"));
+
+            String collapsedOut = baos.toString(StandardCharsets.UTF_8);
+            assertTrue(collapsedOut.contains("12 total, collapsed preview: first 5"));
+            assertTrue(collapsedOut.contains("7 more question(s) hidden"));
+            assertFalse(collapsedOut.contains("[12/12]"));
+            assertSame(response, context.getLastBenchmarkResponse());
+
+            // Expand specific range via subcommand: benchmark details 7-8
+            baos.reset();
+            assertEquals(CommandResult.SUCCESS, cmd.execute(List.of("details", "7-8")));
+            String expandedOut = baos.toString(StandardCharsets.UTF_8);
+            assertTrue(expandedOut.contains("Question Results (7-8 of 12)"));
+            assertTrue(expandedOut.contains("[7/12] How does Service7"));
+            assertTrue(expandedOut.contains("[8/12] How does Service8"));
+            assertFalse(expandedOut.contains("[9/12]"));
+        } finally {
+            System.setOut(origOut);
+        }
+    }
+
+    @Test
+    @DisplayName("Allows 'results' as repository name with benchmark args and avoids consuming stdin after argument-driven preview")
+    void testResultsRepoNameDispatchAndNonBlockingPreviewAndRangeClamping() {
+        AtomicReference<BenchmarkRequest> captured = new AtomicReference<>();
+        List<QueryBenchmarkResultDTO> results = new ArrayList<>();
+        for (int i = 1; i <= 6; i++) {
+            QueryBenchmarkResultDTO qr = new QueryBenchmarkResultDTO(
+                    "Q" + i, "Query " + i, "Cat", "CLASS", "CLASS", true, "SUCCESS", null, List.of(), null, null);
+            qr.setGraphStatus("NOT_INDEXED");
+            qr.setGraphFallbackReason("No active graph");
+            results.add(qr);
+        }
+        BenchmarkSummaryDTO summary = new BenchmarkSummaryDTO();
+        summary.setTotalQueries(6);
+        summary.setSuccessfulQueries(6);
+        summary.setHasGroundTruth(false);
+
+        BenchmarkResponse response = new BenchmarkResponse("results", "default", "HYBRID_RRF", 5, summary, results);
+        response.setEffectiveStrategy("HYBRID");
+        response.setGraphEnabled(true);
+        response.setGraphStatus("NOT_INDEXED");
+        response.setGraphFallbackReason("No active graph");
+
+        ApiClient mockClient = new ApiClient("http://localhost:8080") {
+            @Override
+            public BenchmarkResponse runBenchmark(BenchmarkRequest request) {
+                captured.set(request);
+                return response;
+            }
+        };
+
+        // Pre-populate scanner with a subsequent shell command that MUST NOT be consumed by preview prompt
+        Scanner sharedScanner = new Scanner(new ByteArrayInputStream(
+                "next-shell-command\n".getBytes(StandardCharsets.UTF_8)));
+        BenchmarkCommand cmd = new BenchmarkCommand(mockClient, context, consoleUI, sharedScanner);
+
+        PrintStream origOut = System.out;
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        try {
+            System.setOut(new PrintStream(baos, true, StandardCharsets.UTF_8));
+            CommandResult res = cmd.execute(List.of("results", "--suite", "default", "--strategy", "HYBRID_RRF", "--graph"));
+            assertEquals(CommandResult.SUCCESS, res);
+            assertEquals("results", captured.get().getRepositoryName());
+            assertEquals("next-shell-command", sharedScanner.nextLine(),
+                    "Argument-driven preview must return without consuming stdin");
+
+            String out = baos.toString(StandardCharsets.UTF_8);
+            assertTrue(out.contains("Enabled (NOT_INDEXED)"));
+            assertTrue(out.contains("Graph RAG fallback (NOT_INDEXED): No active graph"));
+
+            baos.reset();
+            assertEquals(CommandResult.SUCCESS, cmd.execute(List.of("--repo", "details", "--suite", "default")));
+            assertEquals("details", captured.get().getRepositoryName());
+
+            baos.reset();
+            assertEquals(CommandResult.SUCCESS, cmd.execute(List.of("details", "1")));
+            assertTrue(baos.toString(StandardCharsets.UTF_8).contains("Graph: NOT_INDEXED - No active graph"));
+        } finally {
+            System.setOut(origOut);
+        }
+
+        // Range clamping: reversed range preserved & negative extreme avoids Integer.MIN_VALUE - 1 overflow
+        assertArrayEquals(new int[] { 0, 4 }, BenchmarkCommand.parseQuestionRange("5-1", 10));
+        assertArrayEquals(new int[] { 0, 0 }, BenchmarkCommand.parseQuestionRange("1-" + Integer.MIN_VALUE, 5));
+        assertArrayEquals(new int[] { 1, 4 }, BenchmarkCommand.parseQuestionRange("2-999", 5));
     }
 }

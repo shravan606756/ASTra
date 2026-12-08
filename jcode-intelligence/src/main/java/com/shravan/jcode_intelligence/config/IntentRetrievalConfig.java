@@ -81,6 +81,10 @@ public class IntentRetrievalConfig {
     public static final double BASELINE_SYMBOL_BONUS_CLASS = 80.0;
     public static final boolean BASELINE_DIVERSITY_ENABLED = false;
     public static final int BASELINE_MAX_SIBLING_CHUNKS = 2;
+    public static final int BASELINE_MAX_CLASS_HELPER_CHUNKS = 4;
+    public static final int BASELINE_MAX_GRAPH_EVIDENCE_SLOTS = 5;
+    public static final int BASELINE_PRIMARY_ANCHOR_FLOOR = 5;
+    public static final double BASELINE_STRONG_GRAPH_MIN_SCORE = 0.40;
 
     @Value("${astra.retrieval.raw-fetch-multiplier:2}")
     private int rawFetchMultiplier = BASELINE_RAW_FETCH_MULTIPLIER;
@@ -117,6 +121,18 @@ public class IntentRetrievalConfig {
 
     @Value("${astra.retrieval.rerank.max-sibling-chunks:2}")
     private int maxSiblingChunks = BASELINE_MAX_SIBLING_CHUNKS;
+
+    @Value("${astra.retrieval.rerank.max-class-helper-chunks:4}")
+    private int maxClassHelperChunks = BASELINE_MAX_CLASS_HELPER_CHUNKS;
+
+    @Value("${astra.retrieval.rerank.max-graph-evidence-slots:5}")
+    private int maxGraphEvidenceSlots = BASELINE_MAX_GRAPH_EVIDENCE_SLOTS;
+
+    @Value("${astra.retrieval.rerank.primary-anchor-floor:5}")
+    private int primaryAnchorFloor = BASELINE_PRIMARY_ANCHOR_FLOOR;
+
+    @Value("${astra.retrieval.rerank.strong-graph-min-score:0.40}")
+    private double strongGraphMinScore = BASELINE_STRONG_GRAPH_MIN_SCORE;
 
     @Value("${astra.debug.intent:true}")
     private boolean debugIntentEnabled;
@@ -410,6 +426,40 @@ public class IntentRetrievalConfig {
 
     public void setMaxSiblingChunks(int maxSiblingChunks) {
         this.maxSiblingChunks = maxSiblingChunks;
+    }
+
+    public int getMaxClassHelperChunks() {
+        return maxClassHelperChunks;
+    }
+
+    public void setMaxClassHelperChunks(int maxClassHelperChunks) {
+        this.maxClassHelperChunks = Math.max(1, maxClassHelperChunks);
+    }
+
+    public int getMaxGraphEvidenceSlots() {
+        return maxGraphEvidenceSlots;
+    }
+
+    public void setMaxGraphEvidenceSlots(int maxGraphEvidenceSlots) {
+        this.maxGraphEvidenceSlots = Math.max(0, maxGraphEvidenceSlots);
+    }
+
+    public int getPrimaryAnchorFloor() {
+        return primaryAnchorFloor;
+    }
+
+    public void setPrimaryAnchorFloor(int primaryAnchorFloor) {
+        this.primaryAnchorFloor = Math.max(1, primaryAnchorFloor);
+    }
+
+    public double getStrongGraphMinScore() {
+        return strongGraphMinScore;
+    }
+
+    public void setStrongGraphMinScore(double strongGraphMinScore) {
+        if (Double.isFinite(strongGraphMinScore) && strongGraphMinScore >= 0.0) {
+            this.strongGraphMinScore = strongGraphMinScore;
+        }
     }
 
     // ── Chunk-Type Weights per Intent ─────────────────────────

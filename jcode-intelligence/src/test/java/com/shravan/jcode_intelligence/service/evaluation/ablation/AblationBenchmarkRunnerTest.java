@@ -1028,6 +1028,70 @@ class AblationBenchmarkRunnerTest {
                 () -> mixedGenRunner.runArms(suite, List.of(AblationArm.A2), retOnlyCfg));
         assertEquals(0.25, rc1.getGraphMinScoreThreshold(), 1e-9,
                 "Original graphMinScoreThreshold must be restored even when ablation run throws");
+
+        // 6. Tier 3 shared minScoreThreshold scales dynamically with hopDecay^min(2, maxHops) and stays AVAILABLE
+        RetrievalConfig rcTier3 = new RetrievalConfig();
+        rcTier3.setGraphMaxHops(2);
+        rcTier3.setGraphHopDecay(0.45);
+        rcTier3.setGraphMinScoreThreshold(0.25);
+        com.shravan.jcode_intelligence.graph.CodeGraphStore tier3Store =
+                org.mockito.Mockito.mock(com.shravan.jcode_intelligence.graph.CodeGraphStore.class);
+        org.mockito.Mockito.when(tier3Store.getActiveGeneration("ablation-repo")).thenReturn(Optional.of(
+                new com.shravan.jcode_intelligence.graph.GraphGenerationRecord(
+                        "ablation-repo", "g1", "j1", "s1", "rev", 1L,
+                        com.shravan.jcode_intelligence.graph.GraphGenerationStatus.ACTIVE,
+                        true, null, true, 5, 5)));
+        org.mockito.Mockito.when(tier3Store.countEdgesByTier("ablation-repo", "g1", 3)).thenReturn(4);
+        double[] observedMinThresholdDuringRun = new double[] { -1.0 };
+        RetrievalService thresholdCapturingService = new RetrievalService() {
+            @Override
+            public RetrievalDiagnostics retrieveWithDiagnostics(String query, int topK, String repositoryId,
+                                                                ChatMode mode, RetrievalStrategy strategy,
+                                                                String rerankingStrategy) {
+                observedMinThresholdDuringRun[0] = rcTier3.getGraphMinScoreThreshold();
+                return new RetrievalDiagnostics(List.of(docA), List.of(docA), Map.of("vector", 1, "graph", 1),
+                        QueryIntent.METHOD, strategy, rerankingStrategy, 5L, 3L, 1L,
+                        rerankingStrategy, "COHERENT", 512, 1, null, null);
+            }
+            @Override public List<Document> retrieve(String query, int topK, String repositoryId, ChatMode mode, RetrievalStrategy strategy) { return List.of(); }
+            @Override public List<Document> retrieve(String query, int topK, String repositoryId, ChatMode mode) { return List.of(); }
+            @Override public List<Document> retrieve(String query, int topK, String repositoryId) { return List.of(); }
+            @Override public List<Document> retrieve(String query, int topK) { return List.of(); }
+            @Override public List<Document> retrieve(String query) { return List.of(); }
+        };
+        AblationBenchmarkRunner tier3Runner = new AblationBenchmarkRunner(
+                thresholdCapturingService, new RetrievalEvaluator(), pb, rcTier3, ic, tier3Store, null);
+        AblationSuiteReport tier3Report = tier3Runner.runArms(
+                suite, List.of(AblationArm.A9, AblationArm.A10), retOnlyCfg);
+        double expectedTier3Threshold = 0.25 * 0.45 * 0.45 - 1e-4;
+        assertEquals(expectedTier3Threshold, observedMinThresholdDuringRun[0], 1e-9,
+                "Tier 3 shared threshold must derive dynamically from HEURISTIC weight and hopDecay^2");
+        assertTrue(tier3Report.tier3ComparisonStatus().startsWith("AVAILABLE"),
+                "Dynamic Tier 3 threshold must keep 2-hop Tier 3 comparison eligible: " + tier3Report.tier3ComparisonStatus());
+        assertEquals(0.25, rcTier3.getGraphMinScoreThreshold(), 1e-9);
+
+        // 7. Graph-disabled arms (A2, A3) remain valid via sparse pinning even if codeGraphStore fails mid-run
+        com.shravan.jcode_intelligence.sparse.store.LuceneGenerationStore stableLucene =
+                org.mockito.Mockito.mock(com.shravan.jcode_intelligence.sparse.store.LuceneGenerationStore.class);
+        org.mockito.Mockito.when(stableLucene.getCurrentGeneration("ablation-repo")).thenReturn(Optional.of("s1"));
+        com.shravan.jcode_intelligence.graph.CodeGraphStore flakyMidRunGraphStore =
+                org.mockito.Mockito.mock(com.shravan.jcode_intelligence.graph.CodeGraphStore.class);
+        org.mockito.Mockito.when(flakyMidRunGraphStore.getActiveGeneration("ablation-repo"))
+                .thenReturn(Optional.of(new com.shravan.jcode_intelligence.graph.GraphGenerationRecord(
+                        "ablation-repo", "g1", "j1", "s1", "rev", 1L,
+                        com.shravan.jcode_intelligence.graph.GraphGenerationStatus.ACTIVE,
+                        true, null, true, 5, 5)))
+                .thenThrow(new RuntimeException("transient graph pool failure"));
+        AblationBenchmarkRunner sparsePinnedRunner = new AblationBenchmarkRunner(
+                zeroDocForA3, new RetrievalEvaluator(), pb, rc1, ic, flakyMidRunGraphStore, null, stableLucene, null);
+        AblationSuiteReport sparseOnlyReport = sparsePinnedRunner.runArms(
+                suite, List.of(AblationArm.A2, AblationArm.A3), retOnlyCfg);
+        assertEquals(2, sparseOnlyReport.armResults().size());
+        assertFalse(sparseOnlyReport.invariants().indexedContentDigest().startsWith("UNAVAILABLE:"),
+                "Sparse-only run must keep sparse publication valid when codeGraphStore degrades mid-run: "
+                        + sparseOnlyReport.invariants().indexedContentDigest());
+        assertEquals(sparseOnlyReport.armResults().get(0).pinnedMetadata().indexedContentDigest(),
+                sparseOnlyReport.armResults().get(1).pinnedMetadata().indexedContentDigest());
     }
 
     private static RetrievalService mockService(Document d, String graphStatus, String fallbackReason) {

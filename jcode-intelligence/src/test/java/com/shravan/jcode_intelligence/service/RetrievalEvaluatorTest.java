@@ -563,6 +563,40 @@ class RetrievalEvaluatorTest {
                 evaluator.checkSymbolMatch("Service", "Service", "Service", "CONSTRUCTOR", "com.acme.Service"));
     }
 
+    @Test
+    @DisplayName("Qualified nested CLASS ground truth rejects unrelated same-simple-name class across packages")
+    void testQualifiedNestedClassRejectsUnrelatedPackageClass() {
+        Document unrelatedTopLevel = new Document("class Inner {}", Map.of(
+                "filePath", "src/main/java/com/other/Inner.java",
+                "packageName", "com.other",
+                "className", "Inner",
+                "elementName", "Inner",
+                "type", "CLASS",
+                "chunkId", "com.other.Inner"
+        ));
+        Document enclosedSimpleNameDoc = new Document("static class Inner {}", Map.of(
+                "filePath", "src/main/java/com/acme/Outer.java",
+                "packageName", "com.acme",
+                "className", "Inner",
+                "elementName", "Inner",
+                "enclosingClass", "Outer",
+                "type", "CLASS",
+                "chunkId", "com.acme.Outer.Inner"
+        ));
+
+        RelevantChunkDefinition gt = new RelevantChunkDefinition(null, "Outer.Inner", null, null, 3);
+
+        QueryQualityMetricsDTO mismatched = evaluator.evaluateQuery(
+                List.of(unrelatedTopLevel), List.of(gt), new ArrayList<>());
+        assertEquals(0.0, mismatched.getContextRecall(), 1e-6,
+                "Top-level com.other.Inner must NOT match qualified GT Outer.Inner");
+
+        QueryQualityMetricsDTO matched = evaluator.evaluateQuery(
+                List.of(enclosedSimpleNameDoc), List.of(gt), new ArrayList<>());
+        assertEquals(1.0, matched.getContextRecall(), 1e-6,
+                "Enclosed Outer.Inner must still match qualified GT Outer.Inner");
+    }
+
     private Document createDocument(String filePath, String className, String elementName) {
         Map<String, Object> meta = new HashMap<>();
         meta.put("filePath", filePath);

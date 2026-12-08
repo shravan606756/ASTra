@@ -897,7 +897,7 @@ public class RetrievalEvaluator {
             String docMethod = String.valueOf(meta.getOrDefault("methodName", ""));
             String docType = String.valueOf(meta.getOrDefault("type", "")).toUpperCase(Locale.ROOT);
 
-            symbolReason = checkSymbolMatch(docElem, docClass, docMethod, docType, gt.getSymbol(), hasGtPath);
+            symbolReason = checkSymbolMatch(meta, docElem, docClass, docMethod, docType, gt.getSymbol(), hasGtPath);
             if (symbolReason == null) {
                 return null;
             }
@@ -993,6 +993,16 @@ public class RetrievalEvaluator {
     }
 
     public String checkSymbolMatch(String docElem, String docClass, String docMethod, String docType, String rawGtSymbol, boolean pathMatched) {
+        return checkSymbolMatch(null, docElem, docClass, docMethod, docType, rawGtSymbol, pathMatched);
+    }
+
+    private String checkSymbolMatch(Map<String, Object> docMeta,
+                                  String docElem,
+                                  String docClass,
+                                  String docMethod,
+                                  String docType,
+                                  String rawGtSymbol,
+                                  boolean pathMatched) {
         if (rawGtSymbol == null || rawGtSymbol.isBlank()) {
             return "BLANK_GT_SYMBOL";
         }
@@ -1017,12 +1027,14 @@ public class RetrievalEvaluator {
 
                 boolean classOk = expectedClass.equalsIgnoreCase(baseClass);
                 if (!classOk) {
+                    boolean qualifiedMatch = docMeta == null
+                            || matchesQualifiedTypeIdentity(docMeta, qualifiedHead, expectedClass, baseClass);
                     boolean isTypeChunk = "CLASS".equals(docType) || "INTERFACE".equals(docType)
                             || "RECORD".equals(docType) || "ENUM".equals(docType);
-                    if (isTypeChunk && !baseGt.isBlank() && baseGt.equalsIgnoreCase(baseClass)) {
+                    if (qualifiedMatch && isTypeChunk && !baseGt.isBlank() && baseGt.equalsIgnoreCase(baseClass)) {
                         return "CLASS_DECLARATION_MATCH";
                     }
-                    if ("CONSTRUCTOR".equals(docType) && !baseGt.isBlank() && baseGt.equalsIgnoreCase(baseClass)) {
+                    if (qualifiedMatch && "CONSTRUCTOR".equals(docType) && !baseGt.isBlank() && baseGt.equalsIgnoreCase(baseClass)) {
                         return "CONSTRUCTOR_MATCH";
                     }
                     return null;
@@ -1067,6 +1079,79 @@ public class RetrievalEvaluator {
             return "FRAGMENT_MATCH";
         }
 
+        return null;
+    }
+
+    private static boolean matchesQualifiedTypeIdentity(Map<String, Object> meta,
+                                                        String qualifiedHead,
+                                                        String qualifierSimple,
+                                                        String docBaseClass) {
+        if (qualifierSimple == null || qualifierSimple.isBlank()) {
+            return true;
+        }
+        String normHead = qualifiedHead.replace('#', '.');
+        String fqn = firstMetaText(meta, "fqn", "qualifiedName");
+        if (fqn != null && (fqn.equalsIgnoreCase(normHead) || fqn.toLowerCase(Locale.ROOT).endsWith("." + normHead.toLowerCase(Locale.ROOT)))) {
+            return true;
+        }
+        String chunkId = firstMetaText(meta, "chunkId");
+        String chunkOwner = (chunkId != null && chunkId.contains("::"))
+                ? chunkId.substring(0, chunkId.indexOf("::"))
+                : null;
+        if (chunkOwner != null && (chunkOwner.equalsIgnoreCase(normHead)
+                || chunkOwner.toLowerCase(Locale.ROOT).endsWith("." + normHead.toLowerCase(Locale.ROOT)))) {
+            return true;
+        }
+        // Enclosing-type qualifier (uppercase identifier such as Outer.Inner): require enclosing identity in metadata
+        if (Character.isUpperCase(qualifierSimple.charAt(0))) {
+            String rawClassName = firstMetaText(meta, "className");
+            if (rawClassName != null && (rawClassName.equalsIgnoreCase(normHead)
+                    || rawClassName.toLowerCase(Locale.ROOT).endsWith("." + normHead.toLowerCase(Locale.ROOT)))) {
+                return true;
+            }
+            String enclosing = firstMetaText(meta, "enclosingClass", "enclosingType", "ownerClass");
+            if (enclosing != null && (enclosing.equalsIgnoreCase(qualifierSimple)
+                    || enclosing.toLowerCase(Locale.ROOT).endsWith("." + qualifierSimple.toLowerCase(Locale.ROOT)))) {
+                return true;
+            }
+            String parentChunkId = firstMetaText(meta, "parentChunkId");
+            if (parentChunkId != null) {
+                String parentOwner = parentChunkId.contains("::")
+                        ? parentChunkId.substring(0, parentChunkId.indexOf("::"))
+                        : parentChunkId;
+                if (parentOwner.equalsIgnoreCase(qualifierSimple)
+                        || parentOwner.toLowerCase(Locale.ROOT).endsWith("." + qualifierSimple.toLowerCase(Locale.ROOT))) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        // Lowercase package qualifier (e.g. com.acme.Service): verify package identity when present
+        int lastSep = Math.max(normHead.lastIndexOf('.'), -1);
+        String expectedPkg = (lastSep > 0) ? normHead.substring(0, lastSep) : "";
+        String pkg = firstMetaText(meta, "packageName");
+        if (pkg != null) {
+            return pkg.equalsIgnoreCase(expectedPkg);
+        }
+        if (chunkOwner != null && docBaseClass != null) {
+            return chunkOwner.equalsIgnoreCase(normHead);
+        }
+        return true;
+    }
+
+    private static String firstMetaText(Map<String, Object> meta, String... keys) {
+        if (meta == null || keys == null) {
+            return null;
+        }
+        for (String key : keys) {
+            Object val = meta.get(key);
+            if (val != null) {
+                String s = String.valueOf(val).trim();
+                if (!s.isBlank()) {
+                    return s;
+                }
+            }
+        }
         return null;
     }
 

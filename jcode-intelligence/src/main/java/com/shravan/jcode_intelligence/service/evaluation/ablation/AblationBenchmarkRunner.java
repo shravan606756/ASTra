@@ -174,12 +174,13 @@ public class AblationBenchmarkRunner {
                 invariants.evaluateGeneration()
         );
 
+        boolean usesGraphArms = arms.stream().anyMatch(AblationArm::isGraphEnabled);
         StorePublicationState initialStorePub = captureStorePublication(invariants.repositoryId());
         Set<String> baselineDocGenerations = null;
         String resolvedPreRunDigest;
-        if (initialStorePub.hasObservedData()) {
+        if (initialStorePub.hasObservedDataForArms(usesGraphArms)) {
             resolvedPreRunDigest = computePublicationDigest(invariants.repositoryId(), initialStorePub, Set.of());
-        } else if (initialStorePub.isAnyStoreUnavailable()) {
+        } else if (initialStorePub.isRequiredStoreUnavailable(usesGraphArms) || initialStorePub.isAnyStoreUnavailable()) {
             resolvedPreRunDigest = "UNAVAILABLE:" + computePublicationDigest(invariants.repositoryId(), initialStorePub, Set.of());
         } else {
             resolvedPreRunDigest = baseEffectiveInvariants.indexedContentDigest();
@@ -231,8 +232,25 @@ public class AblationBenchmarkRunner {
             promptBuilder.setMaxContextSize(effectiveMaxContextSize);
             promptBuilder.setReservedResponseSize(invariants.reservedResponseSize());
             promptBuilder.setBenchmarkUniformBudgetOverride(Boolean.TRUE);
-            // Lower shared benchmark min score threshold so default-weight (0.25) Tier 3 edges pass A10's decay scoring
-            double sharedMinScoreThreshold = Math.min(retrievalConfig.getGraphMinScoreThreshold(), 0.15);
+            // Derive shared benchmark min score threshold from intended Tier 3 path weight and configured hop budget
+            // so Tier 3 paths remain eligible (or explicitly flagged if threshold exceeds Tier 3 path weight) identically across all arms.
+            int effectiveGraphMaxHops = arms.stream()
+                    .filter(AblationArm::isGraphEnabled)
+                    .mapToInt(AblationArm::getGraphMaxHops)
+                    .max()
+                    .orElse(retrievalConfig.getGraphMaxHops());
+            double hopDecay = Math.max(0.0, Math.min(1.0, retrievalConfig.getGraphHopDecay()));
+            double tier3BaseWeight = com.shravan.jcode_intelligence.graph.GraphEdgeRecord.defaultWeight(
+                    com.shravan.jcode_intelligence.graph.GraphEdgeKind.CALLS, "HEURISTIC");
+            double tier3PathWeight = tier3BaseWeight * Math.pow(hopDecay, Math.min(2, Math.max(1, effectiveGraphMaxHops)));
+            double derivedTier3Threshold = Math.max(0.0, tier3PathWeight - 1e-4);
+            double sharedMinScoreThreshold = Math.min(retrievalConfig.getGraphMinScoreThreshold(), derivedTier3Threshold);
+            if (tier3ComparisonStatus != null && tier3ComparisonStatus.startsWith("AVAILABLE")
+                    && (sharedMinScoreThreshold <= 0.0 || sharedMinScoreThreshold > tier3PathWeight + 1e-9)) {
+                tier3ComparisonStatus = "INELIGIBLE (" + tier3ComparisonStatus
+                        + "; shared minScoreThreshold=" + sharedMinScoreThreshold
+                        + " > tier3PathScore=" + round4(tier3PathWeight) + ")";
+            }
             retrievalConfig.setGraphMinScoreThreshold(sharedMinScoreThreshold);
 
             String repoId = invariants.repositoryId();
@@ -285,12 +303,12 @@ public class AblationBenchmarkRunner {
             }
 
             StorePublicationState afterRunPub = captureStorePublication(repoId);
-            if (!afterRunPub.sameObservedPublication(initialStorePub)) {
+            if (!afterRunPub.sameObservedPublication(initialStorePub, usesGraphArms)) {
                 throw new IllegalStateException("Indexed publication changed during ablation run for repository '"
                         + repoId + "': expected=" + initialStorePub + ", observed=" + afterRunPub);
             }
 
-            Set<String> pinnedStoreGenerations = initialStorePub.pinnedGenerationIds();
+            Set<String> pinnedStoreGenerations = initialStorePub.pinnedGenerationIds(usesGraphArms);
             for (ArmExecutionAccumulator acc : accumulators) {
                 if (acc.observedDocGenerations.size() > 1) {
                     throw new IllegalStateException("Mixed indexed generations observed during arm "
@@ -529,7 +547,9 @@ public class AblationBenchmarkRunner {
                     op
             );
             resDto.setHasGroundTruth(hasGroundTruth);
-            resDto.setPromptTokens(estPromptTokens);
+            if (!invariants.evaluateGeneration()) {
+                resDto.setPromptTokens(estPromptTokens);
+            }
             resDto.setGraphStatus(effectiveQueryGraphStatus);
             acc.queryResults.add(resDto);
 
@@ -785,35 +805,58 @@ public class AblationBenchmarkRunner {
             return sparseGenId != null || graphGenId != null;
         }
 
+        boolean hasObservedDataForArms(boolean includeGraph) {
+            return includeGraph ? hasObservedData() : (sparseGenId != null);
+        }
+
         boolean isAnyStoreUnavailable() {
             return sparseStoreUnavailable || graphStoreUnavailable;
         }
 
+        boolean isRequiredStoreUnavailable(boolean includeGraph) {
+            return includeGraph ? isAnyStoreUnavailable() : sparseStoreUnavailable;
+        }
+
         Set<String> pinnedGenerationIds() {
+            return pinnedGenerationIds(true);
+        }
+
+        Set<String> pinnedGenerationIds(boolean includeGraph) {
             Set<String> ids = new TreeSet<>();
-            if (sparseGenId != null && !sparseGenId.isBlank()) {
+            boolean hasSparse = sparseGenId != null && !sparseGenId.isBlank();
+            if (hasSparse) {
                 ids.add(sparseGenId.trim());
             }
-            if (graphSparseGenId != null && !graphSparseGenId.isBlank()) {
+            if ((includeGraph || (!hasSparse && !graphStoreUnavailable))
+                    && graphSparseGenId != null && !graphSparseGenId.isBlank()) {
                 ids.add(graphSparseGenId.trim());
             }
-            if (graphGenId != null && !graphGenId.isBlank()) {
+            if ((includeGraph || (!hasSparse && !graphStoreUnavailable))
+                    && graphGenId != null && !graphGenId.isBlank()) {
                 ids.add(graphGenId.trim());
             }
             return ids;
         }
 
         boolean sameObservedPublication(StorePublicationState other) {
+            return sameObservedPublication(other, true);
+        }
+
+        boolean sameObservedPublication(StorePublicationState other, boolean includeGraph) {
             if (other == null) {
                 return false;
             }
-            return Objects.equals(sparseGenId, other.sparseGenId)
+            boolean sparseSame = Objects.equals(sparseGenId, other.sparseGenId)
+                    && sparseStoreUnavailable == other.sparseStoreUnavailable;
+            if (!includeGraph) {
+                return sparseSame;
+            }
+            return sparseSame
                     && Objects.equals(graphGenId, other.graphGenId)
                     && graphSeq == other.graphSeq
                     && Objects.equals(graphSparseGenId, other.graphSparseGenId)
                     && graphNodes == other.graphNodes
                     && graphEdges == other.graphEdges
-                    && sparseStoreUnavailable == other.sparseStoreUnavailable
                     && graphStoreUnavailable == other.graphStoreUnavailable;
         }
     }

@@ -561,4 +561,61 @@ class GenerationBenchmarkRunnerTest {
         assertEquals("MIXED(gen-model-a, gen-model-b)", summary.getObservedGenerationModel());
         assertEquals("MIXED(judge-model-a, judge-model-b)", summary.getObservedJudgeModel());
     }
+
+    @Test
+    @DisplayName("Clears stale retrieval token estimates on generation failure and counts prompt-only reported tokens")
+    void testClearsStaleTokenEstimatesAndCountsPromptOnlyTokens() {
+        AtomicInteger callSeq = new AtomicInteger();
+        LLMClient tokenLlm = new LLMClient(null) {
+            @Override
+            public LLMResponse generateWithUsage(String prompt, ChatOptions options) {
+                int idx = callSeq.getAndIncrement();
+                if (idx == 0) {
+                    throw new RuntimeException("transient LLM outage");
+                }
+                if (idx == 1) {
+                    return new LLMResponse("Answer [cite: src/App.java:1-5]", 42, null, 1L, "gen-model-a");
+                }
+                return new LLMResponse("""
+                        {
+                          "claims": [{"claim": "Ans", "verdict": "SUPPORTED"}],
+                          "relevancyRating": 5,
+                          "correctnessRating": 5,
+                          "citationVerdicts": [{"citationIndex": 0, "verdict": "SUPPORTED", "rationale": "ok"}]
+                        }
+                        """, null, null, 1L, "judge-model-a");
+            }
+        };
+
+        GenerationEvaluator evaluator = new GenerationEvaluator(
+                tokenLlm, new LlmRetryHelper(1, 0, 1.0, 0, 0), templateLoader);
+        GenerationBenchmarkRunner runner = new GenerationBenchmarkRunner(
+                promptBuilder, tokenLlm, new LlmRetryHelper(1, 0, 1.0, 0, 0),
+                new CitationParser(), new CitationValidator(), new CitationMetricsCalculator(), evaluator, 10);
+
+        BenchmarkQueryDefinition q1 = new BenchmarkQueryDefinition("Q1", "q1", "C", "repo", "METHOD", List.of(), "r1", List.of());
+        BenchmarkQueryDefinition q2 = new BenchmarkQueryDefinition("Q2", "q2", "C", "repo", "METHOD", List.of(), "r2", List.of());
+        QueryBenchmarkResultDTO dto1 = new QueryBenchmarkResultDTO("Q1", "q1", "C", "METHOD", "METHOD", true, "SUCCESS", null, List.of(), null, null);
+        dto1.setPromptTokens(999);
+        dto1.setCompletionTokens(111);
+        dto1.setTotalTokens(1110);
+        QueryBenchmarkResultDTO dto2 = new QueryBenchmarkResultDTO("Q2", "q2", "C", "METHOD", "METHOD", true, "SUCCESS", null, List.of(), null, null);
+        dto2.setPromptTokens(888);
+
+        List<GenerationBenchmarkRunner.RetainedBenchmarkQuery> retained = List.of(
+                new GenerationBenchmarkRunner.RetainedBenchmarkQuery(q1, dto1, List.of(), QueryIntent.METHOD, "repo"),
+                new GenerationBenchmarkRunner.RetainedBenchmarkQuery(q2, dto2, List.of(), QueryIntent.METHOD, "repo"));
+        BenchmarkRequest req = new BenchmarkRequest("repo");
+        req.setEvaluateGeneration(true);
+
+        BenchmarkGenerationSummaryDTO summary = runner.runGenerationEvaluation(retained, req, null);
+        assertNull(dto1.getPromptTokens(), "Failed generation must clear stale retrieval promptTokens");
+        assertNull(dto1.getCompletionTokens(), "Failed generation must clear stale completionTokens");
+        assertNull(dto1.getTotalTokens(), "Failed generation must clear stale totalTokens");
+        assertEquals(42, dto2.getPromptTokens());
+        assertNull(dto2.getCompletionTokens());
+        assertEquals(42, summary.getTotalPromptTokens());
+        assertEquals(42, summary.getTotalTokens());
+        assertEquals(42.0, summary.getAverageTokensPerQuery(), 1e-6);
+    }
 }

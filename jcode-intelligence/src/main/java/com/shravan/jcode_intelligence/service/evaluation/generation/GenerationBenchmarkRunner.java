@@ -184,6 +184,10 @@ public class GenerationBenchmarkRunner {
     ) {
         BenchmarkQueryDefinition bq = retained.queryDefinition();
         QueryBenchmarkResultDTO resultDto = retained.resultDto();
+        // Clear any pre-populated retrieval-time token estimates so failed or usage-free generation never leaks into observed averages
+        resultDto.setPromptTokens(null);
+        resultDto.setCompletionTokens(null);
+        resultDto.setTotalTokens(null);
         String observedGenModel = null;
         String observedJudgeModel = null;
 
@@ -392,6 +396,9 @@ public class GenerationBenchmarkRunner {
             if (qr.getTotalTokens() != null) {
                 hasAnyTokens = true;
                 sumTotalTokens += qr.getTotalTokens();
+                countQueriesWithTokens++;
+            } else if (qr.getPromptTokens() != null) {
+                sumTotalTokens += qr.getPromptTokens();
                 countQueriesWithTokens++;
             }
 

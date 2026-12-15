@@ -595,6 +595,119 @@ class CodeGraphTraversalTest {
     }
 
     @Test
+    @DisplayName("Damped 1-hop secondary edge families survive minScoreThreshold (0.25) while ranking strictly below primary edges")
+    void testDampedOneHopSecondaryEdgesSurviveThresholdBelowPrimaryEdges() {
+        List<GraphNodeRecord> allNodes = List.of(
+                node("Seed", "Seed", "Seed"),
+                node("ImplNode", "ImplNode", "ImplNode"),
+                node("CallerNode", "CallerNode", "call"),
+                node("CalleeNode", "CalleeNode", "callee"),
+                node("DispatchNode", "DispatchNode", "dispatch"),
+                node("SuperNode", "SuperNode", "SuperNode"),
+                node("SubNode", "SubNode", "SubNode"),
+                node("OverrideNode", "OverrideNode", "override")
+        );
+        List<GraphEdgeRecord> allEdges = List.of(
+                edge("e-impl", "ImplNode", "Seed", GraphEdgeKind.IMPLEMENTS, "EXACT", 1, 0.95),
+                edge("e-ext-out", "Seed", "SuperNode", GraphEdgeKind.EXTENDS, "EXACT", 1, 0.95),
+                edge("e-ext-in", "SubNode", "Seed", GraphEdgeKind.EXTENDS, "EXACT", 1, 0.95),
+                edge("e-call-in", "CallerNode", "Seed", GraphEdgeKind.CALLS, "EXACT", 1, 1.0),
+                edge("e-call-out", "Seed", "CalleeNode", GraphEdgeKind.CALLS, "EXACT", 1, 1.0),
+                edge("e-disp-out", "Seed", "DispatchNode", GraphEdgeKind.INTERFACE_DISPATCH, "EXACT", 1, 0.80),
+                edge("e-ovr-in", "OverrideNode", "Seed", GraphEdgeKind.OVERRIDES, "EXACT", 1, 1.0)
+        );
+        Map<String, GraphNodeRecord> nodeById = new HashMap<>();
+        allNodes.forEach(n -> nodeById.put(n.nodeId(), n));
+        CodeGraphStore store = new CodeGraphStore(mockParityJdbcTemplate(allNodes, allEdges, nodeById));
+
+        // 1. HIERARCHY: primary IMPLEMENTS/EXTENDS must beat damped incoming/outgoing CALLS and INTERFACE_DISPATCH,
+        // and all damped 1-hop secondary edges must survive >= 0.25.
+        GraphTraversalOptions hierarchyOpts = new GraphTraversalOptions(
+                1, 0.85, 0.25, 1, 16, 100, 10, EdgeTraversalProfile.HIERARCHY);
+        List<GraphTraversalHit> hierarchyHits = store.traverseGeneration(
+                REPO, GEN, Set.of("Seed"), List.of(), hierarchyOpts, false);
+        Map<String, Double> hierarchyScores = new HashMap<>();
+        hierarchyHits.forEach(h -> hierarchyScores.put(h.nodeId(), h.score()));
+        assertTrue(hierarchyScores.getOrDefault("CallerNode", 0.0) >= 0.25,
+                "HIERARCHY must retain damped incoming CALLS >= 0.25: " + hierarchyHits);
+        assertTrue(hierarchyScores.getOrDefault("CalleeNode", 0.0) >= 0.25,
+                "HIERARCHY must retain damped outgoing CALLS >= 0.25: " + hierarchyHits);
+        assertTrue(hierarchyScores.getOrDefault("DispatchNode", 0.0) >= 0.25,
+                "HIERARCHY must retain damped INTERFACE_DISPATCH >= 0.25: " + hierarchyHits);
+        assertTrue(hierarchyScores.get("ImplNode") > hierarchyScores.get("CallerNode"),
+                "Primary IMPLEMENTS must rank strictly above damped CALLS in HIERARCHY");
+
+        // 2. CALLERS: incoming CALLS must beat damped EXTENDS/OVERRIDES, while damped edges survive >= 0.25
+        GraphTraversalOptions callersOpts = new GraphTraversalOptions(
+                1, 0.85, 0.25, 1, 16, 100, 10, EdgeTraversalProfile.CALLERS);
+        List<GraphTraversalHit> callersHits = store.traverseGeneration(
+                REPO, GEN, Set.of("Seed"), List.of(), callersOpts, false);
+        Map<String, Double> callersScores = new HashMap<>();
+        callersHits.forEach(h -> callersScores.put(h.nodeId(), h.score()));
+        assertTrue(callersScores.getOrDefault("SuperNode", 0.0) >= 0.25,
+                "CALLERS must retain damped outgoing EXTENDS >= 0.25: " + callersHits);
+        assertTrue(callersScores.getOrDefault("SubNode", 0.0) >= 0.25,
+                "CALLERS must retain damped incoming EXTENDS >= 0.25: " + callersHits);
+        assertTrue(callersScores.getOrDefault("OverrideNode", 0.0) >= 0.25,
+                "CALLERS must retain damped incoming OVERRIDES >= 0.25: " + callersHits);
+        assertTrue(callersScores.get("CallerNode") > callersScores.get("SuperNode"),
+                "Primary incoming CALLS must rank strictly above damped EXTENDS in CALLERS");
+
+        // 3. WORKFLOW_FLOW: outgoing EXTENDS & incoming OVERRIDES survive >= 0.25 below outgoing CALLS,
+        // while incoming EXTENDS subtypes remain suppressed below 0.25 to avoid subtype flood
+        GraphTraversalOptions workflowOpts = new GraphTraversalOptions(
+                1, 0.85, 0.25, 1, 16, 100, 10, EdgeTraversalProfile.WORKFLOW_FLOW);
+        List<GraphTraversalHit> workflowHits = store.traverseGeneration(
+                REPO, GEN, Set.of("Seed"), List.of(), workflowOpts, false);
+        Map<String, Double> workflowScores = new HashMap<>();
+        workflowHits.forEach(h -> workflowScores.put(h.nodeId(), h.score()));
+        assertTrue(workflowScores.getOrDefault("SuperNode", 0.0) >= 0.25,
+                "WORKFLOW_FLOW must retain outgoing EXTENDS >= 0.25: " + workflowHits);
+        assertTrue(workflowScores.getOrDefault("OverrideNode", 0.0) >= 0.25,
+                "WORKFLOW_FLOW must retain incoming OVERRIDES >= 0.25: " + workflowHits);
+        assertFalse(workflowScores.containsKey("SubNode"),
+                "WORKFLOW_FLOW must continue suppressing incoming EXTENDS subtype flood");
+        assertTrue(workflowScores.get("CalleeNode") > workflowScores.get("SuperNode"),
+                "Primary outgoing CALLS must rank strictly above outgoing EXTENDS in WORKFLOW_FLOW");
+    }
+
+    @Test
+    @DisplayName("Caller/usage queries mentioning interfaces or implementations route to CALLERS and retain CALLS + INTERFACE_DISPATCH")
+    void testCallerAndUsageInterfaceQueriesRetainCallsAndDispatchCandidates() {
+        EdgeTraversalProfile useVisitorProfile = EdgeTraversalProfile.resolve(
+                "which classes use the Visitor interface",
+                com.shravan.jcode_intelligence.model.QueryIntent.RELATIONSHIP, true);
+        EdgeTraversalProfile callImplProfile = EdgeTraversalProfile.resolve(
+                "who calls implementations of Foo",
+                com.shravan.jcode_intelligence.model.QueryIntent.RELATIONSHIP, true);
+        assertEquals(EdgeTraversalProfile.CALLERS, useVisitorProfile);
+        assertEquals(EdgeTraversalProfile.CALLERS, callImplProfile);
+
+        List<GraphNodeRecord> allNodes = List.of(
+                node("VisitorIface", "Visitor", "visit"),
+                node("ClientCaller", "AstDriver", "runVisitor"),
+                node("ConcreteDispatch", "PrettyVisitor", "visit")
+        );
+        List<GraphEdgeRecord> allEdges = List.of(
+                edge("e-in-call", "ClientCaller", "VisitorIface", GraphEdgeKind.CALLS, "EXACT", 1, 1.0),
+                edge("e-disp", "VisitorIface", "ConcreteDispatch", GraphEdgeKind.INTERFACE_DISPATCH, "EXACT", 1, 0.80)
+        );
+        Map<String, GraphNodeRecord> nodeById = new HashMap<>();
+        allNodes.forEach(n -> nodeById.put(n.nodeId(), n));
+        CodeGraphStore store = new CodeGraphStore(mockParityJdbcTemplate(allNodes, allEdges, nodeById));
+
+        GraphTraversalOptions opts = new GraphTraversalOptions(
+                1, 0.85, 0.25, 1, 16, 100, 10, useVisitorProfile);
+        List<GraphTraversalHit> hits = store.traverseGeneration(
+                REPO, GEN, Set.of("VisitorIface"), List.of(), opts, false);
+
+        assertTrue(hits.stream().anyMatch(h -> "ClientCaller".equals(h.nodeId())),
+                "Expected incoming CALLS candidate ClientCaller to survive in CALLERS profile: " + hits);
+        assertTrue(hits.stream().anyMatch(h -> "ConcreteDispatch".equals(h.nodeId())),
+                "Expected INTERFACE_DISPATCH candidate ConcreteDispatch to survive in CALLERS profile: " + hits);
+    }
+
+    @Test
     @DisplayName("High-degree hub seeds retain 1-hop IMPLEMENTS/CALLS neighbors >= 0.25 while dampening ultra-hub targets below specific collaborators")
     void testHighDegreeSeedRetainsOneHopNeighborsAndDampensHubTargetsWithParity() {
         List<GraphNodeRecord> allNodes = new ArrayList<>();

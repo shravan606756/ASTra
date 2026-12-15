@@ -17,21 +17,21 @@ public enum EdgeTraversalProfile {
 
     /**
      * Favors inheritance and interface relationships (both outgoing and incoming IMPLEMENTS/EXTENDS/OVERRIDES)
-     * while damping generic CALLS noise.
+     * while damping CALLS/INTERFACE_DISPATCH weights without pruning 1-hop call edges below threshold.
      */
-    HIERARCHY(0.35, 0.25, 1.00, 0.95, 1.00, 0.95),
+    HIERARCHY(0.45, 0.40, 1.00, 0.95, 1.00, 0.95),
 
     /**
      * Favors incoming call sites and constructors (CALLS, STATIC_CALL, CONSTRUCTOR_CALL, METHOD_REF,
-     * INTERFACE_DISPATCH) while damping EXTENDS/IMPLEMENTS hierarchy edges.
+     * INTERFACE_DISPATCH) while damping EXTENDS/IMPLEMENTS/OVERRIDES edges without pruning 1-hop links below threshold.
      */
-    CALLERS(0.75, 1.00, 0.25, 0.15, 0.25, 0.20),
+    CALLERS(0.75, 1.00, 0.40, 0.32, 0.40, 0.35),
 
     /**
      * Prioritizes execution pipelines (CALLS, INTERFACE_DISPATCH, CONSTRUCTOR_CALL, METHOD_REF, STATIC_CALL)
-     * while heavily damping AST EXTENDS/IMPLEMENTS inheritance fan-out.
+     * while retaining 1-hop outgoing hierarchy and overrides and keeping AST EXTENDS subtype flood damped.
      */
-    WORKFLOW_FLOW(1.00, 0.50, 0.20, 0.10, 0.35, 0.20);
+    WORKFLOW_FLOW(1.00, 0.50, 0.32, 0.10, 0.35, 0.32);
 
     private static final Pattern HIERARCHY_QUERY_PATTERN = Pattern.compile(
             "\\b(implements?|implementing|implemented|extends?|extending|extended|interfaces?|subtyp\\w*|subclass\\w*|inherit\\w*|overrid\\w*)\\b",
@@ -92,11 +92,11 @@ public enum EdgeTraversalProfile {
                                                QueryIntent intent,
                                                boolean seedsInterfaceOrAbstractType) {
         String normalized = (query != null) ? query.trim().toLowerCase(Locale.ROOT) : "";
-        if (!normalized.isEmpty() && HIERARCHY_QUERY_PATTERN.matcher(normalized).find()) {
-            return HIERARCHY;
-        }
         if (!normalized.isEmpty() && CALLER_QUERY_PATTERN.matcher(normalized).find()) {
             return CALLERS;
+        }
+        if (!normalized.isEmpty() && HIERARCHY_QUERY_PATTERN.matcher(normalized).find()) {
+            return HIERARCHY;
         }
         if (intent == QueryIntent.WORKFLOW) {
             return WORKFLOW_FLOW;

@@ -1451,28 +1451,28 @@ The query/chunk pair is tokenized with `HuggingFaceTokenizer.encode(query, chunk
 
 ASTra uses deterministic UUID primary keys for dense storage in PostgreSQL (`vector_store` table) and generation-scoped directories for sparse retrieval in Apache Lucene (`LuceneGenerationStore`). 
 
-The current release introduces **Identity Scheme Version 2 (`v2`)**, updating primary-key derivation in `DocumentIdGenerator` and chunk ID formats in `ChunkGenerator` and `MethodFragmenter`.
+The current release introduces **Identity Scheme Version 3 (`v3`)**, updating UUID seed versioning in `DocumentIdGenerator` on top of the chunk ID and path normalization refinements introduced in `v2` (`ChunkGenerator`, `MethodFragmenter`, and `MetadataExtractor`).
 
 ### Version Comparison
 
-| Property | Version 1 (`v1` Legacy) | Version 2 (`v2` Current) |
-|---|---|---|
-| **Path Normalization** | Heuristic stripping of path segments (`/temp/`, `/tmp/`, `/repo-*/`) | Relativized strictly against known checkout root (`checkoutRoot.relativize()`), preserving legitimate repo directories |
-| **Callable Chunk ID** | Included modifiers, return type, parameter names, and throws clause | Formatted as `parentChunkId::TYPE::name(type1,type2,...)` |
-| **Nested Type Chunk ID** | Only immediate outer parent in owner chain | Complete ancestor owner chain: `package.Outer$Inner$DeeplyNested::TYPE` |
-| **ID Seed & UUID** | Volatile: harmless edits in modifiers/throws/parameter names changed UUID | Invariant: identity key only; harmless edits retain identical UUID |
-| **Metadata Tagging** | No version tag | Tagged with `"identity_version": "v2"` in document metadata |
+| Property | Version 1 (`v1` Legacy) | Version 2 (`v2` Prior) | Version 3 (`v3` Current) |
+|---|---|---|---|
+| **Path Normalization** | Heuristic stripping of path segments (`/temp/`, `/tmp/`, `/repo-*/`) | Relativized strictly against known checkout root | Relativized against known checkout root with dot-segment & drive-case normalization |
+| **Callable Chunk ID** | Included modifiers, return type, parameter names, and throws clause | `parentChunkId::TYPE::name(type1,type2,...)` | AST-erased parameter types (`name(erased1,erased2,...)`), compact record constructor support |
+| **Nested Type Chunk ID** | Only immediate outer parent in owner chain | `package.Outer$Inner$DeeplyNested::TYPE` | Full enclosing owner chain with inherited/same-package visibility disambiguation |
+| **ID Seed & UUID** | Unprefixed; volatile modifiers/throws/param names changed UUID | Unprefixed; omitted volatile modifiers/throws, kept line range fallback | Prefixed with `v3:` for disambiguated chunks (`v3:repoId:normalizedPath:chunkId:...`); omits line range whenever `chunkId` is present |
+| **Metadata Tagging** | No version tag | Tagged with `"identity_version": "v2"` | Tagged with `"identity_version": "v3"` in document metadata |
 
 ### Store Impact and Deduplication
 
 1. **Dense Store (PostgreSQL `vector_store`)**:
-   - Primary key is an RFC-4122 type 3 UUID computed from `repoId:normalizedPath:chunkId:identityKey:lineRange:fragmentIndex`.
-   - Because `v2` derives different coordinate seeds for paths, nested classes, and callables, reindexing without cleaning previous `v1` records will **orphan** existing `v1` rows (they will not overwrite or deduplicate in-place).
+   - Primary key for disambiguated chunks is an RFC-4122 type 3 UUID computed from `v3:repoId:normalizedPath:chunkId:identityKey[:lineRange][:fragN]` (preserving unprefixed fallback parity only when all disambiguating coordinates are absent).
+   - Because `v3` prefixes disambiguated seeds with `v3:` and omits line ranges when `chunkId` is present, reindexing without cleaning previous `v1`/`v2` records will **orphan** superseded rows (they will not collide or overwrite in-place).
 2. **Sparse Store (Apache Lucene)**:
    - Index directories are generation-scoped (`gen_<timestamp>_<uuid>`).
-   - A reindex stages a new isolated generation and atomically updates the repository's `current` pointer. Previous `v1` generations are superseded and unreferenced without leaving orphan documents in retrieval.
+   - A reindex stages a new isolated generation and atomically updates the repository's `current` pointer. Previous `v1`/`v2` generations are superseded and unreferenced without leaving orphan documents in retrieval.
 
-### Reindex Procedures
+### Reindex & Recovery Procedures
 
 #### Option A: Full Application Reindex (Recommended)
 Trigger a full reindex through the CLI or REST API:
@@ -1485,26 +1485,28 @@ curl -X POST http://localhost:8080/api/v1/index/local \
   -H 'Content-Type: application/json' \
   -d '{"projectPath":"/path/to/repository","repositoryId":"my-repo"}'
 ```
-Obsolete-vector cleanup runs only for streaming reindexes of a previously indexed repository. Cleanup runs after successful streaming indexing and can fail independently (e.g. if transient database errors occur during deletion, indexing itself completes without failure).
+Normal streaming stale-vector cleanup deletes prior non-reindexed vector IDs at publish completion without needing extra schema-version checks during routine streaming runs.
 
-#### Option B: SQL Verification & Manual Sweep for PostgreSQL Dense Store
-Because obsolete-vector cleanup runs only for streaming reindexes and can fail independently, verify whether legacy `v1` rows remain in the dense store:
+#### Option B: Post-Reindex SQL Verification & Recovery Sweep for Superseded Rows
+After a successful reindex completes, verify whether any superseded (`v1` or `v2`) rows remain in `vector_store` (for instance, if cleanup was skipped or failed independently) and remove them explicitly:
 
 ```sql
--- Verify remaining legacy rows for a specific repository:
-SELECT count(*) FROM vector_store
-WHERE metadata->>'repositoryId' = 'my-repo'
-  AND (metadata->>'identity_version' IS NULL OR metadata->>'identity_version' != 'v2');
+-- 1. Verify active vs superseded rows for a specific repository after reindex:
+SELECT
+  count(*) FILTER (WHERE metadata->>'identity_version' = 'v3') AS current_v3_rows,
+  count(*) FILTER (WHERE metadata->>'identity_version' IS NULL OR metadata->>'identity_version' != 'v3') AS superseded_rows
+FROM vector_store
+WHERE metadata->>'repositoryId' = 'my-repo';
 
--- Manual sweep procedure for remaining legacy rows in the repository:
+-- 2. Remove remaining superseded rows in the repository once v3 rows are verified:
 DELETE FROM vector_store
 WHERE metadata->>'repositoryId' = 'my-repo'
-  AND (metadata->>'identity_version' IS NULL OR metadata->>'identity_version' != 'v2');
+  AND (metadata->>'identity_version' IS NULL OR metadata->>'identity_version' != 'v3');
 
--- Global sweep across all repositories:
+-- 3. Global recovery sweep across all repositories (only after all repos are reindexed to v3):
 DELETE FROM vector_store
 WHERE metadata->>'identity_version' IS NULL
-   OR metadata->>'identity_version' != 'v2';
+   OR metadata->>'identity_version' != 'v3';
 ```
 
 ---
@@ -1693,13 +1695,48 @@ Following initial branch integration, five coordinated upgrades hardened AST ext
 
 ### 24.4 Channel-Separated Reranking & Competitive Graph Admission (`RetrievalReranker`, `IntentRetrievalConfig`)
 
-- **Channel-Separated Normalization**: `RetrievalReranker` normalizes `RRF`, `DENSE`, `SPARSE`, and un-fused `GRAPH` scores per channel (`MAX_UNFUSED_GRAPH_NORM = 0.35`) rather than mixing raw RRF (`~0.005–0.023`) and raw graph (`0.25–0.85`) values in one min-max span, and scales partial-graph consensus bonuses (`CONSENSUS_PARTIAL_BASE_RATIO = 0.10` to `CONSENSUS_PARTIAL_BONUS_RATIO = 0.20`) by graph score and `edge_tier`.
+- **Channel-Separated Normalization**: `RetrievalReranker` normalizes `RRF`, `DENSE`, `SPARSE`, and un-fused `GRAPH` scores per channel (`MAX_UNFUSED_GRAPH_NORM = 0.35`) rather than mixing raw RRF (`~0.005–0.023`) and raw graph (`0.25–0.85`) values in one min-max span, and scales partial-graph consensus bonuses (`CONSENSUS_PARTIAL_BASE_RATIO = 0.04` to `CONSENSUS_PARTIAL_BONUS_RATIO = 0.08`) by graph score and `edge_tier`.
 - **`FIELD` Collision Suppression & Query-Token Exemptions**: Suppresses accidental `FIELD` `elementName` symbol bonuses across `CLASS`, `METHOD`, `WORKFLOW`, and `RELATIONSHIP` when matching declarations exist (unless the query explicitly asks about fields/attributes/constants), and preserves lowercase query-matched member names (`setup`, `print`, etc.) from helper throttling.
-- **Helper Scoping & Graph Interleaving**: `IntentRetrievalConfig` adds `maxClassHelperChunks` (`4`), `maxGraphEvidenceSlots` (`5`), `primaryAnchorFloor` (`5`), and `strongGraphMinScore` (`0.40`). `applyDiversityAndSlotPolicy` applies `maxClassHelperChunks` only on multi-hop intents when graph candidates exist, drains `deferredPrimarySiblings` ahead of weak peripheral graph neighbors, and interleaves distinct strong graph collaborators inside top ranks while protecting dual-branch consensus anchors.
+- **Helper Scoping & Graph Interleaving**: `IntentRetrievalConfig` adds `maxClassHelperChunks` (`6`), `maxGraphEvidenceSlots` (`5`), `primaryAnchorFloor` (`5`), and `strongGraphMinScore` (`0.40`). `applyDiversityAndSlotPolicy` applies `maxClassHelperChunks` only on multi-hop intents when graph candidates exist, drains `deferredPrimarySiblings` ahead of weak peripheral graph neighbors, and interleaves distinct strong graph collaborators inside top ranks while protecting dual-branch consensus anchors.
 
 ### 24.5 Per-Run Graph Toggles & Benchmark CLI Ergonomics (`BenchmarkCommand`, `RetrievalBenchmark`, `ShellContext`)
 
 - **Thread-Local Per-Benchmark Override**: `RetrievalConfig` provides `graphEnabledThreadOverride` (`getGraphEnabledOverride` / `setGraphEnabledOverride`), propagated across `CompletableFuture.thenCombine` workers in `RetrievalStrategySelector` and scoped per run by `RetrievalBenchmark` via `BenchmarkRequest.graphEnabled` / `BenchmarkResponse.graphEnabled` alongside `graphStatus`, `graphFallbackReason`, and `graphFallbackCount` (restored safely in `AblationBenchmarkRunner.ConfigSnapshot`).
 - **CLI Options & Collapsible Details**: `BenchmarkCommand` supports `--graph`, `--no-graph`, `--strategy`/`--mode`, `--top-k`/`--topk`, `--repo`/`--repository`, and `--details`/`--expand`/`--show-questions`, prompts `[y/n/Enter=server default]` interactively for graph-capable strategies, renders a `Graph RAG` column in the operational table, collapses `Question Results` to a 5-row preview by default, and adds `benchmark details [all|<#>|<start-end>]` backed by `ShellContext.lastBenchmarkResponse`.
+
+---
+
+## 25. Multi-Module Graph Fixes, Monolithic Streaming Hardening & `no-graph` Query Isolation
+
+### 25.1 Multi-Module Resolution, Streaming Memory Accounting & Ablation Invariances (`a0b9459`–`c4cd7e9`)
+
+- **File-Aware Graph Resolution & Path-Aware Traversal (`CodeGraphExtractor`, `CodeGraphService`, `CodeGraphStore`)**: Scopes generic override matching and `EXTENDS`/`IMPLEMENTS` source-node selection (`NodeCatalog.findTypeNode`) by source file path so identical logical IDs across modules do not cross-contaminate; updates streaming memory retention estimates dynamically for variable-size `GraphNodeRecord` and `FileObservations` payloads; acquires/discards a fenced staging session inside `failWholeRepositorySession` before recording incoherence; and switches SQL/snapshot dominance checks to hop-partitioned continuation-aware state retention.
+- **Type Shadowing, Visibility & Caching (`MetadataExtractor`)**: Allows default-package local declarations to shadow `java.lang.*` without emitting leading dots, excludes private superclass member types from inherited lookup while preserving qualified nested resolution, and adds a bounded `PACKAGE_TOP_LEVEL_TYPES_CACHE` keyed by directory and modification timestamp.
+- **Ablation & Evaluator Precision (`AblationBenchmarkRunner`, `GenerationBenchmarkRunner`, `RetrievalEvaluator`)**: Derives `sharedMinScoreThreshold` dynamically from `hopDecay` and effective max hops across compared arms; scopes store publication/pinning checks via `usesGraphArms` so non-graph baseline runs tolerate unavailable graph stores; isolates retrieval-time token estimates from reported generation token usage; and enforces qualified enclosing-type identity in `RetrievalEvaluator` for `Outer.Inner` ground truths.
+
+### 25.2 JRE-Only Classpath Isolation, `LinkageError` Resilience & Streaming Generation Lockstep
+
+- **Host Classpath Isolation & Bounded Multi-Root Solver Caching (`TypeSolverSupport`)**:
+  - `createTypeSolver` initializes `new ReflectionTypeSolver(true)` (`jreOnly = true`) only and removes `ReflectionTypeSolver(false)`, preventing target-repository symbol resolution from classloading ASTra's own Spring Boot, Lucene, or optional third-party runtime dependencies (`NoClassDefFoundError` e.g. `javax/cache/annotation/CacheMethodDetails` observed on monolithic Spring repositories).
+  - Scales per-root `JavaParserTypeSolver` AST cache caps (`Math.max(8L, Math.min(64L, 512L / sourceRoots.size()))` when `sourceRoots.size() > 8`) to bound heap across multi-module monorepos.
+  - `CachingTypeSolver` catches and negative-caches `LinkageError` while explicitly rethrowing `VirtualMachineError` (`OutOfMemoryError`).
+- **Safe `LinkageError` Downgrading (`CallSiteExtractor`, `CodeGraphExtractor`, `CodeGraphService`)**:
+  - Catches `LinkageError` alongside `Exception` (always rethrowing `VirtualMachineError` and preserving `StackOverflowError` propagation on `extractExplicitConstructorInvocation` into `CallSiteExtractor.extractFromFile`) across per-file extraction and symbol resolution.
+  - Logs per-file warnings on `LinkageError` and downgrades individual unresolvable calls/method references to `CallKind.UNRESOLVED_CALL` and `CallKind.UNRESOLVED_METHOD_REFERENCE` without aborting the repository indexing job.
+- **Streaming Generation Lockstep & Rollback (`StreamingIndexingService`)**:
+  - Tracks `priorCallSiteGenDir` / `newCallSiteGenId` / `stagedSparseSession` and publishes `CallSiteIndexStore` **before** `LuceneGenerationStore` (matching `IndexingServiceImpl`).
+  - Uses `assessStreamingSparseLiveState` and `rollbackStreamingCallSiteGeneration` on failure so non-live failures cleanly discard `stage-*` and graph staging state, roll back `CallSiteIndexStore`, and revert only dense vectors written by the failed job while leaving any live `ACTIVE` generation undisturbed.
+
+### 25.3 Strict Query-Time & Evaluation Isolation in `no-graph` Mode (`graphEnabled == false`)
+
+- **Thread-Local Call-Site Override (`RetrievalConfig`)**:
+  - Mirrors `graphEnabledThreadOverride` with `callSitesEnabledThreadOverride` (`getCallSitesEnabledOverride`, `setCallSitesEnabledOverride`, `clearCallSitesEnabledOverride`, plus `clearGraphEnabledOverride`), checked first by `isCallSitesEnabled()`.
+- **Decoupled `no-graph` Query Execution (`RetrievalStrategySelector`, `RetrievalBenchmark`)**:
+  - While preserving **100% unchanged `on-graph` (`graphEnabled == true`) and `ChatMode.CALLS` (`CallsService`) behavior**, `RetrievalStrategySelector.retrieveForRelationship` (`shouldLookupCallSitesForRelationship`) suppresses `lookupCallSiteCallerChunks(...)` whenever `retrievalConfig.isGraphEnabled()` is `false` across all three strategies (`DENSE`, `SPARSE`, `HYBRID`) unless `Boolean.TRUE.equals(retrievalConfig.getCallSitesEnabledOverride())` (preserving `AblationArm.A6`). Caller `ThreadLocal` overrides are propagated across the `retrievalExecutor` call-site future in `retrieveForRelationship`.
+  - When `graphEnabled == false`, `triggerBestEffortGraphWarm(...)`, `fetchCandidatesAsync`, `fetchGraphCandidates`, and `hydrateGraphHits` perform zero calls to `CodeGraphService` / `CodeGraphStore`, and `DENSE`/`SPARSE`/`HYBRID` execute cleanly with zero errors or warnings even when both call-site and graph stores have no indexed data.
+  - `RetrievalBenchmark.runBenchmark` sets `callSitesEnabledThreadOverride` to `Boolean.FALSE` whenever `effectiveGraphEnabled` is `false` (`DENSE_ONLY`, `SPARSE_ONLY`, or `HYBRID_RRF --no-graph`) and restores both `graphEnabledOverride` and `callSitesEnabledOverride` in `finally`.
+- **Graph-Absent Safety in `AblationBenchmarkRunner`**:
+  - `captureStorePublication(repoId, boolean includeGraph)` skips `codeGraphStore.getActiveGeneration(...)` and `codeGraphStore.evictCache(...)` when `!usesGraphArms`, gates digest/Tier-3 checks via `isRequiredStoreUnavailable(usesGraphArms)`, applies and restores both `ThreadLocal` overrides cleanly in `ConfigSnapshot`, and derives `GenerationInvariantException` from `IllegalStateException`.
+
 
 

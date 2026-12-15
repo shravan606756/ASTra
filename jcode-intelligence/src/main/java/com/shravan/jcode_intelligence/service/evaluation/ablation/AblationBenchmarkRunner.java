@@ -175,12 +175,12 @@ public class AblationBenchmarkRunner {
         );
 
         boolean usesGraphArms = arms.stream().anyMatch(AblationArm::isGraphEnabled);
-        StorePublicationState initialStorePub = captureStorePublication(invariants.repositoryId());
+        StorePublicationState initialStorePub = captureStorePublication(invariants.repositoryId(), usesGraphArms);
         Set<String> baselineDocGenerations = null;
         String resolvedPreRunDigest;
         if (initialStorePub.hasObservedDataForArms(usesGraphArms)) {
             resolvedPreRunDigest = computePublicationDigest(invariants.repositoryId(), initialStorePub, Set.of());
-        } else if (initialStorePub.isRequiredStoreUnavailable(usesGraphArms) || initialStorePub.isAnyStoreUnavailable()) {
+        } else if (initialStorePub.isRequiredStoreUnavailable(usesGraphArms)) {
             resolvedPreRunDigest = "UNAVAILABLE:" + computePublicationDigest(invariants.repositoryId(), initialStorePub, Set.of());
         } else {
             resolvedPreRunDigest = baseEffectiveInvariants.indexedContentDigest();
@@ -207,10 +207,10 @@ public class AblationBenchmarkRunner {
         String effectiveSuiteDigest = resolvedPreRunDigest;
 
         String tier3ComparisonStatus = null;
-        if (initialStorePub.graphStoreUnavailable()) {
+        if (usesGraphArms && initialStorePub.graphStoreUnavailable()) {
             tier3ComparisonStatus = "UNAVAILABLE (graph store publication check failed: "
                     + initialStorePub.publicationError() + ")";
-        } else if (arms.contains(AblationArm.A10) && codeGraphStore != null && initialStorePub.graphGenId() != null) {
+        } else if (usesGraphArms && arms.contains(AblationArm.A10) && codeGraphStore != null && initialStorePub.graphGenId() != null) {
             try {
                 int tier3Edges = codeGraphStore.countEdgesByTier(
                         invariants.repositoryId(), initialStorePub.graphGenId(), 3);
@@ -258,11 +258,13 @@ public class AblationBenchmarkRunner {
             List<ArmExecutionAccumulator> accumulators = new ArrayList<>(armCount);
             for (AblationArm arm : arms) {
                 arm.applyTo(retrievalConfig, intentConfig);
+                retrievalConfig.setGraphEnabledOverride(arm.isGraphEnabled());
+                retrievalConfig.setCallSitesEnabledOverride(arm.isCallSitesEnabled());
                 retrievalConfig.setGraphMinScoreThreshold(sharedMinScoreThreshold);
                 String policyChecksum = arm.computePolicyChecksum(retrievalConfig, intentConfig, preRunInvariants);
                 accumulators.add(new ArmExecutionAccumulator(arm, policyChecksum, queries.size()));
 
-                if (baseEffectiveInvariants.warmColdState() == WarmColdState.COLD && codeGraphStore != null) {
+                if (usesGraphArms && baseEffectiveInvariants.warmColdState() == WarmColdState.COLD && codeGraphStore != null) {
                     codeGraphStore.evictCache(repoId);
                 } else if (baseEffectiveInvariants.warmColdState() == WarmColdState.WARM) {
                     int warmCount = Math.min(2, queries.size());
@@ -291,8 +293,10 @@ public class AblationBenchmarkRunner {
                     int armIdx = (qIdx + step) % armCount;
                     ArmExecutionAccumulator acc = accumulators.get(armIdx);
                     acc.arm.applyTo(retrievalConfig, intentConfig);
+                    retrievalConfig.setGraphEnabledOverride(acc.arm.isGraphEnabled());
+                    retrievalConfig.setCallSitesEnabledOverride(acc.arm.isCallSitesEnabled());
                     retrievalConfig.setGraphMinScoreThreshold(sharedMinScoreThreshold);
-                    if (baseEffectiveInvariants.warmColdState() == WarmColdState.COLD && codeGraphStore != null) {
+                    if (usesGraphArms && baseEffectiveInvariants.warmColdState() == WarmColdState.COLD && codeGraphStore != null) {
                         codeGraphStore.evictCache(repoId);
                     }
                     long rawLatency = executeSingleQueryForArm(
@@ -302,7 +306,7 @@ public class AblationBenchmarkRunner {
                 }
             }
 
-            StorePublicationState afterRunPub = captureStorePublication(repoId);
+            StorePublicationState afterRunPub = captureStorePublication(repoId, usesGraphArms);
             if (!afterRunPub.sameObservedPublication(initialStorePub, usesGraphArms)) {
                 throw new IllegalStateException("Indexed publication changed during ablation run for repository '"
                         + repoId + "': expected=" + initialStorePub + ", observed=" + afterRunPub);
@@ -331,8 +335,8 @@ public class AblationBenchmarkRunner {
                 }
             }
 
-            if (!initialStorePub.hasObservedData()
-                    && !initialStorePub.isAnyStoreUnavailable()
+            if (!initialStorePub.hasObservedDataForArms(usesGraphArms)
+                    && !initialStorePub.isRequiredStoreUnavailable(usesGraphArms)
                     && baselineDocGenerations != null
                     && !baselineDocGenerations.isEmpty()) {
                 effectiveSuiteDigest = computePublicationDigest(repoId, initialStorePub, baselineDocGenerations);
@@ -359,6 +363,8 @@ public class AblationBenchmarkRunner {
 
             for (ArmExecutionAccumulator acc : accumulators) {
                 acc.arm.applyTo(retrievalConfig, intentConfig);
+                retrievalConfig.setGraphEnabledOverride(acc.arm.isGraphEnabled());
+                retrievalConfig.setCallSitesEnabledOverride(acc.arm.isCallSitesEnabled());
                 retrievalConfig.setGraphMinScoreThreshold(sharedMinScoreThreshold);
                 String alignedChecksum = acc.arm.computePolicyChecksum(retrievalConfig, intentConfig, finalDigestInvariants);
                 ArmEvaluationResult armRes = finalizeArmResult(
@@ -424,7 +430,7 @@ public class AblationBenchmarkRunner {
         }
     }
 
-    private static final class GenerationInvariantException extends RuntimeException {
+    private static final class GenerationInvariantException extends IllegalStateException {
         GenerationInvariantException(String message) {
             super(message);
         }
@@ -862,6 +868,10 @@ public class AblationBenchmarkRunner {
     }
 
     private StorePublicationState captureStorePublication(String repositoryId) {
+        return captureStorePublication(repositoryId, true);
+    }
+
+    private StorePublicationState captureStorePublication(String repositoryId, boolean includeGraph) {
         String sparseGen = null;
         boolean sparseUnavailable = false;
         StringBuilder errBuf = new StringBuilder();
@@ -881,7 +891,7 @@ public class AblationBenchmarkRunner {
         int graphNodes = 0;
         int graphEdges = 0;
         boolean graphUnavailable = false;
-        if (codeGraphStore != null) {
+        if (includeGraph && codeGraphStore != null) {
             try {
                 Optional<GraphGenerationRecord> active = codeGraphStore.getActiveGeneration(repositoryId);
                 if (active.isPresent()) {
@@ -1031,6 +1041,8 @@ public class AblationBenchmarkRunner {
             RetrievalStrategy strategy,
             boolean callSitesEnabled,
             boolean graphEnabled,
+            Boolean callSitesEnabledOverride,
+            Boolean graphEnabledOverride,
             int graphMaxHops,
             int graphMaxTier,
             double graphMinScoreThreshold,
@@ -1051,6 +1063,8 @@ public class AblationBenchmarkRunner {
                     rc.getStrategy(),
                     rc.isCallSitesEnabled(),
                     rc.isGraphEnabled(),
+                    rc.getCallSitesEnabledOverride(),
+                    rc.getGraphEnabledOverride(),
                     rc.getGraphMaxHops(),
                     rc.getGraphMaxTier(),
                     rc.getGraphMinScoreThreshold(),
@@ -1072,6 +1086,8 @@ public class AblationBenchmarkRunner {
             rc.setStrategy(strategy);
             rc.setCallSitesEnabled(callSitesEnabled);
             rc.setGraphEnabled(graphEnabled);
+            rc.setCallSitesEnabledOverride(callSitesEnabledOverride);
+            rc.setGraphEnabledOverride(graphEnabledOverride);
             rc.setGraphMaxHops(graphMaxHops);
             rc.setGraphMaxTier(graphMaxTier);
             rc.setGraphMinScoreThreshold(graphMinScoreThreshold);

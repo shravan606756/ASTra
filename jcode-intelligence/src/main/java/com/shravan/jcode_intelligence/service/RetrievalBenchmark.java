@@ -235,6 +235,7 @@ public class RetrievalBenchmark {
 
         long startTime = System.currentTimeMillis();
         Boolean previousGraphOverride = (retrievalConfig != null) ? retrievalConfig.getGraphEnabledOverride() : null;
+        Boolean previousCallSitesOverride = (retrievalConfig != null) ? retrievalConfig.getCallSitesEnabledOverride() : null;
         if (retrievalConfig != null && request.getGraphEnabled() != null) {
             retrievalConfig.setGraphEnabledOverride(request.getGraphEnabled());
         }
@@ -265,6 +266,9 @@ public class RetrievalBenchmark {
             boolean effectiveGraphEnabled = request.getGraphEnabled() != null
                     ? request.getGraphEnabled()
                     : (retrievalConfig != null && retrievalConfig.isGraphEnabled());
+            if (retrievalConfig != null && Boolean.FALSE.equals(effectiveGraphEnabled)) {
+                retrievalConfig.setCallSitesEnabledOverride(Boolean.FALSE);
+            }
             if (effectiveGraphEnabled && codeGraphService != null) {
                 codeGraphService.warmActiveGenerationAsync(resolvedRepo);
             }
@@ -347,6 +351,7 @@ public class RetrievalBenchmark {
         } finally {
             if (retrievalConfig != null) {
                 retrievalConfig.setGraphEnabledOverride(previousGraphOverride);
+                retrievalConfig.setCallSitesEnabledOverride(previousCallSitesOverride);
             }
             isRunning.set(false);
         }

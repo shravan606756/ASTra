@@ -754,6 +754,69 @@ class RetrievalBenchmarkTest {
                 org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any());
     }
 
+    @Test
+    @DisplayName("Benchmark --no-graph isolates call-sites and graph warming and restores overrides even on error while keeping on-graph untouched")
+    void testBenchmarkNoGraphCallSiteOverrideAndCleanup(@org.junit.jupiter.api.io.TempDir java.nio.file.Path historyTempDir) {
+        RetrievalConfig rc = new RetrievalConfig();
+        rc.setGraphEnabled(true);
+        rc.setCallSitesEnabled(true);
+
+        com.shravan.jcode_intelligence.graph.CodeGraphService mockGraph =
+                org.mockito.Mockito.mock(com.shravan.jcode_intelligence.graph.CodeGraphService.class);
+        org.mockito.Mockito.when(mockGraph.warmActiveGenerationAsync(org.mockito.ArgumentMatchers.anyString()))
+                .thenReturn(java.util.concurrent.CompletableFuture.completedFuture(null));
+
+        List<Boolean> observedCallSites = new ArrayList<>();
+        List<Boolean> observedGraph = new ArrayList<>();
+        RetrievalServiceImpl capturingService = new RetrievalServiceImpl(null, null, null, null, null, rc) {
+            @Override
+            public RetrievalDiagnostics retrieveWithDiagnostics(String query, int topK, String repositoryId,
+                                                                ChatMode mode, RetrievalStrategy strategy,
+                                                                String rerankingStrategy) {
+                observedCallSites.add(rc.isCallSitesEnabled());
+                observedGraph.add(rc.isGraphEnabled());
+                return new RetrievalDiagnostics(List.of(), List.of(), Map.of(),
+                        QueryIntent.RELATIONSHIP, strategy, "heuristic", 1L, 1L, 0L);
+            }
+        };
+
+        RetrievalBenchmark benchmark = new RetrievalBenchmark(
+                capturingService, intentClassifier, datasetProvider, evaluator,
+                null, null, historyTempDir.toString(), rc, null, false, mockGraph);
+
+        // 1. --no-graph across DENSE_ONLY, SPARSE_ONLY, HYBRID_RRF sets both overrides to false, skips warming, and cleans up
+        for (String cfg : List.of("DENSE_ONLY", "SPARSE_ONLY", "HYBRID_RRF")) {
+            BenchmarkRequest req = new BenchmarkRequest("iso-repo", List.of("Who calls Foo?"));
+            req.setRetrievalConfiguration(cfg);
+            req.setGraphEnabled(Boolean.FALSE);
+            benchmark.runBenchmark(req);
+            assertNull(rc.getGraphEnabledOverride(), "graphEnabledOverride must be cleared after " + cfg);
+            assertNull(rc.getCallSitesEnabledOverride(), "callSitesEnabledOverride must be cleared after " + cfg);
+        }
+        assertEquals(List.of(false, false, false), observedCallSites);
+        assertEquals(List.of(false, false, false), observedGraph);
+        org.mockito.Mockito.verifyNoInteractions(mockGraph);
+
+        // 2. Overrides are restored even if suite loading throws mid-try
+        BenchmarkRequest badSuiteReq = new BenchmarkRequest("iso-repo", "nonexistent-suite-xyz", 5, "HYBRID_RRF", false);
+        badSuiteReq.setGraphEnabled(Boolean.FALSE);
+        assertThrows(IllegalArgumentException.class, () -> benchmark.runBenchmark(badSuiteReq));
+        assertNull(rc.getGraphEnabledOverride());
+        assertNull(rc.getCallSitesEnabledOverride());
+
+        // 3. on-graph (default graphEnabled=true, DENSE_ONLY without --no-graph) preserves pre-change call-site & warming behavior
+        observedCallSites.clear();
+        observedGraph.clear();
+        BenchmarkRequest onGraphDenseReq = new BenchmarkRequest("iso-repo", List.of("Who calls Foo?"));
+        onGraphDenseReq.setRetrievalConfiguration("DENSE_ONLY");
+        benchmark.runBenchmark(onGraphDenseReq);
+        assertEquals(List.of(true), observedCallSites);
+        assertEquals(List.of(true), observedGraph);
+        org.mockito.Mockito.verify(mockGraph, org.mockito.Mockito.times(1)).warmActiveGenerationAsync("iso-repo");
+        assertNull(rc.getCallSitesEnabledOverride());
+        assertNull(rc.getGraphEnabledOverride());
+    }
+
     // ── Stub Retrieval Service ────────────────────────────────
 
     private static class FixedDocumentsRetrievalService extends RetrievalServiceImpl {

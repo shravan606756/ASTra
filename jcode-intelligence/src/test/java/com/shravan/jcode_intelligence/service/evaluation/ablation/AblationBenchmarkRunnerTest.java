@@ -972,7 +972,8 @@ class AblationBenchmarkRunnerTest {
         assertTrue(decayedWeakScore >= 0.15,
                 "Default-weight Tier 3 1-hop score (" + decayedWeakScore + ") passes shared benchmark threshold 0.15");
 
-        // 5. Store publication query failure still lets graph-disabled arm A3 run and marks publication UNAVAILABLE; zero-recall arm allowed while mismatch fails; mixed generations fail fast
+        // 5. No-graph-only runs skip CodeGraphStore completely (succeed cleanly without UNAVAILABLE),
+        //    whereas graph-enabled runs still mark failing graph store as UNAVAILABLE while letting zero-recall arms proceed; mixed generations fail fast.
         com.shravan.jcode_intelligence.graph.CodeGraphStore failingGraphStore =
                 org.mockito.Mockito.mock(com.shravan.jcode_intelligence.graph.CodeGraphStore.class);
         org.mockito.Mockito.when(failingGraphStore.getActiveGeneration("ablation-repo"))
@@ -995,15 +996,27 @@ class AblationBenchmarkRunnerTest {
         };
         AblationBenchmarkRunner unavailStoreRunner = new AblationBenchmarkRunner(
                 zeroDocForA3, new RetrievalEvaluator(), pb, rc1, ic, failingGraphStore, null);
-        AblationSuiteReport a3Report = unavailStoreRunner.runArms(
-                suite, List.of(AblationArm.A2, AblationArm.A3), retOnlyCfg);
-        assertEquals(2, a3Report.armResults().size());
-        assertTrue(a3Report.invariants().indexedContentDigest().startsWith("UNAVAILABLE:"));
-        assertTrue(a3Report.tier3ComparisonStatus().contains("UNAVAILABLE"));
-        assertEquals(a3Report.invariants().indexedContentDigest(),
-                a3Report.armResults().get(1).pinnedMetadata().indexedContentDigest());
+        AblationSuiteReport noGraphOnlyReport = unavailStoreRunner.runArms(
+                suite, List.of(AblationArm.A2, AblationArm.A3, AblationArm.A6), retOnlyCfg);
+        assertEquals(3, noGraphOnlyReport.armResults().size());
+        assertFalse(noGraphOnlyReport.invariants().indexedContentDigest().startsWith("UNAVAILABLE:"));
+        assertNull(noGraphOnlyReport.tier3ComparisonStatus());
+        org.mockito.Mockito.verifyNoInteractions(failingGraphStore);
+        assertNull(rc1.getCallSitesEnabledOverride(), "callSitesEnabledOverride must be cleared after ablation run");
+        assertNull(rc1.getGraphEnabledOverride(), "graphEnabledOverride must be cleared after ablation run");
 
-        // Mixed generations observed across docs inside a query must abort arm instead of swallowing as query failure
+        // Graph-enabled mixed run ([A2, A9]) still queries CodeGraphStore and marks publication UNAVAILABLE on store failure
+        AblationSuiteReport a9UnavailReport = unavailStoreRunner.runArms(
+                suite, List.of(AblationArm.A2, AblationArm.A9), retOnlyCfg);
+        assertEquals(2, a9UnavailReport.armResults().size());
+        assertTrue(a9UnavailReport.invariants().indexedContentDigest().startsWith("UNAVAILABLE:"));
+        assertTrue(a9UnavailReport.tier3ComparisonStatus().contains("UNAVAILABLE"));
+        assertEquals(a9UnavailReport.invariants().indexedContentDigest(),
+                a9UnavailReport.armResults().get(1).pinnedMetadata().indexedContentDigest());
+
+        // Mixed generations observed across docs inside an arm must abort arm instead of swallowing as query failure
+        Document docFirstGen = Document.builder().id("doc-first").text("void m() {}")
+                .metadata(Map.of("filePath", "src/A.java", "generationId", "g1")).build();
         Document docOtherGen = Document.builder().id("doc-other").text("void other() {}")
                 .metadata(Map.of("filePath", "src/Other.java", "generationId", "g2")).build();
         AblationBenchmarkRunner mixedGenRunner = new AblationBenchmarkRunner(
@@ -1013,7 +1026,7 @@ class AblationBenchmarkRunnerTest {
                     public RetrievalDiagnostics retrieveWithDiagnostics(String query, int topK, String repositoryId,
                                                                         ChatMode mode, RetrievalStrategy strategy,
                                                                         String rerankingStrategy) {
-                        Document pick = (calls++ == 0) ? docA : docOtherGen;
+                        Document pick = (calls++ == 0) ? docFirstGen : docOtherGen;
                         return new RetrievalDiagnostics(List.of(pick), List.of(pick), Map.of(),
                                 QueryIntent.METHOD, strategy, rerankingStrategy, 1L, 0L, 0L);
                     }
@@ -1028,6 +1041,10 @@ class AblationBenchmarkRunnerTest {
                 () -> mixedGenRunner.runArms(suite, List.of(AblationArm.A2), retOnlyCfg));
         assertEquals(0.25, rc1.getGraphMinScoreThreshold(), 1e-9,
                 "Original graphMinScoreThreshold must be restored even when ablation run throws");
+        assertNull(rc1.getCallSitesEnabledOverride(),
+                "callSitesEnabledOverride must be restored even when ablation run throws");
+        assertNull(rc1.getGraphEnabledOverride(),
+                "graphEnabledOverride must be restored even when ablation run throws");
 
         // 6. Tier 3 shared minScoreThreshold scales dynamically with hopDecay^min(2, maxHops) and stays AVAILABLE
         RetrievalConfig rcTier3 = new RetrievalConfig();

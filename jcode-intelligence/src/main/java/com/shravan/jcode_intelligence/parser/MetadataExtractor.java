@@ -625,8 +625,14 @@ public class MetadataExtractor {
             }
             ResolvedOwnerType deeper = resolveInheritedMemberTypeOwner(
                     anc.typeDecl(), targetSimpleName, anc.cu(), visitedOwnerFqns);
-            if (deeper != null && isInheritedTypeAccessible(anc.typeDecl(), anc.packageName(), deeper.typeDecl(), originPkg)) {
-                return deeper;
+            if (deeper != null) {
+                TypeDeclaration<?> deeperDeclaringOwner = deeper.typeDecl()
+                        .findAncestor(TypeDeclaration.class)
+                        .orElse(anc.typeDecl());
+                String deeperPackage = deeper.packageName() != null ? deeper.packageName() : anc.packageName();
+                if (isInheritedTypeAccessible(deeperDeclaringOwner, deeperPackage, deeper.typeDecl(), originPkg)) {
+                    return deeper;
+                }
             }
         }
         return null;

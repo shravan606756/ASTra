@@ -1450,6 +1450,108 @@ class CodeGraphResolutionAndFallbackTest {
         assertTrue(obs.invocations().stream().anyMatch(inv -> inv.calleeIdentityKey().contains("healthyLocal")));
     }
 
+    @Test
+    @DisplayName("Multi-module duplicate BaseBox/SubBox observations in both modules stay strictly isolated per module")
+    void testMultiModuleExtendsAndOverridesIsolatedAcrossBothModules() {
+        CodeGraphExtractor extractor = new CodeGraphExtractor();
+        String repo = "dual-mod-repo";
+        String gen = "gen-dm-1";
+        String path0Base = "module-0/src/main/java/com/acme/BaseBox.java";
+        String path0Sub = "module-0/src/main/java/com/acme/SubBox.java";
+        String pathABase = "module-a/src/main/java/com/acme/BaseBox.java";
+        String pathASub = "module-a/src/main/java/com/acme/SubBox.java";
+
+        GraphNodeRecord baseType0 = new GraphNodeRecord(
+                repo, gen, "n0-base", "com.acme.BaseBox::INTERFACE::BaseBox", "com.acme.BaseBox::INTERFACE::BaseBox",
+                null, "INTERFACE", "com.acme", "BaseBox", "BaseBox", "interface BaseBox<T>", null,
+                path0Base, 1, 10, null, List.of(), List.of("public"));
+        GraphNodeRecord baseTypeA = new GraphNodeRecord(
+                repo, gen, "na-base", "com.acme.BaseBox::INTERFACE::BaseBox", "com.acme.BaseBox::INTERFACE::BaseBox",
+                null, "INTERFACE", "com.acme", "BaseBox", "BaseBox", "interface BaseBox<T>", null,
+                pathABase, 1, 10, null, List.of(), List.of("public"));
+
+        GraphNodeRecord subType0 = new GraphNodeRecord(
+                repo, gen, "n0-sub", "com.acme.SubBox::CLASS::SubBox", "com.acme.SubBox::CLASS::SubBox",
+                null, "CLASS", "com.acme", "SubBox", "SubBox", "class SubBox implements BaseBox<Integer>", null,
+                path0Sub, 1, 15, null, List.of("com.acme.BaseBox"), List.of("public"));
+        GraphNodeRecord subTypeA = new GraphNodeRecord(
+                repo, gen, "na-sub", "com.acme.SubBox::CLASS::SubBox", "com.acme.SubBox::CLASS::SubBox",
+                null, "CLASS", "com.acme", "SubBox", "SubBox", "class SubBox implements BaseBox<String>", null,
+                pathASub, 1, 15, null, List.of("com.acme.BaseBox"), List.of("public"));
+
+        String baseMethodId = "com.acme.BaseBox::METHOD::get(java.lang.Object)";
+        String subMethodId0 = "com.acme.SubBox::METHOD::get(java.lang.Integer)";
+        String subMethodIdA = "com.acme.SubBox::METHOD::get(java.lang.String)";
+        GraphNodeRecord baseMethod0 = new GraphNodeRecord(
+                repo, gen, "n0-base-m", baseMethodId, baseMethodId, baseType0.chunkId(), "METHOD",
+                "com.acme", "BaseBox", "get", "T get(T v)", "get(java.lang.Object)",
+                path0Base, 2, 5, null, List.of(), List.of("public"));
+        GraphNodeRecord baseMethodA = new GraphNodeRecord(
+                repo, gen, "na-base-m", baseMethodId, baseMethodId, baseTypeA.chunkId(), "METHOD",
+                "com.acme", "BaseBox", "get", "T get(T v)", "get(java.lang.Object)",
+                pathABase, 2, 5, null, List.of(), List.of("public"));
+        GraphNodeRecord subMethod0 = new GraphNodeRecord(
+                repo, gen, "n0-sub-m", subMethodId0, subMethodId0, subType0.chunkId(), "METHOD",
+                "com.acme", "SubBox", "get", "Integer get(Integer v)", "get(java.lang.Integer)",
+                path0Sub, 2, 5, null, List.of(), List.of("public"));
+        GraphNodeRecord subMethodA = new GraphNodeRecord(
+                repo, gen, "na-sub-m", subMethodIdA, subMethodIdA, subTypeA.chunkId(), "METHOD",
+                "com.acme", "SubBox", "get", "String get(String v)", "get(java.lang.String)",
+                pathASub, 2, 5, null, List.of(), List.of("public"));
+
+        CodeGraphExtractor.FileObservations obsSub0 = new CodeGraphExtractor.FileObservations(
+                path0Sub,
+                List.of(new CodeGraphExtractor.TypeHierarchyObservation(
+                        "com.acme.SubBox", false, null, List.of("com.acme.BaseBox"), List.of("com.acme.BaseBox"), path0Sub, 1)),
+                List.of(),
+                List.of(new CodeGraphExtractor.InvocationObservation(
+                        subMethodId0, "com.acme.SubBox", path0Sub, 3, 5,
+                        GraphEdgeKind.CALLS, "EXACT_SYMBOL_SOLVER",
+                        "com.acme.BaseBox", "get(java.lang.Object)", "METHOD",
+                        "com.acme.BaseBox", false, false, true, false, false, "base.get(v)")),
+                List.of(new CodeGraphExtractor.OverrideRelationObservation(
+                        subMethodId0, "com.acme.SubBox", "com.acme.BaseBox", "get(java.lang.Object)", path0Sub))
+        );
+        CodeGraphExtractor.FileObservations obsSubA = new CodeGraphExtractor.FileObservations(
+                pathASub,
+                List.of(new CodeGraphExtractor.TypeHierarchyObservation(
+                        "com.acme.SubBox", false, null, List.of("com.acme.BaseBox"), List.of("com.acme.BaseBox"), pathASub, 1)),
+                List.of(),
+                List.of(new CodeGraphExtractor.InvocationObservation(
+                        subMethodIdA, "com.acme.SubBox", pathASub, 3, 5,
+                        GraphEdgeKind.CALLS, "EXACT_SYMBOL_SOLVER",
+                        "com.acme.BaseBox", "get(java.lang.Object)", "METHOD",
+                        "com.acme.BaseBox", false, false, true, false, false, "base.get(v)")),
+                List.of(new CodeGraphExtractor.OverrideRelationObservation(
+                        subMethodIdA, "com.acme.SubBox", "com.acme.BaseBox", "get(java.lang.Object)", pathASub))
+        );
+
+        List<GraphNodeRecord> allNodes = List.of(
+                baseType0, baseTypeA, subType0, subTypeA, baseMethod0, baseMethodA, subMethod0, subMethodA);
+        Map<String, GraphNodeRecord> nodeById = new HashMap<>();
+        allNodes.forEach(n -> nodeById.put(n.nodeId(), n));
+
+        List<GraphEdgeRecord> edges = extractor.resolveEdges(
+                repo, gen, allNodes, List.of(obsSub0, obsSubA));
+
+        assertTrue(edges.stream().anyMatch(e ->
+                        e.edgeKind() == GraphEdgeKind.OVERRIDES
+                                && subMethod0.nodeId().equals(e.sourceNodeId())
+                                && baseMethod0.nodeId().equals(e.targetNodeId())),
+                "module-0 SubBox.get must override module-0 BaseBox.get");
+        assertTrue(edges.stream().anyMatch(e ->
+                        e.edgeKind() == GraphEdgeKind.OVERRIDES
+                                && subMethodA.nodeId().equals(e.sourceNodeId())
+                                && baseMethodA.nodeId().equals(e.targetNodeId())),
+                "module-a SubBox.get must override module-a BaseBox.get");
+
+        for (GraphEdgeRecord edge : edges) {
+            String srcMod = nodeById.get(edge.sourceNodeId()).filePath().startsWith("module-0/") ? "module-0" : "module-a";
+            String tgtMod = nodeById.get(edge.targetNodeId()).filePath().startsWith("module-0/") ? "module-0" : "module-a";
+            assertEquals(srcMod, tgtMod, "Detected cross-module edge: " + edge);
+        }
+    }
+
     private static void writeJava(Path root, String relativePath, String content) throws IOException {
         Path file = root.resolve(relativePath);
         java.nio.file.Files.createDirectories(file.getParent());

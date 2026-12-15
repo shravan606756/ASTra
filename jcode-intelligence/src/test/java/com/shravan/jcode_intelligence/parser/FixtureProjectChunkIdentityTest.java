@@ -583,6 +583,41 @@ class FixtureProjectChunkIdentityTest {
         assertEquals("accept(com.acme.Widget)", peerB.getIdentityKey());
     }
 
+    @Test
+    @DisplayName("Implicitly public interface nested type inherited across a cross-package superclass resolves via actual declaring interface")
+    void testInheritedImplicitlyPublicInterfaceMemberResolvesAcrossPackageBoundary() throws IOException {
+        Path project = tempDir.resolve("iface-nested-repo");
+        writeJava(project, "src/main/java/com/iface/Contract.java", """
+                package com.iface;
+                public interface Contract {
+                    class Payload {}
+                }
+                """);
+        writeJava(project, "src/main/java/com/mid/MiddleBase.java", """
+                package com.mid;
+                import com.iface.Contract;
+                public abstract class MiddleBase implements Contract {
+                }
+                """);
+        writeJava(project, "src/main/java/com/leaf/LeafImpl.java", """
+                package com.leaf;
+                import com.mid.MiddleBase;
+                public class LeafImpl extends MiddleBase {
+                    public void handle(Payload p) {}
+                }
+                """);
+
+        Pipeline pipeline = createPipeline(new ChunkingConfig());
+        List<CodeChunk> chunks = parseProjectChunks(pipeline, project, "iface-nested-repo");
+
+        CodeChunk handleChunk = chunks.stream()
+                .filter(c -> "METHOD".equals(c.getType()) && "LeafImpl".equals(c.getClassName()) && "handle".equals(c.getElementName()))
+                .findFirst().orElse(null);
+        assertNotNull(handleChunk);
+        assertEquals("handle(com.iface.Contract.Payload)", handleChunk.getIdentityKey(),
+                "Implicitly public Contract.Payload inherited via com.mid.MiddleBase must resolve to com.iface.Contract.Payload");
+    }
+
     private static Map<String, String> toChunkToDocIdMap(List<Document> docs) {
         Map<String, String> map = new LinkedHashMap<>();
         Set<String> seenIds = docs.stream().map(Document::getId).collect(Collectors.toSet());

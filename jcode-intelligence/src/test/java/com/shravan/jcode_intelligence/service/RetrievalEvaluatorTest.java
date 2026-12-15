@@ -543,6 +543,125 @@ class RetrievalEvaluatorTest {
                 "Context recall should be 0.0 when only sub-threshold ground truths match");
     }
 
+    @Test
+    @DisplayName("Qualified ground truth symbols reject owner class mismatches rather than falling back to unqualified matching")
+    void testQualifiedSymbolRejectsOwnerMismatch() {
+        assertEquals("QUALIFIED_METHOD_MATCH",
+                evaluator.checkSymbolMatch("work", "Service", "work", "METHOD", "Service.work"));
+        assertEquals("QUALIFIED_METHOD_MATCH",
+                evaluator.checkSymbolMatch("work", "Service", "work", "METHOD", "com.acme.Service.work(java.lang.String)"));
+        assertNull(evaluator.checkSymbolMatch("work", "Other", "work", "METHOD", "Service.work"),
+                "Qualified GT Service.work must NOT match element 'work' in unrelated class Other");
+        assertNull(evaluator.checkSymbolMatch("work", "Other", "work", "METHOD", "Service#work"));
+
+        // Fully qualified & nested class names match CLASS / CONSTRUCTOR chunks while keeping method strictness
+        assertEquals("CLASS_DECLARATION_MATCH",
+                evaluator.checkSymbolMatch("Service", "Service", null, "CLASS", "com.acme.Service"));
+        assertEquals("CLASS_DECLARATION_MATCH",
+                evaluator.checkSymbolMatch("Inner", "Inner", null, "CLASS", "Outer.Inner"));
+        assertEquals("CONSTRUCTOR_MATCH",
+                evaluator.checkSymbolMatch("Service", "Service", "Service", "CONSTRUCTOR", "com.acme.Service"));
+    }
+
+    @Test
+    @DisplayName("Qualified nested CLASS ground truth rejects unrelated same-simple-name class across packages")
+    void testQualifiedNestedClassRejectsUnrelatedPackageClass() {
+        Document unrelatedTopLevel = new Document("class Inner {}", Map.of(
+                "filePath", "src/main/java/com/other/Inner.java",
+                "packageName", "com.other",
+                "className", "Inner",
+                "elementName", "Inner",
+                "type", "CLASS",
+                "chunkId", "com.other.Inner"
+        ));
+        Document enclosedSimpleNameDoc = new Document("static class Inner {}", Map.of(
+                "filePath", "src/main/java/com/acme/Outer.java",
+                "packageName", "com.acme",
+                "className", "Inner",
+                "elementName", "Inner",
+                "enclosingClass", "Outer",
+                "type", "CLASS",
+                "chunkId", "com.acme.Outer.Inner"
+        ));
+
+        RelevantChunkDefinition gt = new RelevantChunkDefinition(null, "Outer.Inner", null, null, 3);
+
+        QueryQualityMetricsDTO mismatched = evaluator.evaluateQuery(
+                List.of(unrelatedTopLevel), List.of(gt), new ArrayList<>());
+        assertEquals(0.0, mismatched.getContextRecall(), 1e-6,
+                "Top-level com.other.Inner must NOT match qualified GT Outer.Inner");
+
+        QueryQualityMetricsDTO matched = evaluator.evaluateQuery(
+                List.of(enclosedSimpleNameDoc), List.of(gt), new ArrayList<>());
+        assertEquals(1.0, matched.getContextRecall(), 1e-6,
+                "Enclosed Outer.Inner must still match qualified GT Outer.Inner");
+    }
+
+    @Test
+    @DisplayName("Package-qualified symbol and FQN matching reject cross-package owners and shadow-prefixed packages")
+    void testPackageQualifiedSymbolAndFqnRejectCrossPackageAndShadowPrefix() {
+        // 1. Direct 5-arg checkSymbolMatch rejects package-qualified docClass mismatch even without Document metadata
+        assertNull(evaluator.checkSymbolMatch("process", "com.other.Service", "process", "METHOD", "com.acme.Service.process"),
+                "Package-qualified com.acme.Service.process must reject docClass com.other.Service");
+        assertNull(evaluator.checkSymbolMatch("process", "shadow.com.acme.Service", "process", "METHOD", "com.acme.Service#process"),
+                "Package-qualified com.acme.Service#process must reject shadow.com.acme.Service");
+        assertNull(evaluator.checkSymbolMatch("Service", "shadow.com.acme.Service", null, "CLASS", "com.acme.Service"),
+                "Package-qualified CLASS com.acme.Service must reject shadow.com.acme.Service");
+
+        // 2. EvaluateDocument against package-qualified METHOD targets (com.acme.Service.process / com.acme.Service#process)
+        Document wrongPackageMethod = new Document("void process() {}", Map.of(
+                "filePath", "src/main/java/com/other/Service.java",
+                "packageName", "com.other",
+                "className", "Service",
+                "elementName", "process",
+                "methodName", "process",
+                "type", "METHOD",
+                "fqn", "com.other.Service",
+                "chunkId", "com.other.Service::process()"
+        ));
+        Document rightPackageMethod = new Document("void process() {}", Map.of(
+                "filePath", "src/main/java/com/acme/Service.java",
+                "packageName", "com.acme",
+                "className", "Service",
+                "elementName", "process",
+                "methodName", "process",
+                "type", "METHOD",
+                "fqn", "com.acme.Service",
+                "chunkId", "com.acme.Service::process()"
+        ));
+        RelevantChunkDefinition gtDotMethod = new RelevantChunkDefinition(null, "com.acme.Service.process", null, null, 3);
+        RelevantChunkDefinition gtHashMethod = new RelevantChunkDefinition(null, "com.acme.Service#process", null, null, 3);
+
+        assertEquals(0.0, evaluator.evaluateQuery(List.of(wrongPackageMethod), List.of(gtDotMethod), new ArrayList<>()).getContextRecall(), 1e-6,
+                "com.other.Service#process must NOT match GT com.acme.Service.process");
+        assertEquals(0.0, evaluator.evaluateQuery(List.of(wrongPackageMethod), List.of(gtHashMethod), new ArrayList<>()).getContextRecall(), 1e-6,
+                "com.other.Service#process must NOT match GT com.acme.Service#process");
+        assertEquals(1.0, evaluator.evaluateQuery(List.of(rightPackageMethod), List.of(gtDotMethod), new ArrayList<>()).getContextRecall(), 1e-6);
+        assertEquals(1.0, evaluator.evaluateQuery(List.of(rightPackageMethod), List.of(gtHashMethod), new ArrayList<>()).getContextRecall(), 1e-6);
+
+        // 3. Fully-qualified CLASS GT must reject shadow-prefixed FQN even without packageName metadata
+        Document shadowClass = new Document("class Service {}", Map.of(
+                "filePath", "src/main/java/shadow/com/acme/Service.java",
+                "className", "Service",
+                "elementName", "Service",
+                "type", "CLASS",
+                "fqn", "shadow.com.acme.Service",
+                "chunkId", "shadow.com.acme.Service::Service"
+        ));
+        Document exactClass = new Document("class Service {}", Map.of(
+                "filePath", "src/main/java/com/acme/Service.java",
+                "className", "Service",
+                "elementName", "Service",
+                "type", "CLASS",
+                "fqn", "com.acme.Service",
+                "chunkId", "com.acme.Service::Service"
+        ));
+        RelevantChunkDefinition gtType = new RelevantChunkDefinition(null, "com.acme.Service", null, null, 3);
+        assertEquals(0.0, evaluator.evaluateQuery(List.of(shadowClass), List.of(gtType), new ArrayList<>()).getContextRecall(), 1e-6,
+                "shadow.com.acme.Service must NOT match package-qualified GT com.acme.Service");
+        assertEquals(1.0, evaluator.evaluateQuery(List.of(exactClass), List.of(gtType), new ArrayList<>()).getContextRecall(), 1e-6);
+    }
+
     private Document createDocument(String filePath, String className, String elementName) {
         Map<String, Object> meta = new HashMap<>();
         meta.put("filePath", filePath);

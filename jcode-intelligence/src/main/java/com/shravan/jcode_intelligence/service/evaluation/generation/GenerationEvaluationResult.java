@@ -34,8 +34,30 @@ public record GenerationEvaluationResult(
         int supportedCitations,
         List<ClaimVerdict> claimVerdicts,
         List<CitationVerdict> citationVerdicts,
-        Long judgeLatencyMs
+        Long judgeLatencyMs,
+        String judgeModel
 ) {
+    public GenerationEvaluationResult(
+            String status,
+            String failureReason,
+            Double faithfulness,
+            Integer ungroundedClaims,
+            Integer totalClaims,
+            Double relevancy,
+            Double correctness,
+            boolean correctnessApproximate,
+            Double citationPrecision,
+            int totalCitations,
+            int supportedCitations,
+            List<ClaimVerdict> claimVerdicts,
+            List<CitationVerdict> citationVerdicts,
+            Long judgeLatencyMs
+    ) {
+        this(status, failureReason, faithfulness, ungroundedClaims, totalClaims, relevancy, correctness,
+                correctnessApproximate, citationPrecision, totalCitations, supportedCitations,
+                claimVerdicts, citationVerdicts, judgeLatencyMs, null);
+    }
+
     public boolean isSuccess() {
         return "SUCCESS".equalsIgnoreCase(status);
     }
@@ -55,6 +77,7 @@ public record GenerationEvaluationResult(
                 0,
                 List.of(),
                 List.of(),
+                null,
                 null
         );
     }

@@ -91,6 +91,25 @@ public class ArchitectureContextBuilder {
      * Prevents unbounded database fetching while still enriching with lightweight metadata.
      */
     public ArchitectureContext buildBudgetedContext(String repositoryId, List<Document> budgetedDocuments) {
+        return buildBudgetedContext(repositoryId, budgetedDocuments, fetchRepositoryStatisticsSnapshot(repositoryId));
+    }
+
+    /**
+     * Queries lightweight package and repository statistics once per repository ID so callers such as
+     * bounded prompt prefix loops can reuse the snapshot without repeating identical SQL queries.
+     */
+    public Map<String, Integer> fetchRepositoryStatisticsSnapshot(String repositoryId) {
+        int totalPackages = fetchPackageCount(repositoryId);
+        return computeRepositoryStatistics(repositoryId, totalPackages);
+    }
+
+    /**
+     * Builds a budgeted architectural context using ONLY the provided list of documents and a
+     * precomputed repository statistics snapshot.
+     */
+    public ArchitectureContext buildBudgetedContext(String repositoryId,
+                                                    List<Document> budgetedDocuments,
+                                                    Map<String, Integer> precomputedStats) {
         long start = System.currentTimeMillis();
         ArchitectureContext context = new ArchitectureContext(repositoryId);
 
@@ -122,9 +141,9 @@ public class ArchitectureContextBuilder {
         context.setInterfaces(interfaces);
         context.setOrchestrationMethods(orchestrationMethods);
 
-        // Fetch ONLY lightweight statistics from DB
-        int totalPackages = fetchPackageCount(repositoryId);
-        Map<String, Integer> stats = computeRepositoryStatistics(repositoryId, totalPackages);
+        Map<String, Integer> stats = (precomputedStats != null)
+                ? new LinkedHashMap<>(precomputedStats)
+                : fetchRepositoryStatisticsSnapshot(repositoryId);
         context.setStatistics(stats);
 
         // Compute topology dynamically from the budgeted subset

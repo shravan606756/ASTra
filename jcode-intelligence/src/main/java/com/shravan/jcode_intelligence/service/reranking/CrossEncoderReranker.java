@@ -156,9 +156,11 @@ public class CrossEncoderReranker implements RerankingStrategy, AutoCloseable {
         List<Document> heuristicRanked;
         if (heuristicReranker != null) {
             if (targetSymbols != null && !targetSymbols.isEmpty()) {
-                heuristicRanked = heuristicReranker.rerankWithSymbols(documents, intent, targetSymbol, targetSymbols, documents.size());
+                heuristicRanked = heuristicReranker.rerankWithSymbols(
+                        documents, query, intent, targetSymbol, targetSymbols, documents.size());
             } else {
-                heuristicRanked = heuristicReranker.rerank(documents, intent, targetSymbol, documents.size());
+                heuristicRanked = heuristicReranker.rerank(
+                        documents, query, intent, targetSymbol, documents.size());
             }
         } else {
             heuristicRanked = new ArrayList<>(documents);
@@ -229,7 +231,7 @@ public class CrossEncoderReranker implements RerankingStrategy, AutoCloseable {
     /**
      * Batch-scores query/chunk pairs using the ONNX session.
      */
-    private float[] scoreBatch(String query, List<Document> docs) throws Exception {
+    protected float[] scoreBatch(String query, List<Document> docs) throws Exception {
         int batchSize = docs.size();
         List<Encoding> encodings = new ArrayList<>(batchSize);
         int maxLen = 1;
@@ -347,7 +349,7 @@ public class CrossEncoderReranker implements RerankingStrategy, AutoCloseable {
     /**
      * Lazy, thread-safe initialization of the ONNX Runtime session and HuggingFace Tokenizer.
      */
-    private synchronized boolean ensureInitialized() {
+    protected synchronized boolean ensureInitialized() {
         if (initialized) {
             return !initFailed;
         }

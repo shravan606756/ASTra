@@ -138,4 +138,116 @@ class RetrievalConfigTest {
         config.setExecutorCorePoolSize(0);
         assertThrows(IllegalArgumentException.class, config::validate);
     }
+
+    @Test
+    @DisplayName("Calibrated per-intent graph weights disable single-entity lookups and validate bounds")
+    void testIntentGraphWeightDefaultsAndValidation() {
+        RetrievalConfig config = new RetrievalConfig();
+        assertDoesNotThrow(config::validate);
+
+        // Single-entity intents disable graph expansion by default
+        assertEquals(0.0, config.getGraphWeight(com.shravan.jcode_intelligence.model.QueryIntent.CLASS), 1e-9);
+        assertEquals(0.0, config.getGraphWeight(com.shravan.jcode_intelligence.model.QueryIntent.METHOD), 1e-9);
+        assertEquals(0.0, config.getGraphWeight(com.shravan.jcode_intelligence.model.QueryIntent.SEARCH), 1e-9);
+
+        // Multi-hop / structural intents retain calibrated positive weights;
+        // WORKFLOW graph weight stays strictly below sparseWeight (0.40) so peripheral graph hubs do not outvote sparse matches
+        assertEquals(0.30, config.getGraphWeight(com.shravan.jcode_intelligence.model.QueryIntent.WORKFLOW), 1e-9);
+        assertTrue(config.getGraphWeight(com.shravan.jcode_intelligence.model.QueryIntent.WORKFLOW)
+                < config.getSparseWeight(com.shravan.jcode_intelligence.model.QueryIntent.WORKFLOW));
+        assertTrue(config.getGraphWeight(com.shravan.jcode_intelligence.model.QueryIntent.RELATIONSHIP) > 0.0);
+        assertTrue(config.getGraphWeight(com.shravan.jcode_intelligence.model.QueryIntent.DESIGN) > 0.0);
+        assertTrue(config.getGraphWeight(com.shravan.jcode_intelligence.model.QueryIntent.ARCHITECTURE) > 0.0);
+
+        // Setter override + snapshot restoration work cleanly
+        config.setMethodGraphWeight(0.35);
+        assertEquals(0.35, config.getGraphWeight(com.shravan.jcode_intelligence.model.QueryIntent.METHOD), 1e-9);
+        assertDoesNotThrow(config::validate);
+
+        // Invalid per-intent graph weights (negative, NaN, Infinity) must fail validate()
+        config.setGraphWeight(com.shravan.jcode_intelligence.model.QueryIntent.CLASS, -0.05);
+        IllegalArgumentException negEx = assertThrows(IllegalArgumentException.class, config::validate);
+        assertTrue(negEx.getMessage().contains("class"));
+
+        config = new RetrievalConfig();
+        config.setGraphWeight(com.shravan.jcode_intelligence.model.QueryIntent.WORKFLOW, Double.NaN);
+        assertThrows(IllegalArgumentException.class, config::validate);
+
+        config = new RetrievalConfig();
+        config.setGraphWeight(com.shravan.jcode_intelligence.model.QueryIntent.RELATIONSHIP, Double.POSITIVE_INFINITY);
+        assertThrows(IllegalArgumentException.class, config::validate);
+
+        config = new RetrievalConfig();
+        config.setDefaultGraphWeight(Double.POSITIVE_INFINITY);
+        assertThrows(IllegalArgumentException.class, config::validate);
+    }
+
+    @Test
+    @DisplayName("Thread-local call-sites override takes precedence without leaking across clear or threads")
+    void testCallSitesThreadLocalOverride() throws Exception {
+        RetrievalConfig config = new RetrievalConfig();
+        assertTrue(config.isCallSitesEnabled());
+        assertNull(config.getCallSitesEnabledOverride());
+
+        config.setCallSitesEnabledOverride(Boolean.FALSE);
+        assertFalse(config.isCallSitesEnabled());
+        assertEquals(Boolean.FALSE, config.getCallSitesEnabledOverride());
+
+        // Must not affect another thread
+        java.util.concurrent.atomic.AtomicBoolean otherThreadValue = new java.util.concurrent.atomic.AtomicBoolean(false);
+        Thread other = new Thread(() -> otherThreadValue.set(config.isCallSitesEnabled()));
+        other.start();
+        other.join();
+        assertTrue(otherThreadValue.get());
+
+        config.clearCallSitesEnabledOverride();
+        assertNull(config.getCallSitesEnabledOverride());
+        assertTrue(config.isCallSitesEnabled());
+
+        // Underlying boolean false can also be overridden true on thread and restored
+        config.setCallSitesEnabled(false);
+        assertFalse(config.isCallSitesEnabled());
+        config.setCallSitesEnabledOverride(Boolean.TRUE);
+        assertTrue(config.isCallSitesEnabled());
+        config.setCallSitesEnabledOverride(null);
+        assertFalse(config.isCallSitesEnabled());
+    }
+
+    @Test
+    @DisplayName("Global astra.retrieval.rrf.weight.graph (defaultGraphWeight) acts as effective fallback when unset per-intent, while per-intent overrides take precedence and snapshots restore state")
+    void testGlobalGraphWeightFallbackOverrideAndSnapshot() {
+        RetrievalConfig config = new RetrievalConfig();
+        // Default constructor leaves defaultGraphWeight non-explicit -> per-intent calibrated defaults active
+        assertEquals(0.0, config.getGraphWeight(com.shravan.jcode_intelligence.model.QueryIntent.METHOD), 1e-9);
+        assertEquals(0.30, config.getGraphWeight(com.shravan.jcode_intelligence.model.QueryIntent.WORKFLOW), 1e-9);
+
+        // Setting explicit global graph weight applies to intents without explicit per-intent overrides
+        config.setDefaultGraphWeight(0.22);
+        assertEquals(0.22, config.getGraphWeight(com.shravan.jcode_intelligence.model.QueryIntent.METHOD), 1e-9);
+        assertEquals(0.22, config.getGraphWeight(com.shravan.jcode_intelligence.model.QueryIntent.WORKFLOW), 1e-9);
+        assertEquals(0.22, config.getGraphWeight(com.shravan.jcode_intelligence.model.QueryIntent.RELATIONSHIP), 1e-9);
+
+        // Explicit per-intent override takes precedence over global defaultGraphWeight
+        config.setWorkflowGraphWeight(0.35);
+        assertEquals(0.35, config.getGraphWeight(com.shravan.jcode_intelligence.model.QueryIntent.WORKFLOW), 1e-9);
+        assertEquals(0.22, config.getGraphWeight(com.shravan.jcode_intelligence.model.QueryIntent.METHOD), 1e-9);
+
+        // Snapshot capture & restore preserves explicit flags
+        RetrievalConfig.GraphWeightSnapshot snapshot = config.captureGraphWeightSnapshot();
+        config.setDefaultGraphWeight(0.0);
+        config.setWorkflowGraphWeight(0.0);
+        assertEquals(0.0, config.getGraphWeight(com.shravan.jcode_intelligence.model.QueryIntent.METHOD), 1e-9);
+        assertEquals(0.0, config.getGraphWeight(com.shravan.jcode_intelligence.model.QueryIntent.WORKFLOW), 1e-9);
+
+        config.restoreGraphWeightSnapshot(snapshot);
+        assertEquals(0.22, config.getGraphWeight(com.shravan.jcode_intelligence.model.QueryIntent.METHOD), 1e-9);
+        assertEquals(0.35, config.getGraphWeight(com.shravan.jcode_intelligence.model.QueryIntent.WORKFLOW), 1e-9);
+
+        // Null @Value configuration does not mark global or per-intent weights explicit
+        RetrievalConfig fresh = new RetrievalConfig();
+        fresh.configureDefaultGraphWeight(null);
+        fresh.configureWorkflowGraphWeight(null);
+        assertEquals(0.0, fresh.getGraphWeight(com.shravan.jcode_intelligence.model.QueryIntent.METHOD), 1e-9);
+        assertEquals(0.30, fresh.getGraphWeight(com.shravan.jcode_intelligence.model.QueryIntent.WORKFLOW), 1e-9);
+    }
 }

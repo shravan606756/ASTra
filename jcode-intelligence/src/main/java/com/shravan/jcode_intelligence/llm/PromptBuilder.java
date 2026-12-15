@@ -1,18 +1,23 @@
 package com.shravan.jcode_intelligence.llm;
 
+import com.shravan.jcode_intelligence.dto.request.ChatMode;
+import com.shravan.jcode_intelligence.model.ArchitectureContext;
+import com.shravan.jcode_intelligence.model.QueryIntent;
+import com.shravan.jcode_intelligence.service.RetrievalConstants;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import com.shravan.jcode_intelligence.dto.request.ChatMode;
-import com.shravan.jcode_intelligence.model.QueryIntent;
 import org.springframework.ai.document.Document;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 
 /**
@@ -31,6 +36,12 @@ import java.util.Set;
 public class PromptBuilder {
 
     private static final Logger log = LoggerFactory.getLogger(PromptBuilder.class);
+
+    public static final int GRAPH_MAX_CONTEXT_DOCUMENTS = 20;
+    public static final int GRAPH_MAX_RENDERED_CONTEXT_CHARS = 16_000;
+    private static final String EMPTY_CONTEXT_MESSAGE = "No relevant code chunks were found in the indexed repository.";
+
+    private final ThreadLocal<Boolean> benchmarkUniformBudgetOverride = new ThreadLocal<>();
 
     private final PromptRouter router;
     private final PromptTemplateLoader templateLoader;
@@ -101,43 +112,8 @@ public class PromptBuilder {
         String templateName = includeCitations ? "citation.st" : router.route(intent);
         String rawTemplate = templateLoader.getTemplate(templateName);
 
-        BudgetResult budgetResult = applyContextBudget(contextDocuments);
-        String effectiveRepoId = resolveRepositoryId(repositoryId, budgetResult.budgetedDocuments());
-
-        String contextText;
-        List<Document> suppliedDocuments;
-        List<Document> omittedDocuments;
-
-        if (intent == QueryIntent.ARCHITECTURE) {
-            com.shravan.jcode_intelligence.model.ArchitectureContext archContext =
-                    architectureContextBuilder.buildBudgetedContext(effectiveRepoId, budgetResult.budgetedDocuments());
-            contextText = architectureAnalyzer.analyzeAndFormat(archContext);
-            suppliedDocuments = (archContext != null) ? archContext.toFlatDocumentList() : List.of();
-
-            // Track documents actually excluded during architecture formatting (e.g., FIELD, METHOD_FRAGMENT)
-            Set<Document> suppliedSet = Collections.newSetFromMap(new IdentityHashMap<>());
-            suppliedSet.addAll(suppliedDocuments);
-
-            omittedDocuments = new ArrayList<>();
-            if (contextDocuments != null) {
-                for (Document doc : contextDocuments) {
-                    if (!suppliedSet.contains(doc)) {
-                        omittedDocuments.add(doc);
-                    }
-                }
-            }
-        } else {
-            suppliedDocuments = budgetResult.budgetedDocuments();
-            omittedDocuments = budgetResult.omittedDocuments();
-            contextText = formatStructuredContext(suppliedDocuments);
-        }
-
-        String promptText = rawTemplate
-                .replace("{{question}}", query != null ? query : "")
-                .replace("{{context}}", contextText)
-                .replace("{{repository}}", effectiveRepoId);
-
-        return new PromptContextResult(promptText, suppliedDocuments, omittedDocuments);
+        boolean architectureMode = (intent == QueryIntent.ARCHITECTURE);
+        return assemblePromptContext(query, contextDocuments, repositoryId, rawTemplate, architectureMode, includeCitations);
     }
 
     /**
@@ -158,14 +134,64 @@ public class PromptBuilder {
      */
     public PromptContextResult buildPromptContext(String query, List<Document> contextDocuments,
                                                   String repositoryId, ChatMode mode) {
+        return buildPromptContext(query, contextDocuments, repositoryId, mode, false);
+    }
+
+    /**
+     * Builds a prompt context result using a specific {@link ChatMode} with an opt-in citation flag.
+     */
+    public PromptContextResult buildPromptContext(String query, List<Document> contextDocuments,
+                                                  String repositoryId, ChatMode mode,
+                                                  boolean includeCitations) {
         String templateName;
-        if (mode == null || mode == ChatMode.AUTO) {
+        if (includeCitations) {
+            templateName = "citation.st";
+        } else if (mode == null || mode == ChatMode.AUTO) {
             templateName = router.route(query);
         } else {
             templateName = getTemplateForMode(mode);
         }
 
         String rawTemplate = templateLoader.getTemplate(templateName);
+        boolean architectureMode = (mode == ChatMode.ARCHITECTURE || mode == ChatMode.PROJECT_SUMMARY);
+        return assemblePromptContext(query, contextDocuments, repositoryId, rawTemplate, architectureMode, includeCitations);
+    }
+
+    public PromptContextResult buildBenchmarkPromptContext(String query, List<Document> contextDocuments,
+                                                            String repositoryId, QueryIntent intent,
+                                                            boolean includeCitations) {
+        Boolean prev = benchmarkUniformBudgetOverride.get();
+        benchmarkUniformBudgetOverride.set(Boolean.TRUE);
+        try {
+            return buildPromptContext(query, contextDocuments, repositoryId, intent, includeCitations);
+        } finally {
+            setBenchmarkUniformBudgetOverride(prev);
+        }
+    }
+
+    public Boolean getBenchmarkUniformBudgetOverride() {
+        return benchmarkUniformBudgetOverride.get();
+    }
+
+    public void setBenchmarkUniformBudgetOverride(Boolean enabled) {
+        if (enabled == null) {
+            benchmarkUniformBudgetOverride.remove();
+        } else {
+            benchmarkUniformBudgetOverride.set(enabled);
+        }
+    }
+
+    private PromptContextResult assemblePromptContext(String query,
+                                                      List<Document> contextDocuments,
+                                                      String repositoryId,
+                                                      String rawTemplate,
+                                                      boolean architectureMode,
+                                                      boolean includeCitations) {
+        boolean graphPrompt = isGraphPrompt(contextDocuments);
+        if (graphPrompt || Boolean.TRUE.equals(benchmarkUniformBudgetOverride.get())) {
+            return assembleBoundedRenderedPromptContext(
+                    query, contextDocuments, repositoryId, rawTemplate, architectureMode, graphPrompt);
+        }
 
         BudgetResult budgetResult = applyContextBudget(contextDocuments);
         String effectiveRepoId = resolveRepositoryId(repositoryId, budgetResult.budgetedDocuments());
@@ -174,8 +200,8 @@ public class PromptBuilder {
         List<Document> suppliedDocuments;
         List<Document> omittedDocuments;
 
-        if (mode == ChatMode.ARCHITECTURE || mode == ChatMode.PROJECT_SUMMARY) {
-            com.shravan.jcode_intelligence.model.ArchitectureContext archContext =
+        if (architectureMode) {
+            ArchitectureContext archContext =
                     architectureContextBuilder.buildBudgetedContext(effectiveRepoId, budgetResult.budgetedDocuments());
             contextText = architectureAnalyzer.analyzeAndFormat(archContext);
             suppliedDocuments = (archContext != null) ? archContext.toFlatDocumentList() : List.of();
@@ -198,9 +224,9 @@ public class PromptBuilder {
         }
 
         String promptText = rawTemplate
+                .replace("{{repository}}", effectiveRepoId)
                 .replace("{{question}}", query != null ? query : "")
-                .replace("{{context}}", contextText)
-                .replace("{{repository}}", effectiveRepoId);
+                .replace("{{context}}", contextText);
 
         return new PromptContextResult(promptText, suppliedDocuments, omittedDocuments);
     }
@@ -349,6 +375,418 @@ public class PromptBuilder {
         }
 
         return sb.toString().trim();
+    }
+
+    // ── Graph-Aware Bounded Prompt Rendering ──────────────────
+
+    private boolean isGraphPrompt(List<Document> documents) {
+        if (documents == null || documents.isEmpty()) {
+            return false;
+        }
+        for (Document doc : documents) {
+            if (doc == null) {
+                continue;
+            }
+            Map<String, Object> meta = doc.getMetadata();
+            if (meta == null || meta.isEmpty()) {
+                continue;
+            }
+            Object routesObj = meta.get(RetrievalConstants.METADATA_RETRIEVAL_ROUTES);
+            if (routesObj instanceof Collection<?> coll && coll.stream().filter(Objects::nonNull)
+                    .anyMatch(r -> RetrievalConstants.ROUTE_GRAPH.equals(r.toString()))) {
+                return true;
+            }
+            if (routesObj instanceof String s && RetrievalConstants.ROUTE_GRAPH.equals(s)) {
+                return true;
+            }
+            Object triplets = meta.get(RetrievalConstants.METADATA_GRAPH_TRIPLETS);
+            if (triplets instanceof Collection<?> tColl && !tColl.isEmpty()) {
+                return true;
+            }
+            if (triplets instanceof String tStr && !tStr.isBlank()) {
+                return true;
+            }
+            if (meta.get(RetrievalConstants.METADATA_GRAPH_SCORE) != null
+                    || meta.get("graph_score") != null) {
+                return true;
+            }
+            Object provenance = meta.get(RetrievalConstants.METADATA_FUSION_PROVENANCE);
+            if (provenance != null && provenance.toString().contains("GRAPH")) {
+                return true;
+            }
+            if ("coherent".equals(meta.get(RetrievalConstants.METADATA_GRAPH_STATUS))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private PromptContextResult assembleBoundedRenderedPromptContext(String query,
+                                                                     List<Document> contextDocuments,
+                                                                     String repositoryId,
+                                                                     String rawTemplate,
+                                                                     boolean architectureMode,
+                                                                     boolean graphFormat) {
+        List<Document> candidates = contextDocuments != null ? contextDocuments : List.of();
+        int maxDocs = Math.min(GRAPH_MAX_CONTEXT_DOCUMENTS, Math.max(0, maxContextDocuments));
+        int configuredCharBudget = Math.max(0, maxContextSize - reservedResponseSize);
+        int maxRenderedChars = Math.min(GRAPH_MAX_RENDERED_CONTEXT_CHARS, configuredCharBudget);
+
+        String fallbackRepoId = resolveRepositoryId(repositoryId, candidates);
+
+        if (candidates.isEmpty() || maxDocs == 0 || maxRenderedChars == 0) {
+            String emptyCtx = maxRenderedChars >= EMPTY_CONTEXT_MESSAGE.length() ? EMPTY_CONTEXT_MESSAGE : "";
+            String promptText = rawTemplate
+                    .replace("{{repository}}", fallbackRepoId)
+                    .replace("{{question}}", query != null ? query : "")
+                    .replace("{{context}}", emptyCtx);
+            return new PromptContextResult(promptText, List.of(), List.copyOf(candidates));
+        }
+
+        int maxCandidatePrefix = Math.min(candidates.size(), maxDocs);
+        String chosenContext = null;
+        List<Document> chosenSupplied = List.of();
+        List<String> chosenTriplets = List.of();
+        Map<String, Map<String, Integer>> statsByRepo = new java.util.HashMap<>();
+
+        // Find the largest contiguous prefix [0..k) whose actually rendered context obeys maxDocs & maxRenderedChars
+        for (int k = maxCandidatePrefix; k >= 1; k--) {
+            List<Document> prefix = candidates.subList(0, k);
+            String repoForPrefix = resolveRepositoryId(repositoryId, prefix);
+            List<String> attemptTriplets = new ArrayList<>();
+
+            if (architectureMode) {
+                Map<String, Integer> cachedStats = statsByRepo.computeIfAbsent(
+                        repoForPrefix, architectureContextBuilder::fetchRepositoryStatisticsSnapshot);
+                ArchitectureContext archContext = architectureContextBuilder.buildBudgetedContext(
+                        repoForPrefix, prefix, cachedStats);
+                List<Document> archSupplied = archContext != null ? archContext.toFlatDocumentList() : List.of();
+                if (archSupplied.size() > maxDocs) {
+                    continue;
+                }
+                String rendered = graphFormat
+                        ? renderGraphArchitectureContext(archContext, archSupplied, maxRenderedChars, k == 1, attemptTriplets)
+                        : trimWithinRenderedBudget(architectureAnalyzer.analyzeAndFormat(archContext), maxRenderedChars);
+                if (rendered != null && rendered.length() <= maxRenderedChars) {
+                    chosenContext = rendered;
+                    chosenSupplied = archSupplied;
+                    chosenTriplets = List.copyOf(attemptTriplets);
+                    break;
+                }
+            } else {
+                String rendered = graphFormat
+                        ? renderGraphStructuredContext(prefix, maxRenderedChars, k == 1, attemptTriplets)
+                        : trimWithinRenderedBudget(formatStructuredContext(prefix), maxRenderedChars);
+                if (rendered != null && rendered.length() <= maxRenderedChars) {
+                    chosenContext = rendered;
+                    chosenSupplied = List.copyOf(prefix);
+                    chosenTriplets = List.copyOf(attemptTriplets);
+                    break;
+                }
+            }
+        }
+
+        if (chosenContext == null) {
+            chosenContext = maxRenderedChars >= EMPTY_CONTEXT_MESSAGE.length() ? EMPTY_CONTEXT_MESSAGE : "";
+            chosenSupplied = List.of();
+            chosenTriplets = List.of();
+        }
+
+        Set<Document> suppliedIdentity = Collections.newSetFromMap(new IdentityHashMap<>());
+        suppliedIdentity.addAll(chosenSupplied);
+        List<Document> omittedDocuments = new ArrayList<>();
+        for (Document doc : candidates) {
+            if (!suppliedIdentity.contains(doc)) {
+                omittedDocuments.add(doc);
+            }
+        }
+
+        String effectiveRepoId = chosenSupplied.isEmpty()
+                ? fallbackRepoId
+                : resolveRepositoryId(repositoryId, chosenSupplied);
+
+        String promptText = rawTemplate
+                .replace("{{repository}}", effectiveRepoId)
+                .replace("{{question}}", query != null ? query : "")
+                .replace("{{context}}", chosenContext);
+
+        return new PromptContextResult(promptText, chosenSupplied, omittedDocuments, chosenTriplets);
+    }
+
+    private static String trimWithinRenderedBudget(String rendered, int maxRenderedChars) {
+        if (rendered == null) {
+            return null;
+        }
+        String trimmed = rendered.trim();
+        return trimmed.length() <= maxRenderedChars ? trimmed : null;
+    }
+
+    private String renderGraphStructuredContext(List<Document> documents,
+                                                int maxRenderedChars,
+                                                boolean allowWholeTripletSubset,
+                                                List<String> renderedTripletsOut) {
+        if (documents == null || documents.isEmpty()) {
+            return maxRenderedChars >= EMPTY_CONTEXT_MESSAGE.length() ? EMPTY_CONTEXT_MESSAGE : "";
+        }
+
+        List<Document> packageDocs = new ArrayList<>();
+        List<Document> classDocs = new ArrayList<>();
+        List<Document> methodDocs = new ArrayList<>();
+        List<Document> fieldDocs = new ArrayList<>();
+
+        for (Document doc : documents) {
+            String type = String.valueOf(doc.getMetadata().getOrDefault("type", ""));
+            switch (type) {
+                case "PACKAGE" -> packageDocs.add(doc);
+                case "CLASS", "INTERFACE", "ENUM", "RECORD" -> classDocs.add(doc);
+                case "METHOD", "CONSTRUCTOR", "METHOD_FRAGMENT" -> methodDocs.add(doc);
+                case "FIELD" -> fieldDocs.add(doc);
+                default -> methodDocs.add(doc);
+            }
+        }
+
+        StringBuilder sb = new StringBuilder();
+        if (!packageDocs.isEmpty()) {
+            sb.append("=== REPOSITORY OVERVIEW ===\n\n");
+            for (Document doc : packageDocs) {
+                appendGraphDocumentBlock(sb, doc);
+            }
+        }
+        if (!classDocs.isEmpty()) {
+            sb.append("=== RELEVANT CLASSES ===\n\n");
+            for (Document doc : classDocs) {
+                appendGraphDocumentBlock(sb, doc);
+            }
+        }
+        if (!methodDocs.isEmpty()) {
+            sb.append("=== RELEVANT METHODS ===\n\n");
+            for (Document doc : methodDocs) {
+                appendGraphDocumentBlock(sb, doc);
+            }
+        }
+        if (!fieldDocs.isEmpty()) {
+            sb.append("=== SUPPORTING FIELDS ===\n\n");
+            for (Document doc : fieldDocs) {
+                appendGraphDocumentBlock(sb, doc);
+            }
+        }
+
+        if (sb.length() > maxRenderedChars && trimTrailingNewlines(sb) > maxRenderedChars) {
+            return null;
+        }
+
+        List<String> triplets = collectUniqueTriplets(documents);
+        if (!appendTripletsSection(sb, triplets, maxRenderedChars, allowWholeTripletSubset, renderedTripletsOut)) {
+            return null;
+        }
+
+        String trimmed = sb.toString().trim();
+        return trimmed.length() <= maxRenderedChars ? trimmed : null;
+    }
+
+    private String renderGraphArchitectureContext(ArchitectureContext archContext,
+                                                  List<Document> archSupplied,
+                                                  int maxRenderedChars,
+                                                  boolean allowWholeTripletSubset,
+                                                  List<String> renderedTripletsOut) {
+        String baseArch = architectureAnalyzer.analyzeAndFormat(archContext);
+        StringBuilder sb = new StringBuilder(baseArch);
+
+        if (!archSupplied.isEmpty()) {
+            StringBuilder sourceSection = new StringBuilder("\n\n=== SOURCE LOCATIONS ===\n");
+            for (Document doc : archSupplied) {
+                sourceSection.append("- ").append(formatSourceLabel(doc)).append('\n');
+            }
+            sb.append(sourceSection);
+        }
+
+        if (trimTrailingNewlines(sb) > maxRenderedChars) {
+            return null;
+        }
+
+        List<String> triplets = collectUniqueTriplets(archSupplied);
+        if (!appendTripletsSection(sb, triplets, maxRenderedChars, allowWholeTripletSubset, renderedTripletsOut)) {
+            return null;
+        }
+
+        String trimmed = sb.toString().trim();
+        return trimmed.length() <= maxRenderedChars ? trimmed : null;
+    }
+
+    private static int trimTrailingNewlines(StringBuilder sb) {
+        int len = sb.length();
+        while (len > 0 && Character.isWhitespace(sb.charAt(len - 1))) {
+            len--;
+        }
+        return len;
+    }
+
+    private boolean appendTripletsSection(StringBuilder sb,
+                                          List<String> triplets,
+                                          int maxRenderedChars,
+                                          boolean allowWholeTripletSubset,
+                                          List<String> renderedTripletsOut) {
+        if (renderedTripletsOut != null) {
+            renderedTripletsOut.clear();
+        }
+        if (triplets == null || triplets.isEmpty()) {
+            return trimTrailingNewlines(sb) <= maxRenderedChars;
+        }
+
+        String heading = (trimTrailingNewlines(sb) > 0 ? "\n\n" : "") + "=== CODE GRAPH RELATIONSHIPS ===\n";
+        int baseLen = trimTrailingNewlines(sb);
+        sb.setLength(baseLen);
+
+        if (baseLen + heading.length() > maxRenderedChars) {
+            return false;
+        }
+
+        int added = 0;
+        List<String> appended = new ArrayList<>();
+        StringBuilder section = new StringBuilder(heading);
+        for (String triplet : triplets) {
+            String line = "- " + triplet + "\n";
+            if (baseLen + section.length() + line.length() <= maxRenderedChars) {
+                section.append(line);
+                appended.add(triplet);
+                added++;
+            } else {
+                if (!allowWholeTripletSubset) {
+                    return false;
+                }
+                break;
+            }
+        }
+        if (added == 0) {
+            return false;
+        }
+        sb.append(section);
+        if (trimTrailingNewlines(sb) <= maxRenderedChars) {
+            if (renderedTripletsOut != null) {
+                renderedTripletsOut.addAll(appended);
+            }
+            return true;
+        }
+        return false;
+    }
+
+    private void appendGraphDocumentBlock(StringBuilder sb, Document doc) {
+        Map<String, Object> meta = doc.getMetadata() != null ? doc.getMetadata() : Map.of();
+
+        sb.append(String.format("File: %s (Lines %s-%s)\n",
+                meta.getOrDefault("filePath", "UNKNOWN"),
+                meta.getOrDefault("startLine", "?"),
+                meta.getOrDefault("endLine", "?")));
+        sb.append("Source: ").append(formatSourceLabel(doc)).append('\n');
+        sb.append(String.format("Type: %s | Package: %s | Class: %s | Element: %s\n",
+                meta.getOrDefault("type", "UNKNOWN"),
+                meta.getOrDefault("packageName", ""),
+                meta.getOrDefault("className", ""),
+                meta.getOrDefault("elementName", "")));
+
+        Object parent = meta.get("parentChunkId");
+        if (parent != null) {
+            sb.append(String.format("Parent Chunk: %s\n", parent));
+        }
+        Object superClass = meta.get("superClass");
+        if (superClass != null) {
+            sb.append(String.format("SuperClass: %s\n", superClass));
+        }
+        Object interfaces = meta.get("interfaces");
+        if (interfaces != null) {
+            sb.append(String.format("Interfaces: %s\n", interfaces));
+        }
+        Object rels = meta.get("relationships");
+        if (rels instanceof Map<?, ?> relMap && !relMap.isEmpty()) {
+            sb.append(String.format("Relationships: %s\n", relMap));
+        }
+        Object signature = meta.get("signature");
+        if (signature != null && !signature.toString().isBlank()) {
+            sb.append(String.format("Signature: %s\n", signature));
+        }
+
+        sb.append("Source Code:\n```java\n");
+        sb.append(doc.getText() != null ? doc.getText() : "");
+        sb.append("\n```\n\n");
+    }
+
+    private static String formatSourceLabel(Document doc) {
+        Map<String, Object> meta = doc.getMetadata() != null ? doc.getMetadata() : Map.of();
+        String filePath = String.valueOf(meta.getOrDefault("filePath", "UNKNOWN"));
+        String startLine = String.valueOf(meta.getOrDefault("startLine", "?"));
+        String endLine = String.valueOf(meta.getOrDefault("endLine", "?"));
+        String elementName = String.valueOf(meta.getOrDefault("elementName", ""));
+        String className = String.valueOf(meta.getOrDefault("className", ""));
+        String symbol = !elementName.isBlank() ? elementName : className;
+        String base = symbol.isBlank()
+                ? String.format("%s:%s-%s", filePath, startLine, endLine)
+                : String.format("%s:%s-%s#%s", filePath, startLine, endLine, symbol);
+
+        Set<String> routes = new LinkedHashSet<>();
+        Object routesObj = meta.get(RetrievalConstants.METADATA_RETRIEVAL_ROUTES);
+        if (routesObj instanceof Collection<?> coll) {
+            for (Object r : coll) {
+                if (r != null && !r.toString().isBlank()) {
+                    routes.add(r.toString());
+                }
+            }
+        } else if (routesObj instanceof String s && !s.isBlank()) {
+            routes.add(s);
+        }
+        Object hop = meta.get(RetrievalConstants.METADATA_GRAPH_HOP);
+        if (routes.isEmpty() && hop == null) {
+            return base;
+        }
+        StringBuilder label = new StringBuilder(base).append(" [");
+        boolean needSep = false;
+        if (!routes.isEmpty()) {
+            label.append("routes=").append(String.join(",", routes));
+            needSep = true;
+        }
+        if (hop != null) {
+            if (needSep) label.append(", ");
+            label.append("hop=").append(hop);
+        }
+        label.append(']');
+        return label.toString();
+    }
+
+    private static List<String> collectUniqueTriplets(List<Document> documents) {
+        if (documents == null || documents.isEmpty()) {
+            return List.of();
+        }
+        Set<String> unique = new LinkedHashSet<>();
+        for (Document doc : documents) {
+            if (doc == null || doc.getMetadata() == null) {
+                continue;
+            }
+            Object raw = doc.getMetadata().get(RetrievalConstants.METADATA_GRAPH_TRIPLETS);
+            if (raw instanceof Collection<?> coll) {
+                for (Object item : coll) {
+                    if (item != null) {
+                        String line = normalizeTripletLine(item.toString());
+                        if (!line.isBlank()) {
+                            unique.add(line);
+                        }
+                    }
+                }
+            } else if (raw instanceof String str && !str.isBlank()) {
+                for (String part : str.split("\\R")) {
+                    String line = normalizeTripletLine(part);
+                    if (!line.isBlank()) {
+                        unique.add(line);
+                    }
+                }
+            }
+        }
+        return List.copyOf(unique);
+    }
+
+    private static String normalizeTripletLine(String raw) {
+        if (raw == null) {
+            return "";
+        }
+        return raw.replace('\r', ' ').replace('\n', ' ').trim();
     }
 
     /**

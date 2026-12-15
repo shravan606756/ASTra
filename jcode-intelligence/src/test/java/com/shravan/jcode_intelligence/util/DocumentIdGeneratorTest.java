@@ -393,5 +393,97 @@ class DocumentIdGeneratorTest {
         assertEquals("execute()", DocumentIdGenerator.extractIdentityKeyFromSignature("public void execute()"));
         assertEquals("execute()", DocumentIdGenerator.extractIdentityKeyFromSignature("execute()"));
         assertEquals("execute()", DocumentIdGenerator.extractIdentityKeyFromSignature("public synchronized void execute() throws Exception"));
+        assertEquals("batch(List,String[])", DocumentIdGenerator.extractIdentityKeyFromSignature(
+                "public final <T extends Number> void batch(@NotNull List<@NonNull String> items, String @NotNull ... tags) throws IOException"));
+        assertEquals("nested(Map.Entry,int[][])", DocumentIdGenerator.extractIdentityKeyFromSignature(
+                "void nested(Map.Entry<String, Integer> entry, int[]... matrix)"));
+    }
+
+    @Test
+    @DisplayName("Windows and Linux checkout roots and path separators produce identical normalized paths and UUIDs")
+    void testCrossPlatformWindowsAndLinuxPathsYieldIdenticalIds() {
+        java.nio.file.Path winRoot = java.nio.file.Path.of("C:\\workspace\\repo-alpha");
+        java.nio.file.Path linuxRoot = java.nio.file.Path.of("/home/ci/workspace/repo-alpha");
+
+        String winNorm = DocumentIdGenerator.normalizeFilePath(
+                "C:\\workspace\\repo-alpha\\module-a\\src\\main\\java\\com\\example\\Worker.java", winRoot);
+        String linuxNorm = DocumentIdGenerator.normalizeFilePath(
+                "/home/ci/workspace/repo-alpha/module-a/src/main/java/com/example/Worker.java", linuxRoot);
+
+        assertEquals("module-a/src/main/java/com/example/Worker.java", winNorm);
+        assertEquals(linuxNorm, winNorm);
+
+        String chunkId = "com.example.Worker::CLASS::METHOD::run(java.util.List,java.lang.String[])";
+        String winUuid = DocumentIdGenerator.generateDeterministicId("repo-x", winNorm, chunkId, "run(java.util.List,java.lang.String[])", 10, 20, null, "body");
+        String linuxUuid = DocumentIdGenerator.generateDeterministicId("repo-x", linuxNorm, chunkId, "run(java.util.List,java.lang.String[])", 45, 55, null, "other body");
+        assertEquals(winUuid, linuxUuid);
+    }
+
+    @Test
+    @DisplayName("Relative checkout roots preserve relative paths while absolute roots normalize dot segments")
+    void testRelativePrefixPreservedAndAbsoluteDotSegmentsNormalized() {
+        // Relative path 'repo/src/A.java' against relative root 'repo' stays relative to 'repo'
+        assertEquals("repo/src/A.java",
+                DocumentIdGenerator.normalizeFilePath("repo/src/A.java", java.nio.file.Path.of("repo")));
+
+        // Absolute roots with dot segments collapse equivalently on Linux and Windows spellings
+        assertEquals("src/A.java",
+                DocumentIdGenerator.normalizeFilePath("/workspace/repo/src/../src/./A.java",
+                        java.nio.file.Path.of("/workspace/repo")));
+        assertEquals("src/A.java",
+                DocumentIdGenerator.normalizeFilePath("C:\\workspace\\repo\\src\\..\\src\\.\\A.java",
+                        java.nio.file.Path.of("C:\\workspace\\repo")));
+
+        // Checkout root itself containing dot segments on Unix and Windows spellings
+        assertEquals("src/A.java",
+                DocumentIdGenerator.normalizeFilePath("/workspace/repo/src/A.java",
+                        java.nio.file.Path.of("/workspace/sub/../repo/.")));
+        assertEquals("src/A.java",
+                DocumentIdGenerator.normalizeFilePath("d:\\workspace\\repo\\src\\A.java",
+                        java.nio.file.Path.of("D:\\workspace\\sub\\..\\repo\\.")));
+    }
+
+    @Test
+    @DisplayName("extractIdentityKeyFromSignature handles quoted annotation parens/commas and post-identifier array dimensions")
+    void testSignatureExtractionWithQuotedAnnotationsAndPostNameArrays() {
+        // Quoted unbalanced parens & escaped quotes inside annotation literal must preserve parameter types
+        assertEquals("f(String)", DocumentIdGenerator.extractIdentityKeyFromSignature(
+                "public void f(@Pattern(regexp = \"(abc\\\"def\", flags = 0) String input)"));
+        assertNotEquals(
+                DocumentIdGenerator.extractIdentityKeyFromSignature("public void f()"),
+                DocumentIdGenerator.extractIdentityKeyFromSignature("public void f(@Desc(\"(\") String input)"));
+
+        // Commas inside array-valued annotations must not split parameter list prematurely
+        assertEquals("g(List,int)", DocumentIdGenerator.extractIdentityKeyFromSignature(
+                "void g(@SuppressWarnings({\"a\", \"b\"}) List<String> items, int count)"));
+
+        // Post-identifier array dimensions must normalize identically to pre-identifier array dimensions
+        assertEquals("h(String[],int[][])",
+                DocumentIdGenerator.extractIdentityKeyFromSignature("void h(String[] names, int[][] matrix)"));
+        assertEquals("h(String[],int[][])",
+                DocumentIdGenerator.extractIdentityKeyFromSignature("void h(String names[], int matrix [] [])"));
+    }
+
+    @Test
+    @DisplayName("Disambiguated UUID seeds include IDENTITY_VERSION (v3) to distinguish from legacy unprefixed seeds")
+    void testVersionedSeedDistinguishesCurrentSchemeFromLegacySeeds() {
+        assertEquals("v3", DocumentIdGenerator.IDENTITY_VERSION);
+        String actual = DocumentIdGenerator.generateDeterministicId(
+                "repo-1", "src/A.java", "com.acme.A::CLASS::A", "class A", 1, 10, null, "class A {}");
+        String legacyUnprefixed = java.util.UUID.nameUUIDFromBytes(
+                "repo-1:src/A.java:com.acme.A::CLASS::A:class A".getBytes(java.nio.charset.StandardCharsets.UTF_8))
+                .toString();
+        String expectedV3 = java.util.UUID.nameUUIDFromBytes(
+                "v3:repo-1:src/A.java:com.acme.A::CLASS::A:class A".getBytes(java.nio.charset.StandardCharsets.UTF_8))
+                .toString();
+        assertNotEquals(legacyUnprefixed, actual);
+        assertEquals(expectedV3, actual);
+
+        // Unsigned chunks with a chunkId ignore line range shifts in v3 while retaining filePath + v3 prefix
+        String shifted1 = DocumentIdGenerator.generateDeterministicId(
+                "repo-1", "src/A.java", "com.acme.A::CLASS::A", null, 1, 10, null, "class A {}");
+        String shifted2 = DocumentIdGenerator.generateDeterministicId(
+                "repo-1", "src/A.java", "com.acme.A::CLASS::A", null, 20, 40, null, "class A {}");
+        assertEquals(shifted1, shifted2);
     }
 }

@@ -18,7 +18,7 @@ public class CodeChunk {
     private String id;
     private String type;
     private String repositoryId;
-    private String identityVersion = "v2";
+    private String identityVersion = com.shravan.jcode_intelligence.util.DocumentIdGenerator.IDENTITY_VERSION;
 
     // ── Hierarchy & Nesting ───────────────────────────────────
 

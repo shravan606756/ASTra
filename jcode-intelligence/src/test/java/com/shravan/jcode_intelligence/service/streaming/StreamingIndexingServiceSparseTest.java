@@ -661,4 +661,207 @@ class StreamingIndexingServiceSparseTest {
         // Repository marked inconsistent
         verify(repoMgmtService).markRepositoryInconsistent(eq(repoId), anyString());
     }
+
+    @Test
+    @DisplayName("Closed-admission registerJob failure discards staged graph and sparse sessions cleanly")
+    void testClosedAdmissionRegisterJobFailureDiscardsGraphAndSparseSessions() throws Exception {
+        String repoId = "closed-admission-repo";
+        Path file1 = tempDir.resolve("ClosedAdmission.java");
+        java.nio.file.Files.writeString(file1, "public class ClosedAdmission {}");
+
+        LuceneGenerationStore spyStore = spy(store);
+        com.shravan.jcode_intelligence.graph.CodeGraphService mockGraphService =
+                mock(com.shravan.jcode_intelligence.graph.CodeGraphService.class);
+        com.shravan.jcode_intelligence.graph.CodeGraphService.StreamingGraphSession graphSession =
+                mock(com.shravan.jcode_intelligence.graph.CodeGraphService.StreamingGraphSession.class);
+        when(mockGraphService.startStreamingSession(eq(repoId), anyString(), anyString(), anyString(), any(), any(), any()))
+                .thenReturn(graphSession);
+
+        doThrow(new IllegalStateException("Cannot register job; embedding queue admission is closed"))
+                .when(embeddingQueue).registerJob(anyString(), eq(repoId), anyInt(), anyInt(), anyInt());
+
+        StreamingIndexingService service = new StreamingIndexingService(
+                parser, converter, budgetValidator, summaryGenerator,
+                largeRepoConfig, chunkingConfig, embeddingQueue, modelProvider,
+                repoMgmtService, helper, null, spyStore, null, null, mockGraphService
+        );
+
+        IllegalStateException thrown = assertThrows(
+                IllegalStateException.class,
+                () -> service.index(repoId, java.util.List.of(file1)));
+        assertTrue(thrown.getMessage().contains("admission is closed"));
+
+        verify(mockGraphService, never()).startStreamingSession(any(), any(), any(), any(), any(), any(), any());
+        verify(mockGraphService, never()).completeStreamingPublication(any());
+        verify(spyStore).discardGeneration(any(LuceneGenerationStore.StagingSession.class));
+        verify(embeddingQueue, never()).failJob(anyString(), any());
+        verify(embeddingQueue).cleanupJob(anyString());
+    }
+
+    @Test
+    @DisplayName("Streaming indexing keeps Lucene, CallSite, and Graph generations aligned and leaves no stage dirs")
+    void testStreamingGenerationLockstepAlignsSparseCallSiteAndGraph() throws Exception {
+        String repoId = "lockstep-ok-repo";
+        Path srcDir = tempDir.resolve("repo-src/com/example");
+        java.nio.file.Files.createDirectories(srcDir);
+        Path file1 = srcDir.resolve("LockstepService.java");
+        java.nio.file.Files.writeString(file1, """
+                package com.example;
+                public class LockstepService {
+                    public void run() { helper(); }
+                    private void helper() {}
+                }
+                """);
+
+        CodeChunk c1 = new CodeChunk();
+        c1.setId("c-lockstep-1");
+        c1.setFilePath("com/example/LockstepService.java");
+        c1.setClassName("LockstepService");
+        c1.setMethodName("run");
+        c1.setType("METHOD");
+        c1.setContent("public void run() { helper(); }");
+
+        when(parser.parse(List.of(file1))).thenReturn(List.of(c1));
+        when(parser.parse(any(Path.class), eq(List.of(file1)))).thenReturn(List.of(c1));
+        when(repoMgmtService.getRepositoryVectorIds(eq(repoId))).thenReturn(Collections.emptySet());
+        when(embeddingQueue.awaitJobCompletion(anyString(), any(Duration.class))).thenReturn(Set.of("p-lockstep-1"));
+        when(embeddingQueue.getPersistedRecordIds(anyString())).thenReturn(Set.of("p-lockstep-1"));
+
+        Path callSiteDir = tempDir.resolve("call-sites");
+        com.shravan.jcode_intelligence.sparse.store.CallSiteIndexStore callSiteStore =
+                new com.shravan.jcode_intelligence.sparse.store.CallSiteIndexStore(callSiteDir, store);
+        com.shravan.jcode_intelligence.parser.CallSiteExtractor callSiteExtractor =
+                new com.shravan.jcode_intelligence.parser.CallSiteExtractor();
+
+        com.shravan.jcode_intelligence.graph.CodeGraphService mockGraphService =
+                mock(com.shravan.jcode_intelligence.graph.CodeGraphService.class);
+        com.shravan.jcode_intelligence.graph.CodeGraphService.StreamingGraphSession graphSession =
+                mock(com.shravan.jcode_intelligence.graph.CodeGraphService.StreamingGraphSession.class);
+        when(mockGraphService.startStreamingSession(eq(repoId), anyString(), anyString(), anyString(), any(), any(), any()))
+                .thenReturn(graphSession);
+
+        try {
+            StreamingIndexingService service = new StreamingIndexingService(
+                    parser, converter, budgetValidator, summaryGenerator,
+                    largeRepoConfig, chunkingConfig, embeddingQueue, modelProvider,
+                    repoMgmtService, helper, null, store, callSiteExtractor, callSiteStore, mockGraphService
+            );
+
+            int submitted = service.index(repoId, tempDir.resolve("repo-src"), List.of(file1), "rev-lockstep-1");
+            assertEquals(1, submitted);
+
+            String liveSparseGen = store.getCurrentGeneration(repoId).orElseThrow();
+            com.shravan.jcode_intelligence.sparse.store.CallSiteIndexStore.IndexInspection inspection =
+                    callSiteStore.inspectRepository(repoId);
+            assertEquals(com.shravan.jcode_intelligence.sparse.store.CallSiteIndexStore.IndexStatus.READY, inspection.status());
+            assertEquals(liveSparseGen, inspection.generationId());
+            assertEquals(liveSparseGen, inspection.sparseGenerationId());
+            assertEquals("rev-lockstep-1", inspection.revision());
+            assertTrue(inspection.recordCount() > 0);
+
+            verify(mockGraphService).startStreamingSession(
+                    eq(repoId), eq(liveSparseGen), anyString(), eq(liveSparseGen), eq("rev-lockstep-1"), any(), any());
+            verify(mockGraphService).stageStreamingEdgesBeforePublication(graphSession);
+            verify(mockGraphService).completeStreamingPublication(graphSession);
+
+            assertEquals(0L, countStageDirs(tempDir.resolve("sparse-index").resolve(repoId)));
+            assertEquals(0L, countStageDirs(callSiteDir.resolve(repoId)));
+        } finally {
+            callSiteStore.close();
+        }
+    }
+
+    @Test
+    @DisplayName("Streaming failure after CallSite publish rolls back CallSite and cleans sparse/call-site stage dirs")
+    void testStreamingFailureAfterCallSitePublishRollsBackAndCleansStagingDirs() throws Exception {
+        String repoId = "lockstep-rollback-repo";
+        Path srcDir = tempDir.resolve("rollback-src/com/example");
+        java.nio.file.Files.createDirectories(srcDir);
+        Path file1 = srcDir.resolve("RollbackService.java");
+        java.nio.file.Files.writeString(file1, """
+                package com.example;
+                public class RollbackService {
+                    public void run() { helper(); }
+                    private void helper() {}
+                }
+                """);
+
+        CodeChunk c1 = new CodeChunk();
+        c1.setId("c-rollback-1");
+        c1.setFilePath("com/example/RollbackService.java");
+        c1.setClassName("RollbackService");
+        c1.setMethodName("run");
+        c1.setType("METHOD");
+        c1.setContent("public void run() { helper(); }");
+
+        when(parser.parse(List.of(file1))).thenReturn(List.of(c1));
+        when(parser.parse(any(Path.class), eq(List.of(file1)))).thenReturn(List.of(c1));
+        when(repoMgmtService.getRepositoryVectorIds(eq(repoId))).thenReturn(Collections.emptySet());
+        when(embeddingQueue.awaitJobCompletion(anyString(), any(Duration.class))).thenReturn(Set.of("p-rb-1"));
+        when(embeddingQueue.getPersistedRecordIds(anyString())).thenReturn(Set.of("p-rb-1"));
+
+        Path callSiteDir = tempDir.resolve("call-sites-rb");
+        LuceneGenerationStore spyStore = spy(store);
+        com.shravan.jcode_intelligence.sparse.store.CallSiteIndexStore callSiteStore =
+                new com.shravan.jcode_intelligence.sparse.store.CallSiteIndexStore(callSiteDir, spyStore);
+        com.shravan.jcode_intelligence.parser.CallSiteExtractor callSiteExtractor =
+                new com.shravan.jcode_intelligence.parser.CallSiteExtractor();
+
+        com.shravan.jcode_intelligence.graph.CodeGraphService mockGraphService =
+                mock(com.shravan.jcode_intelligence.graph.CodeGraphService.class);
+        com.shravan.jcode_intelligence.graph.CodeGraphService.StreamingGraphSession v1Graph =
+                mock(com.shravan.jcode_intelligence.graph.CodeGraphService.StreamingGraphSession.class);
+        com.shravan.jcode_intelligence.graph.CodeGraphService.StreamingGraphSession v2Graph =
+                mock(com.shravan.jcode_intelligence.graph.CodeGraphService.StreamingGraphSession.class);
+        when(mockGraphService.startStreamingSession(eq(repoId), anyString(), anyString(), anyString(), any(), any(), any()))
+                .thenReturn(v1Graph, v2Graph);
+
+        try {
+            StreamingIndexingService service = new StreamingIndexingService(
+                    parser, converter, budgetValidator, summaryGenerator,
+                    largeRepoConfig, chunkingConfig, embeddingQueue, modelProvider,
+                    repoMgmtService, helper, null, spyStore, callSiteExtractor, callSiteStore, mockGraphService
+            );
+
+            // v1 succeeds cleanly
+            service.index(repoId, tempDir.resolve("rollback-src"), List.of(file1), "rev-1");
+            String v1Gen = spyStore.getCurrentGeneration(repoId).orElseThrow();
+            assertEquals(v1Gen, callSiteStore.inspectRepository(repoId).generationId());
+
+            // v2 fails when LuceneGenerationStore attempts to publish (after CallSiteIndexStore published v2)
+            doThrow(new IOException("Simulated sparse publish disk error"))
+                    .when(spyStore).publishGeneration(any(LuceneGenerationStore.StagingSession.class));
+
+            RuntimeException thrown = assertThrows(
+                    RuntimeException.class,
+                    () -> service.index(repoId, tempDir.resolve("rollback-src"), List.of(file1), "rev-2"));
+            assertTrue(thrown.getMessage().contains("Sparse publish failed"));
+
+            // Prior aligned v1 generation must remain active in both stores
+            assertEquals(v1Gen, spyStore.getCurrentGeneration(repoId).orElseThrow());
+            com.shravan.jcode_intelligence.sparse.store.CallSiteIndexStore.IndexInspection inspection =
+                    callSiteStore.inspectRepository(repoId);
+            assertEquals(com.shravan.jcode_intelligence.sparse.store.CallSiteIndexStore.IndexStatus.READY, inspection.status());
+            assertEquals(v1Gen, inspection.generationId());
+            assertEquals(v1Gen, inspection.sparseGenerationId());
+            assertEquals("rev-1", inspection.revision());
+
+            // Graph v2 staging discarded, never published, zero stage-* remnants
+            verify(mockGraphService).discardStreamingSession(eq(v2Graph), anyString());
+            verify(mockGraphService, never()).completeStreamingPublication(v2Graph);
+            assertEquals(0L, countStageDirs(tempDir.resolve("sparse-index").resolve(repoId)));
+            assertEquals(0L, countStageDirs(callSiteDir.resolve(repoId)));
+        } finally {
+            callSiteStore.close();
+        }
+    }
+
+    private static long countStageDirs(Path repoDir) throws IOException {
+        if (!java.nio.file.Files.isDirectory(repoDir)) {
+            return 0L;
+        }
+        try (var stream = java.nio.file.Files.list(repoDir)) {
+            return stream.filter(p -> p.getFileName().toString().startsWith("stage-")).count();
+        }
+    }
 }

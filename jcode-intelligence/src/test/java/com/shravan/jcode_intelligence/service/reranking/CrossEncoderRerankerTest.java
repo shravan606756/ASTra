@@ -392,4 +392,84 @@ class CrossEncoderRerankerTest {
 
         reranker.close();
     }
+
+    @Test
+    @DisplayName("CrossEncoderReranker forwards raw query to heuristic reranker so field queries retain FIELD chunks")
+    void testCrossEncoderForwardsQuerySoFieldQueriesRetainFieldChunks() {
+        CrossEncoderReranker reranker = new CrossEncoderReranker(
+                heuristicReranker,
+                false,
+                "nonexistent-models/model.onnx",
+                "nonexistent-models/tokenizer.json",
+                512,
+                10
+        );
+
+        Document configClassDoc = Document.builder()
+                .id("config-class")
+                .text("public class Config { int timeoutMs = 1000; }")
+                .metadata(Map.of(
+                        "className", "Config",
+                        "elementName", "Config",
+                        "type", "CLASS",
+                        "rrf_score", 0.030,
+                        "fusion_provenance", "DENSE_AND_SPARSE",
+                        "dense_rank", 1,
+                        "sparse_rank", 1
+                ))
+                .build();
+        Document helperMethodDoc = Document.builder()
+                .id("helper-method")
+                .text("public void reset() {}")
+                .metadata(Map.of(
+                        "className", "OtherHelper",
+                        "elementName", "reset",
+                        "type", "METHOD",
+                        "rrf_score", 0.029,
+                        "fusion_provenance", "DENSE_AND_SPARSE",
+                        "dense_rank", 2,
+                        "sparse_rank", 2
+                ))
+                .build();
+        Document timeoutFieldDoc = Document.builder()
+                .id("timeout-field")
+                .text("private int timeoutMs = 1000;")
+                .metadata(Map.of(
+                        "className", "Config",
+                        "elementName", "timeoutMs",
+                        "type", "FIELD",
+                        "rrf_score", 0.025,
+                        "fusion_provenance", "DENSE_ONLY",
+                        "dense_rank", 3
+                ))
+                .build();
+
+        List<Document> candidates = List.of(configClassDoc, helperMethodDoc, timeoutFieldDoc);
+
+        // When query mentions "field" and matches FIELD element timeoutMs, query forwarding exempts FIELD suppression
+        CrossEncoderReranker.RerankOutcome fieldQueryOutcome = reranker.rerankWithReport(
+                candidates,
+                "What does the timeoutMs field in Config control?",
+                QueryIntent.CLASS,
+                "Config",
+                List.of("Config", "timeoutMs"),
+                2);
+        List<String> fieldQueryIds = fieldQueryOutcome.documents().stream().map(Document::getId).toList();
+        assertTrue(fieldQueryIds.contains("timeout-field"),
+                "Field-level query must forward query to heuristic reranker and keep FIELD chunk in top-2: " + fieldQueryIds);
+
+        // Contrast: without a field cue in query, Config declaration collision suppresses non-field-query FIELD chunk out of top-2
+        CrossEncoderReranker.RerankOutcome classQueryOutcome = reranker.rerankWithReport(
+                candidates,
+                "Explain Config class",
+                QueryIntent.CLASS,
+                "Config",
+                List.of("Config", "timeoutMs"),
+                2);
+        List<String> classQueryIds = classQueryOutcome.documents().stream().map(Document::getId).toList();
+        assertFalse(classQueryIds.contains("timeout-field"),
+                "Non-field CLASS query should still suppress colliding FIELD chunk out of top-2: " + classQueryIds);
+
+        reranker.close();
+    }
 }

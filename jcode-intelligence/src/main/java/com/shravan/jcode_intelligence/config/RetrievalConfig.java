@@ -90,8 +90,9 @@ public class RetrievalConfig {
     @Value("${astra.retrieval.rrf.weight.sparse:0.5}")
     private double defaultSparseWeight = BASELINE_SPARSE_WEIGHT;
 
-    @Value("${astra.retrieval.rrf.weight.graph:0.4}")
     private double defaultGraphWeight = BASELINE_GRAPH_WEIGHT;
+
+    private boolean defaultGraphWeightExplicit = false;
 
     @Value("${astra.retrieval.graph.enabled:true}")
     private boolean graphEnabled = true;
@@ -133,6 +134,7 @@ public class RetrievalConfig {
     private final Map<QueryIntent, Double> denseIntentWeights = new EnumMap<>(QueryIntent.class);
     private final Map<QueryIntent, Double> sparseIntentWeights = new EnumMap<>(QueryIntent.class);
     private final Map<QueryIntent, Double> graphIntentWeights = new EnumMap<>(QueryIntent.class);
+    private final java.util.Set<QueryIntent> explicitGraphIntentWeights = java.util.EnumSet.noneOf(QueryIntent.class);
 
     public RetrievalConfig() {
         denseIntentWeights.put(QueryIntent.SEARCH, 0.3);
@@ -153,49 +155,119 @@ public class RetrievalConfig {
         graphIntentWeights.put(QueryIntent.UNKNOWN, BASELINE_GRAPH_WEIGHT_UNKNOWN);
     }
 
-    @Value("${astra.retrieval.rrf.weight.graph.class:0.0}")
+    @Value("${astra.retrieval.rrf.weight.graph:#{null}}")
+    void configureDefaultGraphWeight(Double weight) {
+        if (weight != null) {
+            setDefaultGraphWeight(weight);
+        }
+    }
+
+    @Value("${astra.retrieval.rrf.weight.graph.class:#{null}}")
+    void configureClassGraphWeight(Double weight) {
+        if (weight != null) {
+            setClassGraphWeight(weight);
+        }
+    }
+
     public void setClassGraphWeight(double weight) {
         graphIntentWeights.put(QueryIntent.CLASS, weight);
+        explicitGraphIntentWeights.add(QueryIntent.CLASS);
     }
 
-    @Value("${astra.retrieval.rrf.weight.graph.method:0.0}")
+    @Value("${astra.retrieval.rrf.weight.graph.method:#{null}}")
+    void configureMethodGraphWeight(Double weight) {
+        if (weight != null) {
+            setMethodGraphWeight(weight);
+        }
+    }
+
     public void setMethodGraphWeight(double weight) {
         graphIntentWeights.put(QueryIntent.METHOD, weight);
+        explicitGraphIntentWeights.add(QueryIntent.METHOD);
     }
 
-    @Value("${astra.retrieval.rrf.weight.graph.search:0.0}")
+    @Value("${astra.retrieval.rrf.weight.graph.search:#{null}}")
+    void configureSearchGraphWeight(Double weight) {
+        if (weight != null) {
+            setSearchGraphWeight(weight);
+        }
+    }
+
     public void setSearchGraphWeight(double weight) {
         graphIntentWeights.put(QueryIntent.SEARCH, weight);
+        explicitGraphIntentWeights.add(QueryIntent.SEARCH);
     }
 
-    @Value("${astra.retrieval.rrf.weight.graph.package:0.25}")
+    @Value("${astra.retrieval.rrf.weight.graph.package:#{null}}")
+    void configurePackageGraphWeight(Double weight) {
+        if (weight != null) {
+            setPackageGraphWeight(weight);
+        }
+    }
+
     public void setPackageGraphWeight(double weight) {
         graphIntentWeights.put(QueryIntent.PACKAGE, weight);
+        explicitGraphIntentWeights.add(QueryIntent.PACKAGE);
     }
 
-    @Value("${astra.retrieval.rrf.weight.graph.architecture:0.30}")
+    @Value("${astra.retrieval.rrf.weight.graph.architecture:#{null}}")
+    void configureArchitectureGraphWeight(Double weight) {
+        if (weight != null) {
+            setArchitectureGraphWeight(weight);
+        }
+    }
+
     public void setArchitectureGraphWeight(double weight) {
         graphIntentWeights.put(QueryIntent.ARCHITECTURE, weight);
+        explicitGraphIntentWeights.add(QueryIntent.ARCHITECTURE);
     }
 
-    @Value("${astra.retrieval.rrf.weight.graph.design:0.35}")
+    @Value("${astra.retrieval.rrf.weight.graph.design:#{null}}")
+    void configureDesignGraphWeight(Double weight) {
+        if (weight != null) {
+            setDesignGraphWeight(weight);
+        }
+    }
+
     public void setDesignGraphWeight(double weight) {
         graphIntentWeights.put(QueryIntent.DESIGN, weight);
+        explicitGraphIntentWeights.add(QueryIntent.DESIGN);
     }
 
-    @Value("${astra.retrieval.rrf.weight.graph.workflow:0.30}")
+    @Value("${astra.retrieval.rrf.weight.graph.workflow:#{null}}")
+    void configureWorkflowGraphWeight(Double weight) {
+        if (weight != null) {
+            setWorkflowGraphWeight(weight);
+        }
+    }
+
     public void setWorkflowGraphWeight(double weight) {
         graphIntentWeights.put(QueryIntent.WORKFLOW, weight);
+        explicitGraphIntentWeights.add(QueryIntent.WORKFLOW);
     }
 
-    @Value("${astra.retrieval.rrf.weight.graph.relationship:0.50}")
+    @Value("${astra.retrieval.rrf.weight.graph.relationship:#{null}}")
+    void configureRelationshipGraphWeight(Double weight) {
+        if (weight != null) {
+            setRelationshipGraphWeight(weight);
+        }
+    }
+
     public void setRelationshipGraphWeight(double weight) {
         graphIntentWeights.put(QueryIntent.RELATIONSHIP, weight);
+        explicitGraphIntentWeights.add(QueryIntent.RELATIONSHIP);
     }
 
-    @Value("${astra.retrieval.rrf.weight.graph.unknown:0.20}")
+    @Value("${astra.retrieval.rrf.weight.graph.unknown:#{null}}")
+    void configureUnknownGraphWeight(Double weight) {
+        if (weight != null) {
+            setUnknownGraphWeight(weight);
+        }
+    }
+
     public void setUnknownGraphWeight(double weight) {
         graphIntentWeights.put(QueryIntent.UNKNOWN, weight);
+        explicitGraphIntentWeights.add(QueryIntent.UNKNOWN);
     }
 
     @PostConstruct
@@ -505,9 +577,20 @@ public class RetrievalConfig {
 
     public void setDefaultGraphWeight(double defaultGraphWeight) {
         this.defaultGraphWeight = defaultGraphWeight;
+        this.defaultGraphWeightExplicit = true;
+    }
+
+    public boolean isDefaultGraphWeightExplicit() {
+        return defaultGraphWeightExplicit;
     }
 
     public double getGraphWeight(QueryIntent intent) {
+        if (intent != null && explicitGraphIntentWeights.contains(intent) && graphIntentWeights.containsKey(intent)) {
+            return graphIntentWeights.get(intent);
+        }
+        if (defaultGraphWeightExplicit) {
+            return defaultGraphWeight;
+        }
         if (intent != null && graphIntentWeights.containsKey(intent)) {
             return graphIntentWeights.get(intent);
         }
@@ -517,6 +600,7 @@ public class RetrievalConfig {
     public void setGraphWeight(QueryIntent intent, double weight) {
         if (intent != null) {
             graphIntentWeights.put(intent, weight);
+            explicitGraphIntentWeights.add(intent);
         }
     }
 
@@ -526,8 +610,41 @@ public class RetrievalConfig {
 
     public void replaceGraphIntentWeights(Map<QueryIntent, Double> weights) {
         graphIntentWeights.clear();
+        explicitGraphIntentWeights.clear();
         if (weights != null) {
             graphIntentWeights.putAll(weights);
+        }
+    }
+
+    public record GraphWeightSnapshot(
+            double defaultGraphWeight,
+            boolean defaultGraphWeightExplicit,
+            Map<QueryIntent, Double> graphIntentWeights,
+            java.util.Set<QueryIntent> explicitGraphIntentWeights
+    ) {}
+
+    public GraphWeightSnapshot captureGraphWeightSnapshot() {
+        return new GraphWeightSnapshot(
+                defaultGraphWeight,
+                defaultGraphWeightExplicit,
+                Map.copyOf(graphIntentWeights),
+                explicitGraphIntentWeights.isEmpty() ? java.util.Set.of() : java.util.EnumSet.copyOf(explicitGraphIntentWeights)
+        );
+    }
+
+    public void restoreGraphWeightSnapshot(GraphWeightSnapshot snapshot) {
+        if (snapshot == null) {
+            return;
+        }
+        this.defaultGraphWeight = snapshot.defaultGraphWeight();
+        this.defaultGraphWeightExplicit = snapshot.defaultGraphWeightExplicit();
+        this.graphIntentWeights.clear();
+        if (snapshot.graphIntentWeights() != null) {
+            this.graphIntentWeights.putAll(snapshot.graphIntentWeights());
+        }
+        this.explicitGraphIntentWeights.clear();
+        if (snapshot.explicitGraphIntentWeights() != null) {
+            this.explicitGraphIntentWeights.addAll(snapshot.explicitGraphIntentWeights());
         }
     }
 

@@ -1050,8 +1050,7 @@ public class AblationBenchmarkRunner {
             int graphMaxFanoutPerNode,
             int graphMaxVisitedNodes,
             int graphMaxCandidates,
-            double defaultGraphWeight,
-            Map<QueryIntent, Double> graphIntentWeights,
+            RetrievalConfig.GraphWeightSnapshot graphWeightSnapshot,
             boolean parentEnrichmentEnabled,
             int maxContextDocuments,
             int maxContextSize,
@@ -1072,8 +1071,7 @@ public class AblationBenchmarkRunner {
                     rc.getGraphMaxFanoutPerNode(),
                     rc.getGraphMaxVisitedNodes(),
                     rc.getGraphMaxCandidates(),
-                    rc.getDefaultGraphWeight(),
-                    rc.getGraphIntentWeights(),
+                    rc.captureGraphWeightSnapshot(),
                     ic.isParentEnrichmentEnabled(),
                     pb.getMaxContextDocuments(),
                     pb.getMaxContextSize(),
@@ -1095,8 +1093,7 @@ public class AblationBenchmarkRunner {
             rc.setGraphMaxFanoutPerNode(graphMaxFanoutPerNode);
             rc.setGraphMaxVisitedNodes(graphMaxVisitedNodes);
             rc.setGraphMaxCandidates(graphMaxCandidates);
-            rc.setDefaultGraphWeight(defaultGraphWeight);
-            rc.replaceGraphIntentWeights(graphIntentWeights);
+            rc.restoreGraphWeightSnapshot(graphWeightSnapshot);
             ic.setParentEnrichmentEnabled(parentEnrichmentEnabled);
             pb.setMaxContextDocuments(maxContextDocuments);
             pb.setMaxContextSize(maxContextSize);

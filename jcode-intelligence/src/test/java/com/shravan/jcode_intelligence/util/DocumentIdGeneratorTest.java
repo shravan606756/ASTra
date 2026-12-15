@@ -463,4 +463,27 @@ class DocumentIdGeneratorTest {
         assertEquals("h(String[],int[][])",
                 DocumentIdGenerator.extractIdentityKeyFromSignature("void h(String names[], int matrix [] [])"));
     }
+
+    @Test
+    @DisplayName("Disambiguated UUID seeds include IDENTITY_VERSION (v3) to distinguish from legacy unprefixed seeds")
+    void testVersionedSeedDistinguishesCurrentSchemeFromLegacySeeds() {
+        assertEquals("v3", DocumentIdGenerator.IDENTITY_VERSION);
+        String actual = DocumentIdGenerator.generateDeterministicId(
+                "repo-1", "src/A.java", "com.acme.A::CLASS::A", "class A", 1, 10, null, "class A {}");
+        String legacyUnprefixed = java.util.UUID.nameUUIDFromBytes(
+                "repo-1:src/A.java:com.acme.A::CLASS::A:class A".getBytes(java.nio.charset.StandardCharsets.UTF_8))
+                .toString();
+        String expectedV3 = java.util.UUID.nameUUIDFromBytes(
+                "v3:repo-1:src/A.java:com.acme.A::CLASS::A:class A".getBytes(java.nio.charset.StandardCharsets.UTF_8))
+                .toString();
+        assertNotEquals(legacyUnprefixed, actual);
+        assertEquals(expectedV3, actual);
+
+        // Unsigned chunks with a chunkId ignore line range shifts in v3 while retaining filePath + v3 prefix
+        String shifted1 = DocumentIdGenerator.generateDeterministicId(
+                "repo-1", "src/A.java", "com.acme.A::CLASS::A", null, 1, 10, null, "class A {}");
+        String shifted2 = DocumentIdGenerator.generateDeterministicId(
+                "repo-1", "src/A.java", "com.acme.A::CLASS::A", null, 20, 40, null, "class A {}");
+        assertEquals(shifted1, shifted2);
+    }
 }

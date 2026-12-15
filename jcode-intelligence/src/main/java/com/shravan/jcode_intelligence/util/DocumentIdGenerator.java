@@ -25,34 +25,38 @@ public final class DocumentIdGenerator {
      *       repo folders like {@code temp/}, {@code tmp/}, {@code repo-*}) and unnormalized callable
      *       signatures in chunk IDs and seeds (which included volatile modifiers, throws clauses,
      *       and parameter names).</li>
-     *   <li><b>v2 (current)</b>: Relativizes source paths against known checkout roots (preserving
-     *       repository directory structure), incorporates full enclosing owner chains for nested
-     *       types, and keys callables by stable identity key {@code name(paramType1,paramType2,...)}.</li>
+     *   <li><b>v2</b>: Relativized source paths against known checkout roots and introduced
+     *       callable {@code identityKey} metadata ({@code name(paramType1,paramType2,...)}), while
+     *       keeping unprefixed seed strings.</li>
+     *   <li><b>v3 (current)</b>: Incorporates AST-erased callable parameter types, omits volatile
+     *       line ranges whenever a chunk ID is present, and prefixes disambiguated UUID seeds with
+     *       {@code v3:} so {@code v3} UUIDs remain distinct from legacy {@code v1}/{@code v2} rows.</li>
      * </ul>
      *
      * <p><b>Compatibility, Deduplication, and Store Migration:</b>
      * <ul>
      *   <li><b>Dense Store (pgvector / {@code vector_store} table)</b>:
-     *       Documents are keyed by deterministic UUID. Because v2 derives distinct seeds for paths
-     *       and callables, re-indexing an existing repository without cleaning up previous v1 records
-     *       will leave v1 rows orphaned (they will not be deduplicated in-place because their UUIDs differ).
+     *       Documents are keyed by deterministic UUID. Because v3 prefixes disambiguated seeds with
+     *       {@code v3:} and omits line ranges when {@code chunkId} is present, re-indexing an existing
+     *       repository without cleaning up previous v1/v2 records will leave those superseded rows orphaned
+     *       (they will not be deduplicated in-place because their UUIDs differ).
      *       <br><b>Migration / Reindex steps:</b>
      *       <ol>
      *         <li>Run a full repository reindex via {@code POST /api/v1/index} or CLI {@code astra index}.
      *             In streaming indexing, {@code StreamingIndexingService} removes stale dense vectors
      *             upon publish completion.</li>
-     *         <li>Alternatively, sweep legacy v1 rows directly:
-     *             {@code DELETE FROM vector_store WHERE metadata->>'repositoryId' = :repoId AND (metadata->>'identity_version' IS NULL OR metadata->>'identity_version' != 'v2');}</li>
+     *         <li>Verify and sweep any remaining superseded rows directly after a successful reindex:
+     *             {@code DELETE FROM vector_store WHERE metadata->>'repositoryId' = :repoId AND (metadata->>'identity_version' IS NULL OR metadata->>'identity_version' != 'v3');}</li>
      *       </ol>
      *   </li>
      *   <li><b>Sparse Store (Apache Lucene)</b>:
      *       Lucene indexes are managed by {@code LuceneGenerationStore} in generation-isolated directories
-     *       ({@code gen_<timestamp>_<uuid>}). Re-indexing stages a new isolated v2 generation and atomically
+     *       ({@code gen_<timestamp>_<uuid>}). Re-indexing stages a new isolated v3 generation and atomically
      *       promotes it to {@code current}. Old generations are superseded and unreferenced without leaving
      *       orphaned documents in sparse search.</li>
      * </ul>
      */
-    public static final String IDENTITY_VERSION = "v2";
+    public static final String IDENTITY_VERSION = "v3";
     public static final String METADATA_IDENTITY_VERSION = "identity_version";
 
     private static final java.util.regex.Pattern KNOWN_CHECKOUT_ROOT_PATTERN = java.util.regex.Pattern.compile(
@@ -248,7 +252,7 @@ public final class DocumentIdGenerator {
             return generateDeterministicId(repo, safeChunkId, content);
         }
 
-        StringBuilder seed = new StringBuilder(repo);
+        StringBuilder seed = new StringBuilder(IDENTITY_VERSION).append(':').append(repo);
         if (!normPath.isEmpty()) {
             seed.append(':').append(normPath);
         }

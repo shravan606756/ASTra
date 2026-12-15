@@ -766,11 +766,11 @@ public class HierarchicalChunkingTest {
         List<CodeChunk> chunks = parseAndChunk(code);
         assertFalse(chunks.isEmpty());
         for (CodeChunk chunk : chunks) {
-            assertEquals("v2", chunk.getIdentityVersion(), "CodeChunk must have identityVersion v2");
+            assertEquals("v3", chunk.getIdentityVersion(), "CodeChunk must have identityVersion v3");
             org.springframework.ai.document.Document doc = new com.shravan.jcode_intelligence.converter.DocumentConverter()
                     .convert(chunk);
-            assertEquals("v2", doc.getMetadata().get("identity_version"),
-                    "Converted document must carry identity_version=v2");
+            assertEquals("v3", doc.getMetadata().get("identity_version"),
+                    "Converted document must carry identity_version=v3");
         }
     }
 

@@ -39,7 +39,8 @@ public class DocumentConverter {
         putIfNotNull(metadata, "elementName", chunk.getElementName());
         putIfNotNull(metadata, "signature", chunk.getSignature());
         putIfNotNull(metadata, "identityKey", chunk.getIdentityKey());
-        putIfNotNull(metadata, "identity_version", chunk.getIdentityVersion() != null ? chunk.getIdentityVersion() : "v2");
+        putIfNotNull(metadata, DocumentIdGenerator.METADATA_IDENTITY_VERSION,
+                chunk.getIdentityVersion() != null ? chunk.getIdentityVersion() : DocumentIdGenerator.IDENTITY_VERSION);
         putIfNotNull(metadata, "filePath", chunk.getFilePath());
 
         metadata.put("startLine", chunk.getStartLine());

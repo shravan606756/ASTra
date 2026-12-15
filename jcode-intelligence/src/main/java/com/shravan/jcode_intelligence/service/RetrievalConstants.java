@@ -18,6 +18,11 @@ public final class RetrievalConstants {
     public static final String METADATA_RRF_SCORE = "rrfScore";
 
     /**
+     * Metadata key for the text-branch (dense + sparse) contribution within an RRF fused score.
+     */
+    public static final String METADATA_TEXT_RRF_SCORE = "textRrfScore";
+
+    /**
      * Metadata key for the collection or set of retrieval routes that produced a candidate.
      */
     public static final String METADATA_RETRIEVAL_ROUTES = "retrievalRoutes";

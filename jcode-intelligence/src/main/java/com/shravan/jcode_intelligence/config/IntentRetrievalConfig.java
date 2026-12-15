@@ -81,7 +81,7 @@ public class IntentRetrievalConfig {
     public static final double BASELINE_SYMBOL_BONUS_CLASS = 80.0;
     public static final boolean BASELINE_DIVERSITY_ENABLED = false;
     public static final int BASELINE_MAX_SIBLING_CHUNKS = 2;
-    public static final int BASELINE_MAX_CLASS_HELPER_CHUNKS = 4;
+    public static final int BASELINE_MAX_CLASS_HELPER_CHUNKS = 6;
     public static final int BASELINE_MAX_GRAPH_EVIDENCE_SLOTS = 5;
     public static final int BASELINE_PRIMARY_ANCHOR_FLOOR = 5;
     public static final double BASELINE_STRONG_GRAPH_MIN_SCORE = 0.40;
@@ -122,7 +122,7 @@ public class IntentRetrievalConfig {
     @Value("${astra.retrieval.rerank.max-sibling-chunks:2}")
     private int maxSiblingChunks = BASELINE_MAX_SIBLING_CHUNKS;
 
-    @Value("${astra.retrieval.rerank.max-class-helper-chunks:4}")
+    @Value("${astra.retrieval.rerank.max-class-helper-chunks:6}")
     private int maxClassHelperChunks = BASELINE_MAX_CLASS_HELPER_CHUNKS;
 
     @Value("${astra.retrieval.rerank.max-graph-evidence-slots:5}")

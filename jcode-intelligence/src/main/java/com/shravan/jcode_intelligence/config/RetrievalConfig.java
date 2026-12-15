@@ -101,6 +101,8 @@ public class RetrievalConfig {
     @Value("${astra.retrieval.call-sites.enabled:true}")
     private boolean callSitesEnabled = true;
 
+    private final ThreadLocal<Boolean> callSitesEnabledThreadOverride = new ThreadLocal<>();
+
     @Value("${astra.retrieval.graph.max-hops:2}")
     private int graphMaxHops = BASELINE_GRAPH_MAX_HOPS;
 
@@ -468,8 +470,29 @@ public class RetrievalConfig {
         this.graphEnabled = graphEnabled;
     }
 
+    public void clearGraphEnabledOverride() {
+        graphEnabledThreadOverride.remove();
+    }
+
     public boolean isCallSitesEnabled() {
-        return callSitesEnabled;
+        Boolean override = callSitesEnabledThreadOverride.get();
+        return override != null ? override : callSitesEnabled;
+    }
+
+    public Boolean getCallSitesEnabledOverride() {
+        return callSitesEnabledThreadOverride.get();
+    }
+
+    public void setCallSitesEnabledOverride(Boolean override) {
+        if (override == null) {
+            callSitesEnabledThreadOverride.remove();
+        } else {
+            callSitesEnabledThreadOverride.set(override);
+        }
+    }
+
+    public void clearCallSitesEnabledOverride() {
+        callSitesEnabledThreadOverride.remove();
     }
 
     public void setCallSitesEnabled(boolean callSitesEnabled) {

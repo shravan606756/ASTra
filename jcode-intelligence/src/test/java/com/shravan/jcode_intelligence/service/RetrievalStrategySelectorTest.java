@@ -1271,6 +1271,63 @@ class RetrievalStrategySelectorTest {
     }
 
     @Test
+    @DisplayName("retrieveWithBranchMetrics skips graph expansion and RRF on zero-weight queries while preserving positive-weight HYBRID expansion")
+    void testRetrieveWithBranchMetricsPositiveGraphWeightGate() {
+        RetrievalConfig retConfig = new RetrievalConfig();
+        retConfig.setGraphEnabled(true);
+        TestLuceneStore testLucene = new TestLuceneStore(retConfig);
+        testLucene.throwError = true; // Force unready sparse so dense-only vs RRF distinction is observable
+        ReciprocalRankFusion spyRrf = org.mockito.Mockito.spy(new ReciprocalRankFusion(retConfig));
+        IntentRetrievalConfig intentConfig = new IntentRetrievalConfig();
+        com.shravan.jcode_intelligence.graph.CodeGraphService mockGraphService =
+                org.mockito.Mockito.mock(com.shravan.jcode_intelligence.graph.CodeGraphService.class);
+        org.mockito.Mockito.when(mockGraphService.expandConnectedNodes(
+                        org.mockito.Mockito.anyString(), org.mockito.Mockito.anyList(),
+                        org.mockito.Mockito.anyList(), org.mockito.Mockito.any()))
+                .thenReturn(new com.shravan.jcode_intelligence.graph.CodeGraphService.GraphRetrievalOutcome(
+                        com.shravan.jcode_intelligence.graph.GraphCoherenceResult.coherent("g1", "s1"),
+                        List.of(), List.of()));
+
+        Document denseDoc = new Document("dense-1", "public class Foo {}", Map.of(
+                "chunkId", "dense-1",
+                "repositoryId", "repo-1",
+                "type", "CLASS",
+                "className", "Foo",
+                "elementName", "Foo",
+                "filePath", "src/Foo.java"
+        ));
+        testVectorStore.defaultSearchResults = List.of(denseDoc);
+
+        RetrievalStrategySelector gatedSelector = new RetrievalStrategySelector(
+                testVectorStore, testJdbcTemplate, symbolExtractor, intentConfig, archBuilder,
+                new ObjectMapper(), null, testLucene, spyRrf, retConfig, null, null, null, mockGraphService
+        );
+
+        // Zero-weight pure definition CLASS query -> must skip graph traversal and must NOT invoke RRF on dense-only
+        RetrievalStrategySelector.BranchCandidateMetrics zeroWeightMetrics = gatedSelector.retrieveWithBranchMetrics(
+                "What is Foo?", QueryIntent.CLASS, "repo-1", RetrievalStrategy.HYBRID);
+        assertEquals(1, zeroWeightMetrics.denseCandidateCount());
+        assertEquals(1, zeroWeightMetrics.rrfFusedCount());
+        org.mockito.Mockito.verify(mockGraphService, org.mockito.Mockito.never())
+                .expandConnectedNodes(org.mockito.Mockito.anyString(), org.mockito.Mockito.anyList(),
+                        org.mockito.Mockito.anyList(), org.mockito.Mockito.any());
+        org.mockito.Mockito.verify(spyRrf, org.mockito.Mockito.never())
+                .fuse(org.mockito.Mockito.anyList(), org.mockito.Mockito.anyList(),
+                        org.mockito.Mockito.anyList(), org.mockito.Mockito.any(), org.mockito.Mockito.anyInt());
+        org.mockito.Mockito.verify(spyRrf, org.mockito.Mockito.never())
+                .fuse(org.mockito.Mockito.anyList(), org.mockito.Mockito.anyList(),
+                        org.mockito.Mockito.anyList(), org.mockito.Mockito.anyDouble(),
+                        org.mockito.Mockito.anyDouble(), org.mockito.Mockito.anyDouble(), org.mockito.Mockito.anyInt());
+
+        // Positive-weight WORKFLOW query -> preserves HYBRID graph expansion
+        gatedSelector.retrieveWithBranchMetrics(
+                "How does Foo execute?", QueryIntent.WORKFLOW, "repo-1", RetrievalStrategy.HYBRID);
+        org.mockito.Mockito.verify(mockGraphService, org.mockito.Mockito.times(1))
+                .expandConnectedNodes(org.mockito.Mockito.eq("repo-1"), org.mockito.Mockito.anyList(),
+                        org.mockito.Mockito.anyList(), org.mockito.Mockito.any());
+    }
+
+    @Test
     @DisplayName("Controlled sweep of 0.50 cutoff down to 0.45, 0.40, and unthresholded control verifies lost dense votes and recovery")
     void testControlledThresholdSweepAndLostDenseVotesRecovery() {
         RetrievalConfig retConfig = new RetrievalConfig();
@@ -2625,6 +2682,116 @@ class RetrievalStrategySelectorTest {
         assertTrue(relSeedCapture[0].contains("prod-1"));
         assertFalse(relSeedCapture[0].contains("field-noise"), "FIELD chunk must be excluded from RELATIONSHIP seeds");
         assertFalse(relSeedCapture[0].contains("test-fixture"), "src/test/ chunk must be excluded from RELATIONSHIP seeds");
+    }
+
+    @Test
+    @DisplayName("no-graph parent mode isolates DENSE, SPARSE, and HYBRID from CallSiteIndexStore and CodeGraphService while preserving on-graph behavior")
+    void testNoGraphIsolationVsOnGraphNonRegressionAcrossAllStrategies() {
+        String repoId = "isolation-repo";
+        Document denseDoc = new Document("dense-1", "class Caller { void a() {} }",
+                Map.of("repositoryId", repoId, "type", "METHOD", "chunkId", "c-dense-1", "filePath", "src/main/java/Caller.java"));
+        Document sparseDoc = new Document("sparse-1", "class Caller { void b() {} }",
+                Map.of("repositoryId", repoId, "type", "METHOD", "chunkId", "c-sparse-1", "filePath", "src/main/java/Caller.java"));
+
+        TestVectorStore vs = new TestVectorStore();
+        vs.defaultSearchResults = List.of(denseDoc);
+        RetrievalConfig rc = new RetrievalConfig();
+        TestLuceneStore ls = new TestLuceneStore(rc);
+        ls.defaultSearchResults = List.of(sparseDoc);
+
+        com.shravan.jcode_intelligence.sparse.store.CallSiteIndexStore mockCallSites =
+                mock(com.shravan.jcode_intelligence.sparse.store.CallSiteIndexStore.class);
+        when(mockCallSites.inspectRepository(repoId)).thenReturn(
+                new com.shravan.jcode_intelligence.sparse.store.CallSiteIndexStore.IndexInspection(
+                        com.shravan.jcode_intelligence.sparse.store.CallSiteIndexStore.IndexStatus.READY,
+                        repoId, "g1", "test_gen", 1, "rev-1", 1, "ready"));
+        when(mockCallSites.search(org.mockito.ArgumentMatchers.eq(repoId), any(), org.mockito.ArgumentMatchers.anyInt()))
+                .thenReturn(com.shravan.jcode_intelligence.sparse.store.CallSiteIndexStore.SearchResult.unavailable(
+                        null,
+                        new com.shravan.jcode_intelligence.sparse.store.CallSiteIndexStore.IndexInspection(
+                                com.shravan.jcode_intelligence.sparse.store.CallSiteIndexStore.IndexStatus.READY,
+                                repoId, "g1", "test_gen", 1, "rev-1", 1, "ready")));
+
+        com.shravan.jcode_intelligence.graph.CodeGraphService mockGraph =
+                mock(com.shravan.jcode_intelligence.graph.CodeGraphService.class);
+        when(mockGraph.warmActiveGenerationAsync(repoId))
+                .thenReturn(java.util.concurrent.CompletableFuture.completedFuture(null));
+        when(mockGraph.expandConnectedNodes(
+                org.mockito.ArgumentMatchers.eq(repoId), any(), any(), any()))
+                .thenReturn(new com.shravan.jcode_intelligence.graph.CodeGraphService.GraphRetrievalOutcome(
+                        com.shravan.jcode_intelligence.graph.GraphCoherenceResult.unavailable("No active graph generation"),
+                        List.of(), List.of()));
+
+        RetrievalStrategySelector isoSelector = new RetrievalStrategySelector(
+                vs, testJdbcTemplate, symbolExtractor, config, archBuilder,
+                new ObjectMapper(), Runnable::run, ls, new ReciprocalRankFusion(rc),
+                rc, null, null, mockCallSites, mockGraph);
+
+        // 1. no-graph (graphEnabled=false): DENSE, SPARSE, and HYBRID must NOT touch CallSiteIndexStore or CodeGraphService
+        rc.setGraphEnabled(false);
+        rc.setCallSitesEnabled(true);
+        rc.clearCallSitesEnabledOverride();
+        for (RetrievalStrategy strat : List.of(RetrievalStrategy.DENSE, RetrievalStrategy.SPARSE, RetrievalStrategy.HYBRID)) {
+            var outcome = isoSelector.retrieveWithOutcome(
+                    "Who calls Node.accept()?", QueryIntent.RELATIONSHIP, repoId, strat);
+            assertNotNull(outcome.documents());
+            assertTrue(outcome.documents().stream().noneMatch(d -> {
+                Object routes = d.getMetadata().get(RetrievalConstants.METADATA_RETRIEVAL_ROUTES);
+                return routes != null && routes.toString().contains(RetrievalConstants.ROUTE_CALL_SITE);
+            }), "no-graph mode must not emit call_site route docs for strategy " + strat);
+        }
+        org.mockito.Mockito.verifyNoInteractions(mockCallSites);
+        org.mockito.Mockito.verifyNoInteractions(mockGraph);
+
+        // 2. Ablation A6 exception: graphEnabled=false with explicit ThreadLocal callSitesEnabledOverride=TRUE still permits call-sites
+        try {
+            rc.setCallSitesEnabledOverride(Boolean.TRUE);
+            isoSelector.retrieveWithOutcome(
+                    "Who calls Node.accept()?", QueryIntent.RELATIONSHIP, repoId, RetrievalStrategy.HYBRID);
+            org.mockito.Mockito.verify(mockCallSites, org.mockito.Mockito.times(1)).inspectRepository(repoId);
+            org.mockito.Mockito.verifyNoInteractions(mockGraph);
+        } finally {
+            rc.clearCallSitesEnabledOverride();
+        }
+
+        // 3. on-graph (graphEnabled=true): DENSE, SPARSE, and HYBRID preserve pre-change call-site and graph-warming behavior
+        org.mockito.Mockito.clearInvocations(mockCallSites, mockGraph);
+        rc.setGraphEnabled(true);
+        rc.setCallSitesEnabled(true);
+        for (RetrievalStrategy strat : List.of(RetrievalStrategy.DENSE, RetrievalStrategy.SPARSE, RetrievalStrategy.HYBRID)) {
+            isoSelector.retrieveWithOutcome(
+                    "Who calls Node.accept()?", QueryIntent.RELATIONSHIP, repoId, strat);
+        }
+        org.mockito.Mockito.verify(mockCallSites, org.mockito.Mockito.times(3)).inspectRepository(repoId);
+        org.mockito.Mockito.verify(mockGraph, org.mockito.Mockito.atLeastOnce()).warmActiveGenerationAsync(repoId);
+        org.mockito.Mockito.verify(mockGraph, org.mockito.Mockito.times(1)).expandConnectedNodes(
+                org.mockito.ArgumentMatchers.eq(repoId), any(), any(), any());
+
+        // 4. Empty/unindexed real CallSiteIndexStore + CodeGraphService in no-graph mode: DENSE, SPARSE, HYBRID succeed cleanly
+        com.shravan.jcode_intelligence.sparse.store.CallSiteIndexStore emptyCallSites =
+                new com.shravan.jcode_intelligence.sparse.store.CallSiteIndexStore(tempDir.resolve("empty-call-sites"), ls);
+        com.shravan.jcode_intelligence.graph.CodeGraphStore emptyGraphStore =
+                mock(com.shravan.jcode_intelligence.graph.CodeGraphStore.class);
+        com.shravan.jcode_intelligence.graph.CodeGraphService emptyGraphService =
+                new com.shravan.jcode_intelligence.graph.CodeGraphService(
+                        new com.shravan.jcode_intelligence.graph.CodeGraphExtractor(), emptyGraphStore, ls, rc);
+        RetrievalStrategySelector emptyStoresSelector = new RetrievalStrategySelector(
+                vs, testJdbcTemplate, symbolExtractor, config, archBuilder,
+                new ObjectMapper(), Runnable::run, ls, new ReciprocalRankFusion(rc),
+                rc, null, null, emptyCallSites, emptyGraphService);
+        try {
+            rc.setGraphEnabled(false);
+            rc.setCallSitesEnabled(true);
+            for (RetrievalStrategy strat : List.of(RetrievalStrategy.DENSE, RetrievalStrategy.SPARSE, RetrievalStrategy.HYBRID)) {
+                var outcome = emptyStoresSelector.retrieveWithOutcome(
+                        "Who calls Node.accept()?", QueryIntent.RELATIONSHIP, repoId, strat);
+                assertNotNull(outcome.documents());
+                assertNull(outcome.graphOutcome());
+            }
+            org.mockito.Mockito.verifyNoInteractions(emptyGraphStore);
+        } finally {
+            emptyCallSites.close();
+        }
     }
 
     // ── Test doubles ──────────────────────────────────────────

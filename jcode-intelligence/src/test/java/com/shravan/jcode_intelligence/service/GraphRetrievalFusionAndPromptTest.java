@@ -194,6 +194,8 @@ class GraphRetrievalFusionAndPromptTest {
         lucene.publishGeneration(sparseSess);
 
         Document graphNeighborDoc = doc("graph-1", "void work() {}", Map.of(
+                "repositoryId", repo,
+                RetrievalConstants.METADATA_GENERATION_ID, liveGen,
                 "elementName", "work",
                 "className", "Service"
         ));
@@ -249,7 +251,16 @@ class GraphRetrievalFusionAndPromptTest {
 
         JdbcTemplate workingJdbc = mock(JdbcTemplate.class);
         when(workingJdbc.query(anyString(), any(Object[].class), any(RowMapper.class)))
-                .thenAnswer(inv -> List.of(graphNeighborDoc));
+                .thenAnswer(inv -> {
+                    String sql = inv.getArgument(0);
+                    Object[] params = inv.getArgument(1);
+                    if (sql != null && sql.contains("code_graph_nodes") && params != null && params.length >= 4
+                            && params[0] instanceof String[] hitIds && Arrays.asList(hitIds).contains("graph-1")
+                            && repo.equals(params[1]) && repo.equals(params[2]) && "graph-gen-live".equals(params[3])) {
+                        return List.of(graphNeighborDoc);
+                    }
+                    return List.of();
+                });
         when(workingJdbc.query(anyString(), any(RowMapper.class), any()))
                 .thenReturn(List.of());
 

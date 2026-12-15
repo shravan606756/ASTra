@@ -38,8 +38,8 @@ public class RetrievalReranker implements RerankingStrategy {
     private static final Logger log = LoggerFactory.getLogger(RetrievalReranker.class);
     private static final double MAX_UNFUSED_GRAPH_NORM = 0.35;
     private static final double CONSENSUS_PRIMARY_BONUS_RATIO = 0.40;
-    private static final double CONSENSUS_PARTIAL_BASE_RATIO = 0.10;
-    private static final double CONSENSUS_PARTIAL_BONUS_RATIO = 0.20;
+    private static final double CONSENSUS_PARTIAL_BASE_RATIO = 0.04;
+    private static final double CONSENSUS_PARTIAL_BONUS_RATIO = 0.08;
     private static final Pattern FIELD_INTENT_QUERY_PATTERN = Pattern.compile(
             "\\b(fields?|attributes?|properties|property|constants?)\\b",
             Pattern.CASE_INSENSITIVE
@@ -341,7 +341,7 @@ public class RetrievalReranker implements RerankingStrategy {
             // collaborators can still enter top ranks when finalTopK > 6), keeping 100% target precision
             // when finalTopK <= 6 and never letting deferred sibling overloads beat distinct primaryPool items.
             int singleEntityAnchorCap = (effectiveGraphBudget > 0 && !distinctStrongGraph.isEmpty())
-                    ? Math.min(finalTopK, Math.max(cfgAnchorFloor, 6))
+                    ? Math.min(finalTopK, (finalTopK >= 20 ? Math.max(cfgAnchorFloor, 12) : Math.max(cfgAnchorFloor, 6)))
                     : finalTopK;
             List<ScoredDocument> nonTargetPrimary = new ArrayList<>();
             int targetAnchorsAdmitted = 0;
@@ -1091,6 +1091,25 @@ public class RetrievalReranker implements RerankingStrategy {
         if (meta != null) {
             Double rrfScore = firstFiniteDouble(meta, RetrievalConstants.METADATA_RRF_SCORE, "rrf_score");
             if (rrfScore != null) {
+                Double textRrfScore = firstFiniteDouble(meta, RetrievalConstants.METADATA_TEXT_RRF_SCORE, "text_rrf_score");
+                Integer denseRank = firstInteger(meta, RetrievalConstants.METADATA_DENSE_RANK, "dense_rank");
+                Integer sparseRank = firstInteger(meta, RetrievalConstants.METADATA_SPARSE_RANK, "sparse_rank");
+                Integer graphRank = firstInteger(meta, RetrievalConstants.METADATA_GRAPH_RANK, "graph_rank");
+                Object provObj = firstNonNull(meta, RetrievalConstants.METADATA_FUSION_PROVENANCE, "fusion_provenance");
+                boolean graphOnly = RetrievalConstants.PROVENANCE_GRAPH_ONLY.equals(String.valueOf(provObj))
+                        || (denseRank == null && sparseRank == null && graphRank != null);
+                if (graphOnly) {
+                    Double graphScore = firstFiniteDouble(meta, RetrievalConstants.METADATA_GRAPH_SCORE, "graphScore");
+                    if (graphScore != null) {
+                        return new ScoreExtraction(ScoreChannel.GRAPH, graphScore);
+                    }
+                }
+                if (textRrfScore != null && textRrfScore > 0.0
+                        && graphRank != null && graphRank > 0
+                        && (denseRank != null || sparseRank != null)) {
+                    double boundedGraphNudge = Math.min(0.00065, 0.04 / (60.0 + graphRank));
+                    return new ScoreExtraction(ScoreChannel.RRF, textRrfScore + boundedGraphNudge);
+                }
                 return new ScoreExtraction(ScoreChannel.RRF, rrfScore);
             }
             Double denseScore = firstFiniteDouble(meta, RetrievalConstants.METADATA_DENSE_SCORE, "dense_score");
@@ -1135,32 +1154,46 @@ public class RetrievalReranker implements RerankingStrategy {
         if (meta == null) {
             return 0.0;
         }
+        Integer denseRank = firstInteger(meta, RetrievalConstants.METADATA_DENSE_RANK, "dense_rank");
+        Integer sparseRank = firstInteger(meta, RetrievalConstants.METADATA_SPARSE_RANK, "sparse_rank");
+        Integer graphRank = firstInteger(meta, RetrievalConstants.METADATA_GRAPH_RANK, "graph_rank");
         Object provObj = firstNonNull(meta, RetrievalConstants.METADATA_FUSION_PROVENANCE, "fusion_provenance");
         if (provObj != null) {
             String prov = String.valueOf(provObj);
-            if (RetrievalConstants.PROVENANCE_DENSE_AND_SPARSE.equals(prov)
-                    || RetrievalConstants.PROVENANCE_DENSE_SPARSE_AND_GRAPH.equals(prov)) {
+            if (RetrievalConstants.PROVENANCE_DENSE_AND_SPARSE.equals(prov)) {
                 return CONSENSUS_PRIMARY_BONUS_RATIO;
+            }
+            if (RetrievalConstants.PROVENANCE_DENSE_SPARSE_AND_GRAPH.equals(prov)) {
+                boolean hasAnchoredTextRrf = firstFiniteDouble(meta, RetrievalConstants.METADATA_TEXT_RRF_SCORE, "text_rrf_score") != null;
+                boolean deepTailTextOnly = !hasAnchoredTextRrf
+                        && denseRank != null && denseRank > 10
+                        && sparseRank != null && sparseRank > 10;
+                return deepTailTextOnly ? 0.0 : CONSENSUS_PRIMARY_BONUS_RATIO;
             }
             if (RetrievalConstants.PROVENANCE_DENSE_AND_GRAPH.equals(prov)
                     || RetrievalConstants.PROVENANCE_SPARSE_AND_GRAPH.equals(prov)) {
-                return computePartialGraphConsensusBonus(meta);
+                return computePartialGraphConsensusBonus(meta, denseRank, sparseRank);
             }
             return 0.0;
         }
-        Object denseRank = firstNonNull(meta, RetrievalConstants.METADATA_DENSE_RANK, "dense_rank");
-        Object sparseRank = firstNonNull(meta, RetrievalConstants.METADATA_SPARSE_RANK, "sparse_rank");
-        Object graphRank = firstNonNull(meta, RetrievalConstants.METADATA_GRAPH_RANK, "graph_rank");
-        if (denseRank instanceof Number && sparseRank instanceof Number) {
+        if (denseRank != null && sparseRank != null) {
+            if (graphRank != null && denseRank > 10 && sparseRank > 10) {
+                return 0.0;
+            }
             return CONSENSUS_PRIMARY_BONUS_RATIO;
         }
-        if ((denseRank instanceof Number || sparseRank instanceof Number) && graphRank instanceof Number) {
-            return computePartialGraphConsensusBonus(meta);
+        if ((denseRank != null || sparseRank != null) && graphRank != null) {
+            return computePartialGraphConsensusBonus(meta, denseRank, sparseRank);
         }
         return 0.0;
     }
 
-    private static double computePartialGraphConsensusBonus(Map<String, Object> meta) {
+    private static double computePartialGraphConsensusBonus(Map<String, Object> meta,
+                                                            Integer denseRank,
+                                                            Integer sparseRank) {
+        if (hasOnlyWeakTextBranchRanks(denseRank, sparseRank)) {
+            return 0.0;
+        }
         Double graphScore = firstFiniteDouble(meta, RetrievalConstants.METADATA_GRAPH_SCORE, "graphScore");
         Integer edgeTier = firstInteger(meta, "edge_tier", "edgeTier");
         Integer hop = firstInteger(meta, RetrievalConstants.METADATA_GRAPH_HOP, "graph_hop");
@@ -1172,6 +1205,15 @@ public class RetrievalReranker implements RerankingStrategy {
                     + (CONSENSUS_PARTIAL_BONUS_RATIO - CONSENSUS_PARTIAL_BASE_RATIO) * clamp01(graphScore);
         }
         return CONSENSUS_PARTIAL_BASE_RATIO;
+    }
+
+    private static boolean hasOnlyWeakTextBranchRanks(Integer denseRank, Integer sparseRank) {
+        if (denseRank == null && sparseRank == null) {
+            return false;
+        }
+        boolean denseStrong = denseRank != null && denseRank <= 8;
+        boolean sparseStrong = sparseRank != null && sparseRank <= 8;
+        return !denseStrong && !sparseStrong;
     }
 
     private static Set<String> extractRouteSet(Map<String, Object> meta) {

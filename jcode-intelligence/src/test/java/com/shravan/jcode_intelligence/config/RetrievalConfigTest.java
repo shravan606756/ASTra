@@ -181,4 +181,35 @@ class RetrievalConfigTest {
         config.setDefaultGraphWeight(Double.POSITIVE_INFINITY);
         assertThrows(IllegalArgumentException.class, config::validate);
     }
+
+    @Test
+    @DisplayName("Thread-local call-sites override takes precedence without leaking across clear or threads")
+    void testCallSitesThreadLocalOverride() throws Exception {
+        RetrievalConfig config = new RetrievalConfig();
+        assertTrue(config.isCallSitesEnabled());
+        assertNull(config.getCallSitesEnabledOverride());
+
+        config.setCallSitesEnabledOverride(Boolean.FALSE);
+        assertFalse(config.isCallSitesEnabled());
+        assertEquals(Boolean.FALSE, config.getCallSitesEnabledOverride());
+
+        // Must not affect another thread
+        java.util.concurrent.atomic.AtomicBoolean otherThreadValue = new java.util.concurrent.atomic.AtomicBoolean(false);
+        Thread other = new Thread(() -> otherThreadValue.set(config.isCallSitesEnabled()));
+        other.start();
+        other.join();
+        assertTrue(otherThreadValue.get());
+
+        config.clearCallSitesEnabledOverride();
+        assertNull(config.getCallSitesEnabledOverride());
+        assertTrue(config.isCallSitesEnabled());
+
+        // Underlying boolean false can also be overridden true on thread and restored
+        config.setCallSitesEnabled(false);
+        assertFalse(config.isCallSitesEnabled());
+        config.setCallSitesEnabledOverride(Boolean.TRUE);
+        assertTrue(config.isCallSitesEnabled());
+        config.setCallSitesEnabledOverride(null);
+        assertFalse(config.isCallSitesEnabled());
+    }
 }

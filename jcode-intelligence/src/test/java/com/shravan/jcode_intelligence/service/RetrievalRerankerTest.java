@@ -1048,4 +1048,193 @@ class RetrievalRerankerTest {
 
         config.setDiversityEnabled(false);
     }
+
+    @Test
+    @DisplayName("Top-ranked DENSE_AND_SPARSE seeds stay ahead of deep-tail graph+text hubs and default helper cap retains 5th core method")
+    void testTopConsensusSeedNotDisplacedByTailGraphHubs() {
+        config.setDiversityEnabled(true);
+        config.setMaxSiblingChunks(2);
+        config.setMaxClassHelperChunks(IntentRetrievalConfig.BASELINE_MAX_CLASS_HELPER_CHUNKS);
+        config.setWRetrieval(10.0);
+        config.setWCompleteness(0.0);
+
+        // Top-1 dense+sparse seed excluded from graphDocs by traversal (rrf_score ~0.01639)
+        Document topSeed = new Document("seed-root", "public class SourceRoot {}", Map.of(
+                "type", "CLASS",
+                "packageName", "com.acme.utils",
+                "className", "SourceRoot",
+                "elementName", "SourceRoot",
+                RetrievalConstants.METADATA_DENSE_RANK, 1,
+                RetrievalConstants.METADATA_SPARSE_RANK, 1,
+                RetrievalConstants.METADATA_RRF_SCORE, 0.01639,
+                RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_DENSE_AND_SPARSE));
+
+        // Deep-tail rank-15 neighbor boosted in 3-list RRF by a rank-1 graph edge (rrf_score ~0.01825)
+        Document tailNeighbor = new Document("tail-hub", "public class Log {}", Map.of(
+                "type", "CLASS",
+                "packageName", "com.acme.utils",
+                "className", "Log",
+                "elementName", "Log",
+                RetrievalConstants.METADATA_DENSE_RANK, 15,
+                RetrievalConstants.METADATA_SPARSE_RANK, 15,
+                RetrievalConstants.METADATA_GRAPH_RANK, 1,
+                RetrievalConstants.METADATA_RRF_SCORE, 0.01825,
+                RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_DENSE_SPARSE_AND_GRAPH));
+
+        // Deep sparse-rank-30 utility hub with a 1-hop graph edge must not receive partial consensus boost
+        Document weakSparseHub = new Document("weak-sparse-hub", "public class Utils {}", Map.of(
+                "type", "CLASS",
+                "packageName", "com.acme.utils",
+                "className", "Utils",
+                "elementName", "Utils",
+                RetrievalConstants.METADATA_SPARSE_RANK, 30,
+                RetrievalConstants.METADATA_GRAPH_RANK, 1,
+                RetrievalConstants.METADATA_GRAPH_SCORE, 0.90,
+                RetrievalConstants.METADATA_GRAPH_HOP, 1,
+                RetrievalConstants.METADATA_RRF_SCORE, 0.0120,
+                RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_SPARSE_AND_GRAPH));
+
+        List<Document> ranked = reranker.rerank(
+                List.of(weakSparseHub, tailNeighbor, topSeed), QueryIntent.WORKFLOW, null, 3);
+        assertEquals("seed-root", ranked.get(0).getId(),
+                "Top-1 DENSE_AND_SPARSE seed must stay ahead of rank-15 DENSE_SPARSE_AND_GRAPH neighbor: "
+                        + ranked.stream().map(Document::getId).toList());
+        assertEquals("tail-hub", ranked.get(1).getId());
+
+        // Under baseline maxClassHelperChunks=6, the 5th core method on SourceRoot must not be deferred below unrelated classes
+        List<Document> pool = new ArrayList<>();
+        for (int i = 1; i <= 5; i++) {
+            pool.add(new Document("sr-m-" + i, "void m" + i + "() {}", Map.of(
+                    "type", "METHOD",
+                    "packageName", "com.acme.utils",
+                    "className", "SourceRoot",
+                    "elementName", (i == 5 ? "tryToParse" : "helper" + i),
+                    RetrievalConstants.METADATA_RRF_SCORE, 0.025 - (i * 0.0005),
+                    RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_DENSE_AND_SPARSE,
+                    RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_VECTOR, RetrievalConstants.ROUTE_SPARSE))));
+        }
+        for (int i = 1; i <= 5; i++) {
+            pool.add(new Document("other-c-" + i, "class Other" + i + " {}", Map.of(
+                    "type", "CLASS",
+                    "packageName", "com.acme.other" + i,
+                    "className", "Other" + i,
+                    "elementName", "Other" + i,
+                    RetrievalConstants.METADATA_DENSE_SCORE, 0.60 - (i * 0.02),
+                    RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_VECTOR))));
+        }
+        pool.add(new Document("graph-c", "class GraphCollab {}", Map.of(
+                "type", "CLASS",
+                "packageName", "com.acme.collab",
+                "className", "GraphCollab",
+                "elementName", "GraphCollab",
+                RetrievalConstants.METADATA_GRAPH_SCORE, 0.85,
+                RetrievalConstants.METADATA_GRAPH_HOP, 1,
+                RetrievalConstants.METADATA_GRAPH_RANK, 1,
+                RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_GRAPH_ONLY,
+                RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_GRAPH))));
+
+        List<Document> top9 = reranker.rerank(pool, "batch parse files", QueryIntent.WORKFLOW, null, List.of(), 9);
+        assertTrue(top9.stream().anyMatch(d -> "sr-m-5".equals(d.getId())),
+                "5th SourceRoot method (tryToParse) must not be deferred into tail behind other-c-4/5 under maxClassHelperChunks=6: "
+                        + top9.stream().map(Document::getId).toList());
+
+        config.setDiversityEnabled(false);
+    }
+
+    @Test
+    @DisplayName("Text-RRF anchored reranking prevents 3-list graph weights from displacing top seeds and preserves selective METHOD anchors")
+    void testTextRrfAnchorAndSelectiveMethodAnchorCap() {
+        config.setDiversityEnabled(true);
+        config.setMaxSiblingChunks(2);
+        config.setWRetrieval(10.0);
+        config.setWCompleteness(0.0);
+
+        // Excluded top-2 text seed (no graph rank, 2-list RRF ~0.01613)
+        Document seedClass = new Document("seed-class", "public class SourceRoot {}", Map.of(
+                "type", "CLASS",
+                "packageName", "com.acme.utils",
+                "className", "SourceRoot",
+                "elementName", "SourceRoot",
+                RetrievalConstants.METADATA_DENSE_RANK, 1,
+                RetrievalConstants.METADATA_SPARSE_RANK, 3,
+                RetrievalConstants.METADATA_RRF_SCORE, 0.01618,
+                RetrievalConstants.METADATA_TEXT_RRF_SCORE, 0.01618,
+                RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_DENSE_AND_SPARSE));
+
+        // 3-list fused neighbor at denseRank=8, sparseRank=20, graphRank=1: inflated 3-list RRF (0.01874)
+        // must not outrank seed-class when anchored to textRrfScore (0.01382)
+        Document inflatedNeighbor = new Document("inflated-neighbor", "public class Log {}", Map.of(
+                "type", "CLASS",
+                "packageName", "com.acme.utils",
+                "className", "Log",
+                "elementName", "Log",
+                RetrievalConstants.METADATA_DENSE_RANK, 8,
+                RetrievalConstants.METADATA_SPARSE_RANK, 20,
+                RetrievalConstants.METADATA_GRAPH_RANK, 1,
+                RetrievalConstants.METADATA_RRF_SCORE, 0.01874,
+                RetrievalConstants.METADATA_TEXT_RRF_SCORE, 0.01382,
+                RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_DENSE_SPARSE_AND_GRAPH));
+
+        // Legitimate dense=12, sparse=12 hit also corroborated by graph retains full consensus over DENSE_ONLY=1
+        Document corroboratedMid = new Document("corroborated-mid", "public class Problem {}", Map.of(
+                "type", "CLASS",
+                "packageName", "com.acme.utils",
+                "className", "Problem",
+                "elementName", "Problem",
+                RetrievalConstants.METADATA_DENSE_RANK, 12,
+                RetrievalConstants.METADATA_SPARSE_RANK, 12,
+                RetrievalConstants.METADATA_GRAPH_RANK, 5,
+                RetrievalConstants.METADATA_RRF_SCORE, 0.01850,
+                RetrievalConstants.METADATA_TEXT_RRF_SCORE, 0.01389,
+                RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_DENSE_SPARSE_AND_GRAPH));
+        Document denseOnlyMid = new Document("dense-only-mid", "public class Other {}", Map.of(
+                "type", "CLASS",
+                "packageName", "com.acme.utils",
+                "className", "Other",
+                "elementName", "Other",
+                RetrievalConstants.METADATA_DENSE_RANK, 2,
+                RetrievalConstants.METADATA_RRF_SCORE, 0.00968,
+                RetrievalConstants.METADATA_TEXT_RRF_SCORE, 0.00968,
+                RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_DENSE_ONLY));
+
+        List<Document> workflowRanked = reranker.rerank(
+                List.of(inflatedNeighbor, denseOnlyMid, corroboratedMid, seedClass),
+                QueryIntent.WORKFLOW, null, 4);
+        assertEquals("seed-class", workflowRanked.get(0).getId(),
+                "Top seed must remain #1 ahead of 3-list RRF graph-inflated neighbor");
+        assertTrue(workflowRanked.stream().map(Document::getId).toList().indexOf("corroborated-mid")
+                        < workflowRanked.stream().map(Document::getId).toList().indexOf("dense-only-mid"),
+                "Anchored DENSE_SPARSE_AND_GRAPH must retain full consensus ahead of DENSE_ONLY");
+
+        // Selective METHOD with finalTopK=20 keeps rank-10 target anchor ahead of 1-hop graph collaborators
+        List<Document> methodPool = new ArrayList<>();
+        for (int i = 1; i <= 10; i++) {
+            methodPool.add(new Document("node-m-" + i, "void m" + i + "() {}", Map.of(
+                    "type", "METHOD",
+                    "packageName", "com.acme.ast",
+                    "className", "Node",
+                    "elementName", (i == 10 ? "contains" : "helper" + i),
+                    RetrievalConstants.METADATA_RRF_SCORE, 0.025 - (i * 0.0005),
+                    RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_DENSE_AND_SPARSE)));
+        }
+        methodPool.add(new Document("gen-1hop", "void generateNode() {}", Map.of(
+                "type", "METHOD",
+                "packageName", "com.acme.gen",
+                "className", "AcceptGenerator",
+                "elementName", "generateNode",
+                RetrievalConstants.METADATA_GRAPH_SCORE, 0.90,
+                RetrievalConstants.METADATA_GRAPH_HOP, 1,
+                RetrievalConstants.METADATA_GRAPH_RANK, 1,
+                RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_GRAPH_ONLY,
+                RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_GRAPH))));
+
+        List<Document> methodTop20 = reranker.rerankWithSymbols(
+                methodPool, "How does Node determine if it contains another node?",
+                QueryIntent.METHOD, "Node", List.of("Node", "contains"), 20);
+        List<String> methodIds = methodTop20.stream().map(Document::getId).toList();
+        assertTrue(methodIds.indexOf("node-m-10") < methodIds.indexOf("gen-1hop"),
+                "10th target-symbol anchor (Node.contains) must not be displaced at topK>=20 by 1-hop collaborator: " + methodIds);
+
+        config.setDiversityEnabled(false);
+    }
 }

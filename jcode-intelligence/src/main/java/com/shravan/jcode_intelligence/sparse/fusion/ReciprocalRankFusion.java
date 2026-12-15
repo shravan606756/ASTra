@@ -155,7 +155,9 @@ public class ReciprocalRankFusion {
                 String id = getDocumentKey(doc);
                 FusionCandidate cand = candidateMap.computeIfAbsent(id, kId -> new FusionCandidate(id));
                 if (cand.denseRank == 0) {
-                    cand.score += denseWeight * (1.0 / (k + rank));
+                    double contribution = denseWeight * (1.0 / (k + rank));
+                    cand.score += contribution;
+                    cand.textScore += contribution;
                     cand.denseDocument = doc;
                     cand.denseRank = rank;
                 }
@@ -169,7 +171,9 @@ public class ReciprocalRankFusion {
                 String id = getDocumentKey(doc);
                 FusionCandidate cand = candidateMap.computeIfAbsent(id, kId -> new FusionCandidate(id));
                 if (cand.sparseRank == 0) {
-                    cand.score += sparseWeight * (1.0 / (k + rank));
+                    double contribution = sparseWeight * (1.0 / (k + rank));
+                    cand.score += contribution;
+                    cand.textScore += contribution;
                     cand.sparseDocument = doc;
                     cand.sparseRank = rank;
                 }
@@ -214,6 +218,10 @@ public class ReciprocalRankFusion {
                     canonical.getMetadata() != null ? canonical.getMetadata() : Map.of());
             metadata.put(RetrievalConstants.METADATA_RRF_SCORE, cand.score);
             metadata.put("rrf_score", cand.score);
+            if (cand.textScore > 0.0) {
+                metadata.put(RetrievalConstants.METADATA_TEXT_RRF_SCORE, cand.textScore);
+                metadata.put("text_rrf_score", cand.textScore);
+            }
             metadata.put("score", cand.score);
             metadata.put(RetrievalConstants.METADATA_RRF_RANK, i + 1);
             metadata.put("rrf_rank", i + 1);
@@ -377,6 +385,10 @@ public class ReciprocalRankFusion {
             Map<String, Object> metadata = new LinkedHashMap<>(canonical.getMetadata() != null ? canonical.getMetadata() : Map.of());
             metadata.put(RetrievalConstants.METADATA_RRF_SCORE, cand.score);
             metadata.put("rrf_score", cand.score);
+            if (cand.textScore > 0.0) {
+                metadata.put(RetrievalConstants.METADATA_TEXT_RRF_SCORE, cand.textScore);
+                metadata.put("text_rrf_score", cand.textScore);
+            }
             metadata.put("score", cand.score);
             metadata.put(RetrievalConstants.METADATA_RRF_RANK, i + 1);
             metadata.put("rrf_rank", i + 1);
@@ -558,6 +570,7 @@ public class ReciprocalRankFusion {
     private static class FusionCandidate {
         final String id;
         double score = 0.0;
+        double textScore = 0.0;
         Document denseDocument = null;
         Document sparseDocument = null;
         Document graphDocument = null;

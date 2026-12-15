@@ -1022,13 +1022,14 @@ public class RetrievalEvaluator {
             int dotIdx = qualifiedHead.lastIndexOf('.');
             int sepIdx = Math.max(hashIdx, dotIdx);
             if (sepIdx > 0 && sepIdx < qualifiedHead.length() - 1) {
-                String expectedClass = stripSignature(qualifiedHead.substring(0, sepIdx));
+                String rawExpectedClass = qualifiedHead.substring(0, sepIdx).trim();
+                String expectedClass = stripSignature(rawExpectedClass);
                 String expectedMethod = stripSignature(qualifiedHead.substring(sepIdx + 1));
 
                 boolean classOk = expectedClass.equalsIgnoreCase(baseClass);
                 if (!classOk) {
-                    boolean qualifiedMatch = docMeta == null
-                            || matchesQualifiedTypeIdentity(docMeta, qualifiedHead, expectedClass, baseClass);
+                    boolean qualifiedMatch = matchesExpectedTypeQualifier(
+                            docMeta, docClass, qualifiedHead, expectedClass, baseClass);
                     boolean isTypeChunk = "CLASS".equals(docType) || "INTERFACE".equals(docType)
                             || "RECORD".equals(docType) || "ENUM".equals(docType);
                     if (qualifiedMatch && isTypeChunk && !baseGt.isBlank() && baseGt.equalsIgnoreCase(baseClass)) {
@@ -1038,6 +1039,15 @@ public class RetrievalEvaluator {
                         return "CONSTRUCTOR_MATCH";
                     }
                     return null;
+                }
+                if (rawExpectedClass.contains(".")) {
+                    int ownerSep = Math.max(rawExpectedClass.lastIndexOf('#'), rawExpectedClass.lastIndexOf('.'));
+                    String parentQualifier = ownerSep > 0
+                            ? stripSignature(rawExpectedClass.substring(0, ownerSep))
+                            : "";
+                    if (!matchesExpectedTypeQualifier(docMeta, docClass, rawExpectedClass, parentQualifier, baseClass)) {
+                        return null;
+                    }
                 }
                 boolean methodOk = !expectedMethod.isBlank()
                         && (expectedMethod.equalsIgnoreCase(baseElem) || expectedMethod.equalsIgnoreCase(baseMethod));
@@ -1082,6 +1092,30 @@ public class RetrievalEvaluator {
         return null;
     }
 
+    private static boolean matchesExpectedTypeQualifier(Map<String, Object> docMeta,
+                                                        String docClass,
+                                                        String expectedType,
+                                                        String qualifierSimple,
+                                                        String baseClass) {
+        String normExpected = expectedType.replace('#', '.');
+        boolean expectedPkgQualified = isPackageQualified(normExpected);
+        if (docClass != null && docClass.contains(".")) {
+            String normDocClass = docClass.replace('#', '.');
+            if (expectedPkgQualified) {
+                if (!normDocClass.equalsIgnoreCase(normExpected)) {
+                    return false;
+                }
+            } else if (isPackageQualified(normDocClass)) {
+                if (!normDocClass.toLowerCase(Locale.ROOT).endsWith("." + normExpected.toLowerCase(Locale.ROOT))) {
+                    return false;
+                }
+            } else if (!normDocClass.equalsIgnoreCase(normExpected)) {
+                return false;
+            }
+        }
+        return docMeta == null || matchesQualifiedTypeIdentity(docMeta, expectedType, qualifierSimple, baseClass);
+    }
+
     private static boolean matchesQualifiedTypeIdentity(Map<String, Object> meta,
                                                         String qualifiedHead,
                                                         String qualifierSimple,
@@ -1090,44 +1124,63 @@ public class RetrievalEvaluator {
             return true;
         }
         String normHead = qualifiedHead.replace('#', '.');
+        boolean packageQualified = isPackageQualified(normHead);
         String fqn = firstMetaText(meta, "fqn", "qualifiedName");
-        if (fqn != null && (fqn.equalsIgnoreCase(normHead) || fqn.toLowerCase(Locale.ROOT).endsWith("." + normHead.toLowerCase(Locale.ROOT)))) {
-            return true;
+        if (fqn != null) {
+            String normFqn = fqn.replace('#', '.');
+            if (packageQualified) {
+                return matchesExactTypeOrMemberFqn(normFqn, normHead);
+            }
+            if (normFqn.equalsIgnoreCase(normHead)
+                    || normFqn.toLowerCase(Locale.ROOT).endsWith("." + normHead.toLowerCase(Locale.ROOT))) {
+                return true;
+            }
         }
         String chunkId = firstMetaText(meta, "chunkId");
         String chunkOwner = (chunkId != null && chunkId.contains("::"))
                 ? chunkId.substring(0, chunkId.indexOf("::"))
                 : null;
-        if (chunkOwner != null && (chunkOwner.equalsIgnoreCase(normHead)
-                || chunkOwner.toLowerCase(Locale.ROOT).endsWith("." + normHead.toLowerCase(Locale.ROOT)))) {
+        if (chunkOwner != null) {
+            String normOwner = chunkOwner.replace('#', '.');
+            if (packageQualified) {
+                if (isPackageQualified(normOwner)) {
+                    return matchesExactTypeOrMemberFqn(normOwner, normHead);
+                }
+            } else if (normOwner.equalsIgnoreCase(normHead)
+                    || normOwner.toLowerCase(Locale.ROOT).endsWith("." + normHead.toLowerCase(Locale.ROOT))) {
+                return true;
+            }
+        } else if (packageQualified && chunkId != null && !chunkId.contains(":")
+                && !chunkId.contains("/") && !chunkId.contains("\\") && isPackageQualified(chunkId)) {
+            return matchesExactTypeOrMemberFqn(chunkId.replace('#', '.'), normHead);
+        }
+        String rawClassName = firstMetaText(meta, "className");
+        if (rawClassName != null && isPackageQualified(rawClassName) && packageQualified) {
+            return rawClassName.equalsIgnoreCase(normHead);
+        }
+        if (packageQualified) {
+            String expectedPkg = extractPackagePrefix(normHead);
+            String pkg = firstMetaText(meta, "packageName");
+            if (pkg != null) {
+                if (!pkg.equalsIgnoreCase(expectedPkg)) {
+                    return false;
+                }
+                String nestedOuter = extractNestedOuterQualifier(normHead, expectedPkg);
+                if (nestedOuter != null) {
+                    return matchesEnclosingQualifier(meta, normHead, nestedOuter);
+                }
+                return true;
+            }
+            if (chunkOwner != null && docBaseClass != null) {
+                return chunkOwner.equalsIgnoreCase(normHead);
+            }
             return true;
         }
         // Enclosing-type qualifier (uppercase identifier such as Outer.Inner): require enclosing identity in metadata
         if (Character.isUpperCase(qualifierSimple.charAt(0))) {
-            String rawClassName = firstMetaText(meta, "className");
-            if (rawClassName != null && (rawClassName.equalsIgnoreCase(normHead)
-                    || rawClassName.toLowerCase(Locale.ROOT).endsWith("." + normHead.toLowerCase(Locale.ROOT)))) {
-                return true;
-            }
-            String enclosing = firstMetaText(meta, "enclosingClass", "enclosingType", "ownerClass");
-            if (enclosing != null && (enclosing.equalsIgnoreCase(qualifierSimple)
-                    || enclosing.toLowerCase(Locale.ROOT).endsWith("." + qualifierSimple.toLowerCase(Locale.ROOT)))) {
-                return true;
-            }
-            String parentChunkId = firstMetaText(meta, "parentChunkId");
-            if (parentChunkId != null) {
-                String parentOwner = parentChunkId.contains("::")
-                        ? parentChunkId.substring(0, parentChunkId.indexOf("::"))
-                        : parentChunkId;
-                if (parentOwner.equalsIgnoreCase(qualifierSimple)
-                        || parentOwner.toLowerCase(Locale.ROOT).endsWith("." + qualifierSimple.toLowerCase(Locale.ROOT))) {
-                    return true;
-                }
-            }
-            return false;
+            return matchesEnclosingQualifier(meta, normHead, qualifierSimple);
         }
-        // Lowercase package qualifier (e.g. com.acme.Service): verify package identity when present
-        int lastSep = Math.max(normHead.lastIndexOf('.'), -1);
+        int lastSep = normHead.lastIndexOf('.');
         String expectedPkg = (lastSep > 0) ? normHead.substring(0, lastSep) : "";
         String pkg = firstMetaText(meta, "packageName");
         if (pkg != null) {
@@ -1137,6 +1190,78 @@ public class RetrievalEvaluator {
             return chunkOwner.equalsIgnoreCase(normHead);
         }
         return true;
+    }
+
+    private static boolean matchesEnclosingQualifier(Map<String, Object> meta,
+                                                     String normHead,
+                                                     String enclosingQualifier) {
+        String rawClassName = firstMetaText(meta, "className");
+        if (rawClassName != null && (rawClassName.equalsIgnoreCase(normHead)
+                || rawClassName.toLowerCase(Locale.ROOT).endsWith("." + normHead.toLowerCase(Locale.ROOT)))) {
+            return true;
+        }
+        String enclosing = firstMetaText(meta, "enclosingClass", "enclosingType", "ownerClass");
+        if (enclosing != null && (enclosing.equalsIgnoreCase(enclosingQualifier)
+                || enclosing.toLowerCase(Locale.ROOT).endsWith("." + enclosingQualifier.toLowerCase(Locale.ROOT)))) {
+            return true;
+        }
+        String parentChunkId = firstMetaText(meta, "parentChunkId");
+        if (parentChunkId != null) {
+            String parentOwner = parentChunkId.contains("::")
+                    ? parentChunkId.substring(0, parentChunkId.indexOf("::"))
+                    : parentChunkId;
+            if (parentOwner.equalsIgnoreCase(enclosingQualifier)
+                    || parentOwner.toLowerCase(Locale.ROOT).endsWith("." + enclosingQualifier.toLowerCase(Locale.ROOT))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isPackageQualified(String typeName) {
+        return typeName != null && typeName.contains(".") && Character.isLowerCase(typeName.charAt(0));
+    }
+
+    private static boolean matchesExactTypeOrMemberFqn(String normCandidate, String expectedTypeFqn) {
+        if (normCandidate.equalsIgnoreCase(expectedTypeFqn)) {
+            return true;
+        }
+        if (normCandidate.length() > expectedTypeFqn.length() + 1
+                && normCandidate.regionMatches(true, 0, expectedTypeFqn, 0, expectedTypeFqn.length())
+                && normCandidate.charAt(expectedTypeFqn.length()) == '.'
+                && Character.isLowerCase(normCandidate.charAt(expectedTypeFqn.length() + 1))) {
+            return true;
+        }
+        return false;
+    }
+
+    private static String extractPackagePrefix(String normHead) {
+        String[] parts = normHead.split("\\.");
+        StringBuilder pkg = new StringBuilder();
+        for (int i = 0; i < parts.length - 1; i++) {
+            if (parts[i].isEmpty() || !Character.isLowerCase(parts[i].charAt(0))) {
+                break;
+            }
+            if (pkg.length() > 0) {
+                pkg.append('.');
+            }
+            pkg.append(parts[i]);
+        }
+        if (pkg.length() > 0) {
+            return pkg.toString();
+        }
+        int lastSep = normHead.lastIndexOf('.');
+        return (lastSep > 0) ? normHead.substring(0, lastSep) : "";
+    }
+
+    private static String extractNestedOuterQualifier(String normHead, String expectedPkg) {
+        if (expectedPkg == null || expectedPkg.isBlank()
+                || normHead.length() <= expectedPkg.length() + 1) {
+            return null;
+        }
+        String typeTail = normHead.substring(expectedPkg.length() + 1);
+        int lastDot = typeTail.lastIndexOf('.');
+        return lastDot > 0 ? typeTail.substring(0, lastDot) : null;
     }
 
     private static String firstMetaText(Map<String, Object> meta, String... keys) {

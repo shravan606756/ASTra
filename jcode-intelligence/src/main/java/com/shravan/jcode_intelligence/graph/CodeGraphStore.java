@@ -1200,7 +1200,7 @@ public class CodeGraphStore {
                 if (resolvedSeeds.isEmpty()) {
                     return List.of();
                 }
-                return runBoundedTraversal(snapshot.nodesById(), snapshot.incidentEdgesByNode(), resolvedSeeds, effective);
+                return runBoundedTraversal(snapshot.nodesById(), snapshot.incidentEdgesByNode(), resolvedSeeds, effective, null, null);
             }
             // Cold cache: warm snapshot asynchronously in the background and serve immediately via bounded indexed SQL
             warmSnapshotAsync(repo, gen);
@@ -1607,6 +1607,9 @@ public class CodeGraphStore {
         Map<String, List<IncidentEdge>> incidentEdges = new HashMap<>();
         Set<String> seenIncidentKeys = new HashSet<>();
         Map<String, Integer> nodeDegrees = new HashMap<>();
+        Map<String, Boolean> testPathByNode = new HashMap<>();
+        loadNodeTestPathsBatch(repo, gen, resolvedSeeds, testPathByNode);
+        boolean filterTestNeighbors = hasAnyProductionSeed(resolvedSeeds, null, testPathByNode);
 
         Comparator<TraversalState> stateOrder = Comparator
                 .comparingDouble(TraversalState::score).reversed()
@@ -1649,7 +1652,7 @@ public class CodeGraphStore {
                         batch.add(queued.nodeId());
                     }
                 }
-                loadAdjacencyBatch(repo, gen, options, batch, loadedAdjacencyNodes, seenIncidentKeys, incidentEdges, nodeDegrees);
+                loadAdjacencyBatch(repo, gen, options, batch, loadedAdjacencyNodes, seenIncidentKeys, incidentEdges, nodeDegrees, testPathByNode);
             }
 
             TraversalState current = pq.poll();
@@ -1673,7 +1676,8 @@ public class CodeGraphStore {
             List<IncidentEdge> rawNodeEdges = incidentEdges.getOrDefault(current.nodeId(), List.of());
             List<IncidentEdge> topFanout = selectTopFanoutEdges(
                     rawNodeEdges, options, resolvedSeeds, current.pathNodeIds(),
-                    nid -> resolveNodeDegree(nid, incidentEdges, nodeDegrees, options));
+                    nid -> resolveNodeDegree(nid, incidentEdges, nodeDegrees, options),
+                    filterTestNeighbors ? nid -> isNodeTestPath(nid, null, testPathByNode) : null);
             for (IncidentEdge incident : topFanout) {
                 String neighborId = incident.neighborNodeId();
                 int neighborDegree = resolveNodeDegree(neighborId, incidentEdges, nodeDegrees, options);
@@ -1733,7 +1737,7 @@ public class CodeGraphStore {
                 }
             }
         }
-        return runBoundedTraversal(nodesById, incidentEdges, resolvedSeeds, options, nodeDegrees);
+        return runBoundedTraversal(nodesById, incidentEdges, resolvedSeeds, options, nodeDegrees, testPathByNode);
     }
 
     private void loadAdjacencyBatch(String repo,
@@ -1743,7 +1747,8 @@ public class CodeGraphStore {
                                     Set<String> loadedAdjacencyNodes,
                                     Set<String> seenIncidentKeys,
                                     Map<String, List<IncidentEdge>> incidentEdges,
-                                    Map<String, Integer> nodeDegrees) {
+                                    Map<String, Integer> nodeDegrees,
+                                    Map<String, Boolean> testPathByNode) {
         if (batch.isEmpty()) {
             return;
         }
@@ -1809,6 +1814,48 @@ public class CodeGraphStore {
         }
         if (!missingDegreeNodes.isEmpty()) {
             loadNodeDegreesBatch(repo, gen, options.maxTier(), missingDegreeNodes, nodeDegrees);
+        }
+        loadNodeTestPathsBatch(repo, gen, candidateNeighbors, testPathByNode);
+    }
+
+    private void loadNodeTestPathsBatch(String repo,
+                                        String gen,
+                                        Collection<String> nodeIds,
+                                        Map<String, Boolean> testPathByNode) {
+        if (nodeIds == null || nodeIds.isEmpty() || testPathByNode == null) {
+            return;
+        }
+        List<String> missing = new ArrayList<>();
+        for (String nid : nodeIds) {
+            if (nid != null && !testPathByNode.containsKey(nid)) {
+                missing.add(nid);
+            }
+        }
+        if (missing.isEmpty()) {
+            return;
+        }
+        String[] idArr = missing.toArray(new String[0]);
+        List<GraphNodeRecord> rows = jdbcTemplate.query(
+                """
+                SELECT * FROM code_graph_nodes
+                WHERE repository_id = ? AND generation_id = ? AND node_id = ANY (?)
+                """,
+                ps -> {
+                    ps.setString(1, repo);
+                    ps.setString(2, gen);
+                    ps.setArray(3, ps.getConnection().createArrayOf("text", idArr));
+                },
+                this::mapNodeRow
+        );
+        if (rows != null) {
+            for (GraphNodeRecord rec : rows) {
+                if (rec != null && rec.nodeId() != null) {
+                    testPathByNode.put(rec.nodeId(), isTestFilePath(rec.filePath()));
+                }
+            }
+        }
+        for (String nid : missing) {
+            testPathByNode.putIfAbsent(nid, false);
         }
     }
 
@@ -1876,14 +1923,15 @@ public class CodeGraphStore {
                                                          Map<String, List<IncidentEdge>> incidentEdgesByNode,
                                                          Set<String> resolvedSeeds,
                                                          GraphTraversalOptions options) {
-        return runBoundedTraversal(nodesById, incidentEdgesByNode, resolvedSeeds, options, null);
+        return runBoundedTraversal(nodesById, incidentEdgesByNode, resolvedSeeds, options, null, null);
     }
 
     static List<GraphTraversalHit> runBoundedTraversal(Map<String, GraphNodeRecord> nodesById,
                                                          Map<String, List<IncidentEdge>> incidentEdgesByNode,
                                                          Set<String> resolvedSeeds,
                                                          GraphTraversalOptions options,
-                                                         Map<String, Integer> precomputedNodeDegrees) {
+                                                         Map<String, Integer> precomputedNodeDegrees,
+                                                         Map<String, Boolean> precomputedTestPaths) {
         if (resolvedSeeds == null || resolvedSeeds.isEmpty()) {
             return List.of();
         }
@@ -1909,6 +1957,7 @@ public class CodeGraphStore {
         }
 
         Map<String, TraversalState> settledNonSeeds = new LinkedHashMap<>();
+        boolean filterTestNeighbors = hasAnyProductionSeed(resolvedSeeds, nodesById, precomputedTestPaths);
 
         while (!pq.isEmpty()) {
             TraversalState current = pq.poll();
@@ -1936,7 +1985,8 @@ public class CodeGraphStore {
             List<IncidentEdge> rawNodeEdges = incidentEdgesByNode.getOrDefault(current.nodeId(), List.of());
             List<IncidentEdge> topFanout = selectTopFanoutEdges(
                     rawNodeEdges, options, resolvedSeeds, current.pathNodeIds(),
-                    nid -> resolveNodeDegree(nid, incidentEdgesByNode, degreeCache, options));
+                    nid -> resolveNodeDegree(nid, incidentEdgesByNode, degreeCache, options),
+                    filterTestNeighbors ? nid -> isNodeTestPath(nid, nodesById, precomputedTestPaths) : null);
             for (IncidentEdge incident : topFanout) {
                 String neighborId = incident.neighborNodeId();
                 int neighborDegree = resolveNodeDegree(neighborId, incidentEdgesByNode, degreeCache, options);
@@ -1995,7 +2045,8 @@ public class CodeGraphStore {
                                                             GraphTraversalOptions options,
                                                             Set<String> resolvedSeeds,
                                                             Set<String> pathNodeIds,
-                                                            java.util.function.ToIntFunction<String> neighborDegreeLookup) {
+                                                            java.util.function.ToIntFunction<String> neighborDegreeLookup,
+                                                            java.util.function.Predicate<String> excludeTestNeighbor) {
         if (rawEdges == null || rawEdges.isEmpty()) {
             return List.of();
         }
@@ -2021,7 +2072,8 @@ public class CodeGraphStore {
             }
             String neighborId = ie.neighborNodeId();
             if ((resolvedSeeds != null && resolvedSeeds.contains(neighborId))
-                    || (pathNodeIds != null && pathNodeIds.contains(neighborId))) {
+                    || (pathNodeIds != null && pathNodeIds.contains(neighborId))
+                    || (excludeTestNeighbor != null && excludeTestNeighbor.test(neighborId))) {
                 continue;
             }
             if (ie.edge().edgeTier() <= options.maxTier()
@@ -2524,6 +2576,7 @@ public class CodeGraphStore {
             }
         }
         Set<String> matched = new LinkedHashSet<>();
+        Set<String> matchedProduction = new LinkedHashSet<>();
         Set<String> matchedSymbols = new HashSet<>();
 
         for (GraphNodeRecord node : sortedNodes) {
@@ -2533,6 +2586,9 @@ public class CodeGraphStore {
                     && node.className() != null && symSet.contains(node.className());
             if (directChunk || directElement || typeClassMatch) {
                 matched.add(node.nodeId());
+                if (!isTestFilePath(node.filePath())) {
+                    matchedProduction.add(node.nodeId());
+                }
                 if (directChunk) matchedSymbols.add(node.chunkId());
                 if (directElement) matchedSymbols.add(node.elementName());
                 if (typeClassMatch) matchedSymbols.add(node.className());
@@ -2549,10 +2605,60 @@ public class CodeGraphStore {
                 String cls = node.className();
                 if (cls != null && symSet.contains(cls) && !matchedSymbols.contains(cls)) {
                     matched.add(node.nodeId());
+                    if (!isTestFilePath(node.filePath())) {
+                        matchedProduction.add(node.nodeId());
+                    }
                 }
             }
         }
-        return Collections.unmodifiableSet(matched);
+        Set<String> effective = matchedProduction.isEmpty() ? matched : matchedProduction;
+        return Collections.unmodifiableSet(effective);
+    }
+
+    static boolean isTestFilePath(String filePath) {
+        if (filePath == null || filePath.isBlank()) {
+            return false;
+        }
+        String norm = filePath.toLowerCase(Locale.ROOT).replace('\\', '/');
+        return norm.contains("src/test/")
+                || norm.contains("/test/")
+                || norm.contains("test_sourcecode")
+                || norm.contains("-testing/");
+    }
+
+    private static boolean hasAnyProductionSeed(Set<String> resolvedSeeds,
+                                                Map<String, GraphNodeRecord> nodesById,
+                                                Map<String, Boolean> testPathByNode) {
+        if (resolvedSeeds == null || resolvedSeeds.isEmpty()) {
+            return false;
+        }
+        for (String seedId : resolvedSeeds) {
+            if (!isNodeTestPath(seedId, nodesById, testPathByNode)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isNodeTestPath(String nodeId,
+                                          Map<String, GraphNodeRecord> nodesById,
+                                          Map<String, Boolean> testPathByNode) {
+        if (nodeId == null) {
+            return false;
+        }
+        if (testPathByNode != null) {
+            Boolean cached = testPathByNode.get(nodeId);
+            if (cached != null) {
+                return cached;
+            }
+        }
+        if (nodesById != null) {
+            GraphNodeRecord rec = nodesById.get(nodeId);
+            if (rec != null) {
+                return isTestFilePath(rec.filePath());
+            }
+        }
+        return false;
     }
 
     private static boolean isTypeDeclarationNode(String nodeType) {

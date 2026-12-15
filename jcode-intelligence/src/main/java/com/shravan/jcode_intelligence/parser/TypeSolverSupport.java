@@ -209,22 +209,21 @@ public final class TypeSolverSupport {
                 .setLanguageLevel(ParserConfiguration.LanguageLevel.JAVA_21);
         CombinedTypeSolver combined = new CombinedTypeSolver();
         if (sourceRoots != null) {
+            long perRootCacheLimit = (sourceRoots.size() > 8)
+                    ? Math.max(8L, Math.min(JAVAPARSER_SOLVER_CACHE_LIMIT, 512L / sourceRoots.size()))
+                    : JAVAPARSER_SOLVER_CACHE_LIMIT;
             for (Path root : sourceRoots) {
                 try {
                     if (root != null && Files.isDirectory(root)) {
-                        combined.add(new JavaParserTypeSolver(root, solverConfig, JAVAPARSER_SOLVER_CACHE_LIMIT));
+                        combined.add(new JavaParserTypeSolver(root, solverConfig, perRootCacheLimit));
                     }
                 } catch (Exception e) {
                     log.debug("Skipping JavaParserTypeSolver for {}: {}", root, e.getMessage());
                 }
             }
         }
+        // Strictly restrict reflection resolution to JRE types so ASTra's own runtime classpath never leaks into target repos.
         combined.add(new ReflectionTypeSolver(true));
-        try {
-            combined.add(new ReflectionTypeSolver(false));
-        } catch (Exception e) {
-            log.debug("Classpath ReflectionTypeSolver unavailable, keeping JRE-only solver: {}", e.getMessage());
-        }
         return new CachingTypeSolver(combined, POSITIVE_TYPE_CACHE_LIMIT, NEGATIVE_TYPE_CACHE_LIMIT);
     }
 
@@ -414,7 +413,16 @@ public final class TypeSolverSupport {
             if (cached != null) {
                 return cached;
             }
-            SymbolReference<ResolvedReferenceTypeDeclaration> resolved = delegate.tryToSolveType(name);
+            SymbolReference<ResolvedReferenceTypeDeclaration> resolved;
+            try {
+                resolved = delegate.tryToSolveType(name);
+            } catch (VirtualMachineError vme) {
+                throw vme;
+            } catch (LinkageError le) {
+                log.debug("LinkageError solving type '{}': {}", name, le.toString());
+                negativeCache.put(name, Boolean.TRUE);
+                return SymbolReference.unsolved();
+            }
             if (resolved.isSolved()) {
                 positiveCache.put(name, resolved);
             } else {
@@ -426,7 +434,14 @@ public final class TypeSolverSupport {
         @Override
         public SymbolReference<ResolvedReferenceTypeDeclaration> tryToSolveTypeInModule(
                 String qualifiedModuleName, String simpleTypeName) {
-            return delegate.tryToSolveTypeInModule(qualifiedModuleName, simpleTypeName);
+            try {
+                return delegate.tryToSolveTypeInModule(qualifiedModuleName, simpleTypeName);
+            } catch (VirtualMachineError vme) {
+                throw vme;
+            } catch (LinkageError le) {
+                log.debug("LinkageError solving type '{}.{}': {}", qualifiedModuleName, simpleTypeName, le.toString());
+                return SymbolReference.unsolved();
+            }
         }
     }
 }

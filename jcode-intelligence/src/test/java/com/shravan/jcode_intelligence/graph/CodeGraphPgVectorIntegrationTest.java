@@ -870,9 +870,10 @@ class CodeGraphPgVectorIntegrationTest {
         Integer colCount = jdbcTemplate.queryForObject(
                 """
                 SELECT COUNT(*) FROM information_schema.columns
-                WHERE table_name = 'code_graph_edges' AND column_name IN ('edge_tier', 'edge_weight')
+                WHERE table_schema = ? AND table_name = 'code_graph_edges' AND column_name IN ('edge_tier', 'edge_weight')
                 """,
-                Integer.class
+                Integer.class,
+                testSchema
         );
         assertEquals(2, colCount, "Additive schema must add edge_tier and edge_weight cleanly");
 

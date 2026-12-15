@@ -1381,6 +1381,75 @@ class CodeGraphResolutionAndFallbackTest {
                 contains("file discovery failed"), eq(42L));
     }
 
+    @Test
+    void linkageErrorDuringCodeGraphExtractionDoesNotAbortFileObservations() throws Exception {
+        Path repoRoot = tempDir.resolve("linkage-graph-repo");
+        Path srcRoot = repoRoot.resolve("src/main/java");
+        Path callerFile = srcRoot.resolve("com/example/BrokenJCacheGraphCaller.java");
+        writeJava(srcRoot, "com/example/BrokenJCacheGraphCaller.java", """
+                package com.example;
+
+                import com.missing.JCacheSupport;
+                import java.util.function.Function;
+
+                public class BrokenJCacheGraphCaller {
+                    public void invoke(JCacheSupport support) {
+                        Function<JCacheSupport, Object> fn = JCacheSupport::getDetails;
+                        healthyLocal();
+                    }
+
+                    public void healthyLocal() {}
+                }
+                """);
+
+        com.github.javaparser.resolution.TypeSolver linkageFailingSolver =
+                new com.github.javaparser.resolution.TypeSolver() {
+                    private com.github.javaparser.resolution.TypeSolver parent;
+
+                    @Override
+                    public com.github.javaparser.resolution.TypeSolver getParent() {
+                        return parent;
+                    }
+
+                    @Override
+                    public void setParent(com.github.javaparser.resolution.TypeSolver parent) {
+                        this.parent = parent;
+                    }
+
+                    @Override
+                    public com.github.javaparser.resolution.model.SymbolReference<
+                            com.github.javaparser.resolution.declarations.ResolvedReferenceTypeDeclaration> tryToSolveType(String name) {
+                        if ("com.missing.JCacheSupport".equals(name) || "JCacheSupport".equals(name)) {
+                            throw new NoClassDefFoundError("javax/cache/annotation/CacheMethodDetails");
+                        }
+                        return com.github.javaparser.resolution.model.SymbolReference.unsolved();
+                    }
+
+                    @Override
+                    public com.github.javaparser.resolution.model.SymbolReference<
+                            com.github.javaparser.resolution.declarations.ResolvedReferenceTypeDeclaration> tryToSolveTypeInModule(
+                            String qualifiedModuleName, String simpleTypeName) {
+                        return com.github.javaparser.resolution.model.SymbolReference.unsolved();
+                    }
+                };
+
+        com.github.javaparser.symbolsolver.resolution.typesolvers.CombinedTypeSolver combined =
+                new com.github.javaparser.symbolsolver.resolution.typesolvers.CombinedTypeSolver(
+                        linkageFailingSolver,
+                        new com.github.javaparser.symbolsolver.resolution.typesolvers.JavaParserTypeSolver(srcRoot),
+                        new com.github.javaparser.symbolsolver.resolution.typesolvers.ReflectionTypeSolver(true));
+
+        CodeGraphExtractor extractor = new CodeGraphExtractor();
+        CodeGraphExtractor.ExtractionContext ctx = extractor.createContextWithSolver(
+                repoRoot, combined, "linkage-graph-repo", "gen-1");
+
+        CodeGraphExtractor.FileObservations obs = extractor.extractFromFile(ctx, callerFile);
+        assertNotNull(obs);
+        assertTrue(obs.callableModifiers().stream().anyMatch(m -> m.logicalChunkId().contains("invoke")));
+        assertTrue(obs.callableModifiers().stream().anyMatch(m -> m.logicalChunkId().contains("healthyLocal")));
+        assertTrue(obs.invocations().stream().anyMatch(inv -> inv.calleeIdentityKey().contains("healthyLocal")));
+    }
+
     private static void writeJava(Path root, String relativePath, String content) throws IOException {
         Path file = root.resolve(relativePath);
         java.nio.file.Files.createDirectories(file.getParent());

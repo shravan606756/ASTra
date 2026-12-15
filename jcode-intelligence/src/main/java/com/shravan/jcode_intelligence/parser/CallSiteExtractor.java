@@ -101,6 +101,14 @@ public class CallSiteExtractor {
                                                            String generationId,
                                                            String revision) {
         TypeSolver solver = TypeSolverSupport.createTypeSolver(sourceRoots);
+        return createContextWithSolver(projectRoot, solver, repositoryId, generationId, revision);
+    }
+
+    ExtractionContext createContextWithSolver(Path projectRoot,
+                                              TypeSolver solver,
+                                              String repositoryId,
+                                              String generationId,
+                                              String revision) {
         return new ExtractionContext(
                 projectRoot,
                 TypeSolverSupport.createJavaParser(solver),
@@ -202,6 +210,12 @@ public class CallSiteExtractor {
                     "Call-site extraction failed due to stack overflow for " + file
                             + " after collecting " + records.size() + " record(s)",
                     e);
+        } catch (VirtualMachineError vme) {
+            throw vme;
+        } catch (LinkageError le) {
+            log.warn("LinkageError during call-site symbol resolution in {} after collecting {} record(s); returning partial call sites: {}",
+                    file, records.size(), le.toString());
+            return records;
         } catch (Exception e) {
             log.warn("Call-site extraction failed for {}: {}", file, e.getMessage());
             throw new IllegalStateException("Call-site extraction failed for " + file + ": " + e.getMessage(), e);
@@ -292,7 +306,11 @@ public class CallSiteExtractor {
                     List.of(),
                     List.of()
             ));
-        } catch (Exception | StackOverflowError ex) {
+        } catch (Exception | StackOverflowError | LinkageError ex) {
+            if (ex instanceof LinkageError) {
+                log.warn("LinkageError resolving method call '{}' in {}:{}; downgrading to UNRESOLVED_CALL: {}",
+                        call.getNameAsString(), filePath, line, ex.toString());
+            }
             if (!cheapScope) {
                 receiverType = resolveScopeType(scope);
             }
@@ -416,7 +434,11 @@ public class CallSiteExtractor {
                     List.of(),
                     List.of()
             ));
-        } catch (Exception | StackOverflowError ex) {
+        } catch (Exception | StackOverflowError | LinkageError ex) {
+            if (ex instanceof LinkageError) {
+                log.warn("LinkageError resolving constructor call '{}' in {}:{}; downgrading to UNRESOLVED_CALL: {}",
+                        declaredSimple, filePath, line, ex.toString());
+            }
             TypeInfo typeFallback = resolveTypeNode(creation.getType());
             String ownerSimple = typeFallback.simple != null ? typeFallback.simple : declaredSimple;
             out.add(new CallSiteRecord(
@@ -519,7 +541,11 @@ public class CallSiteExtractor {
                     List.of(),
                     List.of()
             ));
-        } catch (Exception ignored) {
+        } catch (Exception | LinkageError ex) {
+            if (ex instanceof LinkageError) {
+                log.warn("LinkageError resolving explicit constructor call in {}:{}: {}",
+                        filePath, line, ex.toString());
+            }
             // Unresolved this()/super() is only emitted if a constructor name is meaningful; omit noisy super() errors
         }
     }
@@ -634,7 +660,11 @@ public class CallSiteExtractor {
                     List.of(),
                     List.of()
             ));
-        } catch (Exception | StackOverflowError ex) {
+        } catch (Exception | StackOverflowError | LinkageError ex) {
+            if (ex instanceof LinkageError) {
+                log.warn("LinkageError resolving method reference '{}::{}' in {}:{}; falling back / downgrading to UNRESOLVED_METHOD_REFERENCE: {}",
+                        scopeExpr, rawMember, filePath, line, ex.toString());
+            }
             CallSiteRecord fallbackResolved = tryFallbackResolveMethodReference(
                     ctx, ref, caller, filePath, line, packageName, inLambda, snippet, rawMember, scopeExpr, scopeType);
             if (fallbackResolved != null) {
@@ -811,7 +841,7 @@ public class CallSiteExtractor {
                     List.of(),
                     List.of()
             );
-        } catch (Exception | StackOverflowError ignored) {
+        } catch (Exception | StackOverflowError | LinkageError ignored) {
             return null;
         }
     }
@@ -869,7 +899,7 @@ public class CallSiteExtractor {
         }
         try {
             return sam.declaringType().typeParametersMap().replaceAll(rawType);
-        } catch (Exception | StackOverflowError ignored) {
+        } catch (Exception | StackOverflowError | LinkageError ignored) {
             return rawType;
         }
     }
@@ -884,7 +914,7 @@ public class CallSiteExtractor {
             }
             // Keep Object exemption strictly for java.lang.Object receiving any non-void value (e.g. primitive boxing)
             return isJavaLangObject(candidateParamType) && !samParamType.isVoid();
-        } catch (Exception | StackOverflowError ignored) {
+        } catch (Exception | StackOverflowError | LinkageError ignored) {
             String candFqn = safeDescribeType(candidateParamType);
             String samFqn = safeDescribeType(samParamType);
             if ("java.lang.Object".equals(candFqn) && !"void".equals(samFqn)) {
@@ -927,7 +957,7 @@ public class CallSiteExtractor {
             ResolvedMethodDeclaration samMethod = abstractMethods.get(0);
             ResolvedReferenceType declaringRef = findDeclaringInterfaceType(refType, samMethod);
             return new SamTarget(declaringRef, samMethod);
-        } catch (Exception | StackOverflowError ignored) {
+        } catch (Exception | StackOverflowError | LinkageError ignored) {
             return null;
         }
     }
@@ -944,7 +974,7 @@ public class CallSiteExtractor {
                     return ancestor;
                 }
             }
-        } catch (Exception | StackOverflowError ignored) {
+        } catch (Exception | StackOverflowError | LinkageError ignored) {
         }
         return refType;
     }
@@ -971,7 +1001,10 @@ public class CallSiteExtractor {
                     superSimple.add(simpleTypeName(qName));
                 }
             }
-        } catch (Exception | StackOverflowError ignored) {
+        } catch (Exception | StackOverflowError | LinkageError ex) {
+            if (ex instanceof LinkageError) {
+                log.warn("LinkageError extracting type hierarchy for '{}' in {}: {}", typeSimple, filePath, ex.toString());
+            }
             if (type instanceof ClassOrInterfaceDeclaration cid) {
                 for (ClassOrInterfaceType ext : cid.getExtendedTypes()) {
                     TypeInfo ti = resolveTypeNode(ext);
@@ -1436,7 +1469,7 @@ public class CallSiteExtractor {
             ResolvedType rt = scope.calculateResolvedType();
             String fqn = safeDescribeType(rt);
             return new TypeInfo(simplifyTypeName(fqn), fqn);
-        } catch (Exception | StackOverflowError ignored) {
+        } catch (Exception | StackOverflowError | LinkageError ignored) {
             return new TypeInfo(null, null);
         }
     }
@@ -1460,7 +1493,7 @@ public class CallSiteExtractor {
             ResolvedType rt = typeNode.resolve();
             String fqn = safeDescribeType(rt);
             return new TypeInfo(simplifyTypeName(fqn), fqn);
-        } catch (Exception | StackOverflowError ignored) {
+        } catch (Exception | StackOverflowError | LinkageError ignored) {
             return new TypeInfo(fallbackSimple, null);
         }
     }
@@ -1468,7 +1501,7 @@ public class CallSiteExtractor {
     private boolean isInterfaceOrAbstractOwner(ResolvedMethodDeclaration resolved) {
         try {
             return resolved.declaringType().isInterface();
-        } catch (Exception | StackOverflowError ignored) {
+        } catch (Exception | StackOverflowError | LinkageError ignored) {
             return false;
         }
     }
@@ -1476,7 +1509,7 @@ public class CallSiteExtractor {
     private String safeQualifiedTypeName(ResolvedReferenceTypeDeclaration decl) {
         try {
             return decl.getQualifiedName();
-        } catch (Exception | StackOverflowError e) {
+        } catch (Exception | StackOverflowError | LinkageError e) {
             return decl.getName();
         }
     }
@@ -1487,7 +1520,7 @@ public class CallSiteExtractor {
         }
         try {
             return type.describe();
-        } catch (Exception | StackOverflowError e) {
+        } catch (Exception | StackOverflowError | LinkageError e) {
             return type.toString();
         }
     }

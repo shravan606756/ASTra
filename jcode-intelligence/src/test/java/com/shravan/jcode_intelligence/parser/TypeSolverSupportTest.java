@@ -207,4 +207,64 @@ class TypeSolverSupportTest {
         assertTrue(solver.tryToSolveType("com.acme.build.BuildHelper").isSolved());
         assertTrue(solver.tryToSolveType("com.acme.build.BuildCaller").isSolved());
     }
+
+    @Test
+    void createTypeSolverIsolatesHostClasspathWithJreOnly() {
+        com.github.javaparser.resolution.TypeSolver solver = TypeSolverSupport.createTypeSolver(Set.of());
+        org.junit.jupiter.api.Assertions.assertTrue(solver.tryToSolveType("java.util.List").isSolved());
+        org.junit.jupiter.api.Assertions.assertFalse(
+                solver.tryToSolveType("org.springframework.context.ApplicationContext").isSolved());
+        org.junit.jupiter.api.Assertions.assertFalse(
+                solver.tryToSolveType("org.apache.lucene.index.IndexWriter").isSolved());
+        org.junit.jupiter.api.Assertions.assertFalse(
+                solver.tryToSolveType("com.shravan.jcode_intelligence.parser.TypeSolverSupport").isSolved());
+    }
+
+    @Test
+    void cachingTypeSolverCatchesLinkageErrorWithoutMaskingVirtualMachineError() {
+        java.util.concurrent.atomic.AtomicInteger delegateCalls = new java.util.concurrent.atomic.AtomicInteger();
+        com.github.javaparser.resolution.TypeSolver delegate = new com.github.javaparser.resolution.TypeSolver() {
+            private com.github.javaparser.resolution.TypeSolver parent;
+
+            @Override
+            public com.github.javaparser.resolution.TypeSolver getParent() {
+                return parent;
+            }
+
+            @Override
+            public void setParent(com.github.javaparser.resolution.TypeSolver parent) {
+                this.parent = parent;
+            }
+
+            @Override
+            public com.github.javaparser.resolution.model.SymbolReference<
+                    com.github.javaparser.resolution.declarations.ResolvedReferenceTypeDeclaration> tryToSolveType(String name) {
+                delegateCalls.incrementAndGet();
+                if ("com.example.MissingJCacheDetails".equals(name)) {
+                    throw new NoClassDefFoundError("javax/cache/annotation/CacheMethodDetails");
+                }
+                if ("com.example.SyntheticOom".equals(name)) {
+                    throw new OutOfMemoryError("synthetic-oom");
+                }
+                return com.github.javaparser.resolution.model.SymbolReference.unsolved();
+            }
+
+            @Override
+            public com.github.javaparser.resolution.model.SymbolReference<
+                    com.github.javaparser.resolution.declarations.ResolvedReferenceTypeDeclaration> tryToSolveTypeInModule(
+                    String qualifiedModuleName, String simpleTypeName) {
+                return com.github.javaparser.resolution.model.SymbolReference.unsolved();
+            }
+        };
+
+        TypeSolverSupport.CachingTypeSolver cached = new TypeSolverSupport.CachingTypeSolver(delegate, 16, 16);
+        org.junit.jupiter.api.Assertions.assertFalse(cached.tryToSolveType("com.example.MissingJCacheDetails").isSolved());
+        // Negative-cached on second lookup after LinkageError
+        org.junit.jupiter.api.Assertions.assertFalse(cached.tryToSolveType("com.example.MissingJCacheDetails").isSolved());
+        org.junit.jupiter.api.Assertions.assertEquals(1, delegateCalls.get());
+
+        org.junit.jupiter.api.Assertions.assertThrows(
+                OutOfMemoryError.class,
+                () -> cached.tryToSolveType("com.example.SyntheticOom"));
+    }
 }

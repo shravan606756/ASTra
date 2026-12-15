@@ -243,6 +243,13 @@ public class CodeGraphExtractor {
                                                            String repositoryId,
                                                            String generationId) {
         TypeSolver solver = TypeSolverSupport.createTypeSolver(sourceRoots);
+        return createContextWithSolver(projectRoot, solver, repositoryId, generationId);
+    }
+
+    ExtractionContext createContextWithSolver(Path projectRoot,
+                                              TypeSolver solver,
+                                              String repositoryId,
+                                              String generationId) {
         return new ExtractionContext(
                 projectRoot,
                 TypeSolverSupport.createJavaParser(solver),
@@ -329,6 +336,13 @@ public class CodeGraphExtractor {
             throw e;
         } catch (StackOverflowError e) {
             throw new IllegalStateException("StackOverflowError during code-graph extraction for " + file, e);
+        } catch (VirtualMachineError vme) {
+            throw vme;
+        } catch (LinkageError le) {
+            log.warn("LinkageError during code-graph extraction in {}; returning partial observations: {}",
+                    file, le.toString());
+            String relFallback = DocumentIdGenerator.normalizeFilePath(file.toString());
+            return new FileObservations(relFallback, List.of(), List.of(), List.of(), List.of());
         } catch (Exception e) {
             throw new IllegalStateException("Code-graph extraction failed for " + file + ": " + e.getMessage(), e);
         }
@@ -610,7 +624,10 @@ public class CodeGraphExtractor {
                     allAncestors.add(qName);
                 }
             }
-        } catch (Exception | StackOverflowError ignored) {
+        } catch (Exception | StackOverflowError | LinkageError ex) {
+            if (ex instanceof LinkageError) {
+                log.warn("LinkageError collecting graph type hierarchy for '{}' in {}: {}", typeFqn, relPath, ex.toString());
+            }
             if (type instanceof ClassOrInterfaceDeclaration cid) {
                 for (ClassOrInterfaceType ext : cid.getExtendedTypes()) {
                     String qName = tryResolveTypeFqn(ext);
@@ -685,7 +702,7 @@ public class CodeGraphExtractor {
         ResolvedReferenceTypeDeclaration typeResolved = null;
         try {
             typeResolved = type.resolve();
-        } catch (Exception | StackOverflowError ignored) {
+        } catch (Exception | StackOverflowError | LinkageError ignored) {
         }
 
         for (MethodDeclaration m : type.getMethods()) {
@@ -760,7 +777,7 @@ public class CodeGraphExtractor {
                             subLogicalId, subTypeFqn, declOwner, buildErasedMethodIdentityKey(ancDecl), filePath));
                 }
             }
-        } catch (Exception | StackOverflowError ignored) {
+        } catch (Exception | StackOverflowError | LinkageError ignored) {
         }
     }
 
@@ -871,7 +888,10 @@ public class CodeGraphExtractor {
                     isFinal,
                     snippet
             ));
-        } catch (Exception | StackOverflowError ignored) {
+        } catch (Exception | StackOverflowError | LinkageError ex) {
+            if (ex instanceof LinkageError) {
+                log.warn("LinkageError resolving graph method call in {}:{}: {}", filePath, line, ex.toString());
+            }
             // Unresolved / ambiguous / external call: intentionally produce NO edge
         }
     }
@@ -917,7 +937,10 @@ public class CodeGraphExtractor {
                     false,
                     buildSnippet(creation)
             ));
-        } catch (Exception | StackOverflowError ignored) {
+        } catch (Exception | StackOverflowError | LinkageError ex) {
+            if (ex instanceof LinkageError) {
+                log.warn("LinkageError resolving graph constructor call in {}:{}: {}", filePath, line, ex.toString());
+            }
             // External or unresolvable constructor: non-match
         }
     }
@@ -959,7 +982,7 @@ public class CodeGraphExtractor {
                     false,
                     buildSnippet(stmt)
             ));
-        } catch (Exception | StackOverflowError ignored) {
+        } catch (Exception | StackOverflowError | LinkageError ignored) {
         }
     }
 
@@ -1004,7 +1027,10 @@ public class CodeGraphExtractor {
                     isFinalMethod(resolved),
                     buildSnippet(ref)
             ));
-        } catch (Exception | StackOverflowError ignored) {
+        } catch (Exception | StackOverflowError | LinkageError ex) {
+            if (ex instanceof LinkageError) {
+                log.warn("LinkageError resolving graph method reference in {}:{}: {}", filePath, line, ex.toString());
+            }
             // Ambiguous overloaded or unresolvable method references are omitted
         }
     }
@@ -1069,7 +1095,10 @@ public class CodeGraphExtractor {
                     false,
                     buildSnippet(ref)
             ));
-        } catch (Exception | StackOverflowError ignored) {
+        } catch (Exception | StackOverflowError | LinkageError ex) {
+            if (ex instanceof LinkageError) {
+                log.warn("LinkageError resolving graph constructor reference in {}:{}: {}", filePath, line, ex.toString());
+            }
             // Unresolvable or ambiguous constructor reference: omit
         }
     }
@@ -1095,7 +1124,7 @@ public class CodeGraphExtractor {
                         try {
                             ResolvedMethodDeclaration m = usage.getDeclaration();
                             return m.isAbstract() && !"java.lang.Object".equals(safeQualifiedTypeName(m.declaringType()));
-                        } catch (Exception e) {
+                        } catch (Exception | LinkageError e) {
                             return false;
                         }
                     })
@@ -1130,7 +1159,7 @@ public class CodeGraphExtractor {
                 return selectMostSpecificConstructor(varargsMatches, samParamTypes.size(), InvocationPhase.VARARGS, ctorTypeParams);
             }
             return null;
-        } catch (Exception | StackOverflowError e) {
+        } catch (Exception | StackOverflowError | LinkageError e) {
             return null;
         }
     }
@@ -1156,7 +1185,7 @@ public class CodeGraphExtractor {
                     fiMap.put(declParams.get(i), typeArgs.get(i));
                 }
             }
-        } catch (Exception ignored) {
+        } catch (Exception | LinkageError ignored) {
         }
 
         int count = samDecl.getNumberOfParams();
@@ -1200,7 +1229,7 @@ public class CodeGraphExtractor {
                     return retMap;
                 }
             }
-        } catch (Exception ignored) {
+        } catch (Exception | LinkageError ignored) {
         }
         return Map.of();
     }
@@ -1217,7 +1246,7 @@ public class CodeGraphExtractor {
                 current = current.replaceTypeVariables(entry.getKey(), entry.getValue());
             }
             return current;
-        } catch (Exception ignored) {
+        } catch (Exception | LinkageError ignored) {
             return type;
         }
     }
@@ -1361,7 +1390,7 @@ public class CodeGraphExtractor {
     private static boolean isVariadicParam(ResolvedParameterDeclaration param) {
         try {
             return param.isVariadic();
-        } catch (Exception e) {
+        } catch (Exception | LinkageError e) {
             return false;
         }
     }
@@ -1386,7 +1415,7 @@ public class CodeGraphExtractor {
                 return unboxed != null && isPrimitiveWideningCompatible(unboxed, formal.asPrimitive());
             }
             return isReferenceCompatible(formal, actual);
-        } catch (Exception | StackOverflowError e) {
+        } catch (Exception | StackOverflowError | LinkageError e) {
             return false;
         }
     }
@@ -1600,7 +1629,7 @@ public class CodeGraphExtractor {
             if (rt.isReferenceType()) {
                 return rt.asReferenceType().getQualifiedName();
             }
-        } catch (Exception | StackOverflowError ignored) {
+        } catch (Exception | StackOverflowError | LinkageError ignored) {
         }
         return null;
     }
@@ -1611,7 +1640,7 @@ public class CodeGraphExtractor {
             if (rt.isReferenceType()) {
                 return rt.asReferenceType().getQualifiedName();
             }
-        } catch (Exception | StackOverflowError ignored) {
+        } catch (Exception | StackOverflowError | LinkageError ignored) {
         }
         return null;
     }
@@ -1627,7 +1656,7 @@ public class CodeGraphExtractor {
                     }
                 }
             }
-        } catch (Exception | StackOverflowError ignored) {
+        } catch (Exception | StackOverflowError | LinkageError ignored) {
         }
         return false;
     }
@@ -1635,7 +1664,7 @@ public class CodeGraphExtractor {
     private boolean isPrivateMethod(ResolvedMethodDeclaration resolved) {
         try {
             return resolved.accessSpecifier() == com.github.javaparser.ast.AccessSpecifier.PRIVATE;
-        } catch (Exception | StackOverflowError ignored) {
+        } catch (Exception | StackOverflowError | LinkageError ignored) {
             return false;
         }
     }
@@ -1648,7 +1677,7 @@ public class CodeGraphExtractor {
             if (resolved instanceof com.github.javaparser.symbolsolver.javaparsermodel.declarations.JavaParserMethodDeclaration jpm) {
                 return jpm.getWrappedNode().isFinal();
             }
-        } catch (Exception | StackOverflowError ignored) {
+        } catch (Exception | StackOverflowError | LinkageError ignored) {
         }
         return false;
     }
@@ -1896,7 +1925,7 @@ public class CodeGraphExtractor {
             if (scopeType != null && scopeType.isReferenceType()) {
                 return scopeType.asReferenceType().getQualifiedName();
             }
-        } catch (Exception | StackOverflowError ignored) {
+        } catch (Exception | StackOverflowError | LinkageError ignored) {
         }
         return ownerFqn;
     }
@@ -1992,7 +2021,7 @@ public class CodeGraphExtractor {
     private String safeQualifiedTypeName(ResolvedReferenceTypeDeclaration decl) {
         try {
             return decl.getQualifiedName();
-        } catch (Exception | StackOverflowError e) {
+        } catch (Exception | StackOverflowError | LinkageError e) {
             return decl.getName();
         }
     }

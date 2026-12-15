@@ -187,7 +187,7 @@ public class CodeGraphService {
             handle.edgesStaged = true;
             log.info("[CODE-GRAPH STAGING] Staged {} node(s) in generation '{}' for repository '{}'",
                     nodes.size(), gen, repo);
-        } catch (Exception | StackOverflowError e) {
+        } catch (Exception | StackOverflowError | LinkageError e) {
             String reason = "Code graph staging failed for generation '" + gen + "': " + e.getMessage();
             handle.incoherenceReason = reason;
             log.warn("[CODE-GRAPH STAGING INCOHERENT] {} (repo='{}'); discarding staged rows", reason, repo, e);
@@ -334,7 +334,7 @@ public class CodeGraphService {
             session.storeSession = store.beginStaging(repo, gen, job, sparseGenerationId, revision);
             session.initialGenerationSeq = session.storeSession.getGenerationSeq();
             session.extractionContext = extractor.createContext(projectRoot, eligibleFiles, repo, gen);
-        } catch (Exception | StackOverflowError e) {
+        } catch (Exception | StackOverflowError | LinkageError e) {
             String reason = "Failed to initialize streaming code graph session '" + gen + "': " + e.getMessage();
             session.incoherenceReason = reason;
             log.warn("[STREAMING CODE-GRAPH INIT INCOHERENT] {} (repo='{}')", reason, repo, e);
@@ -373,7 +373,7 @@ public class CodeGraphService {
                     failStreamingToIncoherent(session, reason, null);
                 }
             }
-        } catch (Exception | StackOverflowError e) {
+        } catch (Exception | StackOverflowError | LinkageError e) {
             String reason = "AST graph extraction failed for file '" + file + "': " + e.getMessage();
             failStreamingToIncoherent(session, reason, e);
         }
@@ -411,7 +411,7 @@ public class CodeGraphService {
                 }
             }
             store.upsertStagedNodes(session.storeSession, nodes);
-        } catch (Exception | StackOverflowError e) {
+        } catch (Exception | StackOverflowError | LinkageError e) {
             String reason = "Failed to stage graph node slice for generation '" + session.generationId + "': " + e.getMessage();
             failStreamingToIncoherent(session, reason, e);
         }
@@ -435,7 +435,7 @@ public class CodeGraphService {
             session.edgesStaged = true;
             log.info("[STREAMING CODE-GRAPH STAGED] Staged {} node(s) and {} edge(s) in generation '{}' for repository '{}'",
                     session.nodesById.size(), edges.size(), session.generationId, session.repositoryId);
-        } catch (Exception | StackOverflowError e) {
+        } catch (Exception | StackOverflowError | LinkageError e) {
             String reason = "Failed to resolve/stage graph edges before publication for generation '"
                     + session.generationId + "': " + e.getMessage();
             failStreamingToIncoherent(session, reason, e);

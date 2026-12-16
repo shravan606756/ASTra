@@ -11,14 +11,15 @@ import com.shravan.jcode_intelligence.dto.response.QueryBenchmarkResultDTO;
 import com.shravan.jcode_intelligence.dto.response.QueryBenchmarkResultDTO.QueryOperationalMetricsDTO;
 import com.shravan.jcode_intelligence.dto.response.QueryBenchmarkResultDTO.QueryQualityMetricsDTO;
 import com.shravan.jcode_intelligence.dto.response.QueryBenchmarkResultDTO.RetrievedChunkDTO;
+import com.shravan.jcode_intelligence.enrichment.RepositoryEnrichmentStateStore;
 import com.shravan.jcode_intelligence.graph.CodeGraphStore;
 import com.shravan.jcode_intelligence.graph.GraphGenerationRecord;
 import com.shravan.jcode_intelligence.llm.LLMClient;
 import com.shravan.jcode_intelligence.llm.PromptBuilder;
 import com.shravan.jcode_intelligence.llm.PromptContextResult;
 import com.shravan.jcode_intelligence.model.QueryIntent;
-import com.shravan.jcode_intelligence.model.QueryIntent;
 import com.shravan.jcode_intelligence.model.RetrievalStrategy;
+import com.shravan.jcode_intelligence.model.enrichment.EnrichmentStatus;
 import com.shravan.jcode_intelligence.model.benchmark.BenchmarkQueryDefinition;
 import com.shravan.jcode_intelligence.model.benchmark.BenchmarkSuite;
 import com.shravan.jcode_intelligence.service.RetrievalConstants;
@@ -65,6 +66,7 @@ public class AblationBenchmarkRunner {
     private final GenerationBenchmarkRunner generationBenchmarkRunner;
     private final LuceneGenerationStore luceneGenerationStore;
     private final String configuredEmbeddingModel;
+    private final RepositoryEnrichmentStateStore repositoryEnrichmentStateStore;
 
     public AblationBenchmarkRunner(
             RetrievalService retrievalService,
@@ -76,7 +78,7 @@ public class AblationBenchmarkRunner {
             GenerationBenchmarkRunner generationBenchmarkRunner
     ) {
         this(retrievalService, evaluator, promptBuilder, retrievalConfig, intentConfig,
-                codeGraphStore, generationBenchmarkRunner, null, null);
+                codeGraphStore, generationBenchmarkRunner, null, null, null);
     }
 
     public AblationBenchmarkRunner(
@@ -90,6 +92,22 @@ public class AblationBenchmarkRunner {
             LuceneGenerationStore luceneGenerationStore,
             String configuredEmbeddingModel
     ) {
+        this(retrievalService, evaluator, promptBuilder, retrievalConfig, intentConfig,
+                codeGraphStore, generationBenchmarkRunner, luceneGenerationStore, configuredEmbeddingModel, null);
+    }
+
+    public AblationBenchmarkRunner(
+            RetrievalService retrievalService,
+            RetrievalEvaluator evaluator,
+            PromptBuilder promptBuilder,
+            RetrievalConfig retrievalConfig,
+            IntentRetrievalConfig intentConfig,
+            CodeGraphStore codeGraphStore,
+            GenerationBenchmarkRunner generationBenchmarkRunner,
+            LuceneGenerationStore luceneGenerationStore,
+            String configuredEmbeddingModel,
+            RepositoryEnrichmentStateStore repositoryEnrichmentStateStore
+    ) {
         this.retrievalService = Objects.requireNonNull(retrievalService, "retrievalService must not be null");
         this.evaluator = evaluator != null ? evaluator : new RetrievalEvaluator();
         this.promptBuilder = Objects.requireNonNull(promptBuilder, "promptBuilder must not be null");
@@ -101,6 +119,7 @@ public class AblationBenchmarkRunner {
         this.configuredEmbeddingModel = (configuredEmbeddingModel != null && !configuredEmbeddingModel.isBlank())
                 ? configuredEmbeddingModel.trim()
                 : null;
+        this.repositoryEnrichmentStateStore = repositoryEnrichmentStateStore;
     }
 
     /**
@@ -175,6 +194,21 @@ public class AblationBenchmarkRunner {
         );
 
         boolean usesGraphArms = arms.stream().anyMatch(AblationArm::isGraphEnabled);
+        boolean usesCallSiteArms = arms.stream().anyMatch(AblationArm::isCallSitesEnabled);
+        if ((usesGraphArms || usesCallSiteArms) && repositoryEnrichmentStateStore != null) {
+            String repoId = invariants.repositoryId();
+            String liveSparseGen = (luceneGenerationStore != null && LuceneGenerationStore.isValidRepositoryId(repoId))
+                    ? luceneGenerationStore.getCurrentGeneration(repoId).orElse(null)
+                    : null;
+            EnrichmentStatus status = repositoryEnrichmentStateStore.getEffectiveStatus(repoId, liveSparseGen);
+            if (status == EnrichmentStatus.ABSENT
+                    || status == EnrichmentStatus.FAILED
+                    || status == EnrichmentStatus.BUILDING) {
+                throw new GenerationInvariantException(
+                        "Stage 2 structural enrichment has not been built for repository '" + repoId
+                                + "' (status=" + status + "). Run structural enrichment before evaluating arms requiring call-sites or code-graph (A6-A10).");
+            }
+        }
         StorePublicationState initialStorePub = captureStorePublication(invariants.repositoryId(), usesGraphArms);
         Set<String> baselineDocGenerations = null;
         String resolvedPreRunDigest;
@@ -430,8 +464,8 @@ public class AblationBenchmarkRunner {
         }
     }
 
-    private static final class GenerationInvariantException extends IllegalStateException {
-        GenerationInvariantException(String message) {
+    public static final class GenerationInvariantException extends IllegalStateException {
+        public GenerationInvariantException(String message) {
             super(message);
         }
     }

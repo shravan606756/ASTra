@@ -3,6 +3,7 @@ package com.shravan.jcode_intelligence.service.calls;
 import com.google.gson.Gson;
 import com.google.gson.reflect.TypeToken;
 import com.shravan.jcode_intelligence.config.IntentRetrievalConfig;
+import com.shravan.jcode_intelligence.enrichment.RepositoryEnrichmentStateStore;
 import com.shravan.jcode_intelligence.dto.request.ChatRequest;
 import com.shravan.jcode_intelligence.dto.response.CallEvidenceItem;
 import com.shravan.jcode_intelligence.dto.response.CallLookupResponse;
@@ -14,6 +15,8 @@ import com.shravan.jcode_intelligence.llm.LLMResponse;
 import com.shravan.jcode_intelligence.llm.ResponseFormatter;
 import com.shravan.jcode_intelligence.model.calls.CallSiteRecord;
 import com.shravan.jcode_intelligence.model.calls.CallTarget;
+import com.shravan.jcode_intelligence.model.enrichment.EnrichmentStatus;
+import com.shravan.jcode_intelligence.model.enrichment.RepositoryEnrichmentState;
 import com.shravan.jcode_intelligence.sparse.store.CallSiteIndexStore;
 import com.shravan.jcode_intelligence.sparse.store.LuceneGenerationStore;
 import org.slf4j.Logger;
@@ -57,6 +60,7 @@ public class CallsService {
     private final LLMClient llmClient;
     private final ResponseFormatter responseFormatter;
     private final IntentRetrievalConfig intentRetrievalConfig;
+    private final RepositoryEnrichmentStateStore repositoryEnrichmentStateStore;
     private final Gson gson = new Gson();
     private final String vectorTableName;
 
@@ -68,7 +72,8 @@ public class CallsService {
             @Autowired(required = false) LLMClient llmClient,
             @Autowired(required = false) ResponseFormatter responseFormatter,
             @Autowired(required = false) IntentRetrievalConfig intentRetrievalConfig,
-            @Value("${spring.ai.vectorstore.pgvector.table-name:vector_store}") String vectorTableName) {
+            @Value("${spring.ai.vectorstore.pgvector.table-name:vector_store}") String vectorTableName,
+            @Autowired(required = false) RepositoryEnrichmentStateStore repositoryEnrichmentStateStore) {
         this.callSiteIndexStore = Objects.requireNonNull(callSiteIndexStore, "callSiteIndexStore must not be null");
         this.luceneGenerationStore = luceneGenerationStore;
         this.jdbcTemplate = jdbcTemplate;
@@ -76,6 +81,19 @@ public class CallsService {
         this.responseFormatter = responseFormatter;
         this.intentRetrievalConfig = intentRetrievalConfig;
         this.vectorTableName = validateTableName(vectorTableName);
+        this.repositoryEnrichmentStateStore = repositoryEnrichmentStateStore;
+    }
+
+    public CallsService(
+            CallSiteIndexStore callSiteIndexStore,
+            LuceneGenerationStore luceneGenerationStore,
+            JdbcTemplate jdbcTemplate,
+            LLMClient llmClient,
+            ResponseFormatter responseFormatter,
+            IntentRetrievalConfig intentRetrievalConfig,
+            String vectorTableName) {
+        this(callSiteIndexStore, luceneGenerationStore, jdbcTemplate, llmClient,
+                responseFormatter, intentRetrievalConfig, vectorTableName, null);
     }
 
     public CallsService(CallSiteIndexStore callSiteIndexStore,
@@ -149,6 +167,15 @@ public class CallsService {
             lookup.setSchemaVersion(inspection.schemaVersion());
         }
 
+        String enrichmentRequiredMessage = resolveEnrichmentRequiredMessage(repoId, inspection);
+        if (enrichmentRequiredMessage != null) {
+            lookup.setStatus(CallSiteIndexStore.IndexStatus.ENRICHMENT_REQUIRED.name());
+            lookup.setStatusMessage(enrichmentRequiredMessage);
+            response.setAnswer(enrichmentRequiredMessage);
+            lookup.setQueryLatencyMs(elapsedMs(startNs));
+            return response;
+        }
+
         if (!inspection.isReady()) {
             lookup.setStatus(inspection.status().name());
             lookup.setStatusMessage(inspection.message());
@@ -207,6 +234,65 @@ public class CallsService {
         lookup.setQueryLatencyMs(latency);
         populateDebugMetricsIfEnabled(response, supportingChunks.size(), latency);
         return response;
+    }
+
+    private String resolveEnrichmentRequiredMessage(String repoId, CallSiteIndexStore.IndexInspection inspection) {
+        if (inspection != null && inspection.status() == CallSiteIndexStore.IndexStatus.LEGACY_INDEX) {
+            return null;
+        }
+        if (inspection != null && inspection.status() == CallSiteIndexStore.IndexStatus.ENRICHMENT_REQUIRED) {
+            return inspection.message();
+        }
+        String liveSparseGen = resolveLiveSparseGeneration(repoId);
+        if (repositoryEnrichmentStateStore != null) {
+            try {
+                java.util.Optional<RepositoryEnrichmentState> stateOpt =
+                        repositoryEnrichmentStateStore.findByRepositoryId(repoId.trim());
+                if (stateOpt.isPresent()) {
+                    RepositoryEnrichmentState state = stateOpt.get();
+                    boolean sameGeneration = (liveSparseGen == null || liveSparseGen.isBlank())
+                            || liveSparseGen.equals(state.sparseGenerationId());
+                    EnrichmentStatus effectiveStatus = repositoryEnrichmentStateStore.getEffectiveStatus(
+                            repoId.trim(), liveSparseGen);
+                    if (!sameGeneration) {
+                        // A Stage 1 re-index advanced sparse_generation_id without Stage 2 being built for it yet
+                        if (effectiveStatus == EnrichmentStatus.ABSENT
+                                || effectiveStatus == EnrichmentStatus.FAILED
+                                || effectiveStatus == EnrichmentStatus.BUILDING) {
+                            return "Call-site index has not been built for repository '" + repoId
+                                    + "'. Run structural enrichment first.";
+                        }
+                        // Otherwise state still claims READY/DEGRADED for a different sparseGenerationId -> genuine mismatch
+                        return null;
+                    }
+                    if (effectiveStatus == EnrichmentStatus.ABSENT
+                            || effectiveStatus == EnrichmentStatus.FAILED
+                            || effectiveStatus == EnrichmentStatus.BUILDING) {
+                        return "Call-site index has not been built for repository '" + repoId
+                                + "'. Run structural enrichment first.";
+                    }
+                } else if (liveSparseGen != null && !liveSparseGen.isBlank()
+                        && (inspection == null || !inspection.isReady())) {
+                    return "Call-site index has not been built for repository '" + repoId
+                            + "'. Run structural enrichment first.";
+                }
+            } catch (Exception e) {
+                log.debug("Unable to check RepositoryEnrichmentStateStore during CallsService lookup for '{}': {}",
+                        repoId, e.getMessage());
+            }
+        }
+        return null;
+    }
+
+    private String resolveLiveSparseGeneration(String repoId) {
+        if (luceneGenerationStore == null || !LuceneGenerationStore.isValidRepositoryId(repoId)) {
+            return null;
+        }
+        try {
+            return luceneGenerationStore.getCurrentGeneration(repoId.trim()).orElse(null);
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     private void populateDebugMetricsIfEnabled(ChatResponse response, int sourceCount, long latencyMs) {

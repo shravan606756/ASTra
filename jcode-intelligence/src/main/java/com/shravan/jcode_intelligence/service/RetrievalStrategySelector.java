@@ -2,12 +2,16 @@ package com.shravan.jcode_intelligence.service;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.ObjectReader;
+import com.shravan.jcode_intelligence.enrichment.RepositoryEnrichmentStateStore;
 import com.shravan.jcode_intelligence.graph.CodeGraphService;
 import com.shravan.jcode_intelligence.graph.EdgeTraversalProfile;
+import com.shravan.jcode_intelligence.graph.GraphCoherenceResult;
 import com.shravan.jcode_intelligence.graph.GraphTraversalHit;
 import com.shravan.jcode_intelligence.graph.GraphTraversalOptions;
 import com.shravan.jcode_intelligence.model.calls.CallSiteRecord;
 import com.shravan.jcode_intelligence.model.calls.CallTarget;
+import com.shravan.jcode_intelligence.model.enrichment.EnrichmentStatus;
+import com.shravan.jcode_intelligence.model.enrichment.RepositoryEnrichmentState;
 import com.shravan.jcode_intelligence.service.calls.CallTargetParser;
 import com.shravan.jcode_intelligence.sparse.store.CallSiteIndexStore;
 import com.shravan.jcode_intelligence.config.EmbeddingQueueConfig;
@@ -76,6 +80,7 @@ public class RetrievalStrategySelector {
     private final EmbeddingQueueConfig embeddingQueueConfig;
     private final CallSiteIndexStore callSiteIndexStore;
     private final CodeGraphService codeGraphService;
+    private final RepositoryEnrichmentStateStore repositoryEnrichmentStateStore;
     private final String targetTableName;
     private final ThreadLocal<CodeGraphService.GraphRetrievalOutcome> lastGraphOutcome = new ThreadLocal<>();
     private final ThreadLocal<Integer> requestedTopKOverride = new ThreadLocal<>();
@@ -95,7 +100,8 @@ public class RetrievalStrategySelector {
                                       @Autowired(required = false) VectorStoreConfig vectorStoreConfig,
                                       @Autowired(required = false) EmbeddingQueueConfig embeddingQueueConfig,
                                       @Autowired(required = false) CallSiteIndexStore callSiteIndexStore,
-                                      @Autowired(required = false) CodeGraphService codeGraphService) {
+                                      @Autowired(required = false) CodeGraphService codeGraphService,
+                                      @Autowired(required = false) RepositoryEnrichmentStateStore repositoryEnrichmentStateStore) {
         this.vectorStore = vectorStore;
         this.jdbcTemplate = jdbcTemplate;
         this.symbolExtractor = symbolExtractor;
@@ -112,6 +118,7 @@ public class RetrievalStrategySelector {
         this.embeddingQueueConfig = embeddingQueueConfig;
         this.callSiteIndexStore = callSiteIndexStore;
         this.codeGraphService = codeGraphService;
+        this.repositoryEnrichmentStateStore = repositoryEnrichmentStateStore;
 
         if (vectorStoreConfig != null) {
             this.targetTableName = vectorStoreConfig.getQualifiedTableName();
@@ -120,6 +127,25 @@ public class RetrievalStrategySelector {
         } else {
             this.targetTableName = "public.vector_store";
         }
+    }
+
+    public RetrievalStrategySelector(VectorStore vectorStore,
+                                      JdbcTemplate jdbcTemplate,
+                                      SymbolExtractor symbolExtractor,
+                                      IntentRetrievalConfig config,
+                                      ArchitectureContextBuilder architectureContextBuilder,
+                                      ObjectMapper objectMapper,
+                                      Executor retrievalExecutor,
+                                      LuceneGenerationStore luceneStore,
+                                      ReciprocalRankFusion rrf,
+                                      RetrievalConfig retrievalConfig,
+                                      VectorStoreConfig vectorStoreConfig,
+                                      EmbeddingQueueConfig embeddingQueueConfig,
+                                      CallSiteIndexStore callSiteIndexStore,
+                                      CodeGraphService codeGraphService) {
+        this(vectorStore, jdbcTemplate, symbolExtractor, config, architectureContextBuilder,
+                objectMapper, retrievalExecutor, luceneStore, rrf, retrievalConfig,
+                vectorStoreConfig, embeddingQueueConfig, callSiteIndexStore, codeGraphService, null);
     }
 
     public RetrievalStrategySelector(VectorStore vectorStore,
@@ -334,14 +360,21 @@ public class RetrievalStrategySelector {
         if (effectiveStrategy == RetrievalStrategy.HYBRID
                 && retrievalConfig != null
                 && retrievalConfig.isGraphEnabled()
-                && retrievalConfig.getGraphWeight(intent) <= 0.0
                 && queryGraphOutcome.get() == null) {
-            queryGraphOutcome.set(new CodeGraphService.GraphRetrievalOutcome(
-                    com.shravan.jcode_intelligence.graph.GraphCoherenceResult.skippedByIntent(
-                            "Graph expansion skipped for intent " + intent.name()
-                                    + " (graphWeight=" + retrievalConfig.getGraphWeight(intent) + ")"),
-                    List.of(),
-                    List.of()));
+            if (isUnenrichedForActiveSparseGeneration(repositoryId) && retrievalConfig.getGraphWeight(intent) > 0.0) {
+                queryGraphOutcome.set(new CodeGraphService.GraphRetrievalOutcome(
+                        GraphCoherenceResult.skippedUnenriched(
+                                "Structural enrichment has not been built for repository '" + repositoryId + "'"),
+                        List.of(),
+                        List.of()));
+            } else if (retrievalConfig.getGraphWeight(intent) <= 0.0) {
+                queryGraphOutcome.set(new CodeGraphService.GraphRetrievalOutcome(
+                        com.shravan.jcode_intelligence.graph.GraphCoherenceResult.skippedByIntent(
+                                "Graph expansion skipped for intent " + intent.name()
+                                        + " (graphWeight=" + retrievalConfig.getGraphWeight(intent) + ")"),
+                        List.of(),
+                        List.of()));
+            }
         }
         return new RetrievalOutcome(docs, queryGraphOutcome.get());
     }
@@ -1247,7 +1280,9 @@ public class RetrievalStrategySelector {
                                                    AtomicReference<CodeGraphService.GraphRetrievalOutcome> queryGraphOutcome) {
         List<String> symbols = symbolExtractor.extractAll(query);
 
-        final boolean allowCallSiteLookup = shouldLookupCallSitesForRelationship();
+        final boolean allowCallSiteLookup = shouldLookupCallSitesForRelationship()
+                && !(retrievalConfig != null && retrievalConfig.isGraphEnabled()
+                        && isUnenrichedForActiveSparseGeneration(repositoryId));
         final Boolean callerCallSitesOverride = (retrievalConfig != null)
                 ? retrievalConfig.getCallSitesEnabledOverride()
                 : null;
@@ -2002,6 +2037,9 @@ public class RetrievalStrategySelector {
             return;
         }
         String cleanRepo = repositoryId.trim();
+        if (isUnenrichedForActiveSparseGeneration(cleanRepo)) {
+            return;
+        }
         if (earlyWarmRequestedRepos.add(cleanRepo)) {
             codeGraphService.warmActiveGenerationAsync(cleanRepo);
         }
@@ -2175,6 +2213,17 @@ public class RetrievalStrategySelector {
                 || repositoryId.isBlank()) {
             return List.of();
         }
+        if (isUnenrichedForActiveSparseGeneration(repositoryId)) {
+            CodeGraphService.GraphRetrievalOutcome unenriched = new CodeGraphService.GraphRetrievalOutcome(
+                    GraphCoherenceResult.skippedUnenriched(
+                            "Code graph skipped: structural enrichment has not been built for repository '"
+                                    + repositoryId + "' (status=ABSENT)"),
+                    List.of(),
+                    List.of());
+            recordGraphOutcome(queryGraphOutcome, unenriched);
+            log.debug("[CODE-GRAPH SKIP] Repository '{}' is unenriched (ABSENT); serving 2-list HYBRID RRF", repositoryId);
+            return List.of();
+        }
         List<String> seedNodeIds = extractSeedIds(seedDocs);
         List<String> querySymbols = (symbolExtractor != null && query != null)
                 ? symbolExtractor.extractAll(query)
@@ -2185,11 +2234,27 @@ public class RetrievalStrategySelector {
         CodeGraphService.GraphRetrievalOutcome outcome = codeGraphService.expandConnectedNodes(
                 repositoryId, seedNodeIds, querySymbols,
                 buildGraphTraversalOptions(intent, maxGraphDocs, profile, selectiveClassOrMethod));
+        if (outcome == null) {
+            return List.of();
+        }
         recordGraphOutcome(queryGraphOutcome, outcome);
 
         if (!outcome.isUsable()) {
             String status = outcome.coherence() != null ? outcome.coherence().status() : "UNAVAILABLE";
             String reason = outcome.coherence() != null ? outcome.coherence().reason() : "Unknown reason";
+            if ("UNAVAILABLE".equals(status) && hasLiveSparseGeneration(repositoryId)
+                    && hasAbsentOrMissingEnrichmentState(repositoryId)) {
+                CodeGraphService.GraphRetrievalOutcome unenriched = new CodeGraphService.GraphRetrievalOutcome(
+                        GraphCoherenceResult.skippedUnenriched(
+                                "Code graph skipped: structural enrichment has not been built for repository '"
+                                        + repositoryId + "'"),
+                        List.of(),
+                        List.of());
+                recordGraphOutcome(queryGraphOutcome, unenriched);
+                log.debug("[CODE-GRAPH SKIP] Repository '{}' has live Stage 1 index without Stage 2 graph; serving 2-list HYBRID RRF",
+                        repositoryId);
+                return List.of();
+            }
             if ("INCOHERENT".equals(status) || "GENERATION_MISMATCH".equals(status) || "FAILED".equals(status)) {
                 log.warn("[CODE-GRAPH FALLBACK] Repository '{}' cannot supply coherent graph ({}): {}; serving existing retrieval path",
                         repositoryId, status, reason);
@@ -2213,6 +2278,51 @@ public class RetrievalStrategySelector {
         String genId = outcome.coherence() != null ? outcome.coherence().activeGenerationId() : null;
         String expGenId = outcome.coherence() != null ? outcome.coherence().expectedGenerationId() : null;
         return hydrateGraphHits(repositoryId, genId, expGenId, hits, Set.of(), queryGraphOutcome);
+    }
+
+    private boolean isUnenrichedForActiveSparseGeneration(String repositoryId) {
+        if (repositoryEnrichmentStateStore == null || repositoryId == null || repositoryId.isBlank()) {
+            return false;
+        }
+        String cleanRepo = repositoryId.trim();
+        try {
+            Optional<RepositoryEnrichmentState> stateOpt = repositoryEnrichmentStateStore.findByRepositoryId(cleanRepo);
+            if (stateOpt.isEmpty()) {
+                return false;
+            }
+            String liveSparseGen = resolveLiveSparseGeneration(cleanRepo);
+            return repositoryEnrichmentStateStore.getEffectiveStatus(cleanRepo, liveSparseGen) == EnrichmentStatus.ABSENT;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private boolean hasLiveSparseGeneration(String repositoryId) {
+        String live = resolveLiveSparseGeneration(repositoryId);
+        return live != null && !live.isBlank();
+    }
+
+    private boolean hasAbsentOrMissingEnrichmentState(String repositoryId) {
+        if (repositoryEnrichmentStateStore == null || repositoryId == null || repositoryId.isBlank()) {
+            return false;
+        }
+        try {
+            String live = resolveLiveSparseGeneration(repositoryId.trim());
+            return repositoryEnrichmentStateStore.getEffectiveStatus(repositoryId.trim(), live) == EnrichmentStatus.ABSENT;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private String resolveLiveSparseGeneration(String repositoryId) {
+        if (luceneStore == null || !LuceneGenerationStore.isValidRepositoryId(repositoryId)) {
+            return null;
+        }
+        try {
+            return luceneStore.getCurrentGeneration(repositoryId.trim()).orElse(null);
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     private List<Document> hydrateGraphHits(String repositoryId,

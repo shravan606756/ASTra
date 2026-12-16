@@ -12,13 +12,16 @@ import com.shravan.jcode_intelligence.dto.response.QueryBenchmarkResultDTO;
 import com.shravan.jcode_intelligence.dto.response.QueryBenchmarkResultDTO.QueryOperationalMetricsDTO;
 import com.shravan.jcode_intelligence.dto.response.QueryBenchmarkResultDTO.QueryQualityMetricsDTO;
 import com.shravan.jcode_intelligence.dto.response.QueryBenchmarkResultDTO.RetrievedChunkDTO;
+import com.shravan.jcode_intelligence.enrichment.RepositoryEnrichmentStateStore;
 import com.shravan.jcode_intelligence.exception.BenchmarkConflictException;
 import com.shravan.jcode_intelligence.graph.CodeGraphService;
 import com.shravan.jcode_intelligence.model.QueryIntent;
+import com.shravan.jcode_intelligence.model.RetrievalStrategy;
 import com.shravan.jcode_intelligence.model.benchmark.BenchmarkQueryDefinition;
 import com.shravan.jcode_intelligence.model.benchmark.BenchmarkSuite;
-import com.shravan.jcode_intelligence.model.RetrievalStrategy;
+import com.shravan.jcode_intelligence.model.enrichment.EnrichmentStatus;
 import com.shravan.jcode_intelligence.service.evaluation.generation.GenerationBenchmarkRunner;
+import com.shravan.jcode_intelligence.sparse.store.LuceneGenerationStore;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.ai.document.Document;
@@ -60,6 +63,8 @@ public class RetrievalBenchmark {
     private final RetrievalConfig retrievalConfig;
     private final GenerationBenchmarkRunner generationBenchmarkRunner;
     private final CodeGraphService codeGraphService;
+    private final RepositoryEnrichmentStateStore repositoryEnrichmentStateStore;
+    private final LuceneGenerationStore luceneGenerationStore;
     private boolean evaluationEnabled;
 
     private final AtomicBoolean isRunning = new AtomicBoolean(false);
@@ -75,7 +80,9 @@ public class RetrievalBenchmark {
             @Autowired(required = false) RetrievalConfig retrievalConfig,
             @Autowired(required = false) GenerationBenchmarkRunner generationBenchmarkRunner,
             @Value("${astra.evaluation.enabled:false}") boolean evaluationEnabled,
-            @Autowired(required = false) CodeGraphService codeGraphService) {
+            @Autowired(required = false) CodeGraphService codeGraphService,
+            @Autowired(required = false) RepositoryEnrichmentStateStore repositoryEnrichmentStateStore,
+            @Autowired(required = false) LuceneGenerationStore luceneGenerationStore) {
         this.retrievalService = retrievalService;
         this.intentClassifier = intentClassifier;
         this.datasetProvider = (datasetProvider != null) ? datasetProvider : new BenchmarkDatasetProvider(objectMapper);
@@ -88,6 +95,24 @@ public class RetrievalBenchmark {
         this.generationBenchmarkRunner = generationBenchmarkRunner;
         this.evaluationEnabled = evaluationEnabled;
         this.codeGraphService = codeGraphService;
+        this.repositoryEnrichmentStateStore = repositoryEnrichmentStateStore;
+        this.luceneGenerationStore = luceneGenerationStore;
+    }
+
+    public RetrievalBenchmark(RetrievalService retrievalService,
+            QueryIntentClassifier intentClassifier,
+            BenchmarkDatasetProvider datasetProvider,
+            RetrievalEvaluator evaluator,
+            RepositoryManagementService repositoryManagementService,
+            ObjectMapper objectMapper,
+            String historyDir,
+            RetrievalConfig retrievalConfig,
+            GenerationBenchmarkRunner generationBenchmarkRunner,
+            boolean evaluationEnabled,
+            CodeGraphService codeGraphService) {
+        this(retrievalService, intentClassifier, datasetProvider, evaluator, repositoryManagementService,
+                objectMapper, historyDir, retrievalConfig, generationBenchmarkRunner, evaluationEnabled,
+                codeGraphService, null, null);
     }
 
     public RetrievalBenchmark(RetrievalService retrievalService,
@@ -269,6 +294,9 @@ public class RetrievalBenchmark {
             if (retrievalConfig != null && Boolean.FALSE.equals(effectiveGraphEnabled)) {
                 retrievalConfig.setCallSitesEnabledOverride(Boolean.FALSE);
             }
+            if (Boolean.TRUE.equals(effectiveGraphEnabled)) {
+                verifyStage2EnrichmentReadyForBenchmark(resolvedRepo);
+            }
             if (effectiveGraphEnabled && codeGraphService != null) {
                 codeGraphService.warmActiveGenerationAsync(resolvedRepo);
             }
@@ -354,6 +382,27 @@ public class RetrievalBenchmark {
                 retrievalConfig.setCallSitesEnabledOverride(previousCallSitesOverride);
             }
             isRunning.set(false);
+        }
+    }
+
+    private void verifyStage2EnrichmentReadyForBenchmark(String resolvedRepo) {
+        if (repositoryEnrichmentStateStore == null || resolvedRepo == null || resolvedRepo.isBlank()) {
+            return;
+        }
+        String liveSparseGen = null;
+        if (luceneGenerationStore != null && LuceneGenerationStore.isValidRepositoryId(resolvedRepo)) {
+            try {
+                liveSparseGen = luceneGenerationStore.getCurrentGeneration(resolvedRepo).orElse(null);
+            } catch (Exception ignored) {
+            }
+        }
+        EnrichmentStatus status = repositoryEnrichmentStateStore.getEffectiveStatus(resolvedRepo, liveSparseGen);
+        if (status == EnrichmentStatus.ABSENT
+                || status == EnrichmentStatus.FAILED
+                || status == EnrichmentStatus.BUILDING) {
+            throw new IllegalStateException(
+                    "Stage 2 structural enrichment has not been built for repository '" + resolvedRepo
+                            + "' (status=" + status + "). Run structural enrichment first or benchmark with --no-graph.");
         }
     }
 

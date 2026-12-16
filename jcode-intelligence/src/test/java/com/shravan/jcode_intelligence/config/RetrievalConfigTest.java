@@ -37,6 +37,9 @@ class RetrievalConfigTest {
         assertEquals(60, RetrievalConfig.BASELINE_RRF_K);
         assertEquals(0.5, RetrievalConfig.BASELINE_DENSE_WEIGHT, 0.001);
         assertEquals(0.5, RetrievalConfig.BASELINE_SPARSE_WEIGHT, 0.001);
+        assertEquals(0.32, RetrievalConfig.BASELINE_GRAPH_WEIGHT_RELATIONSHIP, 0.001);
+        assertEquals(16, RetrievalConfig.BASELINE_GRAPH_MAX_FANOUT_PER_NODE);
+        assertEquals(16, config.getGraphMaxFanoutPerNode());
         assertEquals(100, RetrievalConfig.BASELINE_MAX_CANDIDATE_DEPTH);
         assertEquals(1.0f, RetrievalConfig.BASELINE_PACKAGE_NAME_BOOST, 0.001f);
     }
@@ -155,7 +158,10 @@ class RetrievalConfigTest {
         assertEquals(0.30, config.getGraphWeight(com.shravan.jcode_intelligence.model.QueryIntent.WORKFLOW), 1e-9);
         assertTrue(config.getGraphWeight(com.shravan.jcode_intelligence.model.QueryIntent.WORKFLOW)
                 < config.getSparseWeight(com.shravan.jcode_intelligence.model.QueryIntent.WORKFLOW));
-        assertTrue(config.getGraphWeight(com.shravan.jcode_intelligence.model.QueryIntent.RELATIONSHIP) > 0.0);
+        assertEquals(0.32, config.getGraphWeight(com.shravan.jcode_intelligence.model.QueryIntent.RELATIONSHIP), 1e-9);
+        assertTrue(config.getGraphWeight(com.shravan.jcode_intelligence.model.QueryIntent.RELATIONSHIP)
+                < config.getDenseWeight(com.shravan.jcode_intelligence.model.QueryIntent.RELATIONSHIP)
+                + config.getSparseWeight(com.shravan.jcode_intelligence.model.QueryIntent.RELATIONSHIP));
         assertTrue(config.getGraphWeight(com.shravan.jcode_intelligence.model.QueryIntent.DESIGN) > 0.0);
         assertTrue(config.getGraphWeight(com.shravan.jcode_intelligence.model.QueryIntent.ARCHITECTURE) > 0.0);
 

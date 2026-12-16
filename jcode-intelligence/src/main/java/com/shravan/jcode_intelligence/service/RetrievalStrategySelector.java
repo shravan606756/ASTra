@@ -710,7 +710,9 @@ public class RetrievalStrategySelector {
     }
 
     private static final int WORKFLOW_BRANCH_SEED_LIMIT = 12;
+    private static final int NON_WORKFLOW_BRANCH_SEED_LIMIT = 8;
     private static final int WORKFLOW_GRAPH_CANDIDATE_CAP = 12;
+    private static final int RELATIONSHIP_GRAPH_CANDIDATE_CAP = 12;
     private static final int WORKFLOW_GRAPH_MAX_TIER = 1;
     private static final int SELECTIVE_CLASS_METHOD_MAX_HOPS = 1;
     private static final int SELECTIVE_CLASS_METHOD_MAX_TIER = 1;
@@ -728,6 +730,12 @@ public class RetrievalStrategySelector {
             "\\b(when\\s+is\\s+it\\s+thrown|thrown?|comput\\w*|resolv\\w*|resolution|delegat\\w*"
                     + "|implements?|implementing|implemented|extends?|extending|extended"
                     + "|calls?|uses?|used|contain\\w*|caller\\w*|invok\\w*)\\b",
+            Pattern.CASE_INSENSITIVE
+    );
+
+    private static final Pattern HIERARCHY_OR_CALLER_CUE_PATTERN = Pattern.compile(
+            "\\b(hierarch\\w*|subclass\\w*|subtype\\w*|superclass\\w*|supertype\\w*|interface\\w*|abstract"
+                    + "|overrid\\w*|implementations?|callee\\w*|dispatch\\w*)\\b",
             Pattern.CASE_INSENSITIVE
     );
 
@@ -761,7 +769,7 @@ public class RetrievalStrategySelector {
             return SELECTIVE_CLASS_METHOD_MAX_CANDIDATES;
         }
         if (intent == QueryIntent.RELATIONSHIP) {
-            return Math.max(rawTopK, 15);
+            return Math.min(Math.max(rawTopK, 12), RELATIONSHIP_GRAPH_CANDIDATE_CAP);
         }
         if (intent == QueryIntent.WORKFLOW) {
             return Math.min(Math.max(rawTopK, 10), WORKFLOW_GRAPH_CANDIDATE_CAP);
@@ -2085,29 +2093,84 @@ public class RetrievalStrategySelector {
                                                     List<Document> extraSeeds,
                                                     List<Document> denseDocs,
                                                     List<Document> sparseDocs) {
-        if (intent != QueryIntent.WORKFLOW) {
-            List<Document> filtered = new ArrayList<>();
-            appendFilteredSeeds(filtered, extraSeeds, Integer.MAX_VALUE);
-            appendFilteredSeeds(filtered, denseDocs, Integer.MAX_VALUE);
-            appendFilteredSeeds(filtered, sparseDocs, Integer.MAX_VALUE);
-            return filtered;
-        }
+        int branchLimit = (intent == QueryIntent.WORKFLOW)
+                ? WORKFLOW_BRANCH_SEED_LIMIT
+                : NON_WORKFLOW_BRANCH_SEED_LIMIT;
+        Set<String> dualChannelIds = collectDualChannelSeedIds(denseDocs, sparseDocs);
         List<Document> highSignal = new ArrayList<>();
-        appendFilteredSeeds(highSignal, extraSeeds, Integer.MAX_VALUE);
-        appendFilteredSeeds(highSignal, denseDocs, WORKFLOW_BRANCH_SEED_LIMIT);
-        appendFilteredSeeds(highSignal, sparseDocs, WORKFLOW_BRANCH_SEED_LIMIT);
+        appendFilteredSeeds(highSignal, extraSeeds, Integer.MAX_VALUE, Set.of());
+        appendFilteredSeeds(highSignal, denseDocs, branchLimit, dualChannelIds);
+        appendFilteredSeeds(highSignal, sparseDocs, branchLimit, dualChannelIds);
         return highSignal;
     }
 
-    private static void appendFilteredSeeds(List<Document> dest, List<Document> source, int limit) {
+    private static Set<String> collectDualChannelSeedIds(List<Document> denseDocs, List<Document> sparseDocs) {
+        if (denseDocs == null || denseDocs.isEmpty() || sparseDocs == null || sparseDocs.isEmpty()) {
+            return Set.of();
+        }
+        Set<String> denseIds = new HashSet<>();
+        for (Document doc : denseDocs) {
+            if (doc != null && doc.getId() != null && !doc.getId().isBlank()) {
+                denseIds.add(doc.getId().trim());
+            }
+        }
+        if (denseIds.isEmpty()) {
+            return Set.of();
+        }
+        Set<String> dualIds = new HashSet<>();
+        for (Document doc : sparseDocs) {
+            if (doc != null && doc.getId() != null && !doc.getId().isBlank()) {
+                String id = doc.getId().trim();
+                if (denseIds.contains(id)) {
+                    dualIds.add(id);
+                }
+            }
+        }
+        return dualIds.isEmpty() ? Set.of() : dualIds;
+    }
+
+    private static void appendFilteredSeeds(List<Document> dest,
+                                            List<Document> source,
+                                            int limit,
+                                            Set<String> priorityIds) {
         if (source == null || source.isEmpty() || limit <= 0) {
             return;
         }
-        int added = 0;
+        List<Document> eligible = new ArrayList<>();
         for (Document doc : source) {
             if (doc == null || isFieldChunk(doc) || isTestDocumentPath(doc)) {
                 continue;
             }
+            eligible.add(doc);
+        }
+        if (eligible.isEmpty()) {
+            return;
+        }
+        int added = 0;
+        if (priorityIds != null && !priorityIds.isEmpty()) {
+            for (Document doc : eligible) {
+                String id = doc.getId() != null ? doc.getId().trim() : null;
+                if (id != null && priorityIds.contains(id)) {
+                    dest.add(doc);
+                    added++;
+                    if (added >= limit) {
+                        return;
+                    }
+                }
+            }
+            for (Document doc : eligible) {
+                String id = doc.getId() != null ? doc.getId().trim() : null;
+                if (id == null || !priorityIds.contains(id)) {
+                    dest.add(doc);
+                    added++;
+                    if (added >= limit) {
+                        return;
+                    }
+                }
+            }
+            return;
+        }
+        for (Document doc : eligible) {
             dest.add(doc);
             added++;
             if (added >= limit) {
@@ -2153,7 +2216,13 @@ public class RetrievalStrategySelector {
         if (!normalized.isEmpty() && RELATIONAL_OR_BEHAVIORAL_CUE_PATTERN.matcher(normalized).find()) {
             return true;
         }
-        return seedsInterfaceOrAbstractType(seedDocs, querySymbols);
+        if (!seedsInterfaceOrAbstractType(seedDocs, querySymbols)) {
+            return false;
+        }
+        if (!normalized.isEmpty() && HIERARCHY_OR_CALLER_CUE_PATTERN.matcher(normalized).find()) {
+            return true;
+        }
+        return hasExplicitQueryTypeMention(normalized, seedDocs, querySymbols);
     }
 
     private GraphTraversalOptions buildGraphTraversalOptions(QueryIntent intent,
@@ -2169,6 +2238,8 @@ public class RetrievalStrategySelector {
             maxCand = Math.min(maxCand, SELECTIVE_CLASS_METHOD_MAX_CANDIDATES);
         } else if (intent == QueryIntent.WORKFLOW) {
             maxCand = Math.min(maxCand, WORKFLOW_GRAPH_CANDIDATE_CAP);
+        } else if (intent == QueryIntent.RELATIONSHIP) {
+            maxCand = Math.min(maxCand, RELATIONSHIP_GRAPH_CANDIDATE_CAP);
         }
         maxCand = Math.min(maxCand, configuredMaxVisited);
         int maxHops = selectiveClassOrMethod
@@ -2507,16 +2578,17 @@ public class RetrievalStrategySelector {
     }
 
     private static boolean seedsInterfaceOrAbstractType(List<Document> seedDocs, List<String> querySymbols) {
-        if (seedDocs == null || seedDocs.isEmpty()) {
+        if (seedDocs == null || seedDocs.isEmpty() || querySymbols == null || querySymbols.isEmpty()) {
             return false;
         }
         Set<String> symSet = new HashSet<>();
-        if (querySymbols != null) {
-            for (String s : querySymbols) {
-                if (s != null && !s.isBlank()) {
-                    symSet.add(s.trim().toLowerCase(Locale.ROOT));
-                }
+        for (String s : querySymbols) {
+            if (s != null && !s.isBlank()) {
+                symSet.add(s.trim().toLowerCase(Locale.ROOT));
             }
+        }
+        if (symSet.isEmpty()) {
+            return false;
         }
         int inspected = 0;
         for (Document doc : seedDocs) {
@@ -2533,13 +2605,63 @@ public class RetrievalStrategySelector {
             inspected++;
             String type = meta.get("type") != null ? String.valueOf(meta.get("type")).trim() : "";
             boolean isAbstract = hasAbstractModifier(meta.get("modifiers"));
-            if ("INTERFACE".equalsIgnoreCase(type) || isAbstract) {
-                if (symSet.isEmpty() || matchesQuerySym) {
+            if (("INTERFACE".equalsIgnoreCase(type) || isAbstract) && matchesQuerySym) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasExplicitQueryTypeMention(String query,
+                                                       List<Document> seedDocs,
+                                                       List<String> querySymbols) {
+        if (query == null || query.isBlank() || seedDocs == null || seedDocs.isEmpty()
+                || querySymbols == null || querySymbols.isEmpty()) {
+            return false;
+        }
+        Set<String> symSet = new HashSet<>();
+        for (String s : querySymbols) {
+            if (s != null && !s.isBlank()) {
+                symSet.add(s.trim().toLowerCase(Locale.ROOT));
+            }
+        }
+        if (symSet.isEmpty()) {
+            return false;
+        }
+        int inspected = 0;
+        for (Document doc : seedDocs) {
+            if (doc == null || doc.getMetadata() == null) {
+                continue;
+            }
+            Map<String, Object> meta = doc.getMetadata();
+            String className = meta.get("className") != null ? String.valueOf(meta.get("className")).trim() : "";
+            String elementName = meta.get("elementName") != null ? String.valueOf(meta.get("elementName")).trim() : "";
+            String classLower = className.toLowerCase(Locale.ROOT);
+            String elemLower = elementName.toLowerCase(Locale.ROOT);
+            boolean matchesQuerySym = symSet.contains(classLower) || symSet.contains(elemLower);
+            if (inspected >= 3 && !matchesQuerySym) {
+                continue;
+            }
+            inspected++;
+            String type = meta.get("type") != null ? String.valueOf(meta.get("type")).trim() : "";
+            boolean isAbstract = hasAbstractModifier(meta.get("modifiers"));
+            if (("INTERFACE".equalsIgnoreCase(type) || isAbstract) && matchesQuerySym) {
+                if ((symSet.contains(classLower) && containsWordIgnoreCase(query, className))
+                        || (symSet.contains(elemLower) && containsWordIgnoreCase(query, elementName))) {
                     return true;
                 }
             }
         }
         return false;
+    }
+
+    private static boolean containsWordIgnoreCase(String text, String token) {
+        if (text == null || text.isBlank() || token == null || token.isBlank()) {
+            return false;
+        }
+        return Pattern.compile("(?i)(?<![A-Za-z0-9_])" + Pattern.quote(token) + "(?![A-Za-z0-9_])")
+                .matcher(text)
+                .find();
     }
 
     private static boolean hasAbstractModifier(Object modifiersObj) {

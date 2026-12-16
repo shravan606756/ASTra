@@ -29,7 +29,7 @@ public class RetrievalConfig {
     public static final double BASELINE_GRAPH_WEIGHT_ARCHITECTURE = 0.30;
     public static final double BASELINE_GRAPH_WEIGHT_DESIGN = 0.35;
     public static final double BASELINE_GRAPH_WEIGHT_WORKFLOW = 0.30;
-    public static final double BASELINE_GRAPH_WEIGHT_RELATIONSHIP = 0.50;
+    public static final double BASELINE_GRAPH_WEIGHT_RELATIONSHIP = 0.32;
     public static final double BASELINE_GRAPH_WEIGHT_UNKNOWN = 0.20;
     public static final double SELECTIVE_CLASS_METHOD_GRAPH_WEIGHT = 0.20;
     public static final int BASELINE_MAX_CANDIDATE_DEPTH = 100;
@@ -38,7 +38,7 @@ public class RetrievalConfig {
     public static final double BASELINE_GRAPH_HOP_DECAY = 0.85;
     public static final double BASELINE_GRAPH_MIN_SCORE = 0.25;
     public static final int BASELINE_GRAPH_MAX_TIER = 2;
-    public static final int BASELINE_GRAPH_MAX_FANOUT_PER_NODE = 32;
+    public static final int BASELINE_GRAPH_MAX_FANOUT_PER_NODE = 16;
     public static final int BASELINE_GRAPH_MAX_VISITED_NODES = 200;
     public static final int BASELINE_GRAPH_MAX_CANDIDATES = 20;
 
@@ -116,7 +116,7 @@ public class RetrievalConfig {
     @Value("${astra.retrieval.graph.max-tier:2}")
     private int graphMaxTier = BASELINE_GRAPH_MAX_TIER;
 
-    @Value("${astra.retrieval.graph.max-fanout-per-node:32}")
+    @Value("${astra.retrieval.graph.max-fanout-per-node:16}")
     private int graphMaxFanoutPerNode = BASELINE_GRAPH_MAX_FANOUT_PER_NODE;
 
     @Value("${astra.retrieval.graph.max-visited-nodes:200}")

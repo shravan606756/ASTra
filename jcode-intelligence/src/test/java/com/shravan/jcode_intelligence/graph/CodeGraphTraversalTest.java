@@ -177,11 +177,12 @@ class CodeGraphTraversalTest {
         // maxFanoutPerNode = 5 restricts HUB to top 5 distinct neighbors (N00..N04)
         assertEquals(List.of("N00", "N01", "N02", "N03", "N04"),
                 hits.stream().map(GraphTraversalHit::nodeId).toList());
-        // Parallel best weight (1.0) wins over 0.30 duplicate; N00 has neighborDegree=1 (<= pivot), so no target-hub dampening
-        double expectedTopScore = 0.85;
+        // Parallel best weight (1.0) wins over 0.30 duplicate; HUB sourceDegree=40 (> pivot 8) applies hubMultiplier
+        double hubMult = 1.0 / (1.0 + 0.15 * Math.log1p(40 - 8));
+        double expectedTopScore = 1.0 * hubMult * 0.85;
         assertEquals(expectedTopScore, hits.get(0).score(), 1e-6,
-                "Parallel best weight (1.0) must win over 0.30 duplicate with target-hub dampening");
-        assertTrue(hits.get(0).score() > 0.30 * 0.85);
+                "Parallel best weight (1.0) must win over 0.30 duplicate with source-hub dampening");
+        assertTrue(hits.get(0).score() > 0.30 * hubMult * 0.85);
 
         // Now raise maxFanoutPerNode=40, bind maxVisitedNodes=3
         GraphTraversalOptions visitedBounded = new GraphTraversalOptions(1, 0.85, 0.1, 2, 40, 3, 20);
@@ -800,6 +801,37 @@ class CodeGraphTraversalTest {
         assertEquals(cached, uncached, "SQL and cached traversal must both preserve non-dominated shorter-hop path");
         assertTrue(cached.stream().anyMatch(h -> "Goal".equals(h.nodeId()) && h.hops() == 3),
                 "Shorter-hop S -> X -> Y -> Goal must survive higher-scoring S -> P1 -> X at hops=2: " + cached);
+    }
+
+    @Test
+    @DisplayName("Default maxFanoutPerNode=16 and source-degree hub damping attenuates pervasive AST hub fanout")
+    void testDefaultFanoutCap16AndSourceDegreeHubDampening() {
+        GraphTraversalOptions defaults = GraphTraversalOptions.defaults();
+        assertEquals(16, defaults.maxFanoutPerNode(), "Default maxFanoutPerNode must be tightened to 16");
+
+        Map<String, GraphNodeRecord> nodes = new HashMap<>();
+        nodes.put("HUB_NODE", node("HUB_NODE", "Node", "accept"));
+        nodes.put("LEAF_CALLER", node("LEAF_CALLER", "MyParser", "parse"));
+        nodes.put("FOCUSED_CALLEE", node("FOCUSED_CALLEE", "TokenStream", "next"));
+        List<GraphEdgeRecord> edges = new ArrayList<>();
+        edges.add(edge("e-leaf", "LEAF_CALLER", "FOCUSED_CALLEE", GraphEdgeKind.CALLS, "EXACT", 1, 1.0));
+        for (int i = 0; i < 30; i++) {
+            String nid = String.format("HUB_NEIGHBOR_%02d", i);
+            nodes.put(nid, node(nid, "AstSub" + i, "visit"));
+            edges.add(edge("e-hub-" + i, "HUB_NODE", nid, GraphEdgeKind.CALLS, "EXACT", 1, 1.0));
+        }
+
+        List<GraphTraversalHit> hits = traverse(nodes, edges, Set.of("HUB_NODE", "LEAF_CALLER"), defaults);
+        long hubNeighborCount = hits.stream().filter(h -> h.nodeId().startsWith("HUB_NEIGHBOR_")).count();
+        assertTrue(hubNeighborCount <= 16, "HUB_NODE fanout must be bounded by default maxFanoutPerNode=16");
+        assertEquals("FOCUSED_CALLEE", hits.get(0).nodeId(),
+                "Low-degree seed LEAF_CALLER -> FOCUSED_CALLEE must outrank source-degree dampened HUB_NODE neighbors");
+        double hubNeighborScore = hits.stream()
+                .filter(h -> h.nodeId().startsWith("HUB_NEIGHBOR_"))
+                .mapToDouble(GraphTraversalHit::score)
+                .findFirst().orElse(0.0);
+        assertTrue(hubNeighborScore < 0.85 && hubNeighborScore >= 0.25,
+                "Source-degree hub damping must attenuate HUB_NODE edge strictly below 0.85 while keeping >= 0.25: " + hubNeighborScore);
     }
 
     @SuppressWarnings("unchecked")

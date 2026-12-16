@@ -47,8 +47,9 @@ public class HelpCommand implements Command {
         System.out.println(text + "[1] index" + reset);
         System.out.println(text + "[2] repos" + reset);
         System.out.println(text + "[3] use" + reset);
-        System.out.println(text + "[4] summary" + reset);
-        System.out.println(text + "[5] ask" + reset);
+        System.out.println(text + "[4] enrich (optional: enables 'calls' & Graph RAG)" + reset);
+        System.out.println(text + "[5] summary" + reset);
+        System.out.println(text + "[6] ask" + reset);
         System.out.println();
 
         java.util.Map<String, java.util.List<Command>> groups = new java.util.LinkedHashMap<>();
@@ -59,7 +60,7 @@ public class HelpCommand implements Command {
 
         for (Command cmd : dispatcher.getRegisteredCommands()) {
             String name = cmd.name();
-            if (List.of("doctor", "repos", "stats", "remove", "index", "benchmark").contains(name)) {
+            if (List.of("doctor", "repos", "stats", "remove", "index", "enrich", "benchmark").contains(name)) {
                 groups.get("REPOSITORY").add(cmd);
             } else if (List.of("use").contains(name)) {
                 groups.get("CONTEXT").add(cmd);

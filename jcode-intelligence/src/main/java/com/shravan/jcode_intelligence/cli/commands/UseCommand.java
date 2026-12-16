@@ -5,6 +5,7 @@ import com.shravan.jcode_intelligence.cli.client.ApiException;
 import com.shravan.jcode_intelligence.cli.shell.CommandResult;
 import com.shravan.jcode_intelligence.cli.shell.ShellContext;
 import com.shravan.jcode_intelligence.cli.ui.ConsoleUI;
+import com.shravan.jcode_intelligence.dto.response.RepositoryStatsDTO;
 
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
@@ -98,6 +99,7 @@ public class UseCommand implements Command {
             if (usable) {
                 context.setCurrentRepository(repoId);
                 consoleUI.printSuccess("Switched to repository: " + repoId);
+                printEnrichmentNoticeBestEffort(repoId);
             } else {
                 consoleUI.printWarning("Repository '" + repoId + "' does not have a usable index (indexing may have failed or be incomplete). "
                         + "Run 'stats " + repoId + "' or 'repos' for details.");
@@ -129,6 +131,24 @@ public class UseCommand implements Command {
             }
         }
         return availableRepos;
+    }
+
+    private void printEnrichmentNoticeBestEffort(String repoId) {
+        try {
+            RepositoryStatsDTO stats = apiClient.getRepositoryStats(repoId);
+            if (stats == null || stats.getEnrichmentStatus() == null || stats.getEnrichmentStatus().isBlank()) {
+                return;
+            }
+            String status = stats.getEnrichmentStatus().trim().toUpperCase(Locale.ROOT);
+            if ("ABSENT".equals(status) || "FAILED".equals(status)
+                    || "BUILDING".equals(status) || "DEGRADED".equals(status)) {
+                consoleUI.printInfo("Note: Stage 2 structural enrichment is " + status
+                        + " (semantic/BM25/hybrid Q&A ready; run 'enrich " + repoId
+                        + "' to enable 'calls' and Graph RAG).");
+            }
+        } catch (Exception ignored) {
+            // Best-effort check: older servers or minimal test stubs should not fail 'use'
+        }
     }
 
     private void printCurrentRepository() {

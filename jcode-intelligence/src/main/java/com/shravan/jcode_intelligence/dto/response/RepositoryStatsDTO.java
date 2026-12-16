@@ -22,6 +22,7 @@ public class RepositoryStatsDTO {
     private String largestMethod;
     private long indexingTimeMs;
     private String status = "CONSISTENT";
+    private String enrichmentStatus;
 
     public RepositoryStatsDTO() {
     }
@@ -93,4 +94,7 @@ public class RepositoryStatsDTO {
 
     public String getStatus() { return status; }
     public void setStatus(String status) { this.status = (status != null && !status.isBlank()) ? status : "CONSISTENT"; }
+
+    public String getEnrichmentStatus() { return enrichmentStatus; }
+    public void setEnrichmentStatus(String enrichmentStatus) { this.enrichmentStatus = enrichmentStatus; }
 }

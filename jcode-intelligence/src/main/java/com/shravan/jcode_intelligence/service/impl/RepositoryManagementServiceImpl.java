@@ -1,8 +1,9 @@
 package com.shravan.jcode_intelligence.service.impl;
 
+import com.shravan.jcode_intelligence.config.EmbeddingQueueConfig;
+import com.shravan.jcode_intelligence.enrichment.RepositoryEnrichmentStateStore;
 import com.shravan.jcode_intelligence.graph.CodeGraphService;
 import com.shravan.jcode_intelligence.sparse.store.CallSiteIndexStore;
-import com.shravan.jcode_intelligence.config.EmbeddingQueueConfig;
 import com.shravan.jcode_intelligence.service.RepositoryConcurrencyManager;
 import com.shravan.jcode_intelligence.service.RepositoryManagementService;
 import com.shravan.jcode_intelligence.sparse.store.LuceneGenerationStore;
@@ -34,6 +35,7 @@ public class RepositoryManagementServiceImpl implements RepositoryManagementServ
     private final LuceneGenerationStore luceneGenerationStore;
     private final CallSiteIndexStore callSiteIndexStore;
     private final CodeGraphService codeGraphService;
+    private final RepositoryEnrichmentStateStore repositoryEnrichmentStateStore;
     private final EmbeddingQueueConfig config;
     private final String targetTableName;
 
@@ -67,18 +69,29 @@ public class RepositoryManagementServiceImpl implements RepositoryManagementServ
         this(jdbcTemplate, concurrencyManager, luceneGenerationStore, config, callSiteIndexStore, null);
     }
 
+    public RepositoryManagementServiceImpl(JdbcTemplate jdbcTemplate,
+            RepositoryConcurrencyManager concurrencyManager,
+            LuceneGenerationStore luceneGenerationStore,
+            EmbeddingQueueConfig config,
+            CallSiteIndexStore callSiteIndexStore,
+            CodeGraphService codeGraphService) {
+        this(jdbcTemplate, concurrencyManager, luceneGenerationStore, config, callSiteIndexStore, codeGraphService, null);
+    }
+
     @Autowired
     public RepositoryManagementServiceImpl(JdbcTemplate jdbcTemplate,
             @Autowired(required = false) RepositoryConcurrencyManager concurrencyManager,
             @Autowired(required = false) LuceneGenerationStore luceneGenerationStore,
             @Autowired(required = false) EmbeddingQueueConfig config,
             @Autowired(required = false) CallSiteIndexStore callSiteIndexStore,
-            @Autowired(required = false) CodeGraphService codeGraphService) {
+            @Autowired(required = false) CodeGraphService codeGraphService,
+            @Autowired(required = false) RepositoryEnrichmentStateStore repositoryEnrichmentStateStore) {
         this.jdbcTemplate = jdbcTemplate;
         this.concurrencyManager = concurrencyManager != null ? concurrencyManager : new RepositoryConcurrencyManager();
         this.luceneGenerationStore = luceneGenerationStore;
         this.callSiteIndexStore = callSiteIndexStore;
         this.codeGraphService = codeGraphService;
+        this.repositoryEnrichmentStateStore = repositoryEnrichmentStateStore;
         this.config = config != null ? config : new EmbeddingQueueConfig();
         this.targetTableName = this.config.getQualifiedTableName();
     }
@@ -178,7 +191,12 @@ public class RepositoryManagementServiceImpl implements RepositoryManagementServ
 
             int deletedGraphRows = (codeGraphService != null) ? codeGraphService.deleteRepositoryGraph(safeRepoId) : 0;
 
-            boolean removed = deletedVectors > 0 || deletedStats > 0 || deletedGraphRows > 0 || sparseExisted || callSiteExisted;
+            int deletedEnrichmentRows = (repositoryEnrichmentStateStore != null)
+                    ? repositoryEnrichmentStateStore.deleteByRepositoryId(safeRepoId)
+                    : 0;
+
+            boolean removed = deletedVectors > 0 || deletedStats > 0 || deletedGraphRows > 0
+                    || deletedEnrichmentRows > 0 || sparseExisted || callSiteExisted;
 
             boolean needsPostCommitCleanup = removed && isSafeSparseId && (luceneGenerationStore != null || callSiteIndexStore != null);
             if (TransactionSynchronizationManager.isActualTransactionActive()
@@ -278,7 +296,7 @@ public class RepositoryManagementServiceImpl implements RepositoryManagementServ
         String safeRepoId = repositoryId.trim();
         String sql = "SELECT * FROM repository_statistics WHERE repository_id = ?";
 
-        return jdbcTemplate.query(sql, rs -> {
+        com.shravan.jcode_intelligence.dto.response.RepositoryStatsDTO dto = jdbcTemplate.query(sql, rs -> {
             if (rs.next()) {
                 String status = "CONSISTENT";
                 try {
@@ -306,6 +324,21 @@ public class RepositoryManagementServiceImpl implements RepositoryManagementServ
             }
             return new com.shravan.jcode_intelligence.dto.response.RepositoryStatsDTO();
         }, safeRepoId);
+        if (dto != null && repositoryEnrichmentStateStore != null) {
+            try {
+                String liveSparseGen = (luceneGenerationStore != null && LuceneGenerationStore.isValidRepositoryId(safeRepoId))
+                        ? luceneGenerationStore.getCurrentGeneration(safeRepoId).orElse(null)
+                        : null;
+                var stateOpt = repositoryEnrichmentStateStore.findByRepositoryId(safeRepoId);
+                if (stateOpt.isPresent() || liveSparseGen != null) {
+                    var eff = repositoryEnrichmentStateStore.getEffectiveStatus(safeRepoId, liveSparseGen);
+                    dto.setEnrichmentStatus(eff.name());
+                }
+            } catch (Exception e) {
+                log.debug("Unable to resolve enrichment status for repository '{}' stats: {}", safeRepoId, e.getMessage());
+            }
+        }
+        return dto;
     }
 
     @Override

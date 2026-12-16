@@ -12,6 +12,22 @@ import java.nio.file.Path;
 public interface GitService {
 
     /**
+     * Lightweight source-origin metadata extracted from a Git checkout.
+     */
+    record GitOriginMetadata(String gitBranch, String commitSha) {
+        public static GitOriginMetadata empty() {
+            return new GitOriginMetadata(null, null);
+        }
+    }
+
+    /**
+     * Best-effort inspection of checked-out branch and HEAD commit SHA for a repository directory.
+     */
+    default GitOriginMetadata resolveRepositoryOrigin(Path directory) {
+        return GitOriginMetadata.empty();
+    }
+
+    /**
      * Performs a shallow clone of the remote repository's default branch (depth 1).
      *
      * @param gitUrl the remote Git repository URL (HTTPS or file URI)

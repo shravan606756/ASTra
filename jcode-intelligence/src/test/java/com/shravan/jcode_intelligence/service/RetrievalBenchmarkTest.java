@@ -804,17 +804,48 @@ class RetrievalBenchmarkTest {
         assertNull(rc.getGraphEnabledOverride());
         assertNull(rc.getCallSitesEnabledOverride());
 
-        // 3. on-graph (default graphEnabled=true, DENSE_ONLY without --no-graph) preserves pre-change call-site & warming behavior
+        // 3. on-graph (default graphEnabled=true, HYBRID_RRF without --no-graph) preserves pre-change call-site & warming behavior
         observedCallSites.clear();
         observedGraph.clear();
-        BenchmarkRequest onGraphDenseReq = new BenchmarkRequest("iso-repo", List.of("Who calls Foo?"));
-        onGraphDenseReq.setRetrievalConfiguration("DENSE_ONLY");
-        benchmark.runBenchmark(onGraphDenseReq);
+        BenchmarkRequest onGraphHybridReq = new BenchmarkRequest("iso-repo", List.of("Who calls Foo?"));
+        onGraphHybridReq.setRetrievalConfiguration("HYBRID_RRF");
+        benchmark.runBenchmark(onGraphHybridReq);
         assertEquals(List.of(true), observedCallSites);
         assertEquals(List.of(true), observedGraph);
         org.mockito.Mockito.verify(mockGraph, org.mockito.Mockito.times(1)).warmActiveGenerationAsync("iso-repo");
         assertNull(rc.getCallSitesEnabledOverride());
         assertNull(rc.getGraphEnabledOverride());
+
+        // 4. DENSE_ONLY and SPARSE_ONLY resolve effectiveGraphEnabled=false even when graphEnabled is omitted
+        org.mockito.Mockito.clearInvocations(mockGraph);
+        observedCallSites.clear();
+        observedGraph.clear();
+        com.shravan.jcode_intelligence.enrichment.RepositoryEnrichmentStateStore absentStateStore =
+                org.mockito.Mockito.mock(com.shravan.jcode_intelligence.enrichment.RepositoryEnrichmentStateStore.class);
+        org.mockito.Mockito.when(absentStateStore.getEffectiveStatus(org.mockito.ArgumentMatchers.eq("iso-repo"), org.mockito.ArgumentMatchers.isNull()))
+                .thenReturn(com.shravan.jcode_intelligence.model.enrichment.EnrichmentStatus.ABSENT);
+        RetrievalBenchmark unenrichedCheckBenchmark = new RetrievalBenchmark(
+                capturingService, intentClassifier, datasetProvider, evaluator,
+                null, null, historyTempDir.toString(), rc, null, false, mockGraph, absentStateStore, null);
+
+        for (String singleCfg : List.of("DENSE_ONLY", "SPARSE_ONLY")) {
+            BenchmarkRequest singleReq = new BenchmarkRequest("iso-repo", List.of("Who calls Foo?"));
+            singleReq.setRetrievalConfiguration(singleCfg);
+            BenchmarkResponse resp = unenrichedCheckBenchmark.runBenchmark(singleReq);
+            assertEquals(Boolean.FALSE, resp.getGraphEnabled(), singleCfg + " must resolve graphEnabled=false when omitted");
+            assertNull(rc.getGraphEnabledOverride(), "graphEnabledOverride must be restored after " + singleCfg);
+            assertNull(rc.getCallSitesEnabledOverride(), "callSitesEnabledOverride must be restored after " + singleCfg);
+        }
+        assertEquals(List.of(false, false), observedCallSites);
+        assertEquals(List.of(false, false), observedGraph);
+        org.mockito.Mockito.verifyNoInteractions(mockGraph);
+
+        // Graph-enabled HYBRID_RRF still fails fast on unenriched repository
+        BenchmarkRequest hybridUnenrichedReq = new BenchmarkRequest("iso-repo", List.of("Who calls Foo?"));
+        hybridUnenrichedReq.setRetrievalConfiguration("HYBRID_RRF");
+        assertThrows(IllegalStateException.class, () -> unenrichedCheckBenchmark.runBenchmark(hybridUnenrichedReq));
+        assertNull(rc.getGraphEnabledOverride());
+        assertNull(rc.getCallSitesEnabledOverride());
     }
 
     // ── Stub Retrieval Service ────────────────────────────────

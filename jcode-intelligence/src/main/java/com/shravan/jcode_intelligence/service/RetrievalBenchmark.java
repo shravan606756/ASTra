@@ -261,8 +261,15 @@ public class RetrievalBenchmark {
         long startTime = System.currentTimeMillis();
         Boolean previousGraphOverride = (retrievalConfig != null) ? retrievalConfig.getGraphEnabledOverride() : null;
         Boolean previousCallSitesOverride = (retrievalConfig != null) ? retrievalConfig.getCallSitesEnabledOverride() : null;
-        if (retrievalConfig != null && request.getGraphEnabled() != null) {
-            retrievalConfig.setGraphEnabledOverride(request.getGraphEnabled());
+        boolean forceNoGraphForSingleBranch =
+                (strategyOverride == RetrievalStrategy.DENSE || strategyOverride == RetrievalStrategy.SPARSE);
+        if (retrievalConfig != null) {
+            if (forceNoGraphForSingleBranch) {
+                retrievalConfig.setGraphEnabledOverride(Boolean.FALSE);
+                retrievalConfig.setCallSitesEnabledOverride(Boolean.FALSE);
+            } else if (request.getGraphEnabled() != null) {
+                retrievalConfig.setGraphEnabledOverride(request.getGraphEnabled());
+            }
         }
         try {
             boolean isCustom = request.isCustomQuestionMode();
@@ -288,10 +295,11 @@ public class RetrievalBenchmark {
                     : (retrievalConfig != null && retrievalConfig.getStrategy() != null
                             ? retrievalConfig.getStrategy()
                             : RetrievalStrategy.DENSE);
-            boolean effectiveGraphEnabled = request.getGraphEnabled() != null
-                    ? request.getGraphEnabled()
-                    : (retrievalConfig != null && retrievalConfig.isGraphEnabled());
-            if (retrievalConfig != null && Boolean.FALSE.equals(effectiveGraphEnabled)) {
+            boolean effectiveGraphEnabled = !forceNoGraphForSingleBranch
+                    && (request.getGraphEnabled() != null
+                            ? request.getGraphEnabled()
+                            : (retrievalConfig != null && retrievalConfig.isGraphEnabled()));
+            if (retrievalConfig != null && !effectiveGraphEnabled) {
                 retrievalConfig.setCallSitesEnabledOverride(Boolean.FALSE);
             }
             if (Boolean.TRUE.equals(effectiveGraphEnabled)) {

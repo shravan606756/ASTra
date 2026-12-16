@@ -1,0 +1,1376 @@
+{
+  "suiteName": "structural",
+  "description": "30-question multi-hop structural benchmark suite for javaparser covering callers, hierarchies, cross-module execution workflows, and subsystem architecture, verified against jpAftGraphImpl.",
+  "version": "1.0.0",
+  "defaultRepositoryId": "javaparser",
+  "sourceRevision": "javaparser-parent-3.28.2@d8c5f6e80b435b6dfaa79148db9d6d34bbf37c68",
+  "queries": [
+    {
+      "queryId": "S01",
+      "query": "Which classes call LexicalPreservingPrinter.setup and LexicalPreservingPrinter.print across parsing and metamodel generation?",
+      "category": "Dependencies and caller relationships",
+      "repositoryId": "javaparser",
+      "expectedIntent": "RELATIONSHIP",
+      "relevantChunks": [
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/printer/lexicalpreservation/LexicalPreservingPrinter.java",
+          "symbol": "setup",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/printer/lexicalpreservation/LexicalPreservingPrinter.java",
+          "symbol": "print",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ParserConfiguration.java",
+          "symbol": "postProcess",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-core-metamodel-generator/src/main/java/com/github/javaparser/generator/AbstractGenerator.java",
+          "symbol": "prettyPrint",
+          "relevance": 2
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/printer/lexicalpreservation/ChildTextElement.java",
+          "symbol": "expand",
+          "relevance": 2
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/printer/lexicalpreservation/DefaultLexicalPreservingPrinter.java",
+          "symbol": "DefaultLexicalPreservingPrinter",
+          "relevance": 2
+        }
+      ],
+      "referenceAnswer": "ParserConfiguration.postProcess and AbstractGenerator.prettyPrint invoke LexicalPreservingPrinter.setup, while ChildTextElement.expand and DefaultLexicalPreservingPrinter handle LexicalPreservingPrinter printing.",
+      "expectedCitations": [
+        "LexicalPreservingPrinter.java",
+        "ParserConfiguration.java",
+        "AbstractGenerator.java",
+        "ChildTextElement.java"
+      ]
+    },
+    {
+      "queryId": "S02",
+      "query": "What callers invoke JavaParserFacade.get across the symbol solver and AST context classes?",
+      "category": "Dependencies and caller relationships",
+      "repositoryId": "javaparser",
+      "expectedIntent": "RELATIONSHIP",
+      "relevantChunks": [
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/javaparsermodel/JavaParserFacade.java",
+          "symbol": "get",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/JavaSymbolSolver.java",
+          "symbol": "resolveDeclaration",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/SourceFileInfoExtractor.java",
+          "symbol": "solve",
+          "relevance": 2
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/javaparsermodel/contexts/AbstractJavaParserContext.java",
+          "symbol": "findReceiverTypes",
+          "relevance": 2
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/javaparsermodel/contexts/CompilationUnitContext.java",
+          "symbol": "solveType",
+          "relevance": 2
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/javaparsermodel/contexts/FieldAccessContext.java",
+          "symbol": "solveSymbol",
+          "relevance": 2
+        }
+      ],
+      "referenceAnswer": "JavaSymbolSolver, SourceFileInfoExtractor, and JavaParser contexts including AbstractJavaParserContext, CompilationUnitContext, and FieldAccessContext obtain facade instances via JavaParserFacade.get.",
+      "expectedCitations": [
+        "JavaParserFacade.java",
+        "JavaSymbolSolver.java",
+        "SourceFileInfoExtractor.java",
+        "CompilationUnitContext.java"
+      ]
+    },
+    {
+      "queryId": "S03",
+      "query": "Which classes call Node.getChildNodes for AST traversal, comment attribution, and printing?",
+      "category": "Dependencies and caller relationships",
+      "repositoryId": "javaparser",
+      "expectedIntent": "RELATIONSHIP",
+      "relevantChunks": [
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/Node.java",
+          "symbol": "getChildNodes",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/CommentsInserter.java",
+          "symbol": "insertComments",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/visitor/TreeVisitor.java",
+          "symbol": "TreeVisitor",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/printer/DefaultPrettyPrinterVisitor.java",
+          "symbol": "printOrphanCommentsBeforeThisChildNode",
+          "relevance": 2
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/printer/concretesyntaxmodel/CsmOrphanCommentsEnding.java",
+          "symbol": "prettyPrint",
+          "relevance": 2
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/SourceFileInfoExtractor.java",
+          "symbol": "solveMethodCalls",
+          "relevance": 2
+        }
+      ],
+      "referenceAnswer": "Node iterators and helpers, CommentsInserter, TreeVisitor, DefaultPrettyPrinterVisitor, CsmOrphanCommentsEnding, and SourceFileInfoExtractor call Node.getChildNodes.",
+      "expectedCitations": [
+        "Node.java",
+        "CommentsInserter.java",
+        "TreeVisitor.java",
+        "DefaultPrettyPrinterVisitor.java"
+      ]
+    },
+    {
+      "queryId": "S04",
+      "query": "Which visitors and printers invoke Node.accept to dispatch across AST nodes?",
+      "category": "Dependencies and caller relationships",
+      "repositoryId": "javaparser",
+      "expectedIntent": "RELATIONSHIP",
+      "relevantChunks": [
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/Node.java",
+          "symbol": "Node",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/visitor/VoidVisitorAdapter.java",
+          "symbol": "VoidVisitorAdapter",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/visitor/GenericVisitorAdapter.java",
+          "symbol": "GenericVisitorAdapter",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/visitor/GenericListVisitorAdapter.java",
+          "symbol": "GenericListVisitorAdapter",
+          "relevance": 2
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/visitor/ModifierVisitor.java",
+          "symbol": "ModifierVisitor",
+          "relevance": 2
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/printer/DefaultPrettyPrinterVisitor.java",
+          "symbol": "DefaultPrettyPrinterVisitor",
+          "relevance": 2
+        }
+      ],
+      "referenceAnswer": "VoidVisitorAdapter, GenericVisitorAdapter, GenericListVisitorAdapter, ModifierVisitor, and DefaultPrettyPrinterVisitor recursively dispatch to child AST nodes via accept().",
+      "expectedCitations": [
+        "Node.java",
+        "VoidVisitorAdapter.java",
+        "GenericVisitorAdapter.java",
+        "ModifierVisitor.java"
+      ]
+    },
+    {
+      "queryId": "S05",
+      "query": "Which components call TypeSolver.solveType and TypeSolver.tryToSolveType during symbol resolution?",
+      "category": "Dependencies and caller relationships",
+      "repositoryId": "javaparser",
+      "expectedIntent": "RELATIONSHIP",
+      "relevantChunks": [
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/resolution/TypeSolver.java",
+          "symbol": "solveType",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/resolution/typesolvers/CombinedTypeSolver.java",
+          "symbol": "tryToSolveType",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/javaparsermodel/JavaParserFacade.java",
+          "symbol": "solve",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/javaparsermodel/TypeExtractor.java",
+          "symbol": "TypeExtractor",
+          "relevance": 2
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/javaparsermodel/contexts/CompilationUnitContext.java",
+          "symbol": "solveType",
+          "relevance": 2
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/resolution/logic/MethodResolutionLogic.java",
+          "symbol": "MethodResolutionLogic",
+          "relevance": 2
+        }
+      ],
+      "referenceAnswer": "CombinedTypeSolver, JavaParserFacade, TypeExtractor, CompilationUnitContext, and MethodResolutionLogic call TypeSolver.solveType and tryToSolveType to resolve referenced types.",
+      "expectedCitations": [
+        "TypeSolver.java",
+        "CombinedTypeSolver.java",
+        "JavaParserFacade.java",
+        "CompilationUnitContext.java"
+      ]
+    },
+    {
+      "queryId": "S06",
+      "query": "Which classes implement GenericVisitor across core AST utilities and symbol solver adapters?",
+      "category": "Dependencies and caller relationships",
+      "repositoryId": "javaparser",
+      "expectedIntent": "RELATIONSHIP",
+      "relevantChunks": [
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/visitor/GenericVisitor.java",
+          "symbol": "GenericVisitor",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/visitor/CloneVisitor.java",
+          "symbol": "CloneVisitor",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/visitor/EqualsVisitor.java",
+          "symbol": "EqualsVisitor",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/visitor/HashCodeVisitor.java",
+          "symbol": "HashCodeVisitor",
+          "relevance": 2
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/visitor/GenericVisitorAdapter.java",
+          "symbol": "GenericVisitorAdapter",
+          "relevance": 2
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/visitor/ModifierVisitor.java",
+          "symbol": "ModifierVisitor",
+          "relevance": 2
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/javaparsermodel/DefaultVisitorAdapter.java",
+          "symbol": "DefaultVisitorAdapter",
+          "relevance": 2
+        }
+      ],
+      "referenceAnswer": "GenericVisitor is implemented by CloneVisitor, EqualsVisitor, HashCodeVisitor, GenericVisitorAdapter, GenericListVisitorAdapter, GenericVisitorWithDefaults, ModifierVisitor, and DefaultVisitorAdapter.",
+      "expectedCitations": [
+        "GenericVisitor.java",
+        "CloneVisitor.java",
+        "EqualsVisitor.java",
+        "ModifierVisitor.java"
+      ]
+    },
+    {
+      "queryId": "S07",
+      "query": "Which classes implement or extend VoidVisitor and VoidVisitorAdapter?",
+      "category": "Dependencies and caller relationships",
+      "repositoryId": "javaparser",
+      "expectedIntent": "RELATIONSHIP",
+      "relevantChunks": [
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/visitor/VoidVisitor.java",
+          "symbol": "VoidVisitor",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/visitor/VoidVisitorAdapter.java",
+          "symbol": "VoidVisitorAdapter",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/visitor/VoidVisitorWithDefaults.java",
+          "symbol": "VoidVisitorWithDefaults",
+          "relevance": 2
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/printer/DefaultPrettyPrinterVisitor.java",
+          "symbol": "DefaultPrettyPrinterVisitor",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/printer/PrettyPrintVisitor.java",
+          "symbol": "PrettyPrintVisitor",
+          "relevance": 2
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/visitor/NodeFinderVisitor.java",
+          "symbol": "NodeFinderVisitor",
+          "relevance": 2
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/validator/VisitorValidator.java",
+          "symbol": "VisitorValidator",
+          "relevance": 2
+        }
+      ],
+      "referenceAnswer": "VoidVisitor is implemented by VoidVisitorAdapter, VoidVisitorWithDefaults, DefaultPrettyPrinterVisitor, and PrettyPrintVisitor, while NodeFinderVisitor and VisitorValidator extend VoidVisitorAdapter.",
+      "expectedCitations": [
+        "VoidVisitor.java",
+        "VoidVisitorAdapter.java",
+        "DefaultPrettyPrinterVisitor.java",
+        "NodeFinderVisitor.java"
+      ]
+    },
+    {
+      "queryId": "S08",
+      "query": "How does ModifierVisitor relate to GenericVisitor and sibling transformation or structural visitor classes?",
+      "category": "Dependencies and caller relationships",
+      "repositoryId": "javaparser",
+      "expectedIntent": "RELATIONSHIP",
+      "relevantChunks": [
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/visitor/ModifierVisitor.java",
+          "symbol": "ModifierVisitor",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/visitor/GenericVisitor.java",
+          "symbol": "GenericVisitor",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/visitor/GenericVisitorAdapter.java",
+          "symbol": "GenericVisitorAdapter",
+          "relevance": 2
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/visitor/GenericVisitorWithDefaults.java",
+          "symbol": "GenericVisitorWithDefaults",
+          "relevance": 2
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/visitor/CloneVisitor.java",
+          "symbol": "CloneVisitor",
+          "relevance": 2
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/javaparsermodel/NormalCompletionVisitor.java",
+          "symbol": "NormalCompletionVisitor",
+          "relevance": 2
+        }
+      ],
+      "referenceAnswer": "ModifierVisitor implements GenericVisitor<Visitable, A> for in-place AST rewriting alongside sibling GenericVisitor implementations such as GenericVisitorAdapter, CloneVisitor, and GenericVisitorWithDefaults.",
+      "expectedCitations": [
+        "ModifierVisitor.java",
+        "GenericVisitor.java",
+        "GenericVisitorAdapter.java",
+        "CloneVisitor.java"
+      ]
+    },
+    {
+      "queryId": "S09",
+      "query": "What concrete TypeSolver implementations exist in javaparser-symbol-solver-core?",
+      "category": "Dependencies and caller relationships",
+      "repositoryId": "javaparser",
+      "expectedIntent": "RELATIONSHIP",
+      "relevantChunks": [
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/resolution/TypeSolver.java",
+          "symbol": "TypeSolver",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/resolution/typesolvers/CombinedTypeSolver.java",
+          "symbol": "CombinedTypeSolver",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/resolution/typesolvers/JavaParserTypeSolver.java",
+          "symbol": "JavaParserTypeSolver",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/resolution/typesolvers/ReflectionTypeSolver.java",
+          "symbol": "ReflectionTypeSolver",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/resolution/typesolvers/JarTypeSolver.java",
+          "symbol": "JarTypeSolver",
+          "relevance": 2
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/resolution/typesolvers/ClassLoaderTypeSolver.java",
+          "symbol": "ClassLoaderTypeSolver",
+          "relevance": 2
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/resolution/typesolvers/MemoryTypeSolver.java",
+          "symbol": "MemoryTypeSolver",
+          "relevance": 2
+        }
+      ],
+      "referenceAnswer": "TypeSolver is implemented by CombinedTypeSolver, JavaParserTypeSolver, ReflectionTypeSolver, JarTypeSolver, ClassLoaderTypeSolver, MemoryTypeSolver, and AarTypeSolver.",
+      "expectedCitations": [
+        "TypeSolver.java",
+        "CombinedTypeSolver.java",
+        "JavaParserTypeSolver.java",
+        "ReflectionTypeSolver.java"
+      ]
+    },
+    {
+      "queryId": "S10",
+      "query": "Which concrete AST node classes extend Statement?",
+      "category": "Dependencies and caller relationships",
+      "repositoryId": "javaparser",
+      "expectedIntent": "RELATIONSHIP",
+      "relevantChunks": [
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/stmt/Statement.java",
+          "symbol": "Statement",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/stmt/BlockStmt.java",
+          "symbol": "BlockStmt",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/stmt/IfStmt.java",
+          "symbol": "IfStmt",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/stmt/ForStmt.java",
+          "symbol": "ForStmt",
+          "relevance": 2
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/stmt/TryStmt.java",
+          "symbol": "TryStmt",
+          "relevance": 2
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/stmt/ReturnStmt.java",
+          "symbol": "ReturnStmt",
+          "relevance": 2
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/stmt/SwitchStmt.java",
+          "symbol": "SwitchStmt",
+          "relevance": 2
+        }
+      ],
+      "referenceAnswer": "Statement is extended by BlockStmt, IfStmt, ForStmt, ForEachStmt, TryStmt, ReturnStmt, SwitchStmt, ThrowStmt, ExpressionStmt, and related statement nodes.",
+      "expectedCitations": [
+        "Statement.java",
+        "BlockStmt.java",
+        "IfStmt.java",
+        "TryStmt.java"
+      ]
+    },
+    {
+      "queryId": "S11",
+      "query": "Which concrete AST expression classes inherit from Expression?",
+      "category": "Dependencies and caller relationships",
+      "repositoryId": "javaparser",
+      "expectedIntent": "RELATIONSHIP",
+      "relevantChunks": [
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/expr/Expression.java",
+          "symbol": "Expression",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/expr/MethodCallExpr.java",
+          "symbol": "MethodCallExpr",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/expr/LambdaExpr.java",
+          "symbol": "LambdaExpr",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/expr/FieldAccessExpr.java",
+          "symbol": "FieldAccessExpr",
+          "relevance": 2
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/expr/ObjectCreationExpr.java",
+          "symbol": "ObjectCreationExpr",
+          "relevance": 2
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/expr/BinaryExpr.java",
+          "symbol": "BinaryExpr",
+          "relevance": 2
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/expr/MethodReferenceExpr.java",
+          "symbol": "MethodReferenceExpr",
+          "relevance": 2
+        }
+      ],
+      "referenceAnswer": "Expression is extended by MethodCallExpr, LambdaExpr, FieldAccessExpr, ObjectCreationExpr, BinaryExpr, NameExpr, MethodReferenceExpr, and other expression AST nodes.",
+      "expectedCitations": [
+        "Expression.java",
+        "MethodCallExpr.java",
+        "LambdaExpr.java",
+        "ObjectCreationExpr.java"
+      ]
+    },
+    {
+      "queryId": "S12",
+      "query": "Which classes call JavaParser.parse across static facades, source roots, and symbol solvers?",
+      "category": "Dependencies and caller relationships",
+      "repositoryId": "javaparser",
+      "expectedIntent": "RELATIONSHIP",
+      "relevantChunks": [
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/JavaParser.java",
+          "symbol": "parse",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/StaticJavaParser.java",
+          "symbol": "parse",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/JavaParserAdapter.java",
+          "symbol": "parse",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/utils/SourceRoot.java",
+          "symbol": "tryToParse",
+          "relevance": 2
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/utils/CollectionStrategy.java",
+          "symbol": "getRoot",
+          "relevance": 2
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/resolution/typesolvers/JavaParserTypeSolver.java",
+          "symbol": "JavaParserTypeSolver",
+          "relevance": 2
+        }
+      ],
+      "referenceAnswer": "StaticJavaParser, JavaParserAdapter, SourceRoot, CollectionStrategy, SourceZip, Storage.reparse, and JavaParserTypeSolver invoke JavaParser.parse.",
+      "expectedCitations": [
+        "JavaParser.java",
+        "StaticJavaParser.java",
+        "JavaParserAdapter.java",
+        "SourceRoot.java"
+      ]
+    },
+    {
+      "queryId": "S13",
+      "query": "Trace the end-to-end parsing workflow from StaticJavaParser through JavaParser and GeneratedJavaParser to ParseResult",
+      "category": "Multi-class execution flows",
+      "repositoryId": "javaparser",
+      "expectedIntent": "WORKFLOW",
+      "relevantChunks": [
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/StaticJavaParser.java",
+          "symbol": "parse",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/JavaParserAdapter.java",
+          "symbol": "parse",
+          "relevance": 2
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/JavaParser.java",
+          "symbol": "parse",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ParseStart.java",
+          "symbol": "ParseStart",
+          "relevance": 2
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ParserConfiguration.java",
+          "symbol": "ParserConfiguration",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/CompilationUnit.java",
+          "symbol": "CompilationUnit",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ParseResult.java",
+          "symbol": "ParseResult",
+          "relevance": 3
+        }
+      ],
+      "referenceAnswer": "StaticJavaParser delegates through JavaParserAdapter to JavaParser.parse, which applies ParserConfiguration, invokes ParseStart to produce the CompilationUnit AST, and wraps it in a ParseResult.",
+      "expectedCitations": [
+        "StaticJavaParser.java",
+        "JavaParser.java",
+        "ParserConfiguration.java",
+        "ParseResult.java"
+      ]
+    },
+    {
+      "queryId": "S14",
+      "query": "Trace the execution workflow when MethodCallExpr.resolve resolves a method call via JavaSymbolSolver and JavaParserFacade",
+      "category": "Multi-class execution flows",
+      "repositoryId": "javaparser",
+      "expectedIntent": "WORKFLOW",
+      "relevantChunks": [
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/expr/MethodCallExpr.java",
+          "symbol": "MethodCallExpr",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/JavaSymbolSolver.java",
+          "symbol": "resolveDeclaration",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/javaparsermodel/JavaParserFacade.java",
+          "symbol": "solve",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/javaparsermodel/contexts/MethodCallExprContext.java",
+          "symbol": "MethodCallExprContext",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/resolution/logic/MethodResolutionLogic.java",
+          "symbol": "MethodResolutionLogic",
+          "relevance": 2
+        }
+      ],
+      "referenceAnswer": "MethodCallExpr.resolve delegates through Node.getSymbolResolver to JavaSymbolSolver.resolveDeclaration, which invokes JavaParserFacade.solve, MethodCallExprContext, and MethodResolutionLogic.",
+      "expectedCitations": [
+        "MethodCallExpr.java",
+        "JavaSymbolSolver.java",
+        "JavaParserFacade.java",
+        "MethodCallExprContext.java"
+      ]
+    },
+    {
+      "queryId": "S15",
+      "query": "Trace the lexical preservation mutation workflow across LexicalPreservingPrinter, PropagatingAstObserver, LexicalDifferenceCalculator, and Difference",
+      "category": "Multi-class execution flows",
+      "repositoryId": "javaparser",
+      "expectedIntent": "WORKFLOW",
+      "relevantChunks": [
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/printer/lexicalpreservation/LexicalPreservingPrinter.java",
+          "symbol": "setup",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/observer/PropagatingAstObserver.java",
+          "symbol": "PropagatingAstObserver",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/printer/lexicalpreservation/LexicalDifferenceCalculator.java",
+          "symbol": "LexicalDifferenceCalculator",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/printer/lexicalpreservation/Difference.java",
+          "symbol": "Difference",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/printer/ConcreteSyntaxModel.java",
+          "symbol": "ConcreteSyntaxModel",
+          "relevance": 2
+        }
+      ],
+      "referenceAnswer": "LexicalPreservingPrinter.setup registers an Observer extending PropagatingAstObserver; AST mutations compute diffs via LexicalDifferenceCalculator against ConcreteSyntaxModel and apply them through Difference.apply.",
+      "expectedCitations": [
+        "LexicalPreservingPrinter.java",
+        "PropagatingAstObserver.java",
+        "LexicalDifferenceCalculator.java",
+        "Difference.java"
+      ]
+    },
+    {
+      "queryId": "S16",
+      "query": "How does LexicalPreservingPrinter.print expand NodeText and ChildTextElement instances using ConcreteSyntaxModel?",
+      "category": "Multi-class execution flows",
+      "repositoryId": "javaparser",
+      "expectedIntent": "WORKFLOW",
+      "relevantChunks": [
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/printer/lexicalpreservation/LexicalPreservingPrinter.java",
+          "symbol": "print",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/printer/lexicalpreservation/DefaultLexicalPreservingPrinter.java",
+          "symbol": "DefaultLexicalPreservingPrinter",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/printer/lexicalpreservation/ChildTextElement.java",
+          "symbol": "ChildTextElement",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/printer/lexicalpreservation/NodeText.java",
+          "symbol": "NodeText",
+          "relevance": 2
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/printer/ConcreteSyntaxModel.java",
+          "symbol": "ConcreteSyntaxModel",
+          "relevance": 2
+        }
+      ],
+      "referenceAnswer": "LexicalPreservingPrinter.print delegates to DefaultLexicalPreservingPrinter and traverses NodeText elements, expanding ChildTextElement nodes recursively and falling back to ConcreteSyntaxModel when needed.",
+      "expectedCitations": [
+        "LexicalPreservingPrinter.java",
+        "DefaultLexicalPreservingPrinter.java",
+        "ChildTextElement.java",
+        "NodeText.java"
+      ]
+    },
+    {
+      "queryId": "S17",
+      "query": "Trace the workflow for discovering a project, parsing sources with SourceRoot, and injecting JavaSymbolSolver",
+      "category": "Multi-class execution flows",
+      "repositoryId": "javaparser",
+      "expectedIntent": "WORKFLOW",
+      "relevantChunks": [
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/utils/SymbolSolverCollectionStrategy.java",
+          "symbol": "SymbolSolverCollectionStrategy",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/utils/CollectionStrategy.java",
+          "symbol": "CollectionStrategy",
+          "relevance": 2
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/utils/SourceRoot.java",
+          "symbol": "tryToParse",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/resolution/typesolvers/JavaParserTypeSolver.java",
+          "symbol": "JavaParserTypeSolver",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/JavaSymbolSolver.java",
+          "symbol": "inject",
+          "relevance": 3
+        }
+      ],
+      "referenceAnswer": "SymbolSolverCollectionStrategy configures ParserConfiguration with a CombinedTypeSolver and JavaSymbolSolver, discovers SourceRoot instances via ProjectRoot, parses Java files, and injects the solver into CompilationUnits.",
+      "expectedCitations": [
+        "SymbolSolverCollectionStrategy.java",
+        "SourceRoot.java",
+        "JavaParserTypeSolver.java",
+        "JavaSymbolSolver.java"
+      ]
+    },
+    {
+      "queryId": "S18",
+      "query": "Trace the expression type calculation flow from JavaSymbolSolver.calculateType through JavaParserFacade to TypeExtractor",
+      "category": "Multi-class execution flows",
+      "repositoryId": "javaparser",
+      "expectedIntent": "WORKFLOW",
+      "relevantChunks": [
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/JavaSymbolSolver.java",
+          "symbol": "calculateType",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/javaparsermodel/JavaParserFacade.java",
+          "symbol": "getType",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/javaparsermodel/TypeExtractor.java",
+          "symbol": "TypeExtractor",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/javaparsermodel/JavaParserFactory.java",
+          "symbol": "JavaParserFactory",
+          "relevance": 2
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/resolution/types/ResolvedType.java",
+          "symbol": "ResolvedType",
+          "relevance": 2
+        }
+      ],
+      "referenceAnswer": "JavaSymbolSolver.calculateType obtains a JavaParserFacade and calls getType, which uses TypeExtractor and JavaParserFactory contexts to return a ResolvedType.",
+      "expectedCitations": [
+        "JavaSymbolSolver.java",
+        "JavaParserFacade.java",
+        "TypeExtractor.java",
+        "JavaParserFactory.java"
+      ]
+    },
+    {
+      "queryId": "S19",
+      "query": "Trace the post-parsing validation and post-processor workflow triggered during JavaParser.parse",
+      "category": "Multi-class execution flows",
+      "repositoryId": "javaparser",
+      "expectedIntent": "WORKFLOW",
+      "relevantChunks": [
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/JavaParser.java",
+          "symbol": "parse",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ParserConfiguration.java",
+          "symbol": "postProcess",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/validator/Validators.java",
+          "symbol": "Validators",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/validator/TreeVisitorValidator.java",
+          "symbol": "TreeVisitorValidator",
+          "relevance": 2
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/validator/postprocessors/PostProcessors.java",
+          "symbol": "PostProcessors",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/validator/ProblemReporter.java",
+          "symbol": "ProblemReporter",
+          "relevance": 2
+        }
+      ],
+      "referenceAnswer": "JavaParser.parse runs ParserConfiguration processors, executing Validators (such as TreeVisitorValidator with ProblemReporter) and language-level PostProcessors on the parsed AST.",
+      "expectedCitations": [
+        "JavaParser.java",
+        "ParserConfiguration.java",
+        "Validators.java",
+        "PostProcessors.java"
+      ]
+    },
+    {
+      "queryId": "S20",
+      "query": "Trace the AST pretty-printing workflow across DefaultPrettyPrinter, DefaultPrettyPrinterVisitor, DefaultPrinterConfiguration, and Indentation",
+      "category": "Multi-class execution flows",
+      "repositoryId": "javaparser",
+      "expectedIntent": "WORKFLOW",
+      "relevantChunks": [
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/printer/DefaultPrettyPrinter.java",
+          "symbol": "print",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/printer/DefaultPrettyPrinterVisitor.java",
+          "symbol": "DefaultPrettyPrinterVisitor",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/printer/configuration/DefaultPrinterConfiguration.java",
+          "symbol": "DefaultPrinterConfiguration",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/printer/configuration/Indentation.java",
+          "symbol": "Indentation",
+          "relevance": 2
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/printer/SourcePrinter.java",
+          "symbol": "SourcePrinter",
+          "relevance": 2
+        }
+      ],
+      "referenceAnswer": "DefaultPrettyPrinter.print configures a DefaultPrettyPrinterVisitor with DefaultPrinterConfiguration and Indentation, traverses the AST via accept, and emits formatted code through SourcePrinter.",
+      "expectedCitations": [
+        "DefaultPrettyPrinter.java",
+        "DefaultPrettyPrinterVisitor.java",
+        "DefaultPrinterConfiguration.java",
+        "Indentation.java"
+      ]
+    },
+    {
+      "queryId": "S21",
+      "query": "Trace how constructor calls and object creations are resolved across JavaParserFacade, ObjectCreationContext, and ConstructorResolutionLogic",
+      "category": "Multi-class execution flows",
+      "repositoryId": "javaparser",
+      "expectedIntent": "WORKFLOW",
+      "relevantChunks": [
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/javaparsermodel/JavaParserFacade.java",
+          "symbol": "solve",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/javaparsermodel/contexts/ObjectCreationContext.java",
+          "symbol": "ObjectCreationContext",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/resolution/logic/ConstructorResolutionLogic.java",
+          "symbol": "ConstructorResolutionLogic",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/resolution/logic/MethodResolutionLogic.java",
+          "symbol": "isMoreSpecific",
+          "relevance": 2
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/expr/ObjectCreationExpr.java",
+          "symbol": "ObjectCreationExpr",
+          "relevance": 2
+        }
+      ],
+      "referenceAnswer": "JavaParserFacade.solve resolves ObjectCreationExpr types and arguments via ObjectCreationContext and delegates overload applicability and specificity checks to ConstructorResolutionLogic and MethodResolutionLogic.",
+      "expectedCitations": [
+        "JavaParserFacade.java",
+        "ObjectCreationContext.java",
+        "ConstructorResolutionLogic.java",
+        "MethodResolutionLogic.java"
+      ]
+    },
+    {
+      "queryId": "S22",
+      "query": "Trace the delegation chain when CombinedTypeSolver resolves a type across source and classpath solvers",
+      "category": "Multi-class execution flows",
+      "repositoryId": "javaparser",
+      "expectedIntent": "WORKFLOW",
+      "relevantChunks": [
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/resolution/typesolvers/CombinedTypeSolver.java",
+          "symbol": "tryToSolveType",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/resolution/typesolvers/JavaParserTypeSolver.java",
+          "symbol": "tryToSolveTypeUncached",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/resolution/typesolvers/ReflectionTypeSolver.java",
+          "symbol": "ReflectionTypeSolver",
+          "relevance": 2
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/resolution/typesolvers/JarTypeSolver.java",
+          "symbol": "JarTypeSolver",
+          "relevance": 2
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/resolution/model/SymbolReference.java",
+          "symbol": "SymbolReference",
+          "relevance": 2
+        }
+      ],
+      "referenceAnswer": "CombinedTypeSolver iterates through registered child TypeSolvers such as JavaParserTypeSolver, ReflectionTypeSolver, and JarTypeSolver via tryToSolveType until a solved SymbolReference is returned.",
+      "expectedCitations": [
+        "CombinedTypeSolver.java",
+        "JavaParserTypeSolver.java",
+        "ReflectionTypeSolver.java",
+        "SymbolReference.java"
+      ]
+    },
+    {
+      "queryId": "S23",
+      "query": "Explain the observer notification pipeline connecting Node, NodeList, AstObserver, PropagatingAstObserver, and LexicalPreservingPrinter",
+      "category": "Architectural and subsystem design",
+      "repositoryId": "javaparser",
+      "expectedIntent": "ARCHITECTURE",
+      "relevantChunks": [
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/Node.java",
+          "symbol": "notifyPropertyChange",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/NodeList.java",
+          "symbol": "NodeList",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/observer/AstObserver.java",
+          "symbol": "AstObserver",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/observer/PropagatingAstObserver.java",
+          "symbol": "PropagatingAstObserver",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/observer/ObservableProperty.java",
+          "symbol": "ObservableProperty",
+          "relevance": 2
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/printer/lexicalpreservation/LexicalPreservingPrinter.java",
+          "symbol": "Observer",
+          "relevance": 3
+        }
+      ],
+      "referenceAnswer": "AST nodes emit ObservableProperty changes via Node.notifyPropertyChange and collection edits via NodeList to registered AstObserver listeners; PropagatingAstObserver automatically attaches observers to added subtrees and LexicalPreservingPrinter.Observer converts changes into lexical diffs.",
+      "expectedCitations": [
+        "Node.java",
+        "NodeList.java",
+        "AstObserver.java",
+        "PropagatingAstObserver.java",
+        "LexicalPreservingPrinter.java"
+      ]
+    },
+    {
+      "queryId": "S24",
+      "query": "Explain the comment attribution architecture across ParserConfiguration, CommentsInserter, CommentsCollection, Comment, and Node",
+      "category": "Architectural and subsystem design",
+      "repositoryId": "javaparser",
+      "expectedIntent": "ARCHITECTURE",
+      "relevantChunks": [
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ParserConfiguration.java",
+          "symbol": "postProcess",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/CommentsInserter.java",
+          "symbol": "CommentsInserter",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/comments/CommentsCollection.java",
+          "symbol": "CommentsCollection",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/comments/Comment.java",
+          "symbol": "Comment",
+          "relevance": 2
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/Node.java",
+          "symbol": "getAllContainedComments",
+          "relevance": 2
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/comments/BlockComment.java",
+          "symbol": "BlockComment",
+          "relevance": 2
+        }
+      ],
+      "referenceAnswer": "ParserConfiguration.postProcess triggers CommentsInserter with the parsed CommentsCollection; CommentsInserter matches source ranges against AST Node children, sets primary comments, and attaches unattributed entries as orphan comments.",
+      "expectedCitations": [
+        "ParserConfiguration.java",
+        "CommentsInserter.java",
+        "CommentsCollection.java",
+        "Comment.java",
+        "Node.java"
+      ]
+    },
+    {
+      "queryId": "S25",
+      "query": "Describe the cross-module architecture bridging core AST nodes to symbol solver resolution contexts and declarations",
+      "category": "Architectural and subsystem design",
+      "repositoryId": "javaparser",
+      "expectedIntent": "ARCHITECTURE",
+      "relevantChunks": [
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/resolution/SymbolResolver.java",
+          "symbol": "SymbolResolver",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/JavaSymbolSolver.java",
+          "symbol": "JavaSymbolSolver",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/javaparsermodel/JavaParserFactory.java",
+          "symbol": "JavaParserFactory",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/javaparsermodel/contexts/AbstractJavaParserContext.java",
+          "symbol": "AbstractJavaParserContext",
+          "relevance": 2
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/javaparsermodel/JavaParserFacade.java",
+          "symbol": "JavaParserFacade",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/Node.java",
+          "symbol": "Node",
+          "relevance": 2
+        }
+      ],
+      "referenceAnswer": "Core AST Nodes store a SymbolResolver data key implemented by JavaSymbolSolver in javaparser-symbol-solver-core, which bridges AST nodes to Context scopes via JavaParserFactory and delegates resolution to JavaParserFacade.",
+      "expectedCitations": [
+        "SymbolResolver.java",
+        "JavaSymbolSolver.java",
+        "JavaParserFactory.java",
+        "JavaParserFacade.java"
+      ]
+    },
+    {
+      "queryId": "S26",
+      "query": "Explain the Concrete Syntax Model and lexical differencing subsystem architecture",
+      "category": "Architectural and subsystem design",
+      "repositoryId": "javaparser",
+      "expectedIntent": "ARCHITECTURE",
+      "relevantChunks": [
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/printer/ConcreteSyntaxModel.java",
+          "symbol": "ConcreteSyntaxModel",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/printer/concretesyntaxmodel/CsmElement.java",
+          "symbol": "CsmElement",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/printer/lexicalpreservation/LexicalDifferenceCalculator.java",
+          "symbol": "LexicalDifferenceCalculator",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/printer/lexicalpreservation/DifferenceElementCalculator.java",
+          "symbol": "DifferenceElementCalculator",
+          "relevance": 2
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/printer/lexicalpreservation/ReshuffledDiffElementExtractor.java",
+          "symbol": "ReshuffledDiffElementExtractor",
+          "relevance": 2
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/printer/lexicalpreservation/IndentationCalculator.java",
+          "symbol": "IndentationCalculator",
+          "relevance": 2
+        }
+      ],
+      "referenceAnswer": "ConcreteSyntaxModel maps each AST node class to CsmElement rules; LexicalDifferenceCalculator and DifferenceElementCalculator compare pre- and post-mutation models, while ReshuffledDiffElementExtractor and IndentationCalculator preserve formatting.",
+      "expectedCitations": [
+        "ConcreteSyntaxModel.java",
+        "CsmElement.java",
+        "LexicalDifferenceCalculator.java",
+        "DifferenceElementCalculator.java"
+      ]
+    },
+    {
+      "queryId": "S27",
+      "query": "How does javaparser-symbol-solver-core unify source AST, Java reflection, and Javassist bytecode declarations under a shared resolution model?",
+      "category": "Architectural and subsystem design",
+      "repositoryId": "javaparser",
+      "expectedIntent": "ARCHITECTURE",
+      "relevantChunks": [
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/resolution/TypeSolver.java",
+          "symbol": "TypeSolver",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/javaparsermodel/declarations/JavaParserClassDeclaration.java",
+          "symbol": "JavaParserClassDeclaration",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/reflectionmodel/ReflectionClassDeclaration.java",
+          "symbol": "ReflectionClassDeclaration",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/javassistmodel/JavassistClassDeclaration.java",
+          "symbol": "JavassistClassDeclaration",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/logic/MemberResolutionLogic.java",
+          "symbol": "MemberResolutionLogic",
+          "relevance": 2
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/javaparsermodel/declarations/JavaParserTypeAdapter.java",
+          "symbol": "JavaParserTypeAdapter",
+          "relevance": 2
+        }
+      ],
+      "referenceAnswer": "TypeSolver backends produce ResolvedReferenceTypeDeclaration models backed by JavaParserClassDeclaration, ReflectionClassDeclaration, or JavassistClassDeclaration, sharing MemberResolutionLogic and JavaParserTypeAdapter utilities.",
+      "expectedCitations": [
+        "TypeSolver.java",
+        "JavaParserClassDeclaration.java",
+        "ReflectionClassDeclaration.java",
+        "JavassistClassDeclaration.java"
+      ]
+    },
+    {
+      "queryId": "S28",
+      "query": "Explain the visitor double-dispatch and AST traversal architecture across Visitable, GenericVisitor, VoidVisitor, TreeVisitor, and CloneVisitor",
+      "category": "Architectural and subsystem design",
+      "repositoryId": "javaparser",
+      "expectedIntent": "ARCHITECTURE",
+      "relevantChunks": [
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/visitor/Visitable.java",
+          "symbol": "Visitable",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/visitor/GenericVisitor.java",
+          "symbol": "GenericVisitor",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/visitor/VoidVisitor.java",
+          "symbol": "VoidVisitor",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/visitor/TreeVisitor.java",
+          "symbol": "TreeVisitor",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/visitor/CloneVisitor.java",
+          "symbol": "CloneVisitor",
+          "relevance": 2
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/visitor/EqualsVisitor.java",
+          "symbol": "EqualsVisitor",
+          "relevance": 2
+        }
+      ],
+      "referenceAnswer": "Every AST Node implements Visitable with GenericVisitor and VoidVisitor accept() double-dispatch hooks, complemented by imperative Node-child traversal in TreeVisitor and structural visitors like CloneVisitor and EqualsVisitor.",
+      "expectedCitations": [
+        "Visitable.java",
+        "GenericVisitor.java",
+        "VoidVisitor.java",
+        "TreeVisitor.java"
+      ]
+    },
+    {
+      "queryId": "S29",
+      "query": "Describe the modular project discovery and batch source parsing architecture across ProjectRoot, CollectionStrategy, SymbolSolverCollectionStrategy, and SourceRoot",
+      "category": "Architectural and subsystem design",
+      "repositoryId": "javaparser",
+      "expectedIntent": "ARCHITECTURE",
+      "relevantChunks": [
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/utils/ProjectRoot.java",
+          "symbol": "ProjectRoot",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/utils/CollectionStrategy.java",
+          "symbol": "CollectionStrategy",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/utils/SymbolSolverCollectionStrategy.java",
+          "symbol": "SymbolSolverCollectionStrategy",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/utils/SourceRoot.java",
+          "symbol": "SourceRoot",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ParserConfiguration.java",
+          "symbol": "ParserConfiguration",
+          "relevance": 2
+        }
+      ],
+      "referenceAnswer": "CollectionStrategy and SymbolSolverCollectionStrategy scan source roots into a ProjectRoot of SourceRoot containers, each holding a ParserConfiguration and caching parsed CompilationUnits.",
+      "expectedCitations": [
+        "ProjectRoot.java",
+        "CollectionStrategy.java",
+        "SymbolSolverCollectionStrategy.java",
+        "SourceRoot.java"
+      ]
+    },
+    {
+      "queryId": "S30",
+      "query": "Explain the language-level AST validation and post-processing subsystem architecture",
+      "category": "Architectural and subsystem design",
+      "repositoryId": "javaparser",
+      "expectedIntent": "ARCHITECTURE",
+      "relevantChunks": [
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/validator/Validator.java",
+          "symbol": "Validator",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/validator/TypedValidator.java",
+          "symbol": "TypedValidator",
+          "relevance": 2
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/validator/SingleNodeTypeValidator.java",
+          "symbol": "SingleNodeTypeValidator",
+          "relevance": 2
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/validator/Validators.java",
+          "symbol": "Validators",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/validator/postprocessors/PostProcessors.java",
+          "symbol": "PostProcessors",
+          "relevance": 3
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/validator/language_level_validations/chunks/CommonValidators.java",
+          "symbol": "CommonValidators",
+          "relevance": 2
+        }
+      ],
+      "referenceAnswer": "Language validation composes Validator, TypedValidator, SingleNodeTypeValidator, and CommonValidators inside Validators, paired with PostProcessors that normalize parsed AST constructs per Java version.",
+      "expectedCitations": [
+        "Validator.java",
+        "Validators.java",
+        "PostProcessors.java",
+        "CommonValidators.java"
+      ]
+    }
+  ]
+}

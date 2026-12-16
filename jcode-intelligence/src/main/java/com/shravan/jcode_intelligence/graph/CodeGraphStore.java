@@ -478,7 +478,7 @@ public class CodeGraphStore {
             if (edge == null || edge.edgeId() == null || edge.edgeId().isBlank()) {
                 continue;
             }
-            sliceMap.put(edge.edgeId(), edge);
+            sliceMap.putIfAbsent(edge.edgeId(), edge);
             if (sliceMap.size() >= maxSlice) {
                 flushStagedEdgesSlice(session, new ArrayList<>(sliceMap.values()));
                 sliceMap.clear();
@@ -487,6 +487,19 @@ public class CodeGraphStore {
         if (!sliceMap.isEmpty()) {
             flushStagedEdgesSlice(session, new ArrayList<>(sliceMap.values()));
         }
+    }
+
+    /**
+     * Returns the count of distinct staged edges persisted for {@code session}.
+     */
+    public int countStagedEdges(GraphStagingSession session) {
+        if (session == null || jdbcTemplate == null) {
+            return 0;
+        }
+        Integer count = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM code_graph_edges WHERE repository_id = ? AND generation_id = ?",
+                Integer.class, session.getRepositoryId(), session.getGenerationId());
+        return count != null ? count : 0;
     }
 
     private void flushStagedEdgesSlice(GraphStagingSession session, List<GraphEdgeRecord> batchList) {
@@ -499,21 +512,7 @@ public class CodeGraphStore {
                         file_path, call_line, call_column, callee_owner_fqn, callee_identity_key, snippet,
                         edge_tier, edge_weight
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT (repository_id, generation_id, edge_id) DO UPDATE SET
-                        source_node_id = EXCLUDED.source_node_id,
-                        target_node_id = EXCLUDED.target_node_id,
-                        edge_kind = EXCLUDED.edge_kind,
-                        resolution_mode = EXCLUDED.resolution_mode,
-                        source_chunk_id = EXCLUDED.source_chunk_id,
-                        target_chunk_id = EXCLUDED.target_chunk_id,
-                        file_path = EXCLUDED.file_path,
-                        call_line = EXCLUDED.call_line,
-                        call_column = EXCLUDED.call_column,
-                        callee_owner_fqn = EXCLUDED.callee_owner_fqn,
-                        callee_identity_key = EXCLUDED.callee_identity_key,
-                        snippet = EXCLUDED.snippet,
-                        edge_tier = EXCLUDED.edge_tier,
-                        edge_weight = EXCLUDED.edge_weight
+                    ON CONFLICT (repository_id, generation_id, edge_id) DO NOTHING
                     """;
             jdbcTemplate.batchUpdate(sql, batchList, BATCH_SIZE, (ps, e) -> {
                 ps.setString(1, session.getRepositoryId());
@@ -1952,14 +1951,15 @@ public class CodeGraphStore {
             }
 
             List<IncidentEdge> rawNodeEdges = incidentEdges.getOrDefault(current.nodeId(), List.of());
+            int sourceDegree = resolveNodeDegree(current.nodeId(), incidentEdges, nodeDegrees, options);
             List<IncidentEdge> topFanout = selectTopFanoutEdges(
-                    rawNodeEdges, options, resolvedSeeds, current.pathNodeIds(),
+                    rawNodeEdges, sourceDegree, options, resolvedSeeds, current.pathNodeIds(),
                     nid -> resolveNodeDegree(nid, incidentEdges, nodeDegrees, options),
                     filterTestNeighbors ? nid -> isNodeTestPath(nid, null, testPathByNode) : null);
             for (IncidentEdge incident : topFanout) {
                 String neighborId = incident.neighborNodeId();
                 int neighborDegree = resolveNodeDegree(neighborId, incidentEdges, nodeDegrees, options);
-                double effectiveWeight = computeEffectiveEdgeWeight(incident, neighborDegree, options.profile());
+                double effectiveWeight = computeEffectiveEdgeWeight(incident, sourceDegree, neighborDegree, options.profile());
                 double nextScore = current.score() * effectiveWeight * options.hopDecay();
                 if (nextScore + 1e-12 < options.minScoreThreshold()) {
                     continue;
@@ -2261,14 +2261,15 @@ public class CodeGraphStore {
             }
 
             List<IncidentEdge> rawNodeEdges = incidentEdgesByNode.getOrDefault(current.nodeId(), List.of());
+            int sourceDegree = resolveNodeDegree(current.nodeId(), incidentEdgesByNode, degreeCache, options);
             List<IncidentEdge> topFanout = selectTopFanoutEdges(
-                    rawNodeEdges, options, resolvedSeeds, current.pathNodeIds(),
+                    rawNodeEdges, sourceDegree, options, resolvedSeeds, current.pathNodeIds(),
                     nid -> resolveNodeDegree(nid, incidentEdgesByNode, degreeCache, options),
                     filterTestNeighbors ? nid -> isNodeTestPath(nid, nodesById, precomputedTestPaths) : null);
             for (IncidentEdge incident : topFanout) {
                 String neighborId = incident.neighborNodeId();
                 int neighborDegree = resolveNodeDegree(neighborId, incidentEdgesByNode, degreeCache, options);
-                double effectiveWeight = computeEffectiveEdgeWeight(incident, neighborDegree, options.profile());
+                double effectiveWeight = computeEffectiveEdgeWeight(incident, sourceDegree, neighborDegree, options.profile());
                 double nextScore = current.score() * effectiveWeight * options.hopDecay();
                 if (nextScore + 1e-12 < options.minScoreThreshold()) {
                     continue;
@@ -2320,6 +2321,7 @@ public class CodeGraphStore {
     }
 
     private static List<IncidentEdge> selectTopFanoutEdges(List<IncidentEdge> rawEdges,
+                                                            int sourceDegree,
                                                             GraphTraversalOptions options,
                                                             Set<String> resolvedSeeds,
                                                             Set<String> pathNodeIds,
@@ -2333,7 +2335,7 @@ public class CodeGraphStore {
                 : EdgeTraversalProfile.BALANCED;
         Comparator<IncidentEdge> edgeOrder = Comparator
                 .comparingDouble((IncidentEdge ie) -> computeEffectiveEdgeWeight(
-                        ie, neighborDegreeLookup.applyAsInt(ie.neighborNodeId()), profile)).reversed()
+                        ie, sourceDegree, neighborDegreeLookup.applyAsInt(ie.neighborNodeId()), profile)).reversed()
                 .thenComparingInt(ie -> ie.edge().edgeTier())
                 .thenComparing(ie -> ie.edge().edgeKind().name())
                 .thenComparing(IncidentEdge::neighborNodeId)
@@ -2355,7 +2357,7 @@ public class CodeGraphStore {
                 continue;
             }
             if (ie.edge().edgeTier() <= options.maxTier()
-                    && computeEffectiveEdgeWeight(ie, neighborDegreeLookup.applyAsInt(neighborId), profile) > 0.0) {
+                    && computeEffectiveEdgeWeight(ie, sourceDegree, neighborDegreeLookup.applyAsInt(neighborId), profile) > 0.0) {
                 filtered.add(ie);
             }
         }
@@ -2411,10 +2413,17 @@ public class CodeGraphStore {
     }
 
     static double computeEffectiveEdgeWeight(IncidentEdge incident, int neighborDegree) {
-        return computeEffectiveEdgeWeight(incident, neighborDegree, EdgeTraversalProfile.BALANCED);
+        return computeEffectiveEdgeWeight(incident, 0, neighborDegree, EdgeTraversalProfile.BALANCED);
     }
 
     static double computeEffectiveEdgeWeight(IncidentEdge incident,
+                                             int neighborDegree,
+                                             EdgeTraversalProfile profile) {
+        return computeEffectiveEdgeWeight(incident, 0, neighborDegree, profile);
+    }
+
+    static double computeEffectiveEdgeWeight(IncidentEdge incident,
+                                             int sourceDegree,
                                              int neighborDegree,
                                              EdgeTraversalProfile profile) {
         if (incident == null || incident.edge() == null) {
@@ -2429,9 +2438,10 @@ public class CodeGraphStore {
                 incident.edge().edgeKind(),
                 incident.direction() == EdgeDirection.INCOMING
         );
-        // Gentle target-hub dampening keeps central seed nodes from pruning 1-hop edges below minScoreThreshold
-        double hubMultiplier = (neighborDegree > HUB_DEGREE_PIVOT)
-                ? Math.max(0.45, 1.0 / (1.0 + 0.15 * Math.log1p(neighborDegree - HUB_DEGREE_PIVOT)))
+        // Source- and target-degree hub dampening keeps pervasive AST hubs (Node, Visitable) from flooding 1-hop fanout
+        int effectiveDegree = Math.max(sourceDegree, neighborDegree);
+        double hubMultiplier = (effectiveDegree > HUB_DEGREE_PIVOT)
+                ? Math.max(0.45, 1.0 / (1.0 + 0.15 * Math.log1p(effectiveDegree - HUB_DEGREE_PIVOT)))
                 : 1.0;
         return clampWeight(base * dirMultiplier * hubMultiplier);
     }

@@ -30,7 +30,7 @@ public record GraphTraversalOptions(
     }
 
     public static GraphTraversalOptions defaults() {
-        return new GraphTraversalOptions(2, 0.85, 0.25, 2, 32, 200, 20, EdgeTraversalProfile.BALANCED);
+        return new GraphTraversalOptions(2, 0.85, 0.25, 2, 16, 200, 20, EdgeTraversalProfile.BALANCED);
     }
 
     public GraphTraversalOptions withProfile(EdgeTraversalProfile targetProfile) {

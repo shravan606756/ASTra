@@ -104,18 +104,28 @@ public class CallSiteExtractor {
         return createContextWithSolver(projectRoot, solver, repositoryId, generationId, revision);
     }
 
+    public ExtractionContext createContextWithParser(Path projectRoot,
+                                                     TypeSolver solver,
+                                                     JavaParser javaParser,
+                                                     String repositoryId,
+                                                     String generationId,
+                                                     String revision) {
+        JavaParser resolvedParser = javaParser != null ? javaParser : TypeSolverSupport.createJavaParser(solver);
+        return new ExtractionContext(
+                projectRoot,
+                resolvedParser,
+                solver,
+                repositoryId,
+                generationId,
+                revision);
+    }
+
     ExtractionContext createContextWithSolver(Path projectRoot,
                                               TypeSolver solver,
                                               String repositoryId,
                                               String generationId,
                                               String revision) {
-        return new ExtractionContext(
-                projectRoot,
-                TypeSolverSupport.createJavaParser(solver),
-                solver,
-                repositoryId,
-                generationId,
-                revision);
+        return createContextWithParser(projectRoot, solver, null, repositoryId, generationId, revision);
     }
 
     /**
@@ -153,7 +163,7 @@ public class CallSiteExtractor {
         if (ctx == null || file == null) {
             return List.of();
         }
-        List<CallSiteRecord> records = new ArrayList<>();
+        CompilationUnit cu;
         try {
             if (!Files.isRegularFile(file) || !Files.isReadable(file)) {
                 throw new UncheckedIOException(
@@ -171,7 +181,41 @@ public class CallSiteExtractor {
                 log.debug("Skipping call-site extraction for unparseable file {}: {}", file, result.getProblems());
                 return List.of();
             }
-            CompilationUnit cu = result.getResult().get();
+            cu = result.getResult().get();
+        } catch (IOException e) {
+            log.warn("Call-site extraction failed reading {}: {}", file, e.getMessage());
+            throw new UncheckedIOException("Failed to read Java source file for call-site extraction: " + file, e);
+        } catch (UncheckedIOException e) {
+            log.warn("Call-site extraction failed reading {}: {}", file, e.getMessage());
+            throw e;
+        } catch (StackOverflowError e) {
+            log.warn("StackOverflowError during call-site symbol resolution in {}: {}", file, e.getMessage());
+            throw new IllegalStateException(
+                    "Call-site extraction failed due to stack overflow for " + file, e);
+        } catch (VirtualMachineError vme) {
+            throw vme;
+        } catch (LinkageError le) {
+            log.warn("LinkageError during call-site symbol resolution in {}; returning empty call sites: {}",
+                    file, le.toString());
+            return List.of();
+        } catch (Exception e) {
+            log.warn("Call-site extraction failed for {}: {}", file, e.getMessage());
+            throw new IllegalStateException("Call-site extraction failed for " + file + ": " + e.getMessage(), e);
+        }
+        return extractFromCompilationUnit(ctx, file, cu);
+    }
+
+    /**
+     * Extracts call-site, hierarchy, and Spring-usage records directly from a pre-parsed
+     * {@link CompilationUnit} (read-only AST traversal) so Stage 2 single-parse workers do not
+     * parse any source file twice.
+     */
+    public List<CallSiteRecord> extractFromCompilationUnit(ExtractionContext ctx, Path file, CompilationUnit cu) {
+        if (ctx == null || file == null || cu == null) {
+            return List.of();
+        }
+        List<CallSiteRecord> records = new ArrayList<>();
+        try {
             String relPath = relativizePath(file, ctx.projectRoot, cu);
             String packageName = metadataExtractor.getPackageName(cu);
 
@@ -197,12 +241,6 @@ public class CallSiteExtractor {
             }
 
             return records;
-        } catch (IOException e) {
-            log.warn("Call-site extraction failed reading {}: {}", file, e.getMessage());
-            throw new UncheckedIOException("Failed to read Java source file for call-site extraction: " + file, e);
-        } catch (UncheckedIOException e) {
-            log.warn("Call-site extraction failed reading {}: {}", file, e.getMessage());
-            throw e;
         } catch (StackOverflowError e) {
             log.warn("StackOverflowError during call-site symbol resolution in {} after collecting {} record(s)",
                     file, records.size());

@@ -22,6 +22,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletionService;
 import java.util.concurrent.ExecutorCompletionService;
@@ -31,6 +32,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicReferenceArray;
+import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 import java.util.function.Supplier;
 import java.util.regex.Matcher;
@@ -200,6 +202,12 @@ public final class TypeSolverSupport {
     }
 
     /**
+     * Per-worker parser and symbol-solver bundle owned exclusively by a single worker thread.
+     */
+    public record WorkerContext(Path projectRoot, TypeSolver typeSolver, JavaParser javaParser) {
+    }
+
+    /**
      * Builds a dedicated per-worker {@link TypeSolver} wrapped in a bounded cache.
      * Note: JavaParser's {@link JavaParserTypeSolver} and AST nodes are not thread-safe across
      * threads, so each worker thread must own its own instance.
@@ -245,6 +253,64 @@ public final class TypeSolverSupport {
      * exact input file order. Any thrown {@link Error} or {@link RuntimeException} aborts waiting
      * workers and propagates without masking {@link OutOfMemoryError}.
      */
+    public static <C> void forEachFileWithPerWorkerContext(
+            Path projectRoot,
+            List<Path> files,
+            int maxWorkers,
+            BiConsumer<WorkerContext, Path> fileConsumer) {
+        forEachFileWithPerWorkerContext(
+                "streaming-file-workers",
+                projectRoot != null && projectRoot.getFileName() != null ? projectRoot.getFileName().toString() : "default",
+                projectRoot,
+                files,
+                maxWorkers,
+                fileConsumer);
+    }
+
+    public static void forEachFileWithPerWorkerContext(
+            String stageName,
+            String repositoryId,
+            Path projectRoot,
+            List<Path> files,
+            int maxWorkers,
+            BiConsumer<WorkerContext, Path> fileConsumer) {
+        Objects.requireNonNull(fileConsumer, "fileConsumer must not be null");
+        Set<Path> sourceRoots = inferSourceRoots(projectRoot, files);
+        forEachFileWithPerWorkerContext(
+                stageName,
+                repositoryId,
+                files,
+                maxWorkers,
+                () -> {
+                    TypeSolver solver = createTypeSolver(sourceRoots);
+                    return new WorkerContext(projectRoot, solver, createJavaParser(solver));
+                },
+                fileConsumer);
+    }
+
+    /**
+     * Streams {@code files} across up to {@code maxWorkers} threads without accumulating per-file results
+     * in memory, using one isolated worker context per thread.
+     */
+    public static <C> void forEachFileWithPerWorkerContext(
+            String stageName,
+            String repositoryId,
+            List<Path> files,
+            int maxWorkers,
+            Supplier<C> workerContextSupplier,
+            BiConsumer<C, Path> fileConsumer) {
+        Objects.requireNonNull(workerContextSupplier, "workerContextSupplier must not be null");
+        Objects.requireNonNull(fileConsumer, "fileConsumer must not be null");
+        executeFilesWithPerWorkerContext(
+                stageName,
+                repositoryId,
+                files,
+                maxWorkers,
+                workerContextSupplier,
+                fileConsumer,
+                null);
+    }
+
     public static <C, R> List<R> mapFilesWithPerWorkerContext(
             String stageName,
             String repositoryId,
@@ -256,15 +322,55 @@ public final class TypeSolverSupport {
             return List.of();
         }
         int total = files.size();
+        AtomicReferenceArray<R> results = new AtomicReferenceArray<>(total);
+        executeFilesWithPerWorkerContext(
+                stageName,
+                repositoryId,
+                files,
+                maxWorkers,
+                workerContextSupplier,
+                (ctx, file) -> {
+                    // unused in mapped mode; indexed callback below sets results[idx]
+                },
+                (ctx, idx, file) -> results.set(idx, fileMapper.apply(ctx, file)));
+
+        List<R> ordered = new ArrayList<>(total);
+        for (int i = 0; i < total; i++) {
+            ordered.add(results.get(i));
+        }
+        return ordered;
+    }
+
+    @FunctionalInterface
+    private interface IndexedWorkerTask<C> {
+        void accept(C ctx, int index, Path file);
+    }
+
+    private static <C> void executeFilesWithPerWorkerContext(
+            String stageName,
+            String repositoryId,
+            List<Path> files,
+            int maxWorkers,
+            Supplier<C> workerContextSupplier,
+            BiConsumer<C, Path> unindexedConsumer,
+            IndexedWorkerTask<C> indexedTask) {
+        if (files == null || files.isEmpty()) {
+            return;
+        }
+        int total = files.size();
         int available = Math.max(1, Runtime.getRuntime().availableProcessors());
         int workers = Math.min(Math.max(1, maxWorkers), Math.min(total, available));
         if (total < 4 || workers <= 1) {
             C ctx = workerContextSupplier.get();
-            List<R> out = new ArrayList<>(total);
-            for (Path file : files) {
-                out.add(fileMapper.apply(ctx, file));
+            for (int i = 0; i < total; i++) {
+                Path file = files.get(i);
+                if (indexedTask != null) {
+                    indexedTask.accept(ctx, i, file);
+                } else {
+                    unindexedConsumer.accept(ctx, file);
+                }
             }
-            return out;
+            return;
         }
 
         log.info("Starting {} across {} file(s) using {} worker(s) (repo='{}')",
@@ -274,7 +380,6 @@ public final class TypeSolverSupport {
         AtomicInteger nextIndex = new AtomicInteger(0);
         AtomicInteger completed = new AtomicInteger(0);
         AtomicReference<Throwable> firstError = new AtomicReference<>();
-        AtomicReferenceArray<R> results = new AtomicReferenceArray<>(total);
 
         AtomicInteger threadNum = new AtomicInteger(1);
         ExecutorService pool = Executors.newFixedThreadPool(workers, runnable -> {
@@ -295,8 +400,12 @@ public final class TypeSolverSupport {
                             if (idx >= total) {
                                 break;
                             }
-                            R mapped = fileMapper.apply(ctx, files.get(idx));
-                            results.set(idx, mapped);
+                            Path file = files.get(idx);
+                            if (indexedTask != null) {
+                                indexedTask.accept(ctx, idx, file);
+                            } else {
+                                unindexedConsumer.accept(ctx, file);
+                            }
                             int done = completed.incrementAndGet();
                             if (done % PROGRESS_LOG_INTERVAL == 0 || done == total) {
                                 log.info("{} progress: {}/{} file(s) (repo='{}')",
@@ -353,12 +462,6 @@ public final class TypeSolverSupport {
         long elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L;
         log.info("Completed {} across {} file(s) in {} ms (repo='{}')",
                 stageName, total, elapsedMs, repositoryId);
-
-        List<R> ordered = new ArrayList<>(total);
-        for (int i = 0; i < total; i++) {
-            ordered.add(results.get(i));
-        }
-        return ordered;
     }
 
     /**

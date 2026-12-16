@@ -3,6 +3,11 @@ package com.shravan.jcode_intelligence.service.impl;
 import com.shravan.jcode_intelligence.service.GitService;
 import org.eclipse.jgit.api.CloneCommand;
 import org.eclipse.jgit.api.Git;
+import org.eclipse.jgit.lib.Constants;
+import org.eclipse.jgit.lib.ObjectId;
+import org.eclipse.jgit.lib.Ref;
+import org.eclipse.jgit.lib.Repository;
+import org.eclipse.jgit.storage.file.FileRepositoryBuilder;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
@@ -149,6 +154,41 @@ public class GitServiceImpl implements GitService {
 
         // If not found in lsRemote, return branchRef so JGit triggers appropriate ref-not-found error
         return branchRef;
+    }
+
+    @Override
+    public GitOriginMetadata resolveRepositoryOrigin(Path directory) {
+        return inspectGitOrigin(directory);
+    }
+
+    /**
+     * Best-effort inspection of checked-out branch and HEAD commit SHA when {@code directory}
+     * itself contains a Git metadata entry ({@code .git}). Closed cleanly for Windows safety.
+     */
+    public static GitOriginMetadata inspectGitOrigin(Path directory) {
+        if (directory == null || !Files.isDirectory(directory)) {
+            return GitOriginMetadata.empty();
+        }
+        Path gitMarker = directory.resolve(".git");
+        if (!Files.exists(gitMarker)) {
+            return GitOriginMetadata.empty();
+        }
+        try (Repository repo = new FileRepositoryBuilder()
+                .setWorkTree(directory.toFile())
+                .setMustExist(true)
+                .build()) {
+            ObjectId headId = repo.resolve(Constants.HEAD);
+            String commitSha = headId != null ? headId.getName() : null;
+            Ref headRef = repo.exactRef(Constants.HEAD);
+            String branch = null;
+            if (headRef != null && headRef.isSymbolic() && headRef.getTarget() != null) {
+                branch = Repository.shortenRefName(headRef.getTarget().getName());
+            }
+            return new GitOriginMetadata(branch, commitSha);
+        } catch (Exception e) {
+            log.debug("Unable to inspect Git metadata for '{}': {}", directory, e.getMessage());
+            return GitOriginMetadata.empty();
+        }
     }
 
     /**

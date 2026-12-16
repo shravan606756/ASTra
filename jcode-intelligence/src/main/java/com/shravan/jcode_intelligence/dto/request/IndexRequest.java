@@ -27,6 +27,12 @@ public class IndexRequest {
     private String branch;
 
     /**
+     * Opt-in flag to run Stage 2 structural enrichment (call sites and code graph)
+     * immediately after Stage 1 completes. Defaults to {@code false}.
+     */
+    private boolean includeGraph = false;
+
+    /**
      * Default no-args constructor for JSON deserialization.
      */
     public IndexRequest() {
@@ -128,6 +134,25 @@ public class IndexRequest {
      */
     public void setBranch(String branch) {
         this.branch = branch;
+    }
+
+    /**
+     * Returns whether Stage 2 structural enrichment (call sites and code graph) should run
+     * right after Stage 1 completes.
+     *
+     * @return {@code true} if Stage 2 enrichment is requested inline
+     */
+    public boolean isIncludeGraph() {
+        return includeGraph;
+    }
+
+    /**
+     * Enables or disables inline Stage 2 structural enrichment after Stage 1 completes.
+     *
+     * @param includeGraph whether to run Stage 2 enrichment inline
+     */
+    public void setIncludeGraph(boolean includeGraph) {
+        this.includeGraph = includeGraph;
     }
 }
 

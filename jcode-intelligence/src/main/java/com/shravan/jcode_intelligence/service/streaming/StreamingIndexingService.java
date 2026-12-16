@@ -1,8 +1,11 @@
 package com.shravan.jcode_intelligence.service.streaming;
 
+import com.shravan.jcode_intelligence.enrichment.RepositoryEnrichmentStateStore;
 import com.shravan.jcode_intelligence.graph.CodeGraphService;
-import com.shravan.jcode_intelligence.model.calls.CallSiteRecord;
+import com.shravan.jcode_intelligence.model.enrichment.EnrichmentSourceType;
 import com.shravan.jcode_intelligence.parser.CallSiteExtractor;
+import com.shravan.jcode_intelligence.service.GitService;
+import com.shravan.jcode_intelligence.service.impl.GitServiceImpl;
 import com.shravan.jcode_intelligence.sparse.store.CallSiteIndexStore;
 import com.shravan.jcode_intelligence.config.ChunkingConfig;
 import com.shravan.jcode_intelligence.config.LargeRepoIndexingConfig;
@@ -127,9 +130,15 @@ public class StreamingIndexingService {
     private final BatchEmbeddingHelper batchEmbeddingHelper;
     private final MemoryClassificationConfig memoryClassificationConfig;
     private final LuceneGenerationStore luceneGenerationStore;
-    private final CallSiteExtractor callSiteExtractor;
-    private final CallSiteIndexStore callSiteIndexStore;
-    private final CodeGraphService codeGraphService;
+    private final RepositoryEnrichmentStateStore repositoryEnrichmentStateStore;
+    private final ThreadLocal<PendingOrigin> pendingOrigin = new ThreadLocal<>();
+
+    private record PendingOrigin(
+            EnrichmentSourceType sourceType,
+            String sourceLocation,
+            String gitBranch,
+            String commitSha) {
+    }
 
     @Autowired
     public StreamingIndexingService(
@@ -147,7 +156,8 @@ public class StreamingIndexingService {
             @Autowired(required = false) LuceneGenerationStore luceneGenerationStore,
             @Autowired(required = false) CallSiteExtractor callSiteExtractor,
             @Autowired(required = false) CallSiteIndexStore callSiteIndexStore,
-            @Autowired(required = false) CodeGraphService codeGraphService) {
+            @Autowired(required = false) CodeGraphService codeGraphService,
+            @Autowired(required = false) RepositoryEnrichmentStateStore repositoryEnrichmentStateStore) {
         this.parser = Objects.requireNonNull(parser, "parser must not be null");
         this.converter = Objects.requireNonNull(converter, "converter must not be null");
         this.budgetValidator = Objects.requireNonNull(budgetValidator, "budgetValidator must not be null");
@@ -161,9 +171,29 @@ public class StreamingIndexingService {
         this.batchEmbeddingHelper = batchEmbeddingHelper;
         this.memoryClassificationConfig = memoryClassificationConfig;
         this.luceneGenerationStore = luceneGenerationStore;
-        this.callSiteExtractor = callSiteExtractor;
-        this.callSiteIndexStore = callSiteIndexStore;
-        this.codeGraphService = codeGraphService;
+        this.repositoryEnrichmentStateStore = repositoryEnrichmentStateStore;
+    }
+
+    public StreamingIndexingService(
+            JavaProjectParser parser,
+            DocumentConverter converter,
+            EmbeddingBudgetValidator budgetValidator,
+            PackageSummaryGenerator packageSummaryGenerator,
+            LargeRepoIndexingConfig largeRepoConfig,
+            ChunkingConfig chunkingConfig,
+            EmbeddingQueue embeddingQueue,
+            ObjectProvider<EmbeddingModel> embeddingModelProvider,
+            RepositoryManagementService repositoryManagementService,
+            BatchEmbeddingHelper batchEmbeddingHelper,
+            MemoryClassificationConfig memoryClassificationConfig,
+            LuceneGenerationStore luceneGenerationStore,
+            CallSiteExtractor callSiteExtractor,
+            CallSiteIndexStore callSiteIndexStore,
+            CodeGraphService codeGraphService) {
+        this(parser, converter, budgetValidator, packageSummaryGenerator,
+                largeRepoConfig, chunkingConfig, embeddingQueue, embeddingModelProvider,
+                repositoryManagementService, batchEmbeddingHelper, memoryClassificationConfig,
+                luceneGenerationStore, callSiteExtractor, callSiteIndexStore, codeGraphService, null);
     }
 
     public StreamingIndexingService(
@@ -287,9 +317,61 @@ public class StreamingIndexingService {
      * @return total count of submitted documents
      * @throws IOException if source parsing or streaming fails
      */
+    public void setPendingOrigin(EnrichmentSourceType sourceType,
+                                 String sourceLocation,
+                                 String gitBranch,
+                                 String commitSha) {
+        pendingOrigin.set(new PendingOrigin(sourceType, sourceLocation, gitBranch, commitSha));
+    }
+
+    public void clearPendingOrigin() {
+        pendingOrigin.remove();
+    }
+
+    public int indexStage1Only(String safeRepoId, Path projectRoot, List<Path> eligibleFiles) throws IOException {
+        return index(safeRepoId, projectRoot, eligibleFiles, (String) null);
+    }
+
     public int index(String safeRepoId, Path projectRoot, List<Path> eligibleFiles, String revision) throws IOException {
+        PendingOrigin origin = pendingOrigin.get();
+        pendingOrigin.remove();
+        String effectiveRevision = (revision != null && !revision.isBlank())
+                ? revision
+                : (origin != null ? origin.commitSha() : null);
+        return index(
+                safeRepoId,
+                projectRoot,
+                eligibleFiles,
+                effectiveRevision,
+                origin != null ? origin.sourceType() : null,
+                origin != null ? origin.sourceLocation() : null,
+                origin != null ? origin.gitBranch() : null);
+    }
+
+    public int index(String safeRepoId,
+                     Path projectRoot,
+                     List<Path> eligibleFiles,
+                     String revision,
+                     EnrichmentSourceType sourceType,
+                     String sourceLocation,
+                     String gitBranch) throws IOException {
         long startTime = System.currentTimeMillis();
         String repoId = (safeRepoId != null && !safeRepoId.isBlank()) ? safeRepoId : "default";
+
+        EnrichmentSourceType resolvedSourceType = sourceType != null ? sourceType : EnrichmentSourceType.LOCAL;
+        String resolvedSourceLocation = (sourceLocation != null && !sourceLocation.isBlank())
+                ? sourceLocation.trim()
+                : (projectRoot != null ? projectRoot.toAbsolutePath().normalize().toString() : null);
+        GitService.GitOriginMetadata inspectedOrigin = (projectRoot != null
+                && (revision == null || revision.isBlank() || gitBranch == null || gitBranch.isBlank()))
+                ? GitServiceImpl.inspectGitOrigin(projectRoot)
+                : GitService.GitOriginMetadata.empty();
+        String resolvedRevision = (revision != null && !revision.isBlank())
+                ? revision.trim()
+                : (inspectedOrigin != null ? inspectedOrigin.commitSha() : null);
+        String resolvedBranch = (gitBranch != null && !gitBranch.isBlank())
+                ? gitBranch.trim()
+                : (inspectedOrigin != null ? inspectedOrigin.gitBranch() : null);
 
         EmbeddingModel embeddingModel = (embeddingModelProvider != null) ? embeddingModelProvider.getIfAvailable()
                 : null;
@@ -316,8 +398,8 @@ public class StreamingIndexingService {
         LuceneGenerationStore.StagingSession sparseSession = null;
         if (luceneGenerationStore != null) {
             try {
-                sparseSession = (revision != null)
-                        ? luceneGenerationStore.stageGeneration(repoId, revision)
+                sparseSession = (resolvedRevision != null)
+                        ? luceneGenerationStore.stageGeneration(repoId, resolvedRevision)
                         : luceneGenerationStore.stageGeneration(repoId);
                 log.info("[LARGE REPO - STREAMING] Initiated sparse index staging session '{}' for repository '{}'",
                         sparseSession.getGenerationName(), repoId);
@@ -328,41 +410,9 @@ public class StreamingIndexingService {
             }
         }
 
-        CallSiteIndexStore.StagingSession callSiteSession = null;
-        CallSiteExtractor resolvedCallSiteExtractor = null;
-        CallSiteExtractor.ExtractionContext callSiteCtx = null;
-        String priorCallSiteGenDir = null;
-        String newCallSiteGenId = null;
-        if (callSiteIndexStore != null) {
-            try {
-                priorCallSiteGenDir = callSiteIndexStore.readPriorGenerationOrThrow(repoId).orElse(null);
-                String sparseGenId = (sparseSession != null) ? sparseSession.getGenerationName() : null;
-                callSiteSession = callSiteIndexStore.stageGeneration(repoId, sparseGenId, sparseGenId, revision);
-                newCallSiteGenId = callSiteSession.getGenerationId();
-                resolvedCallSiteExtractor = (callSiteExtractor != null) ? callSiteExtractor : new CallSiteExtractor();
-                callSiteCtx = resolvedCallSiteExtractor.createContext(
-                        projectRoot, eligibleFiles, repoId, callSiteSession.getGenerationId(), revision);
-            } catch (Exception | LinkageError e) {
-                log.error("[STREAMING CALL-SITE STAGING ERROR] Failed to stage call-site generation for '{}': {}",
-                        repoId, e.getMessage(), e);
-                if (callSiteSession != null) {
-                    callSiteIndexStore.discardGeneration(callSiteSession);
-                }
-                if (sparseSession != null && luceneGenerationStore != null) {
-                    luceneGenerationStore.discardGeneration(sparseSession);
-                }
-                throw new RuntimeException("Failed to stage call-site index generation for repository " + repoId, e);
-            }
-        }
-
         final LuceneGenerationStore.StagingSession stagedSparseSession = sparseSession;
         String stagedSparseGenId = (sparseSession != null) ? sparseSession.getGenerationName() : null;
-        String graphGenId = (stagedSparseGenId != null)
-                ? stagedSparseGenId
-                : ((callSiteSession != null) ? callSiteSession.getGenerationId() : java.util.UUID.randomUUID().toString());
-        CodeGraphService.StreamingGraphSession graphSession = null;
         boolean jobRegistered = false;
-        boolean callSitePublished = false;
         boolean sparsePublished = false;
 
         Semaphore semaphore = new Semaphore(configuredWorkers);
@@ -389,10 +439,6 @@ public class StreamingIndexingService {
             log.info(
                     "[LARGE REPO - STREAMING STEP 1] Registered streaming job '{}' for repository '{}' (workers: {}, subBatchSize: {}, pass threshold: {})",
                     jobId, repoId, configuredWorkers, maxSubBatchSize, threshold);
-            if (codeGraphService != null) {
-                graphSession = codeGraphService.startStreamingSession(
-                        repoId, graphGenId, jobId, stagedSparseGenId, revision, projectRoot, eligibleFiles);
-            }
             if (repositoryManagementService != null) {
                 preExistingVectorIds = repositoryManagementService.getRepositoryVectorIds(repoId);
                 if (preExistingVectorIds == null) {
@@ -412,13 +458,6 @@ public class StreamingIndexingService {
                     List<CodeChunk> fileChunks = (projectRoot != null)
                             ? parser.parse(projectRoot, List.of(file))
                             : parser.parse(List.of(file));
-                    if (callSiteSession != null && callSiteCtx != null) {
-                        List<CallSiteRecord> fileCallSites = resolvedCallSiteExtractor.extractFromFile(callSiteCtx, file);
-                        callSiteIndexStore.addRecords(callSiteSession, fileCallSites);
-                    }
-                    if (graphSession != null) {
-                        codeGraphService.recordStreamingFileAst(graphSession, file);
-                    }
                     processedFiles++;
                     if (fileChunks != null && !fileChunks.isEmpty()) {
                         packageAccumulator.accumulate(fileChunks);
@@ -440,7 +479,7 @@ public class StreamingIndexingService {
                                 passCounter);
                         flushChunkSlice(slice, repoId, jobId, maxSubBatchSize, semaphore, executor,
                                 inFlightFutures, firstFailureRef, helper, totalSubmittedDocs, totalBatchesDispatched,
-                                passCounter, sparseSession, graphSession);
+                                passCounter, sparseSession);
                     }
                 }
             }
@@ -466,7 +505,7 @@ public class StreamingIndexingService {
                         chunkBuffer.size());
                 flushChunkSlice(slice, repoId, jobId, maxSubBatchSize, semaphore, executor,
                         inFlightFutures, firstFailureRef, helper, totalSubmittedDocs, totalBatchesDispatched,
-                        passCounter, sparseSession, graphSession);
+                        passCounter, sparseSession);
             }
 
             // Reclaim all permits to ensure all in-flight worker tasks have finished execution
@@ -490,37 +529,7 @@ public class StreamingIndexingService {
                 persistedRecordIds = Collections.emptySet();
             }
 
-            // Stage cross-file code-graph edges before call-site/sparse publication
-            if (graphSession != null && codeGraphService != null) {
-                codeGraphService.stageStreamingEdgesBeforePublication(graphSession);
-            }
-
-            // Publish call-site generation BEFORE sparse generation so any sparse publish failure
-            // can cleanly roll back call-site state alongside the untouched prior sparse generation.
-            if (callSiteSession != null && callSiteIndexStore != null) {
-                try {
-                    callSiteIndexStore.publishGeneration(callSiteSession);
-                    callSitePublished = true;
-                    callSiteSession = null;
-                } catch (Exception e) {
-                    log.error("[STREAMING CALL-SITE PUBLISH ERROR] Failed to publish call-site generation for '{}': {}",
-                            repoId, e.getMessage(), e);
-                    callSiteIndexStore.discardGeneration(callSiteSession);
-                    callSiteSession = null;
-                    if (sparseSession != null && luceneGenerationStore != null) {
-                        luceneGenerationStore.discardGeneration(sparseSession);
-                        sparseSession = null;
-                    }
-                    if (graphSession != null && codeGraphService != null) {
-                        codeGraphService.discardStreamingSession(graphSession,
-                                "Call-site publish failed before sparse publication: " + e.getMessage());
-                        graphSession = null;
-                    }
-                    throw new RuntimeException("Call-site publish failed after streaming persistence: " + e.getMessage(), e);
-                }
-            }
-
-            // Publish sparse generation after dense persistence and call-site publication
+            // Publish sparse generation after dense persistence
             if (sparseSession != null && luceneGenerationStore != null) {
                 try {
                     luceneGenerationStore.publishGeneration(sparseSession);
@@ -551,22 +560,14 @@ public class StreamingIndexingService {
                         luceneGenerationStore.discardGeneration(sparseSession);
                         sparseSession = null;
                     }
-                    if (callSitePublished && callSiteIndexStore != null) {
-                        rollbackStreamingCallSiteGeneration(repoId, priorCallSiteGenDir, newCallSiteGenId);
-                        callSitePublished = false;
-                    }
-                    if (graphSession != null && codeGraphService != null) {
-                        codeGraphService.discardStreamingSession(graphSession,
-                                "Sparse publish failed before going live: " + e.getMessage());
-                        graphSession = null;
-                    }
                     throw new RuntimeException("Sparse publish failed after streaming persistence: " + e.getMessage(), e);
                 }
             }
 
-            if (graphSession != null && codeGraphService != null) {
-                codeGraphService.completeStreamingPublication(graphSession);
-                graphSession = null;
+            if (sparsePublished && stagedSparseGenId != null) {
+                recordStage1PublishedSafely(
+                        repoId, stagedSparseGenId, resolvedSourceType, resolvedSourceLocation,
+                        resolvedBranch, resolvedRevision);
             }
 
             // Post-success cleanup for re-indexing: remove obsolete dense rows from previous runs
@@ -624,23 +625,11 @@ public class StreamingIndexingService {
                 }
             }
 
-            // 4. Reconcile sparse, call-site, and code-graph sessions based on whether the new generation became live
+            // 4. Reconcile sparse session based on whether the new generation became live
             SparseLiveState sparseState = assessStreamingSparseLiveState(
                     repoId, stagedSparseGenId, sparsePublished, stagedSparseSession);
-            boolean newGenerationLive = (sparseState == SparseLiveState.LIVE)
-                    || (luceneGenerationStore == null && callSitePublished);
+            boolean newGenerationLive = (sparseState == SparseLiveState.LIVE);
 
-            if (graphSession != null && codeGraphService != null) {
-                if (!newGenerationLive) {
-                    codeGraphService.discardStreamingSession(graphSession,
-                            "Streaming indexing failed before generation became live: " + t.getMessage());
-                } else {
-                    codeGraphService.completeStreamingPublication(graphSession);
-                }
-                graphSession = null;
-            }
-
-            boolean callSiteRollbackFailed = false;
             if (sparseState == SparseLiveState.UNKNOWN) {
                 log.error("[INDEX INCONSISTENCY] Streaming run failed for '{}' with unknown sparse publication status; skipping destructive rollback: {}",
                         repoId, t.getMessage());
@@ -653,19 +642,6 @@ public class StreamingIndexingService {
                     }
                 }
             } else if (!newGenerationLive) {
-                if (callSiteSession != null && callSiteIndexStore != null) {
-                    try {
-                        callSiteIndexStore.discardGeneration(callSiteSession);
-                    } catch (Exception discardEx) {
-                        log.debug("Error discarding call-site session on failure for {}: {}", repoId, discardEx.getMessage());
-                    }
-                    callSiteSession = null;
-                }
-                if (callSitePublished && callSiteIndexStore != null) {
-                    callSiteRollbackFailed = !rollbackStreamingCallSiteGeneration(
-                            repoId, priorCallSiteGenDir, newCallSiteGenId);
-                    callSitePublished = false;
-                }
                 if (sparseSession != null && luceneGenerationStore != null) {
                     try {
                         luceneGenerationStore.discardGeneration(sparseSession);
@@ -727,8 +703,7 @@ public class StreamingIndexingService {
                         }
                     }
                     if (lookupSucceeded) {
-                        String reason = "Streaming indexing failed: " + t.getMessage()
-                                + (callSiteRollbackFailed ? " (call-site rollback failed)" : "");
+                        String reason = "Streaming indexing failed: " + t.getMessage();
                         try {
                             repositoryManagementService.markRepositoryInconsistent(repoId, reason);
                         } catch (Exception markEx) {
@@ -795,8 +770,7 @@ public class StreamingIndexingService {
             AtomicInteger totalSubmittedDocs,
             AtomicInteger totalBatchesDispatched,
             int passNumber,
-            LuceneGenerationStore.StagingSession sparseSession,
-            CodeGraphService.StreamingGraphSession graphSession
+            LuceneGenerationStore.StagingSession sparseSession
     ) {
         if (slice == null || slice.isEmpty()) {
             return;
@@ -835,9 +809,6 @@ public class StreamingIndexingService {
             } catch (IOException e) {
                 throw new RuntimeException("Failed to stage sparse documents for pass " + passNumber, e);
             }
-        }
-        if (graphSession != null && codeGraphService != null) {
-            codeGraphService.stageStreamingDocumentsSlice(graphSession, docs);
         }
 
         int docCount = docs.size();
@@ -1036,23 +1007,15 @@ public class StreamingIndexingService {
         }
     }
 
-    private boolean rollbackStreamingCallSiteGeneration(String repoId,
-                                                        String priorCallSiteGenDir,
-                                                        String newCallSiteGenId) {
-        if (callSiteIndexStore == null) {
-            return true;
-        }
-        try {
-            boolean rolledBack = callSiteIndexStore.rollbackToGeneration(repoId, priorCallSiteGenDir, newCallSiteGenId);
-            if (!rolledBack) {
-                log.error("[INDEX INCONSISTENCY] Failed to roll back streaming call-site generation '{}' to '{}' for repository '{}'",
-                        newCallSiteGenId, priorCallSiteGenDir, repoId);
-            }
-            return rolledBack;
-        } catch (Exception rollbackEx) {
-            log.error("[INDEX INCONSISTENCY] Streaming call-site rollback failed for '{}' (failedGen='{}', priorGen='{}'): {}",
-                    repoId, newCallSiteGenId, priorCallSiteGenDir, rollbackEx.getMessage(), rollbackEx);
-            return false;
+    private void recordStage1PublishedSafely(String repoId,
+                                              String sparseGenId,
+                                              EnrichmentSourceType sourceType,
+                                              String sourceLocation,
+                                              String gitBranch,
+                                              String commitSha) {
+        if (repositoryEnrichmentStateStore != null) {
+            repositoryEnrichmentStateStore.recordStage1PublishedSafely(
+                    repoId, sparseGenId, sourceType, sourceLocation, gitBranch, commitSha);
         }
     }
 }

@@ -22,6 +22,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -69,6 +70,7 @@ public class RepositoryEnrichmentStateStore {
     private final TransactionTemplate transactionTemplate;
     private final AtomicBoolean schemaInitialized = new AtomicBoolean(false);
     private final Object schemaLock = new Object();
+    private final ConcurrentHashMap<String, RepositoryEnrichmentState> pendingStage1Provenance = new ConcurrentHashMap<>();
 
     @Autowired
     public RepositoryEnrichmentStateStore(
@@ -171,6 +173,7 @@ public class RepositoryEnrichmentStateStore {
                 """,
                 repo, sparseGen, srcType, srcLoc, branch, sha
         ));
+        pendingStage1Provenance.remove(repo);
     }
 
     /**
@@ -313,6 +316,15 @@ public class RepositoryEnrichmentStateStore {
      */
     public EnrichmentStatus getEffectiveStatus(String repositoryId, String liveSparseGenerationId) {
         Optional<RepositoryEnrichmentState> stateOpt = findByRepositoryId(repositoryId);
+        String repo = trimToNull(repositoryId);
+        if (repo != null && pendingStage1Provenance != null) {
+            RepositoryEnrichmentState pending = pendingStage1Provenance.get(repo);
+            if (pending != null) {
+                if (stateOpt.isEmpty() || !java.util.Objects.equals(stateOpt.get().sparseGenerationId(), pending.sparseGenerationId())) {
+                    return EnrichmentStatus.ABSENT;
+                }
+            }
+        }
         if (stateOpt.isEmpty()) {
             return EnrichmentStatus.ABSENT;
         }
@@ -350,7 +362,11 @@ public class RepositoryEnrichmentStateStore {
      */
     public int deleteByRepositoryId(String repositoryId) {
         String repo = trimToNull(repositoryId);
-        if (repo == null || jdbcTemplate == null) {
+        if (repo == null) {
+            return 0;
+        }
+        pendingStage1Provenance.remove(repo);
+        if (jdbcTemplate == null) {
             return 0;
         }
         if (jdbcTemplate.getDataSource() != null && !isTablePresent()) {
@@ -454,9 +470,58 @@ public class RepositoryEnrichmentStateStore {
         try {
             recordStage1Published(repositoryId, sparseGenerationId, sourceType, sourceLocation, gitBranch, commitSha);
         } catch (Exception e) {
-            log.warn("Best-effort Stage 1 enrichment state recording failed for '{}' ({}): {}",
+            String repo = trimToNull(repositoryId);
+            String sparseGen = trimToNull(sparseGenerationId);
+            if (repo != null && sparseGen != null) {
+                pendingStage1Provenance.put(repo, new RepositoryEnrichmentState(
+                        repo,
+                        sparseGen,
+                        sourceType,
+                        trimToNull(sourceLocation),
+                        trimToNull(gitBranch),
+                        trimToNull(commitSha),
+                        EnrichmentStatus.ABSENT,
+                        null,
+                        null,
+                        "Pending Stage 1 provenance retry after write failure: " + e.getMessage(),
+                        null,
+                        Instant.now()));
+            }
+            log.warn("Best-effort Stage 1 enrichment state recording failed for '{}' ({}); retained pending provenance for enrichment recovery: {}",
                     repositoryId, sparseGenerationId, e.getMessage());
         }
+    }
+
+    /**
+     * Retries persisting any buffered Stage 1 provenance left behind by a transient database failure
+     * when its {@code sparseGenerationId} matches {@code liveSparseGenerationId}.
+     *
+     * @return refreshed database state if pending provenance was persisted, otherwise empty
+     */
+    public Optional<RepositoryEnrichmentState> flushPendingStage1ProvenanceIfMatching(
+            String repositoryId, String liveSparseGenerationId) {
+        String repo = trimToNull(repositoryId);
+        String liveGen = trimToNull(liveSparseGenerationId);
+        if (repo == null || liveGen == null) {
+            return Optional.empty();
+        }
+        RepositoryEnrichmentState pending = pendingStage1Provenance.get(repo);
+        if (pending == null) {
+            return Optional.empty();
+        }
+        if (!liveGen.equals(pending.sparseGenerationId())) {
+            pendingStage1Provenance.remove(repo, pending);
+            return Optional.empty();
+        }
+        recordStage1Published(
+                repo,
+                pending.sparseGenerationId(),
+                pending.sourceType(),
+                pending.sourceLocation(),
+                pending.gitBranch(),
+                pending.commitSha());
+        pendingStage1Provenance.remove(repo, pending);
+        return findByRepositoryId(repo);
     }
 
     /**

@@ -288,7 +288,7 @@ class TwoStageLifecycleIntegrationTest {
 
             // 5. Inline includeGraph=true with failing Stage 2 retains committed Stage 1 & reports FAILED
             StructuralEnrichmentService failingEnrich = mock(StructuralEnrichmentService.class);
-            when(failingEnrich.enrichWithWorkspace(eq("inline-fail-repo"), any(Path.class)))
+            when(failingEnrich.enrichWithWorkspace(eq("inline-fail-repo"), any(Path.class), anyString()))
                     .thenThrow(new IllegalStateException("Simulated Stage 2 inline outage"));
             IndexingServiceImpl inlineFailIndexer = new IndexingServiceImpl(
                     parser, converter, vectorStore, mock(GitService.class), jdbc,

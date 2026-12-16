@@ -4,6 +4,7 @@ import com.github.javaparser.JavaParser;
 import com.github.javaparser.ParseResult;
 import com.github.javaparser.ast.CompilationUnit;
 import com.github.javaparser.resolution.TypeSolver;
+import com.shravan.jcode_intelligence.config.EmbeddingQueueConfig;
 import com.shravan.jcode_intelligence.dto.response.EnrichResponse;
 import com.shravan.jcode_intelligence.enrichment.RepositoryEnrichmentStateStore;
 import com.shravan.jcode_intelligence.enrichment.Stage1ChunkHydrator;
@@ -29,6 +30,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.dao.DataAccessException;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
 import java.io.IOException;
@@ -92,9 +95,27 @@ public class StructuralEnrichmentService {
     private final CodeGraphService codeGraphService;
     private final GitService gitService;
     private final JavaSourceDiscovery javaSourceDiscovery;
+    private final JdbcTemplate jdbcTemplate;
+    private final String vectorTableName;
 
     private volatile int workerCount = TypeSolverSupport.DEFAULT_MAX_WORKERS;
     private volatile int writerQueueCapacity = DEFAULT_WRITER_QUEUE_CAPACITY;
+
+    public StructuralEnrichmentService(
+            RepositoryConcurrencyManager concurrencyManager,
+            RepositoryEnrichmentStateStore enrichmentStateStore,
+            LuceneGenerationStore luceneGenerationStore,
+            Stage1ChunkHydrator stage1ChunkHydrator,
+            CallSiteExtractor callSiteExtractor,
+            CallSiteIndexStore callSiteIndexStore,
+            CodeGraphExtractor codeGraphExtractor,
+            CodeGraphService codeGraphService,
+            GitService gitService,
+            JavaSourceDiscovery javaSourceDiscovery) {
+        this(concurrencyManager, enrichmentStateStore, luceneGenerationStore, stage1ChunkHydrator,
+                callSiteExtractor, callSiteIndexStore, codeGraphExtractor, codeGraphService,
+                gitService, javaSourceDiscovery, null, null);
+    }
 
     @Autowired
     public StructuralEnrichmentService(
@@ -107,7 +128,9 @@ public class StructuralEnrichmentService {
             @Autowired(required = false) CodeGraphExtractor codeGraphExtractor,
             @Autowired(required = false) CodeGraphService codeGraphService,
             @Autowired(required = false) GitService gitService,
-            @Autowired(required = false) JavaSourceDiscovery javaSourceDiscovery) {
+            @Autowired(required = false) JavaSourceDiscovery javaSourceDiscovery,
+            @Autowired(required = false) JdbcTemplate jdbcTemplate,
+            @Autowired(required = false) EmbeddingQueueConfig embeddingQueueConfig) {
         this.concurrencyManager = concurrencyManager != null ? concurrencyManager : new RepositoryConcurrencyManager();
         this.enrichmentStateStore = Objects.requireNonNull(enrichmentStateStore,
                 "RepositoryEnrichmentStateStore must not be null");
@@ -119,6 +142,9 @@ public class StructuralEnrichmentService {
         this.codeGraphService = codeGraphService;
         this.gitService = gitService;
         this.javaSourceDiscovery = javaSourceDiscovery != null ? javaSourceDiscovery : new JavaSourceDiscovery();
+        this.jdbcTemplate = jdbcTemplate;
+        EmbeddingQueueConfig effectiveCfg = embeddingQueueConfig != null ? embeddingQueueConfig : new EmbeddingQueueConfig();
+        this.vectorTableName = effectiveCfg.getQualifiedTableName();
     }
 
     /**
@@ -160,7 +186,22 @@ public class StructuralEnrichmentService {
      * @return summary of published Stage 2 generations and counts
      */
     public EnrichResponse enrichWithWorkspace(String repositoryId, Path overrideProjectPath) {
-        return enrich(repositoryId, overrideProjectPath);
+        return enrich(repositoryId, overrideProjectPath, null);
+    }
+
+    /**
+     * Runs Stage 2 structural enrichment using an explicit workspace directory, fencing execution
+     * against a specific expected Stage 1 {@code sparseGenerationId}.
+     *
+     * @param repositoryId               target repository identifier
+     * @param overrideProjectPath        workspace directory containing the exact indexed source tree
+     * @param expectedSparseGenerationId Stage 1 sparse generation expected to still be live
+     * @return summary of published Stage 2 generations and counts
+     */
+    public EnrichResponse enrichWithWorkspace(String repositoryId,
+                                              Path overrideProjectPath,
+                                              String expectedSparseGenerationId) {
+        return enrich(repositoryId, overrideProjectPath, expectedSparseGenerationId);
     }
 
     /**
@@ -172,10 +213,30 @@ public class StructuralEnrichmentService {
      * @return summary of published Stage 2 generations ({@code READY} or {@code DEGRADED})
      */
     public EnrichResponse enrich(String repositoryId, Path overrideProjectPath) {
+        return enrich(repositoryId, overrideProjectPath, null);
+    }
+
+    /**
+     * Executes bounded, generation-fenced Stage 2 enrichment (call-site index and code graph)
+     * against the live Stage 1 sparse generation, failing fast before mutating state if the live
+     * generation has already advanced past {@code expectedSparseGenerationId}.
+     *
+     * @param repositoryId               target repository identifier
+     * @param overrideProjectPath        optional workspace path override; {@code null} uses stored Stage 1 provenance
+     * @param expectedSparseGenerationId optional expected live sparse generation ID from inline Stage 1 handoff
+     * @return summary of published Stage 2 generations ({@code READY} or {@code DEGRADED})
+     */
+    public EnrichResponse enrich(String repositoryId,
+                                 Path overrideProjectPath,
+                                 String expectedSparseGenerationId) {
         String safeRepoId = LuceneGenerationStore.validateRepositoryId(repositoryId);
         long startTime = System.currentTimeMillis();
 
         concurrencyManager.acquireOrThrow(safeRepoId);
+        long acquireMs = System.currentTimeMillis() - startTime;
+        long hydrateMs = 0L;
+        long extractMs = 0L;
+        long publishMs = 0L;
         Path tempCloneDir = null;
         String targetSparseGenId = null;
         boolean buildingMarked = false;
@@ -184,7 +245,90 @@ public class StructuralEnrichmentService {
 
         try {
             Optional<RepositoryEnrichmentState> stateOpt = enrichmentStateStore.findByRepositoryId(safeRepoId);
-            targetSparseGenId = resolveLiveSparseGeneration(safeRepoId, stateOpt);
+            String liveLuceneGen = resolveLuceneGenerationIfPresent(safeRepoId);
+            boolean adoptedLegacyPgVector = false;
+
+            if (liveLuceneGen != null) {
+                targetSparseGenId = liveLuceneGen;
+            } else if (stateOpt.isEmpty()) {
+                int legacyCount = countLegacyVectorStoreChunks(safeRepoId);
+                if (legacyCount <= 0) {
+                    throw new EnrichmentNotIndexedException(
+                            "Repository '" + safeRepoId + "' has no active Stage 1 sparse generation.");
+                }
+                if (overrideProjectPath == null
+                        || !Files.isDirectory(overrideProjectPath.toAbsolutePath().normalize())) {
+                    throw new EnrichmentSourceException(
+                            "Repository '" + safeRepoId + "' was indexed before source-origin tracking was added. "
+                                    + "Re-run with: enrich " + safeRepoId + " --path <local_project_path>");
+                }
+                String detectedGenId = findLegacyVectorGenerationId(safeRepoId);
+                targetSparseGenId = (detectedGenId != null)
+                        ? detectedGenId
+                        : (Stage1ChunkHydrator.LEGACY_PGVECTOR_GEN_PREFIX + safeRepoId);
+                Path normalizedOverride = overrideProjectPath.toAbsolutePath().normalize();
+                GitService.GitOriginMetadata localGit = (gitService != null)
+                        ? gitService.resolveRepositoryOrigin(normalizedOverride)
+                        : null;
+                enrichmentStateStore.recordStage1Published(
+                        safeRepoId,
+                        targetSparseGenId,
+                        EnrichmentSourceType.LOCAL,
+                        normalizedOverride.toString(),
+                        localGit != null ? localGit.gitBranch() : null,
+                        localGit != null ? localGit.commitSha() : null);
+                stateOpt = enrichmentStateStore.findByRepositoryId(safeRepoId);
+                adoptedLegacyPgVector = true;
+            } else {
+                String storedGen = trimToNull(stateOpt.get().sparseGenerationId());
+                if (luceneGenerationStore == null) {
+                    if (storedGen == null) {
+                        throw new EnrichmentNotIndexedException(
+                                "Repository '" + safeRepoId + "' is not indexed in Stage 1.");
+                    }
+                    targetSparseGenId = storedGen;
+                } else if (storedGen != null && countLegacyVectorStoreChunks(safeRepoId) > 0) {
+                    targetSparseGenId = storedGen;
+                    adoptedLegacyPgVector = true;
+                } else {
+                    throw new EnrichmentNotIndexedException(
+                            "Repository '" + safeRepoId + "' has no active Stage 1 sparse generation.");
+                }
+            }
+            String expectedSparseGen = trimToNull(expectedSparseGenerationId);
+            if (expectedSparseGen != null && !expectedSparseGen.equals(targetSparseGenId)) {
+                throw new EnrichmentGenerationFenceException(
+                        "Stage 1 sparse generation for repository '" + safeRepoId + "' advanced from '"
+                                + expectedSparseGen + "' to '" + targetSparseGenId
+                                + "' before Stage 2 enrichment could start; leaving newer generation untouched");
+            }
+
+            if (overrideProjectPath != null) {
+                Path normalizedOverride = overrideProjectPath.toAbsolutePath().normalize();
+                if (!Files.isDirectory(normalizedOverride)) {
+                    String errMsg = "Source directory does not exist for repository '" + safeRepoId + "': " + normalizedOverride;
+                    if (stateOpt.isPresent()) {
+                        RepositoryEnrichmentState existing = stateOpt.get();
+                        boolean sameSparseGen = targetSparseGenId.equals(existing.sparseGenerationId());
+                        boolean hasPublishedArtifacts = sameSparseGen
+                                && (existing.enrichmentStatus() == EnrichmentStatus.READY
+                                        || existing.enrichmentStatus() == EnrichmentStatus.DEGRADED
+                                        || trimToNull(existing.callSitesGenerationId()) != null
+                                        || trimToNull(existing.graphGenerationId()) != null);
+                        boolean activeBuild = sameSparseGen && existing.enrichmentStatus() == EnrichmentStatus.BUILDING;
+                        if (sameSparseGen && !hasPublishedArtifacts && !activeBuild) {
+                            enrichmentStateStore.markFailedSafely(safeRepoId, targetSparseGenId, errMsg);
+                        }
+                    }
+                    throw new EnrichmentSourceException(errMsg);
+                }
+            }
+
+            Optional<RepositoryEnrichmentState> flushedPending =
+                    enrichmentStateStore.flushPendingStage1ProvenanceIfMatching(safeRepoId, targetSparseGenId);
+            if (flushedPending != null && flushedPending.isPresent()) {
+                stateOpt = flushedPending;
+            }
 
             if (stateOpt.isEmpty()) {
                 if (overrideProjectPath == null) {
@@ -192,10 +336,6 @@ public class StructuralEnrichmentService {
                             "Repository '" + safeRepoId + "' has no Stage 1 provenance recorded; provide projectPath or re-index");
                 }
                 Path normalizedOverride = overrideProjectPath.toAbsolutePath().normalize();
-                if (!Files.isDirectory(normalizedOverride)) {
-                    throw new EnrichmentSourceException(
-                            "Provided projectPath does not exist or is not a directory: " + normalizedOverride);
-                }
                 GitService.GitOriginMetadata localGit = (gitService != null)
                         ? gitService.resolveRepositoryOrigin(normalizedOverride)
                         : null;
@@ -209,12 +349,16 @@ public class StructuralEnrichmentService {
                 stateOpt = enrichmentStateStore.findByRepositoryId(safeRepoId);
             } else {
                 RepositoryEnrichmentState existingState = stateOpt.get();
-                if (existingState.enrichmentStatus() == EnrichmentStatus.BUILDING
-                        && targetSparseGenId.equals(existingState.sparseGenerationId())) {
+                if (!targetSparseGenId.equals(existingState.sparseGenerationId())) {
+                    stateOpt = repairStaleProvenance(safeRepoId, targetSparseGenId, existingState, overrideProjectPath);
+                } else if (existingState.enrichmentStatus() == EnrichmentStatus.BUILDING) {
                     throw new IndexingConflictException(
                             "Enrichment is already running for repository '" + safeRepoId + "'");
                 }
             }
+
+            RepositoryEnrichmentState activeState = stateOpt.orElse(null);
+            logStage2Start(safeRepoId, targetSparseGenId, adoptedLegacyPgVector, overrideProjectPath, activeState);
 
             buildingMarked = enrichmentStateStore.tryMarkBuilding(safeRepoId, targetSparseGenId);
             if (!buildingMarked) {
@@ -224,14 +368,12 @@ public class StructuralEnrichmentService {
                                 + "' (state is BUILDING or sparse generation changed)");
             }
 
-            ResolvedWorkspace workspace = resolveWorkspace(safeRepoId, stateOpt.orElse(null), overrideProjectPath);
+            ResolvedWorkspace workspace = resolveWorkspace(safeRepoId, activeState, overrideProjectPath);
             tempCloneDir = workspace.tempCloneDir();
             Path workspaceRoot = workspace.workspaceRoot();
             String effectiveRevision = workspace.revision();
 
             List<Path> eligibleFiles = javaSourceDiscovery.discover(workspaceRoot);
-            log.info("[STAGE 2 ENRICH START] repo='{}' sparseGen='{}' workspace='{}' files={}",
-                    safeRepoId, targetSparseGenId, workspaceRoot, eligibleFiles.size());
 
             String callSitesGenId = null;
             if (callSiteIndexStore != null) {
@@ -256,14 +398,17 @@ public class StructuralEnrichmentService {
                 if (stage1ChunkHydrator == null) {
                     throw new IllegalStateException("Stage1ChunkHydrator is required for Stage 2 graph hydration");
                 }
+                long hydrateStart = System.currentTimeMillis();
                 final CodeGraphService.Stage2GraphSession activeGraphSession = graphSession;
                 stage1ChunkHydrator.streamStage1Chunks(
                         safeRepoId,
                         targetSparseGenId,
                         view -> codeGraphService.ingestStage2ChunkView(activeGraphSession, view));
+                hydrateMs = System.currentTimeMillis() - hydrateStart;
             }
 
             AtomicBoolean partialDegraded = new AtomicBoolean(false);
+            long extractStart = System.currentTimeMillis();
             if (!eligibleFiles.isEmpty() && (callSiteSession != null || (graphSession != null && graphSession.isCoherentSoFar()))) {
                 runSingleParseWorkersWithBoundedWriter(
                         safeRepoId,
@@ -283,9 +428,11 @@ public class StructuralEnrichmentService {
                     appendDiagnosticNote(diagnosticNotes, graphSession.getIncoherenceReason());
                 }
             }
+            extractMs = System.currentTimeMillis() - extractStart;
 
-            verifySparseGenerationUnchanged(safeRepoId, targetSparseGenId);
+            verifySparseGenerationUnchanged(safeRepoId, targetSparseGenId, adoptedLegacyPgVector);
 
+            long publishStart = System.currentTimeMillis();
             boolean callSitePublished = false;
             int callSiteCount = 0;
             if (callSiteSession != null) {
@@ -301,9 +448,10 @@ public class StructuralEnrichmentService {
             if (graphSession != null) {
                 codeGraphService.completeStage2Publication(graphSession);
                 graphPublished = graphSession.isPublished();
-                graphNodeCount = graphSession.getPersistedNodeCount();
-                graphEdgeCount = graphSession.getPersistedEdgeCount();
-                if (!graphPublished) {
+                if (graphPublished) {
+                    graphNodeCount = graphSession.getPersistedNodeCount();
+                    graphEdgeCount = graphSession.getPersistedEdgeCount();
+                } else {
                     appendDiagnosticNote(diagnosticNotes, graphSession.getIncoherenceReason());
                 }
                 graphSession = null;
@@ -336,9 +484,10 @@ public class StructuralEnrichmentService {
                     diagnosticSummary);
             buildingMarked = false;
             if (!completed) {
-                log.warn("[STAGE 2 FENCE] State completion skipped for '{}' because sparse_generation_id advanced past '{}'",
+                log.warn("[STAGE-2 FENCE] repo='{}' sparseGen='{}' completion skipped (generation advanced)",
                         safeRepoId, targetSparseGenId);
             }
+            publishMs = System.currentTimeMillis() - publishStart;
 
             long durationMs = System.currentTimeMillis() - startTime;
             String message = finalStatus == EnrichmentStatus.READY
@@ -346,8 +495,16 @@ public class StructuralEnrichmentService {
                     : "Stage 2 structural enrichment completed with warnings: "
                             + (diagnosticSummary != null ? diagnosticSummary : "partial degradation");
 
-            log.info("[STAGE 2 ENRICH {}] repo='{}' sparseGen='{}' callSites={} graphNodes={} graphEdges={} durationMs={}",
-                    finalStatus, safeRepoId, targetSparseGenId, callSiteCount, graphNodeCount, graphEdgeCount, durationMs);
+            if (finalStatus == EnrichmentStatus.READY) {
+                log.info("[STAGE-2 READY] repo='{}' sparseGen='{}' callSites={} graphNodes={} graphEdges={} acquireMs={} hydrateMs={} extractMs={} publishMs={} totalMs={}",
+                        safeRepoId, targetSparseGenId, callSiteCount, graphNodeCount, graphEdgeCount,
+                        acquireMs, hydrateMs, extractMs, publishMs, durationMs);
+            } else {
+                log.warn("[STAGE-2 DEGRADED] repo='{}' sparseGen='{}' callSites={} graphNodes={} graphEdges={} acquireMs={} hydrateMs={} extractMs={} publishMs={} totalMs={} reason='{}'",
+                        safeRepoId, targetSparseGenId, callSiteCount, graphNodeCount, graphEdgeCount,
+                        acquireMs, hydrateMs, extractMs, publishMs, durationMs,
+                        diagnosticSummary != null ? diagnosticSummary : "partial degradation");
+            }
 
             return new EnrichResponse(
                     safeRepoId,
@@ -361,7 +518,14 @@ public class StructuralEnrichmentService {
                     durationMs,
                     message);
         } catch (VirtualMachineError vme) {
-            discardStagingSafely(callSiteSession, graphSession, "Stage 2 aborted by JVM error: " + vme.getMessage());
+            String failureMsg = vme.getMessage() != null ? vme.getMessage() : vme.getClass().getSimpleName();
+            discardStagingSafely(callSiteSession, graphSession, "Stage 2 aborted by JVM error: " + failureMsg);
+            if (vme instanceof StackOverflowError && buildingMarked && targetSparseGenId != null) {
+                enrichmentStateStore.markFailedSafely(safeRepoId, targetSparseGenId, "Stage 2 failed: " + failureMsg);
+            }
+            long totalMs = System.currentTimeMillis() - startTime;
+            log.error("[STAGE-2 FAILED] repo='{}' error='{}' acquireMs={} hydrateMs={} extractMs={} publishMs={} totalMs={}",
+                    safeRepoId, failureMsg, acquireMs, hydrateMs, extractMs, publishMs, totalMs);
             throw vme;
         } catch (Throwable t) {
             String failureMsg = t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName();
@@ -369,6 +533,9 @@ public class StructuralEnrichmentService {
             if (buildingMarked && targetSparseGenId != null) {
                 enrichmentStateStore.markFailedSafely(safeRepoId, targetSparseGenId, failureMsg);
             }
+            long totalMs = System.currentTimeMillis() - startTime;
+            log.warn("[STAGE-2 FAILED] repo='{}' error='{}' acquireMs={} hydrateMs={} extractMs={} publishMs={} totalMs={}",
+                    safeRepoId, failureMsg, acquireMs, hydrateMs, extractMs, publishMs, totalMs);
             if (t instanceof LuceneGenerationStore.SparseGenerationMismatchException mismatchEx) {
                 throw new EnrichmentGenerationFenceException(mismatchEx.getMessage());
             }
@@ -385,30 +552,151 @@ public class StructuralEnrichmentService {
             throw new RuntimeException("Stage 2 enrichment failed for repository '" + safeRepoId + "': " + failureMsg, t);
         } finally {
             if (tempCloneDir != null && gitService != null) {
-                gitService.cleanupRepository(tempCloneDir);
+                long cleanupStart = System.currentTimeMillis();
+                gitService.cleanupRepository(tempCloneDir, true);
+                long cleanupElapsedMs = System.currentTimeMillis() - cleanupStart;
+                log.info("[STAGE-2 CLEANUP] repo='{}' tempDir='{}' elapsedMs={}",
+                        safeRepoId, tempCloneDir, cleanupElapsedMs);
             }
             concurrencyManager.release(safeRepoId);
         }
     }
 
-    private String resolveLiveSparseGeneration(String safeRepoId, Optional<RepositoryEnrichmentState> stateOpt) {
-        if (luceneGenerationStore != null) {
-            Optional<String> live = luceneGenerationStore.getCurrentGeneration(safeRepoId);
-            if (live.isEmpty() || live.get().isBlank()) {
-                throw new EnrichmentNotIndexedException(
-                        "Repository '" + safeRepoId + "' has no active Stage 1 sparse generation.");
+    private void logStage2Start(String safeRepoId,
+                                String targetSparseGenId,
+                                boolean adoptedLegacyPgVector,
+                                Path overrideProjectPath,
+                                RepositoryEnrichmentState state) {
+        if (adoptedLegacyPgVector) {
+            String pathStr = (overrideProjectPath != null)
+                    ? overrideProjectPath.toAbsolutePath().normalize().toString()
+                    : (state != null ? trimToNull(state.sourceLocation()) : null);
+            log.info("[STAGE-2 START] repo='{}' sparseGen='{}' source=LEGACY_PGVECTOR_ADOPTION path='{}'",
+                    safeRepoId, targetSparseGenId, pathStr != null ? pathStr : "-");
+            return;
+        }
+        if (overrideProjectPath != null) {
+            log.info("[STAGE-2 START] repo='{}' sparseGen='{}' source=LOCAL_OVERRIDE path='{}'",
+                    safeRepoId, targetSparseGenId, overrideProjectPath.toAbsolutePath().normalize());
+            return;
+        }
+        if (state != null && state.sourceType() == EnrichmentSourceType.GIT) {
+            log.info("[STAGE-2 START] repo='{}' sparseGen='{}' source=GIT_RECLONE branch='{}' commit='{}'",
+                    safeRepoId, targetSparseGenId,
+                    trimToNull(state.gitBranch()) != null ? trimToNull(state.gitBranch()) : "HEAD",
+                    trimToNull(state.commitSha()) != null ? trimToNull(state.commitSha()) : "-");
+            return;
+        }
+        String localPath = state != null ? trimToNull(state.sourceLocation()) : null;
+        log.info("[STAGE-2 START] repo='{}' sparseGen='{}' source=LOCAL path='{}'",
+                safeRepoId, targetSparseGenId, localPath != null ? localPath : "-");
+    }
+
+    private String resolveLuceneGenerationIfPresent(String safeRepoId) {
+        if (luceneGenerationStore == null) {
+            return null;
+        }
+        Optional<String> live = luceneGenerationStore.getCurrentGeneration(safeRepoId);
+        return (live.isPresent() && !live.get().isBlank()) ? live.get().trim() : null;
+    }
+
+    private int countLegacyVectorStoreChunks(String safeRepoId) {
+        if (jdbcTemplate == null) {
+            return 0;
+        }
+        try {
+            Integer count = jdbcTemplate.queryForObject(
+                    "SELECT COUNT(*) FROM " + vectorTableName + " WHERE metadata->>'repositoryId' = ?",
+                    Integer.class,
+                    safeRepoId);
+            return count != null ? count : 0;
+        } catch (DataAccessException e) {
+            log.debug("Unable to query '{}' for legacy repository '{}' presence: {}",
+                    vectorTableName, safeRepoId, e.getMessage());
+            return 0;
+        }
+    }
+
+    private String findLegacyVectorGenerationId(String safeRepoId) {
+        if (jdbcTemplate == null) {
+            return null;
+        }
+        try {
+            List<String> gens = jdbcTemplate.query(
+                    "SELECT metadata->>'generationId' FROM " + vectorTableName
+                            + " WHERE metadata->>'repositoryId' = ? AND metadata->>'generationId' IS NOT NULL LIMIT 1",
+                    (rs, rowNum) -> trimToNull(rs.getString(1)),
+                    safeRepoId);
+            for (String gen : gens) {
+                if (gen != null) {
+                    return gen;
+                }
             }
-            return live.get().trim();
+            return null;
+        } catch (DataAccessException e) {
+            log.debug("Unable to query '{}' for legacy repository '{}' generationId: {}",
+                    vectorTableName, safeRepoId, e.getMessage());
+            return null;
         }
-        String fallback = stateOpt
-                .map(RepositoryEnrichmentState::sparseGenerationId)
-                .map(StructuralEnrichmentService::trimToNull)
-                .orElse(null);
-        if (fallback == null) {
-            throw new EnrichmentNotIndexedException(
-                    "Repository '" + safeRepoId + "' is not indexed in Stage 1.");
+    }
+
+    private Optional<RepositoryEnrichmentState> repairStaleProvenance(String safeRepoId,
+                                                                      String targetSparseGenId,
+                                                                      RepositoryEnrichmentState existingState,
+                                                                      Path overrideProjectPath) {
+        EnrichmentSourceType sourceType = existingState.sourceType();
+        String sourceLocation = trimToNull(existingState.sourceLocation());
+        String gitBranch = trimToNull(existingState.gitBranch());
+        String commitSha = null;
+
+        if (overrideProjectPath != null) {
+            Path normalizedOverride = overrideProjectPath.toAbsolutePath().normalize();
+            if (!Files.isDirectory(normalizedOverride)) {
+                throw new EnrichmentSourceException(
+                        "Provided projectPath does not exist or is not a directory: " + normalizedOverride);
+            }
+            if (sourceType == null) {
+                sourceType = EnrichmentSourceType.LOCAL;
+            }
+            if (sourceType == EnrichmentSourceType.LOCAL || sourceLocation == null) {
+                sourceType = EnrichmentSourceType.LOCAL;
+                sourceLocation = normalizedOverride.toString();
+            }
+            if (gitService != null) {
+                GitService.GitOriginMetadata origin = gitService.resolveRepositoryOrigin(normalizedOverride);
+                if (origin != null) {
+                    if (trimToNull(origin.gitBranch()) != null) {
+                        gitBranch = trimToNull(origin.gitBranch());
+                    }
+                    commitSha = trimToNull(origin.commitSha());
+                }
+            }
+        } else if (sourceType == EnrichmentSourceType.LOCAL && sourceLocation != null) {
+            Path localPath = Path.of(sourceLocation).toAbsolutePath().normalize();
+            if (Files.isDirectory(localPath) && gitService != null) {
+                GitService.GitOriginMetadata origin = gitService.resolveRepositoryOrigin(localPath);
+                if (origin != null) {
+                    if (trimToNull(origin.gitBranch()) != null) {
+                        gitBranch = trimToNull(origin.gitBranch());
+                    }
+                    commitSha = trimToNull(origin.commitSha());
+                }
+            }
+        } else if (sourceType == null) {
+            throw new EnrichmentSourceException(
+                    "Repository '" + safeRepoId + "' has stale provenance for sparse generation '"
+                            + existingState.sparseGenerationId() + "' and no source_type; provide projectPath or re-index");
         }
-        return fallback;
+
+        log.warn("[STAGE 2 PROVENANCE REPAIR] Repairing stale Stage 1 provenance for '{}' from '{}' to live sparseGen='{}'",
+                safeRepoId, existingState.sparseGenerationId(), targetSparseGenId);
+        enrichmentStateStore.recordStage1Published(
+                safeRepoId, targetSparseGenId, sourceType, sourceLocation, gitBranch, commitSha);
+        return enrichmentStateStore.findByRepositoryId(safeRepoId);
+    }
+
+    JavaParser createWorkerJavaParser(TypeSolver solver) {
+        return TypeSolverSupport.createJavaParser(solver);
     }
 
     private ResolvedWorkspace resolveWorkspace(String safeRepoId,
@@ -538,11 +826,12 @@ public class StructuralEnrichmentService {
             TypeSolverSupport.forEachFileWithPerWorkerContext(
                     "stage2-enrichment",
                     safeRepoId,
+                    workspaceRoot,
                     eligibleFiles,
                     workerCount,
                     () -> {
                         TypeSolver solver = TypeSolverSupport.createTypeSolver(sourceRoots);
-                        JavaParser javaParser = TypeSolverSupport.createJavaParser(solver);
+                        JavaParser javaParser = createWorkerJavaParser(solver);
                         CallSiteExtractor.ExtractionContext csCtx = (callSiteSession != null)
                                 ? callSiteExtractor.createContextWithParser(
                                         workspaceRoot, solver, javaParser, safeRepoId, callSiteGenId, effectiveRevision)
@@ -561,15 +850,16 @@ public class StructuralEnrichmentService {
                         CompilationUnit cu;
                         try {
                             if (!Files.isRegularFile(file) || !Files.isReadable(file)) {
-                                log.warn("Skipping unreadable file during Stage 2 enrichment: {}", file);
+                                log.warn("[STAGE-2 WORKER ERROR] repo='{}' worker='{}' file='{}' error='IOException: unreadable file'",
+                                        safeRepoId, Thread.currentThread().getName(), relativeTelemetryPath(workspaceRoot, file));
                                 partialDegraded.set(true);
                                 appendDiagnosticNote(diagnosticNotes, "Unreadable file: " + file.getFileName());
                                 return;
                             }
                             ParseResult<CompilationUnit> parseResult = bundle.javaParser().parse(file);
                             if (!parseResult.isSuccessful() || parseResult.getResult().isEmpty()) {
-                                log.warn("Skipping unparseable file during Stage 2 enrichment ({}): {}",
-                                        file, parseResult.getProblems());
+                                log.warn("[STAGE-2 WORKER ERROR] repo='{}' worker='{}' file='{}' error='ParseProblemException: unparseable file'",
+                                        safeRepoId, Thread.currentThread().getName(), relativeTelemetryPath(workspaceRoot, file));
                                 partialDegraded.set(true);
                                 appendDiagnosticNote(diagnosticNotes, "Unparseable file: " + file.getFileName());
                                 return;
@@ -579,7 +869,10 @@ public class StructuralEnrichmentService {
                         } catch (VirtualMachineError vme) {
                             throw vme;
                         } catch (Exception | LinkageError e) {
-                            log.warn("Isolated parse failure during Stage 2 enrichment for {}: {}", file, e.toString());
+                            log.warn("[STAGE-2 WORKER ERROR] repo='{}' worker='{}' file='{}' error='{}: {}'",
+                                    safeRepoId, Thread.currentThread().getName(),
+                                    relativeTelemetryPath(workspaceRoot, file),
+                                    e.getClass().getSimpleName(), e.getMessage());
                             partialDegraded.set(true);
                             appendDiagnosticNote(diagnosticNotes, "Parse failed in " + file.getFileName() + ": " + e.getMessage());
                             return;
@@ -592,7 +885,10 @@ public class StructuralEnrichmentService {
                             } catch (VirtualMachineError vme) {
                                 throw vme;
                             } catch (Exception | LinkageError e) {
-                                log.warn("Isolated call-site failure in {}: {}", file, e.toString());
+                                log.warn("[STAGE-2 WORKER ERROR] repo='{}' worker='{}' file='{}' error='{}: {}'",
+                                        safeRepoId, Thread.currentThread().getName(),
+                                        relativeTelemetryPath(workspaceRoot, file),
+                                        e.getClass().getSimpleName(), e.getMessage());
                                 partialDegraded.set(true);
                                 appendDiagnosticNote(diagnosticNotes,
                                         "Call-site failed in " + file.getFileName() + ": " + e.getMessage());
@@ -606,7 +902,10 @@ public class StructuralEnrichmentService {
                             } catch (VirtualMachineError vme) {
                                 throw vme;
                             } catch (Exception | LinkageError e) {
-                                log.warn("Isolated code-graph failure in {}: {}", file, e.toString());
+                                log.warn("[STAGE-2 WORKER ERROR] repo='{}' worker='{}' file='{}' error='{}: {}'",
+                                        safeRepoId, Thread.currentThread().getName(),
+                                        relativeTelemetryPath(workspaceRoot, file),
+                                        e.getClass().getSimpleName(), e.getMessage());
                                 partialDegraded.set(true);
                                 appendDiagnosticNote(diagnosticNotes,
                                         "Code-graph failed in " + file.getFileName() + ": " + e.getMessage());
@@ -661,11 +960,28 @@ public class StructuralEnrichmentService {
         }
     }
 
-    private void verifySparseGenerationUnchanged(String safeRepoId, String targetSparseGenId) {
+    private void verifySparseGenerationUnchanged(String safeRepoId,
+                                               String targetSparseGenId,
+                                               boolean adoptedLegacyPgVector) {
         if (luceneGenerationStore == null) {
             return;
         }
         Optional<String> live = luceneGenerationStore.getCurrentGeneration(safeRepoId);
+        if (adoptedLegacyPgVector) {
+            if (live.isPresent() && !live.get().isBlank()) {
+                throw new EnrichmentGenerationFenceException(
+                        "Concurrent Stage 1 re-index published sparse generation '" + live.get().trim()
+                                + "' for legacy repository '" + safeRepoId + "'; aborting Stage 2 publication.");
+            }
+            Optional<RepositoryEnrichmentState> current = enrichmentStateStore.findByRepositoryId(safeRepoId);
+            if (current.isPresent() && !targetSparseGenId.equals(current.get().sparseGenerationId())) {
+                throw new EnrichmentGenerationFenceException(
+                        "Concurrent Stage 1 re-index moved generation for '" + safeRepoId + "' from '"
+                                + targetSparseGenId + "' to '" + current.get().sparseGenerationId()
+                                + "'; aborting Stage 2 publication.");
+            }
+            return;
+        }
         if (live.isEmpty() || !targetSparseGenId.equals(live.get().trim())) {
             throw new EnrichmentGenerationFenceException(
                     "Concurrent Stage 1 re-index moved sparse generation for '" + safeRepoId + "' from '"
@@ -702,6 +1018,24 @@ public class StructuralEnrichmentService {
                 notes.add(trimmed);
             }
         }
+    }
+
+    private static String relativeTelemetryPath(Path workspaceRoot, Path file) {
+        if (file == null) {
+            return "<unknown>";
+        }
+        try {
+            if (workspaceRoot != null) {
+                Path normRoot = workspaceRoot.toAbsolutePath().normalize();
+                Path normFile = file.toAbsolutePath().normalize();
+                if (normFile.startsWith(normRoot)) {
+                    return normRoot.relativize(normFile).toString().replace('\\', '/');
+                }
+            }
+        } catch (Exception ignored) {
+            // Fall back to filename below
+        }
+        return file.getFileName() != null ? file.getFileName().toString() : file.toString();
     }
 
     private static String trimToNull(String value) {

@@ -184,6 +184,13 @@ public class LuceneGenerationStore implements AutoCloseable {
     }
 
     /**
+     * Returns whether sparse Lucene storage is enabled in this store's configuration.
+     */
+    public boolean isSparseEnabled() {
+        return config != null && config.isSparseEnabled();
+    }
+
+    /**
      * Staging context for indexing a new generation.
      */
     public static class StagingSession implements AutoCloseable {

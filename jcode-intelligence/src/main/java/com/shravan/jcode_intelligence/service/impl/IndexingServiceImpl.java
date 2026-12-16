@@ -404,7 +404,7 @@ public class IndexingServiceImpl implements IndexingService {
      */
     @Override
     public int indexProject(String projectPath, String repositoryId) throws IOException {
-        return indexProjectStage1(projectPath, repositoryId);
+        return indexProjectStage1WithOutcome(projectPath, repositoryId).indexedChunksCount();
     }
 
     @Override
@@ -414,11 +414,18 @@ public class IndexingServiceImpl implements IndexingService {
             return new IndexExecutionResult(indexProject(projectPath, repositoryId), null, null);
         }
         String safeRepoId = LuceneGenerationStore.validateRepositoryId(repositoryId);
-        int chunksCount = indexProjectStage1(projectPath, safeRepoId);
-        return runInlineStage2Safely(safeRepoId, Path.of(projectPath), chunksCount);
+        Stage1ExecutionOutcome stage1 = indexProjectStage1WithOutcome(projectPath, safeRepoId);
+        return runInlineStage2Safely(
+                safeRepoId, Path.of(projectPath), stage1.indexedChunksCount(), stage1.sparseGenerationId());
     }
 
-    private IndexExecutionResult runInlineStage2Safely(String safeRepoId, Path workspaceRoot, int chunksCount) {
+    private record Stage1ExecutionOutcome(int indexedChunksCount, String sparseGenerationId) {
+    }
+
+    private IndexExecutionResult runInlineStage2Safely(String safeRepoId,
+                                                       Path workspaceRoot,
+                                                       int chunksCount,
+                                                       String expectedSparseGenId) {
         if (structuralEnrichmentService == null) {
             return new IndexExecutionResult(
                     chunksCount,
@@ -426,7 +433,9 @@ public class IndexingServiceImpl implements IndexingService {
                     "StructuralEnrichmentService is not configured; Stage 1 index remains active.");
         }
         try {
-            EnrichResponse resp = structuralEnrichmentService.enrichWithWorkspace(safeRepoId, workspaceRoot);
+            EnrichResponse resp = (expectedSparseGenId != null && !expectedSparseGenId.isBlank())
+                    ? structuralEnrichmentService.enrichWithWorkspace(safeRepoId, workspaceRoot, expectedSparseGenId)
+                    : structuralEnrichmentService.enrichWithWorkspace(safeRepoId, workspaceRoot);
             return new IndexExecutionResult(chunksCount, resp.getStatus(), resp.getMessage());
         } catch (VirtualMachineError vme) {
             throw vme;
@@ -438,7 +447,8 @@ public class IndexingServiceImpl implements IndexingService {
         }
     }
 
-    private int indexProjectStage1(String projectPath, String repositoryId) throws IOException {
+    private Stage1ExecutionOutcome indexProjectStage1WithOutcome(String projectPath, String repositoryId)
+            throws IOException {
         long startTime = System.currentTimeMillis();
         String safeRepoId = LuceneGenerationStore.validateRepositoryId(repositoryId);
 
@@ -481,8 +491,10 @@ public class IndexingServiceImpl implements IndexingService {
                     streamingIndexingService.setPendingOrigin(
                             origin.sourceType(), origin.sourceLocation(), origin.gitBranch(), origin.commitSha());
                     try {
-                        return streamingIndexingService.index(
+                        int count = streamingIndexingService.index(
                                 safeRepoId, rootPath, classificationResult.eligibleFiles());
+                        String sparseGen = resolveLiveSparseGenerationSafely(safeRepoId);
+                        return new Stage1ExecutionOutcome(count, sparseGen);
                     } finally {
                         streamingIndexingService.clearPendingOrigin();
                     }
@@ -508,6 +520,17 @@ public class IndexingServiceImpl implements IndexingService {
         }
     }
 
+    private String resolveLiveSparseGenerationSafely(String safeRepoId) {
+        if (luceneGenerationStore == null) {
+            return null;
+        }
+        try {
+            return luceneGenerationStore.getCurrentGeneration(safeRepoId).orElse(null);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
     /**
      * Executes the whole-repository single-pass pipeline (NORMAL repositories or
      * LARGE fallback).
@@ -521,11 +544,11 @@ public class IndexingServiceImpl implements IndexingService {
      * in-flight retry producers
      * submit records to a cleaned-up job.
      */
-    private int executeExistingPipeline(Path rootPath,
-                                        String safeRepoId,
-                                        List<Path> eligibleFiles,
-                                        SourceOrigin origin,
-                                        long startTime)
+    private Stage1ExecutionOutcome executeExistingPipeline(Path rootPath,
+                                                            String safeRepoId,
+                                                            List<Path> eligibleFiles,
+                                                            SourceOrigin origin,
+                                                            long startTime)
             throws IOException {
         String revision = (origin != null) ? origin.commitSha() : null;
         // [STEP 1] Parse repository source files into element chunks
@@ -784,6 +807,9 @@ public class IndexingServiceImpl implements IndexingService {
                     if (sparseState == SparseLiveState.LIVE) {
                         sparsePublished = true;
                         sparseSession = null;
+                        if (stagedSparseGenName != null) {
+                            recordStage1PublishedSafely(safeRepoId, stagedSparseGenName, origin);
+                        }
                         log.warn(
                                 "[SPARSE POST-PUBLISH WARNING] Failure after sparse generation '{}' became live for repository '{}'; retaining live stores: {}",
                                 stagedSparseGenName, safeRepoId, e.getMessage(), e);
@@ -906,7 +932,11 @@ public class IndexingServiceImpl implements IndexingService {
             repositoryManagementService.saveRepositoryStats(safeRepoId, stats);
         }
 
-        return documents.size();
+        return new Stage1ExecutionOutcome(
+                documents.size(),
+                sparsePublished && stagedSparseGenName != null
+                        ? stagedSparseGenName
+                        : resolveLiveSparseGenerationSafely(safeRepoId));
     }
 
     private enum SparseLiveState {

@@ -186,4 +186,131 @@ class Stage1ChunkHydratorTest {
                 hydrated.stream().map(ChunkMetadataView::id).toList());
         assertEquals(1, hydrated.get(0).metadata().get("startLine"));
     }
+
+    @Test
+    @DisplayName("Hydration source uses Lucene store enabled state when hydrator RetrievalConfig is null and preserves mismatch error when enabled")
+    void testHydrationSourceUsesStoreEnabledStateWithNullConfig() throws Exception {
+        Gson gson = new Gson();
+        UUID sqlDocId = UUID.fromString("00000000-0000-0000-0000-000000000099");
+        JdbcTemplate jdbc = new JdbcTemplate() {
+            @Override
+            public <T> List<T> query(String sql, RowMapper<T> rowMapper, Object... args) {
+                try {
+                    ResultSet rs = mock(ResultSet.class);
+                    when(rs.getString("doc_id")).thenReturn(sqlDocId.toString());
+                    when(rs.getString("metadata_json")).thenReturn(gson.toJson(Map.of(
+                            "repositoryId", "repo-disabled",
+                            "generationId", "gen-sql",
+                            "chunkId", "com.acme.S::CLASS",
+                            "type", "CLASS",
+                            "startLine", 1,
+                            "endLine", 5)));
+                    return List.of(rowMapper.mapRow(rs, 0));
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+            }
+        };
+
+        // 1. Store disabled + hydrator retrievalConfig == null -> falls back to SQL
+        RetrievalConfig disabledCfg = new RetrievalConfig();
+        disabledCfg.setSparseEnabled(false);
+        disabledCfg.setIndexDir(tempDir.resolve("sparse-disabled").toString());
+        LuceneDocumentMapper mapper = new LuceneDocumentMapper();
+        LuceneGenerationStore disabledStore = new LuceneGenerationStore(
+                disabledCfg, mapper, new LuceneQueryBuilder(disabledCfg));
+
+        try {
+            Stage1ChunkHydrator disabledHydrator = new Stage1ChunkHydrator(
+                    disabledStore, jdbc, new EmbeddingQueueConfig(), mapper);
+            List<ChunkMetadataView> fallbackViews = new ArrayList<>();
+            Stage1ChunkHydrator.HydrationResult fallbackRes =
+                    disabledHydrator.streamStage1Chunks("repo-disabled", "gen-sql", fallbackViews::add);
+            assertEquals(Stage1ChunkHydrator.HydrationSource.VECTOR_STORE, fallbackRes.source());
+            assertEquals(1L, fallbackRes.count());
+        } finally {
+            disabledStore.close();
+        }
+
+        // 2. Store enabled with an active generation + hydrator retrievalConfig == null -> stays on Lucene and preserves mismatch errors
+        RetrievalConfig enabledCfg = new RetrievalConfig();
+        enabledCfg.setSparseEnabled(true);
+        enabledCfg.setIndexDir(tempDir.resolve("sparse-enabled").toString());
+        LuceneGenerationStore enabledStore = new LuceneGenerationStore(
+                enabledCfg, mapper, new LuceneQueryBuilder(enabledCfg));
+        try {
+            LuceneGenerationStore.StagingSession st = enabledStore.stageGeneration("repo-disabled", "sha-1");
+            enabledStore.publishGeneration(st);
+            Stage1ChunkHydrator enabledHydrator = new Stage1ChunkHydrator(
+                    enabledStore, jdbc, new EmbeddingQueueConfig(), mapper);
+            assertThrows(LuceneGenerationStore.SparseGenerationMismatchException.class, () ->
+                    enabledHydrator.streamStage1Chunks("repo-disabled", "gen-missing", v -> {}));
+        } finally {
+            enabledStore.close();
+        }
+    }
+
+    @Test
+    @DisplayName("Enabled Lucene without repo directory falls back to vector_store SQL and supports legacy_pgvector_ NULL generationId matching")
+    void testLuceneAbsentFallbackAndLegacyNullGenerationIdSql() throws Exception {
+        Gson gson = new Gson();
+        List<String> executedSql = new ArrayList<>();
+        UUID legacyDocId = UUID.fromString("00000000-0000-0000-0000-000000000123");
+
+        JdbcTemplate jdbc = new JdbcTemplate() {
+            @Override
+            public <T> List<T> query(String sql, RowMapper<T> rowMapper, Object... args) {
+                executedSql.add(sql);
+                try {
+                    ResultSet rs = mock(ResultSet.class);
+                    when(rs.getString("doc_id")).thenReturn(legacyDocId.toString());
+                    when(rs.getString("metadata_json")).thenReturn(gson.toJson(Map.of(
+                            "repositoryId", "jp",
+                            "chunkId", "com.github.javaparser.JavaParser::CLASS",
+                            "type", "CLASS",
+                            "startLine", 1,
+                            "endLine", 50)));
+                    return List.of(rowMapper.mapRow(rs, 0));
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+            }
+        };
+
+        RetrievalConfig rc = new RetrievalConfig();
+        rc.setSparseEnabled(true);
+        rc.setIndexDir(tempDir.resolve("sparse-empty-jp").toString());
+        LuceneDocumentMapper mapper = new LuceneDocumentMapper();
+        LuceneGenerationStore store = new LuceneGenerationStore(rc, mapper, new LuceneQueryBuilder(rc));
+        try {
+            Stage1ChunkHydrator hydrator = new Stage1ChunkHydrator(
+                    store, jdbc, new EmbeddingQueueConfig(), mapper, rc);
+
+            // Lucene has no generation for "jp", and synthesized generation starts with legacy_pgvector_ -> falls back to SQL with IS NULL clause
+            List<ChunkMetadataView> views = new ArrayList<>();
+            Stage1ChunkHydrator.HydrationResult res =
+                    hydrator.streamStage1Chunks("jp", "legacy_pgvector_jp", views::add);
+
+            assertEquals(Stage1ChunkHydrator.HydrationSource.VECTOR_STORE, res.source());
+            assertEquals(1L, res.count());
+            assertEquals(legacyDocId.toString(), views.get(0).id());
+            assertTrue(executedSql.get(0).contains("(metadata->>'generationId' = ? OR metadata->>'generationId' IS NULL)"));
+
+            // Normal generation ID does not include IS NULL in SQL fallback
+            executedSql.clear();
+            Stage1ChunkHydrator.HydrationResult normalSqlRes =
+                    hydrator.streamStage1Chunks("jp", "gen-explicit-99", v -> {});
+            assertEquals(Stage1ChunkHydrator.HydrationSource.VECTOR_STORE, normalSqlRes.source());
+            assertFalse(executedSql.get(0).contains("IS NULL"));
+            assertTrue(executedSql.get(0).contains("metadata->>'generationId' = ?"));
+
+            // Once Lucene DOES publish an active generation for "jp", mismatch throws SparseGenerationMismatchException
+            LuceneGenerationStore.StagingSession st = store.stageGeneration("jp", "sha-jp");
+            store.publishGeneration(st);
+            assertThrows(LuceneGenerationStore.SparseGenerationMismatchException.class, () ->
+                    hydrator.streamStage1Chunks("jp", "gen-wrong-xyz", v -> {}));
+        } finally {
+            store.close();
+        }
+    }
 }

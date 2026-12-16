@@ -40,6 +40,7 @@ public class CodeGraphService {
     private static final long DEFAULT_STREAMING_MEMORY_BUDGET_BYTES = computeDefaultStreamingBudget();
     public static final int DEFAULT_STAGE2_BATCH_SIZE = 2_000;
     public static final int DEFAULT_STAGE2_IN_MEMORY_INVOCATION_LIMIT = 20_000;
+    public static final long DEFAULT_STAGE2_HIERARCHY_MEMORY_BUDGET_BYTES = computeDefaultStreamingBudget();
 
     private final CodeGraphExtractor extractor;
     private final CodeGraphStore store;
@@ -49,6 +50,7 @@ public class CodeGraphService {
     private volatile long streamingMemoryBudgetBytes = DEFAULT_STREAMING_MEMORY_BUDGET_BYTES;
     private volatile int stage2BatchSize = DEFAULT_STAGE2_BATCH_SIZE;
     private volatile int stage2InMemoryInvocationLimit = DEFAULT_STAGE2_IN_MEMORY_INVOCATION_LIMIT;
+    private volatile long stage2HierarchyMemoryBudgetBytes = DEFAULT_STAGE2_HIERARCHY_MEMORY_BUDGET_BYTES;
 
     private static long computeDefaultStreamingBudget() {
         long maxMem = Runtime.getRuntime().maxMemory();
@@ -80,6 +82,14 @@ public class CodeGraphService {
 
     public int getStage2InMemoryInvocationLimit() {
         return stage2InMemoryInvocationLimit;
+    }
+
+    public void setStage2HierarchyMemoryBudgetBytes(long budgetBytes) {
+        this.stage2HierarchyMemoryBudgetBytes = Math.max(256L, budgetBytes);
+    }
+
+    public long getStage2HierarchyMemoryBudgetBytes() {
+        return stage2HierarchyMemoryBudgetBytes;
     }
 
     @Autowired
@@ -842,6 +852,7 @@ public class CodeGraphService {
         private Path invocationSpillPath;
         private DataOutputStream invocationSpillOut;
         private long invocationCount = 0L;
+        private long hierarchyRetainedBytes = 0L;
         private int persistedNodeCount = 0;
         private int persistedEdgeCount = 0;
         private int nodeFlushBatchCount = 0;
@@ -1002,13 +1013,25 @@ public class CodeGraphService {
                 if (!session.isCoherentSoFar()) {
                     return;
                 }
+                String obsPath = session.catalog.intern(DocumentIdGenerator.normalizeFilePath(obs.filePath()));
                 for (CodeGraphExtractor.TypeHierarchyObservation th : obs.typeHierarchies()) {
-                    session.hierarchies.add(internHierarchy(session.catalog, th));
+                    CodeGraphExtractor.TypeHierarchyObservation directOnly = internHierarchy(session.catalog, th);
+                    long entryBytes = estimateDirectHierarchyBytes(directOnly);
+                    if (session.hierarchyRetainedBytes + entryBytes > stage2HierarchyMemoryBudgetBytes) {
+                        failStage2ToIncoherent(session,
+                                "Stage 2 hierarchy retention budget exceeded ("
+                                        + (session.hierarchyRetainedBytes + entryBytes)
+                                        + " > " + stage2HierarchyMemoryBudgetBytes + " bytes) for generation '"
+                                        + session.generationId + "'",
+                                null);
+                        return;
+                    }
+                    session.hierarchyRetainedBytes += entryBytes;
+                    session.hierarchies.add(directOnly);
                 }
                 for (CodeGraphExtractor.CallableModifiersObservation mod : obs.callableModifiers()) {
-                    CodeGraphExtractor.recordCallableFlags(session.callableFlags, mod);
+                    CodeGraphExtractor.recordCallableFlags(session.callableFlags, mod, obsPath);
                 }
-                String obsPath = session.catalog.intern(DocumentIdGenerator.normalizeFilePath(obs.filePath()));
                 for (CodeGraphExtractor.OverrideRelationObservation rel : obs.overrideRelations()) {
                     CodeGraphExtractor.OverrideRelationObservation scoped =
                             CodeGraphExtractor.normalizeOverrideRelation(rel, obsPath);
@@ -1043,7 +1066,7 @@ public class CodeGraphService {
                     tailNodes = new ArrayList<>(session.pendingNodeBatch);
                     session.pendingNodeBatch.clear();
                 }
-                closeSpillWriterLocked(session);
+                closeSpillWriterOrThrowLocked(session);
             }
             if (tailNodes != null) {
                 store.upsertStagedNodes(session.storeSession, tailNodes);
@@ -1052,25 +1075,43 @@ public class CodeGraphService {
                     session.nodeFlushBatchCount++;
                 }
             }
+            if (session.invocationSpillPath != null && !Files.exists(session.invocationSpillPath)) {
+                throw new IllegalStateException(
+                        "Stage 2 invocation spill file missing before edge resolution: " + session.invocationSpillPath);
+            }
 
             int batchLimit = Math.max(1, stage2BatchSize);
-            List<GraphEdgeRecord> edgeBuffer = new ArrayList<>(batchLimit);
+            Map<String, GraphEdgeRecord> edgeBuffer = new LinkedHashMap<>(batchLimit);
             Consumer<GraphEdgeRecord> bufferedEdgeSink = edge -> {
-                edgeBuffer.add(edge);
+                if (edge == null || edge.edgeId() == null || edge.edgeId().isBlank()) {
+                    return;
+                }
+                edgeBuffer.putIfAbsent(edge.edgeId(), edge);
                 if (edgeBuffer.size() >= batchLimit) {
-                    store.upsertStagedEdges(session.storeSession, edgeBuffer);
-                    session.persistedEdgeCount += edgeBuffer.size();
+                    store.upsertStagedEdges(session.storeSession, edgeBuffer.values());
                     session.edgeFlushBatchCount++;
                     edgeBuffer.clear();
                 }
             };
 
             Consumer<Consumer<CodeGraphExtractor.InvocationObservation>> invocationStreamer = invConsumer -> {
+                long decoded = 0L;
                 for (CodeGraphExtractor.InvocationObservation inv : session.inMemoryInvocations) {
                     invConsumer.accept(inv);
+                    decoded++;
                 }
-                if (session.invocationSpillPath != null && Files.exists(session.invocationSpillPath)) {
-                    readSpilledInvocations(session.invocationSpillPath, invConsumer);
+                if (session.invocationSpillPath != null) {
+                    if (!Files.exists(session.invocationSpillPath)) {
+                        throw new IllegalStateException(
+                                "Stage 2 invocation spill file missing: " + session.invocationSpillPath);
+                    }
+                    decoded += readSpilledInvocations(session.invocationSpillPath, invConsumer);
+                }
+                if (decoded != session.invocationCount) {
+                    throw new IllegalStateException(
+                            "Stage 2 invocation spill truncated/corrupted for '" + session.repositoryId + "'@"
+                                    + session.generationId + ": expected=" + session.invocationCount
+                                    + ", decoded=" + decoded);
                 }
             };
 
@@ -1086,16 +1127,17 @@ public class CodeGraphService {
                     bufferedEdgeSink);
 
             if (!edgeBuffer.isEmpty()) {
-                store.upsertStagedEdges(session.storeSession, edgeBuffer);
-                session.persistedEdgeCount += edgeBuffer.size();
+                store.upsertStagedEdges(session.storeSession, edgeBuffer.values());
                 session.edgeFlushBatchCount++;
                 edgeBuffer.clear();
             }
+            boolean spilled = session.invocationSpillPath != null;
+            session.persistedEdgeCount = store.countStagedEdges(session.storeSession);
             session.edgesStaged = true;
-            log.info("[STAGE2 CODE-GRAPH STAGED] Staged {} node(s) ({} batch(es)) and {} edge(s) ({} batch(es)) for '{}'@{}",
+            log.info("[STAGE-2 CODE-GRAPH STAGE] repo='{}' generation='{}' nodes={} nodeBatches={} edges={} edgeBatches={} spilled={}",
+                    session.repositoryId, session.generationId,
                     session.persistedNodeCount, session.nodeFlushBatchCount,
-                    session.persistedEdgeCount, session.edgeFlushBatchCount,
-                    session.repositoryId, session.generationId);
+                    session.persistedEdgeCount, session.edgeFlushBatchCount, spilled);
         } catch (Exception | StackOverflowError | LinkageError e) {
             failStage2ToIncoherent(session,
                     "Failed to resolve/stage Stage 2 edges for generation '" + session.generationId + "': " + e.getMessage(),
@@ -1115,11 +1157,14 @@ public class CodeGraphService {
         }
         cleanupStage2Resources(session);
         if (session.isCoherentSoFar() && session.edgesStaged) {
+            long publishStart = System.currentTimeMillis();
             try {
                 store.publishGeneration(session.storeSession);
                 session.published = true;
-                log.info("[STAGE2 CODE-GRAPH PUBLISH] Published coherent Stage 2 graph '{}' for repository '{}'",
-                        session.generationId, session.repositoryId);
+                long publishMs = System.currentTimeMillis() - publishStart;
+                log.info("[STAGE-2 CODE-GRAPH PUBLISH] repo='{}' generation='{}' nodes={} edges={} publishMs={}",
+                        session.repositoryId, session.generationId,
+                        session.persistedNodeCount, session.persistedEdgeCount, publishMs);
                 return;
             } catch (Exception e) {
                 failStage2ToIncoherent(session,
@@ -1193,18 +1238,25 @@ public class CodeGraphService {
         for (String s : th.directInterfaceFqns()) {
             directIfaces.add(catalog.intern(s));
         }
-        List<String> allAncs = new ArrayList<>(th.allAncestorFqns().size());
-        for (String s : th.allAncestorFqns()) {
-            allAncs.add(catalog.intern(s));
-        }
         return new CodeGraphExtractor.TypeHierarchyObservation(
                 catalog.intern(th.typeFqn()),
                 th.isInterface(),
                 catalog.intern(th.directSuperClassFqn()),
                 directIfaces,
-                allAncs,
+                List.of(),
                 catalog.intern(th.filePath()),
                 th.startLine());
+    }
+
+    private static long estimateDirectHierarchyBytes(CodeGraphExtractor.TypeHierarchyObservation th) {
+        if (th == null) {
+            return 0L;
+        }
+        return 96L
+                + estimateStringBytes(th.typeFqn())
+                + estimateStringBytes(th.directSuperClassFqn())
+                + estimateStringBytes(th.filePath())
+                + estimateStringListBytes(th.directInterfaceFqns());
     }
 
     private static void cleanupStage2Resources(Stage2GraphSession session) {
@@ -1212,7 +1264,7 @@ public class CodeGraphService {
             return;
         }
         synchronized (session) {
-            closeSpillWriterLocked(session);
+            closeSpillWriterQuietlyLocked(session);
             if (session.invocationSpillPath != null) {
                 try {
                     Files.deleteIfExists(session.invocationSpillPath);
@@ -1223,6 +1275,7 @@ public class CodeGraphService {
             session.pendingNodeBatch.clear();
             session.inMemoryInvocations.clear();
             session.hierarchies.clear();
+            session.hierarchyRetainedBytes = 0L;
             session.callableFlags.clear();
             session.genericOverridesBySubLogicalId.clear();
             session.genericOverridesByAncKey.clear();
@@ -1230,14 +1283,27 @@ public class CodeGraphService {
         }
     }
 
-    private static void closeSpillWriterLocked(Stage2GraphSession session) {
+    private static void closeSpillWriterOrThrowLocked(Stage2GraphSession session) {
         if (session.invocationSpillOut != null) {
             try {
-                session.invocationSpillOut.flush();
+                session.invocationSpillOut.close();
+            } catch (IOException e) {
+                throw new IllegalStateException(
+                        "Failed to flush/close Stage 2 invocation spill file " + session.invocationSpillPath, e);
+            } finally {
+                session.invocationSpillOut = null;
+            }
+        }
+    }
+
+    private static void closeSpillWriterQuietlyLocked(Stage2GraphSession session) {
+        if (session.invocationSpillOut != null) {
+            try {
                 session.invocationSpillOut.close();
             } catch (IOException ignored) {
+            } finally {
+                session.invocationSpillOut = null;
             }
-            session.invocationSpillOut = null;
         }
     }
 
@@ -1262,8 +1328,9 @@ public class CodeGraphService {
         writeNullableString(out, inv.snippet());
     }
 
-    private static void readSpilledInvocations(Path spillPath,
+    private static long readSpilledInvocations(Path spillPath,
                                                Consumer<CodeGraphExtractor.InvocationObservation> consumer) {
+        long count = 0L;
         GraphEdgeKind[] kinds = GraphEdgeKind.values();
         try (DataInputStream in = new DataInputStream(
                 new BufferedInputStream(Files.newInputStream(spillPath), 65_536))) {
@@ -1309,7 +1376,9 @@ public class CodeGraphService {
                         privateTarget,
                         finalTarget,
                         snippet));
+                count++;
             }
+            return count;
         } catch (IOException e) {
             throw new IllegalStateException("Failed to read Stage 2 invocation spill file " + spillPath, e);
         }

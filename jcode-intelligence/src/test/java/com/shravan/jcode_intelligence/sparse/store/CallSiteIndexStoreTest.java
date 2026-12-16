@@ -542,26 +542,87 @@ class CallSiteIndexStoreTest {
 
             Thread writer = new Thread(() -> {
                 try {
-                    for (int i = 0; i < 400; i++) {
+                    for (int i = 0; i < 400 && !Thread.currentThread().isInterrupted(); i++) {
                         store.addRecords(session, batch);
                         writingStarted.countDown();
                     }
+                } catch (org.apache.lucene.store.AlreadyClosedException ace) {
+                    unexpectedError.set(ace);
                 } catch (IllegalStateException expectedClosed) {
                     // Clean post-close fence rejection
                 } catch (Throwable t) {
                     unexpectedError.set(t);
                 }
-            });
-            writer.start();
-            assertTrue(writingStarted.await(5, java.util.concurrent.TimeUnit.SECONDS));
-            if (testPublish) {
-                store.publishGeneration(session);
-            } else {
+            }, "callsite-writer-" + repoId);
+            try {
+                writer.start();
+                assertTrue(writingStarted.await(5, java.util.concurrent.TimeUnit.SECONDS),
+                        "Writer thread did not start adding records in time");
+                java.util.concurrent.CompletableFuture<Void> closeFuture =
+                        java.util.concurrent.CompletableFuture.runAsync(() -> {
+                            try {
+                                if (testPublish) {
+                                    store.publishGeneration(session);
+                                } else {
+                                    store.discardGeneration(session);
+                                }
+                            } catch (Exception e) {
+                                throw new java.util.concurrent.CompletionException(e);
+                            }
+                        });
+                closeFuture.get(5, java.util.concurrent.TimeUnit.SECONDS);
+                writer.join(5000);
+                assertFalse(writer.isAlive(),
+                        "Writer thread did not terminate within 5s after session close");
+                assertNull(unexpectedError.get(),
+                        "Concurrent addRecords must never throw AlreadyClosedException: " + unexpectedError.get());
+            } finally {
+                if (writer.isAlive()) {
+                    writer.interrupt();
+                    writer.join(1000);
+                }
                 store.discardGeneration(session);
             }
-            writer.join(5000);
-            assertNull(unexpectedError.get(),
-                    "Concurrent addRecords must never throw AlreadyClosedException: " + unexpectedError.get());
+        }
+    }
+
+    @Test
+    @DisplayName("stageGeneration acquires repo lock before creating stage-* dir so concurrent sweepOrphanedStagingDirs never deletes active staging")
+    void testConcurrentStageGenerationVsSweepNeverDeletesActiveStagingDir() throws Exception {
+        String repoId = "repo-stage-sweep-race";
+        java.util.concurrent.CountDownLatch startGate = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicReference<Throwable> failure = new java.util.concurrent.atomic.AtomicReference<>();
+
+        Thread sweeper = new Thread(() -> {
+            try {
+                assertTrue(startGate.await(5, java.util.concurrent.TimeUnit.SECONDS));
+                for (int i = 0; i < 30; i++) {
+                    store.sweepOrphanedStagingDirs();
+                }
+            } catch (Throwable t) {
+                failure.set(t);
+            }
+        }, "callsite-sweeper-race");
+
+        sweeper.start();
+        startGate.countDown();
+        try {
+            for (int i = 0; i < 15; i++) {
+                var session = store.stageGeneration(repoId, "g-race-" + i, "sparse-" + i, "rev1");
+                store.addRecords(session, List.of(callRecord(
+                        CallKind.METHOD_CALL, repoId, "src/A.java", 10 + i, "A", "run",
+                        "b.ping()", "ping", "com.example.B", "B", List.of(), List.of(), false, true)));
+                store.publishGeneration(session);
+            }
+            sweeper.join(5000);
+            assertFalse(sweeper.isAlive(), "Sweeper thread must finish within 5s");
+            assertNull(failure.get());
+            assertEquals(CallSiteIndexStore.IndexStatus.READY, store.inspectRepository(repoId).status());
+        } finally {
+            if (sweeper.isAlive()) {
+                sweeper.interrupt();
+                sweeper.join(1000);
+            }
         }
     }
 }

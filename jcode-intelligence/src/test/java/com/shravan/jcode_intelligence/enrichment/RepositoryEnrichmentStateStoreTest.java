@@ -268,11 +268,13 @@ class RepositoryEnrichmentStateStoreTest {
         CallSiteIndexStore callSiteStore = new CallSiteIndexStore(tempDir.resolve("call-sites"), luceneStore);
         CodeGraphService mockGraphService = mock(CodeGraphService.class);
         StructuralEnrichmentService mockEnrichmentService = mock(StructuralEnrichmentService.class);
-        when(mockEnrichmentService.enrichWithWorkspace(eq("git-demo-graph"), any(Path.class)))
+        when(mockEnrichmentService.enrichWithWorkspace(eq("git-demo-graph"), any(Path.class), anyString()))
                 .thenAnswer(inv -> {
                     Path workspace = inv.getArgument(1);
+                    String expectedSparse = inv.getArgument(2);
                     assertTrue(Files.isDirectory(workspace), "Workspace must exist prior to temp clone cleanup");
                     String sparseGen = luceneStore.getCurrentGeneration("git-demo-graph").orElseThrow();
+                    assertEquals(sparseGen, expectedSparse);
                     enrichmentStateStore.tryMarkBuilding("git-demo-graph", sparseGen);
                     enrichmentStateStore.markCompleted(
                             "git-demo-graph", sparseGen, EnrichmentStatus.READY, "cs-gen-1", sparseGen, null);
@@ -313,7 +315,7 @@ class RepositoryEnrichmentStateStoreTest {
             assertEquals(expectedSha, graphState.commitSha());
             assertEquals(graphSparseGen, graphState.sparseGenerationId());
             assertEquals(EnrichmentStatus.READY, graphState.enrichmentStatus());
-            verify(mockEnrichmentService).enrichWithWorkspace(eq("git-demo-graph"), any(Path.class));
+            verify(mockEnrichmentService).enrichWithWorkspace(eq("git-demo-graph"), any(Path.class), eq(graphSparseGen));
         } finally {
             callSiteStore.close();
             luceneStore.close();

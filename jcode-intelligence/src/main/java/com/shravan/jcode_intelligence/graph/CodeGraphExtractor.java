@@ -43,6 +43,8 @@ public class CodeGraphExtractor {
     private static final Logger log = LoggerFactory.getLogger(CodeGraphExtractor.class);
     private static final int MAX_SNIPPET_LENGTH = 240;
 
+    private static final int MAX_IN_MEMORY_EDGE_DEDUP = 4_096;
+
     private final MetadataExtractor metadataExtractor;
 
     public CodeGraphExtractor() {
@@ -134,10 +136,19 @@ public class CodeGraphExtractor {
             boolean isStatic,
             boolean isPrivate,
             boolean isFinal,
-            boolean isPackagePrivate
+            boolean isPackagePrivate,
+            String filePath
     ) {
         public CallableModifiersObservation(String logicalChunkId, boolean isStatic, boolean isPrivate, boolean isFinal) {
-            this(logicalChunkId, isStatic, isPrivate, isFinal, false);
+            this(logicalChunkId, isStatic, isPrivate, isFinal, false, null);
+        }
+
+        public CallableModifiersObservation(String logicalChunkId,
+                                            boolean isStatic,
+                                            boolean isPrivate,
+                                            boolean isFinal,
+                                            boolean isPackagePrivate) {
+            this(logicalChunkId, isStatic, isPrivate, isFinal, isPackagePrivate, null);
         }
     }
 
@@ -439,11 +450,11 @@ public class CodeGraphExtractor {
                 continue;
             }
             allHierarchies.addAll(obs.typeHierarchies());
+            String obsPath = DocumentIdGenerator.normalizeFilePath(obs.filePath());
             for (CallableModifiersObservation mod : obs.callableModifiers()) {
-                recordCallableFlags(callableFlags, mod);
+                recordCallableFlags(callableFlags, mod, obsPath);
             }
             allInvocations.addAll(obs.invocations());
-            String obsPath = DocumentIdGenerator.normalizeFilePath(obs.filePath());
             for (OverrideRelationObservation rel : obs.overrideRelations()) {
                 OverrideRelationObservation scopedRel = normalizeOverrideRelation(rel, obsPath);
                 genericOverridesBySubLogicalId
@@ -493,34 +504,10 @@ public class CodeGraphExtractor {
         catalog.finalizeIndex();
 
         Map<String, Set<SlimNode>> subtypesByAncestorNodeId = new HashMap<>();
-        Map<TypeHierarchyObservation, List<String>> orderedAncestorsByObs = new LinkedHashMap<>();
-
-        if (allHierarchies != null) {
-            for (TypeHierarchyObservation th : allHierarchies) {
-                SlimNode subTypeNode = catalog.findTypeNode(th.typeFqn(), th.filePath());
-                if (subTypeNode == null) {
-                    continue;
-                }
-                List<String> internalAncestors = new ArrayList<>();
-                for (String anc : th.allAncestorFqns()) {
-                    if (!anc.equals(th.typeFqn()) && catalog.typeNodesByFqn.containsKey(anc)) {
-                        internalAncestors.add(anc);
-                        SlimNode ancNode = catalog.findTypeNodeForContext(
-                                anc, th.filePath(), subTypeNode.packageName());
-                        if (ancNode != null) {
-                            subtypesByAncestorNodeId
-                                    .computeIfAbsent(ancNode.nodeId(), k -> new LinkedHashSet<>())
-                                    .add(subTypeNode);
-                        }
-                    }
-                }
-                orderedAncestorsByObs.put(th, internalAncestors);
-            }
-        }
 
         // Phase 1 & 2: EXTENDS / IMPLEMENTS / OVERRIDES deduplicated tightly within this phase
-        Set<String> hierarchyAndOverrideSeen = new HashSet<>();
-        if (allHierarchies != null) {
+        Set<String> hierarchyAndOverrideSeen = newBoundedEdgeIdSet(MAX_IN_MEMORY_EDGE_DEDUP);
+        if (allHierarchies != null && !allHierarchies.isEmpty()) {
             // 1. Type hierarchy edges (EXTENDS, IMPLEMENTS)
             for (TypeHierarchyObservation th : allHierarchies) {
                 SlimNode subTypeNode = catalog.findTypeNode(th.typeFqn(), th.filePath());
@@ -549,82 +536,102 @@ public class CodeGraphExtractor {
                     }
                 }
             }
-        }
 
-        // 2. Method OVERRIDES edges (scoped per subtype declaration & module/file path)
-        for (Map.Entry<TypeHierarchyObservation, List<String>> entry : orderedAncestorsByObs.entrySet()) {
-            TypeHierarchyObservation th = entry.getKey();
-            SlimNode subTypeNode = catalog.findTypeNode(th.typeFqn(), th.filePath());
-            if (subTypeNode == null) {
-                continue;
-            }
-            String subFqn = th.typeFqn();
-            List<String> ancestors = entry.getValue();
-            List<SlimNode> subMethods = catalog.findMethodsForTypeNode(subFqn, subTypeNode);
-            for (SlimNode subMethod : subMethods) {
-                if (subMethod.identityKey() == null || subMethod.identityKey().isBlank()) {
-                    continue;
-                }
-                String logicalId = firstNonBlank(subMethod.logicalId(), subMethod.chunkId());
-                byte subFlags = callableFlags != null ? callableFlags.getOrDefault(logicalId, (byte) 0) : 0;
-                if (isStaticOrPrivate(subFlags)) {
-                    continue;
-                }
-                Set<String> emittedAncIds = new HashSet<>();
-                for (String ancFqn : ancestors) {
-                    SlimNode ancMethod = catalog.findCallableNode(
-                            ancFqn, ChunkType.METHOD.name(), subMethod.identityKey(),
-                            subMethod.filePath(), subMethod.packageName());
-                    if (ancMethod == null || ancMethod.nodeId().equals(subMethod.nodeId())) {
-                        continue;
-                    }
-                    byte ancFlags = callableFlags != null
-                            ? callableFlags.getOrDefault(firstNonBlank(ancMethod.logicalId(), ancMethod.chunkId()), (byte) 0)
-                            : 0;
-                    if (!isOverrideEligible(ancMethod, ancFlags, subMethod, subFlags)) {
-                        continue;
-                    }
-                    if (emittedAncIds.add(ancMethod.nodeId())) {
-                        emitEdge(edgeSink, hierarchyAndOverrideSeen, repo, gen, subMethod, ancMethod,
-                                GraphEdgeKind.OVERRIDES, "OVERRIDE",
-                                subMethod.filePath(), subMethod.startLine(), 0, ancFqn, subMethod.identityKey(),
-                                subMethod.className() + "." + subMethod.identityKey() + " overrides " + ancMethod.className());
-                    }
-                }
-                if (genericOverridesBySubLogicalId != null) {
-                    for (OverrideRelationObservation rel : genericOverridesBySubLogicalId.getOrDefault(logicalId, List.of())) {
-                        if (!matchesOverridePath(subMethod, rel)) {
-                            continue;
+            // Index direct hierarchies temporarily to compute transitive closure per type without retaining allAncestorFqns
+            Map<String, List<TypeHierarchyObservation>> hierarchiesByFqn = null;
+            for (TypeHierarchyObservation th : allHierarchies) {
+                if (th.allAncestorFqns() == null || th.allAncestorFqns().isEmpty()) {
+                    if (hierarchiesByFqn == null) {
+                        hierarchiesByFqn = new HashMap<>(allHierarchies.size());
+                        for (TypeHierarchyObservation h : allHierarchies) {
+                            hierarchiesByFqn.computeIfAbsent(h.typeFqn(), k -> new ArrayList<>(1)).add(h);
                         }
+                    }
+                    break;
+                }
+            }
+
+            // 2. Method OVERRIDES edges & ancestor->subtype index (computed per type and immediately discarded)
+            for (TypeHierarchyObservation th : allHierarchies) {
+                SlimNode subTypeNode = catalog.findTypeNode(th.typeFqn(), th.filePath());
+                if (subTypeNode == null) {
+                    continue;
+                }
+                List<String> ancestors = resolveTransitiveInternalAncestors(th, subTypeNode, hierarchiesByFqn, catalog);
+                for (String anc : ancestors) {
+                    SlimNode ancNode = catalog.findTypeNodeForContext(
+                            anc, th.filePath(), subTypeNode.packageName());
+                    if (ancNode != null) {
+                        subtypesByAncestorNodeId
+                                .computeIfAbsent(ancNode.nodeId(), k -> new LinkedHashSet<>())
+                                .add(subTypeNode);
+                    }
+                }
+                String subFqn = th.typeFqn();
+                List<SlimNode> subMethods = catalog.findMethodsForTypeNode(subFqn, subTypeNode);
+                for (SlimNode subMethod : subMethods) {
+                    if (subMethod.identityKey() == null || subMethod.identityKey().isBlank()) {
+                        continue;
+                    }
+                    String logicalId = firstNonBlank(subMethod.logicalId(), subMethod.chunkId());
+                    byte subFlags = getCallableFlags(callableFlags, subMethod);
+                    if (isStaticOrPrivate(subFlags)) {
+                        continue;
+                    }
+                    Set<String> emittedAncIds = new HashSet<>();
+                    for (String ancFqn : ancestors) {
                         SlimNode ancMethod = catalog.findCallableNode(
-                                rel.ancOwnerFqn(), ChunkType.METHOD.name(), rel.ancIdentityKey(),
+                                ancFqn, ChunkType.METHOD.name(), subMethod.identityKey(),
                                 subMethod.filePath(), subMethod.packageName());
                         if (ancMethod == null || ancMethod.nodeId().equals(subMethod.nodeId())) {
                             continue;
                         }
-                        byte ancFlags = callableFlags != null
-                                ? callableFlags.getOrDefault(firstNonBlank(ancMethod.logicalId(), ancMethod.chunkId()), (byte) 0)
-                                : 0;
+                        byte ancFlags = getCallableFlags(callableFlags, ancMethod);
                         if (!isOverrideEligible(ancMethod, ancFlags, subMethod, subFlags)) {
                             continue;
                         }
                         if (emittedAncIds.add(ancMethod.nodeId())) {
                             emitEdge(edgeSink, hierarchyAndOverrideSeen, repo, gen, subMethod, ancMethod,
                                     GraphEdgeKind.OVERRIDES, "OVERRIDE",
-                                    subMethod.filePath(), subMethod.startLine(), 0, rel.ancOwnerFqn(), rel.ancIdentityKey(),
+                                    subMethod.filePath(), subMethod.startLine(), 0, ancFqn, subMethod.identityKey(),
                                     subMethod.className() + "." + subMethod.identityKey() + " overrides " + ancMethod.className());
+                        }
+                    }
+                    if (genericOverridesBySubLogicalId != null) {
+                        for (OverrideRelationObservation rel : genericOverridesBySubLogicalId.getOrDefault(logicalId, List.of())) {
+                            if (!matchesOverridePath(subMethod, rel)) {
+                                continue;
+                            }
+                            SlimNode ancMethod = catalog.findCallableNode(
+                                    rel.ancOwnerFqn(), ChunkType.METHOD.name(), rel.ancIdentityKey(),
+                                    subMethod.filePath(), subMethod.packageName());
+                            if (ancMethod == null || ancMethod.nodeId().equals(subMethod.nodeId())) {
+                                continue;
+                            }
+                            byte ancFlags = getCallableFlags(callableFlags, ancMethod);
+                            if (!isOverrideEligible(ancMethod, ancFlags, subMethod, subFlags)) {
+                                continue;
+                            }
+                            if (emittedAncIds.add(ancMethod.nodeId())) {
+                                emitEdge(edgeSink, hierarchyAndOverrideSeen, repo, gen, subMethod, ancMethod,
+                                        GraphEdgeKind.OVERRIDES, "OVERRIDE",
+                                        subMethod.filePath(), subMethod.startLine(), 0, rel.ancOwnerFqn(), rel.ancIdentityKey(),
+                                        subMethod.className() + "." + subMethod.identityKey() + " overrides " + ancMethod.className());
+                            }
                         }
                     }
                 }
             }
+            if (hierarchiesByFqn != null) {
+                hierarchiesByFqn.clear();
+            }
         }
         hierarchyAndOverrideSeen.clear();
-        orderedAncestorsByObs.clear();
 
         // 3. Call / constructor / method-ref / static / chain / var / interface dispatch & fan-out edges
         if (invocationStreamer != null) {
             final String[] currentNormFileHolder = { null };
-            final Set<String> seenInCurrentFile = new HashSet<>();
+            final Set<String> seenInCurrentFile = newBoundedEdgeIdSet(MAX_IN_MEMORY_EDGE_DEDUP);
             invocationStreamer.accept(inv -> {
                 if (inv == null) {
                     return;
@@ -705,9 +712,7 @@ public class CodeGraphExtractor {
                 }
             }
 
-            byte targetFlags = callableFlags != null
-                    ? callableFlags.getOrDefault(firstNonBlank(targetNode.logicalId(), targetNode.chunkId()), (byte) 0)
-                    : 0;
+            byte targetFlags = getCallableFlags(callableFlags, targetNode);
             Map<String, SlimNode> concreteCandidates = new LinkedHashMap<>();
             for (SlimNode subNode : allowedSubtypeNodes) {
                 String subTypeFqn = extractOwnerFqnFromChunkId(subNode.chunkId());
@@ -737,9 +742,7 @@ public class CodeGraphExtractor {
                 if (concreteTarget.nodeId().equals(targetNode.nodeId())) {
                     continue;
                 }
-                byte subFlags = callableFlags != null
-                        ? callableFlags.getOrDefault(firstNonBlank(concreteTarget.logicalId(), concreteTarget.chunkId()), (byte) 0)
-                        : 0;
+                byte subFlags = getCallableFlags(callableFlags, concreteTarget);
                 if (!isOverrideEligible(targetNode, targetFlags, concreteTarget, subFlags)) {
                     continue;
                 }
@@ -768,6 +771,12 @@ public class CodeGraphExtractor {
     private static final byte FLAG_PACKAGE_PRIVATE = 8;
 
     static void recordCallableFlags(Map<String, Byte> flagMap, CallableModifiersObservation mod) {
+        recordCallableFlags(flagMap, mod, null);
+    }
+
+    static void recordCallableFlags(Map<String, Byte> flagMap,
+                                    CallableModifiersObservation mod,
+                                    String fallbackFilePath) {
         if (flagMap == null || mod == null || mod.logicalChunkId() == null) {
             return;
         }
@@ -776,11 +785,120 @@ public class CodeGraphExtractor {
         if (mod.isPrivate()) flags |= FLAG_PRIVATE;
         if (mod.isFinal()) flags |= FLAG_FINAL;
         if (mod.isPackagePrivate()) flags |= FLAG_PACKAGE_PRIVATE;
+        String normPath = DocumentIdGenerator.normalizeFilePath(firstNonBlank(mod.filePath(), fallbackFilePath));
+        String key = callableFlagsKey(normPath, mod.logicalChunkId());
         if (flags == 0) {
-            flagMap.remove(mod.logicalChunkId());
+            flagMap.remove(key);
         } else {
-            flagMap.put(mod.logicalChunkId(), flags);
+            flagMap.put(key, flags);
         }
+    }
+
+    static String callableFlagsKey(String normalizedPath, String logicalId) {
+        if (logicalId == null) {
+            return null;
+        }
+        return (normalizedPath != null && !normalizedPath.isBlank())
+                ? normalizedPath + "\u0000" + logicalId
+                : logicalId;
+    }
+
+    private static byte getCallableFlags(Map<String, Byte> callableFlags, SlimNode node) {
+        if (callableFlags == null || callableFlags.isEmpty() || node == null) {
+            return 0;
+        }
+        String logicalId = firstNonBlank(node.logicalId(), node.chunkId());
+        if (logicalId == null) {
+            return 0;
+        }
+        String normPath = DocumentIdGenerator.normalizeFilePath(node.filePath());
+        String scopedKey = callableFlagsKey(normPath, logicalId);
+        return callableFlags.getOrDefault(scopedKey, (byte) 0);
+    }
+
+    private static List<String> resolveTransitiveInternalAncestors(
+            TypeHierarchyObservation root,
+            SlimNode rootTypeNode,
+            Map<String, List<TypeHierarchyObservation>> hierarchiesByFqn,
+            SlimNodeCatalog catalog) {
+        if (root.allAncestorFqns() != null && !root.allAncestorFqns().isEmpty()) {
+            List<String> internalAncestors = new ArrayList<>();
+            for (String anc : root.allAncestorFqns()) {
+                if (!anc.equals(root.typeFqn()) && catalog.typeNodesByFqn.containsKey(anc)) {
+                    internalAncestors.add(anc);
+                }
+            }
+            return internalAncestors;
+        }
+        List<String> internalAncestors = new ArrayList<>();
+        Set<String> visitedFqns = new HashSet<>();
+        visitedFqns.add(root.typeFqn());
+        ArrayDeque<TypeHierarchyObservation> queue = new ArrayDeque<>();
+        queue.add(root);
+        while (!queue.isEmpty()) {
+            TypeHierarchyObservation current = queue.poll();
+            List<String> directParents = new ArrayList<>(1 + current.directInterfaceFqns().size());
+            if (current.directSuperClassFqn() != null && !current.directSuperClassFqn().isBlank()) {
+                directParents.add(current.directSuperClassFqn());
+            }
+            directParents.addAll(current.directInterfaceFqns());
+            for (String parentFqn : directParents) {
+                if (!visitedFqns.add(parentFqn)) {
+                    continue;
+                }
+                if (catalog.typeNodesByFqn.containsKey(parentFqn)) {
+                    internalAncestors.add(parentFqn);
+                }
+                if (hierarchiesByFqn != null) {
+                    TypeHierarchyObservation parentObs = findScopedHierarchy(
+                            hierarchiesByFqn.get(parentFqn), current.filePath(), rootTypeNode.packageName(),
+                            catalog, parentFqn);
+                    if (parentObs != null) {
+                        queue.add(parentObs);
+                    }
+                }
+            }
+        }
+        return internalAncestors;
+    }
+
+    private static TypeHierarchyObservation findScopedHierarchy(
+            List<TypeHierarchyObservation> candidates,
+            String referenceFilePath,
+            String referencePackage,
+            SlimNodeCatalog catalog,
+            String parentFqn) {
+        if (candidates == null || candidates.isEmpty()) {
+            return null;
+        }
+        if (candidates.size() == 1 || referenceFilePath == null || referenceFilePath.isBlank()) {
+            return candidates.get(0);
+        }
+        SlimNode parentNode = catalog.findTypeNodeForContext(parentFqn, referenceFilePath, referencePackage);
+        if (parentNode != null && parentNode.filePath() != null) {
+            String targetPath = DocumentIdGenerator.normalizeFilePath(parentNode.filePath());
+            for (TypeHierarchyObservation cand : candidates) {
+                if (Objects.equals(targetPath, DocumentIdGenerator.normalizeFilePath(cand.filePath()))) {
+                    return cand;
+                }
+            }
+        }
+        String normRefPath = DocumentIdGenerator.normalizeFilePath(referenceFilePath);
+        for (TypeHierarchyObservation cand : candidates) {
+            if (Objects.equals(normRefPath, DocumentIdGenerator.normalizeFilePath(cand.filePath()))) {
+                return cand;
+            }
+        }
+        String refMod = extractModulePrefix(normRefPath, referencePackage);
+        if (refMod != null) {
+            for (TypeHierarchyObservation cand : candidates) {
+                String candMod = extractModulePrefix(DocumentIdGenerator.normalizeFilePath(cand.filePath()), null);
+                if (refMod.equals(candMod)) {
+                    return cand;
+                }
+            }
+        }
+        return null;
     }
 
     private static boolean isStaticOrPrivate(byte flags) {
@@ -896,11 +1014,12 @@ public class CodeGraphExtractor {
         } catch (Exception | StackOverflowError | LinkageError ignored) {
         }
 
+        String normDeclPath = DocumentIdGenerator.normalizeFilePath(filePath);
         for (MethodDeclaration m : type.getMethods()) {
             String key = metadataExtractor.getMethodIdentityKey(m);
             String logicalId = typeChunkId + "::" + ChunkType.METHOD.name() + "::" + key;
             boolean isPkgPrivate = !inInterface && !m.isPublic() && !m.isProtected() && !m.isPrivate();
-            out.add(new CallableModifiersObservation(logicalId, m.isStatic(), m.isPrivate(), m.isFinal(), isPkgPrivate));
+            out.add(new CallableModifiersObservation(logicalId, m.isStatic(), m.isPrivate(), m.isFinal(), isPkgPrivate, normDeclPath));
 
             if (!m.isStatic() && !m.isPrivate() && typeResolved != null) {
                 collectGenericOverridesForMethod(m, logicalId, typeFqn, filePath, typeResolved, overrideOut);
@@ -910,14 +1029,14 @@ public class CodeGraphExtractor {
             String key = metadataExtractor.getConstructorIdentityKey(c);
             String logicalId = typeChunkId + "::" + ChunkType.CONSTRUCTOR.name() + "::" + key;
             boolean isPkgPrivate = !c.isPublic() && !c.isProtected() && !c.isPrivate();
-            out.add(new CallableModifiersObservation(logicalId, false, c.isPrivate(), false, isPkgPrivate));
+            out.add(new CallableModifiersObservation(logicalId, false, c.isPrivate(), false, isPkgPrivate, normDeclPath));
         }
         if (type instanceof RecordDeclaration rd) {
             for (CompactConstructorDeclaration cc : rd.getCompactConstructors()) {
                 String key = metadataExtractor.getCompactConstructorIdentityKey(cc);
                 String logicalId = typeChunkId + "::" + ChunkType.CONSTRUCTOR.name() + "::" + key;
                 boolean isPkgPrivate = !cc.isPublic() && !cc.isProtected() && !cc.isPrivate();
-                out.add(new CallableModifiersObservation(logicalId, false, cc.isPrivate(), false, isPkgPrivate));
+                out.add(new CallableModifiersObservation(logicalId, false, cc.isPrivate(), false, isPkgPrivate, normDeclPath));
             }
         }
     }
@@ -2030,7 +2149,8 @@ public class CodeGraphExtractor {
     /**
      * Memory-compact structural node catalog for Stage 2 cross-file edge resolution.
      * Omits heavy metadata ({@code signature}, {@code superClass}, {@code interfaces}, {@code modifiers}),
-     * skips non-structural {@code PACKAGE} and {@code FIELD} nodes, and interns repeated path/package/type strings.
+     * skips non-structural {@code PACKAGE} nodes, retains a minimal {@code FIELD} projection strictly
+     * in {@code byChunkId} for field-initializer source lookup, and interns repeated path/package/type strings.
      */
     public static final class SlimNodeCatalog {
         private Map<String, String> stringPool = new HashMap<>();
@@ -2068,6 +2188,26 @@ public class CodeGraphExtractor {
                 return;
             }
             String type = node.nodeType();
+            boolean isField = ChunkType.FIELD.name().equals(type);
+            if (isField) {
+                SlimNode compactField = new SlimNode(
+                        node.nodeId(),
+                        node.chunkId(),
+                        null,
+                        null,
+                        intern(type),
+                        intern(node.packageName()),
+                        null,
+                        null,
+                        null,
+                        intern(node.filePath()),
+                        0,
+                        0);
+                byChunkId.computeIfAbsent(compactField.chunkId(), k -> new ArrayList<>(1)).add(compactField);
+                structuralNodeCount++;
+                sorted = false;
+                return;
+            }
             boolean isType = ChunkType.CLASS.name().equals(type)
                     || ChunkType.INTERFACE.name().equals(type)
                     || ChunkType.ENUM.name().equals(type)
@@ -2386,6 +2526,16 @@ public class CodeGraphExtractor {
             return nodePath == null || nodePath.isBlank();
         }
         return normInvPath.equals(nodePath);
+    }
+
+    private static Set<String> newBoundedEdgeIdSet(int maxCapacity) {
+        int cap = Math.max(1, maxCapacity);
+        return Collections.newSetFromMap(new LinkedHashMap<>(Math.min(cap, 256), 0.75f, false) {
+            @Override
+            protected boolean removeEldestEntry(Map.Entry<String, Boolean> eldest) {
+                return size() > cap;
+            }
+        });
     }
 
     private static void emitEdge(Consumer<GraphEdgeRecord> sink,

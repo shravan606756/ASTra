@@ -1,6 +1,7 @@
 package com.shravan.jcode_intelligence.graph;
 
 import com.shravan.jcode_intelligence.config.RetrievalConfig;
+import com.shravan.jcode_intelligence.enrichment.ChunkMetadataView;
 import com.shravan.jcode_intelligence.sparse.store.LuceneGenerationStore;
 import com.shravan.jcode_intelligence.util.DocumentIdGenerator;
 import org.slf4j.Logger;
@@ -11,10 +12,19 @@ import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Service;
 
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.EOFException;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Consumer;
 
 /**
  * Coordinates extraction, generation-isolated staging, atomic publication, coherence checking,
@@ -28,6 +38,8 @@ public class CodeGraphService {
     private static final int DEFAULT_MAX_STREAMING_NODES = 100_000;
     private static final int DEFAULT_STARTUP_WARM_REPOSITORIES = 8;
     private static final long DEFAULT_STREAMING_MEMORY_BUDGET_BYTES = computeDefaultStreamingBudget();
+    public static final int DEFAULT_STAGE2_BATCH_SIZE = 2_000;
+    public static final int DEFAULT_STAGE2_IN_MEMORY_INVOCATION_LIMIT = 20_000;
 
     private final CodeGraphExtractor extractor;
     private final CodeGraphStore store;
@@ -35,6 +47,8 @@ public class CodeGraphService {
     private final RetrievalConfig retrievalConfig;
     private volatile int maxStreamingNodes = DEFAULT_MAX_STREAMING_NODES;
     private volatile long streamingMemoryBudgetBytes = DEFAULT_STREAMING_MEMORY_BUDGET_BYTES;
+    private volatile int stage2BatchSize = DEFAULT_STAGE2_BATCH_SIZE;
+    private volatile int stage2InMemoryInvocationLimit = DEFAULT_STAGE2_IN_MEMORY_INVOCATION_LIMIT;
 
     private static long computeDefaultStreamingBudget() {
         long maxMem = Runtime.getRuntime().maxMemory();
@@ -50,6 +64,22 @@ public class CodeGraphService {
 
     public void setStreamingMemoryBudgetBytes(long streamingMemoryBudgetBytes) {
         this.streamingMemoryBudgetBytes = Math.max(1024L, streamingMemoryBudgetBytes);
+    }
+
+    public void setStage2BatchSize(int stage2BatchSize) {
+        this.stage2BatchSize = Math.max(1, stage2BatchSize);
+    }
+
+    public int getStage2BatchSize() {
+        return stage2BatchSize;
+    }
+
+    public void setStage2InMemoryInvocationLimit(int limit) {
+        this.stage2InMemoryInvocationLimit = Math.max(0, limit);
+    }
+
+    public int getStage2InMemoryInvocationLimit() {
+        return stage2InMemoryInvocationLimit;
     }
 
     @Autowired
@@ -121,6 +151,7 @@ public class CodeGraphService {
         private GraphStagingSession storeSession;
         private String incoherenceReason;
         private boolean edgesStaged;
+        private volatile boolean published;
 
         private long initialGenerationSeq = -1L;
 
@@ -146,6 +177,10 @@ public class CodeGraphService {
 
         public boolean isReadyToPublish() {
             return storeSession != null && edgesStaged && incoherenceReason == null;
+        }
+
+        public boolean isPublished() {
+            return published;
         }
 
         public String getIncoherenceReason() {
@@ -241,6 +276,7 @@ public class CodeGraphService {
         if (handle.isReadyToPublish()) {
             try {
                 store.publishGeneration(handle.storeSession);
+                handle.published = true;
                 log.info("[CODE-GRAPH PUBLISH] Published coherent graph generation '{}' for repository '{}'",
                         handle.generationId, handle.repositoryId);
                 return;
@@ -287,6 +323,7 @@ public class CodeGraphService {
         private final Map<String, CodeGraphExtractor.FileObservations> observationsByPath = new ConcurrentHashMap<>();
         private volatile String incoherenceReason;
         private volatile boolean edgesStaged;
+        private volatile boolean published;
         private long initialGenerationSeq = -1L;
         private long estimatedRetainedBytes;
 
@@ -316,6 +353,10 @@ public class CodeGraphService {
 
         public boolean isCoherentSoFar() {
             return storeSession != null && incoherenceReason == null;
+        }
+
+        public boolean isPublished() {
+            return published;
         }
     }
 
@@ -456,6 +497,7 @@ public class CodeGraphService {
         if (session.isCoherentSoFar() && session.edgesStaged) {
             try {
                 store.publishGeneration(session.storeSession);
+                session.published = true;
                 log.info("[STREAMING CODE-GRAPH PUBLISH] Published coherent graph generation '{}' for repository '{}'",
                         session.generationId, session.repositoryId);
                 return;
@@ -776,6 +818,528 @@ public class CodeGraphService {
 
     public int deleteRepositoryGraph(String repositoryId) {
         return store.deleteRepositoryGraph(repositoryId);
+    }
+
+    // ── Monolithic-Scale Stage 2 Session (SlimNodeCatalog + Batched Persistence + Spill) ──
+
+    public static final class Stage2GraphSession {
+        private final String repositoryId;
+        private final String generationId;
+        private final String jobId;
+        private final String sparseGenerationId;
+        private final String revision;
+        private GraphStagingSession storeSession;
+        private long initialGenerationSeq = -1L;
+
+        private final CodeGraphExtractor.SlimNodeCatalog catalog = new CodeGraphExtractor.SlimNodeCatalog();
+        private final List<CodeGraphExtractor.TypeHierarchyObservation> hierarchies = new ArrayList<>();
+        private final Map<String, Byte> callableFlags = new HashMap<>();
+        private final Map<String, List<CodeGraphExtractor.OverrideRelationObservation>> genericOverridesBySubLogicalId = new HashMap<>();
+        private final Map<String, List<CodeGraphExtractor.OverrideRelationObservation>> genericOverridesByAncKey = new HashMap<>();
+        private final List<GraphNodeRecord> pendingNodeBatch;
+        private final List<CodeGraphExtractor.InvocationObservation> inMemoryInvocations = new ArrayList<>();
+
+        private Path invocationSpillPath;
+        private DataOutputStream invocationSpillOut;
+        private long invocationCount = 0L;
+        private int persistedNodeCount = 0;
+        private int persistedEdgeCount = 0;
+        private int nodeFlushBatchCount = 0;
+        private int edgeFlushBatchCount = 0;
+        private volatile String incoherenceReason;
+        private volatile boolean edgesStaged;
+        private volatile boolean published;
+
+        private Stage2GraphSession(String repositoryId,
+                                   String generationId,
+                                   String jobId,
+                                   String sparseGenerationId,
+                                   String revision,
+                                   int batchCapacity) {
+            this.repositoryId = repositoryId;
+            this.generationId = generationId;
+            this.jobId = jobId;
+            this.sparseGenerationId = sparseGenerationId;
+            this.revision = revision;
+            this.pendingNodeBatch = new ArrayList<>(Math.max(1, batchCapacity));
+        }
+
+        public String getRepositoryId() {
+            return repositoryId;
+        }
+
+        public String getGenerationId() {
+            return generationId;
+        }
+
+        public boolean isCoherentSoFar() {
+            return storeSession != null && incoherenceReason == null;
+        }
+
+        public boolean isPublished() {
+            return published;
+        }
+
+        public String getIncoherenceReason() {
+            return incoherenceReason;
+        }
+
+        public int getPersistedNodeCount() {
+            return persistedNodeCount;
+        }
+
+        public int getPersistedEdgeCount() {
+            return persistedEdgeCount;
+        }
+
+        public int getNodeFlushBatchCount() {
+            return nodeFlushBatchCount;
+        }
+
+        public int getEdgeFlushBatchCount() {
+            return edgeFlushBatchCount;
+        }
+
+        public int getStructuralCatalogSize() {
+            return catalog.size();
+        }
+    }
+
+    /**
+     * Opens a streaming Stage 2 code-graph staging session bound to {@code sparseGenerationId}
+     * without retaining full node objects in memory.
+     */
+    public Stage2GraphSession startStage2Session(String repositoryId,
+                                                 String generationId,
+                                                 String jobId,
+                                                 String sparseGenerationId,
+                                                 String revision) {
+        String repo = requireRepo(repositoryId);
+        String gen = (generationId != null && !generationId.isBlank()) ? generationId.trim() : UUID.randomUUID().toString();
+        String job = (jobId != null && !jobId.isBlank()) ? jobId.trim() : "stage2-graph-" + gen;
+        Stage2GraphSession session = new Stage2GraphSession(repo, gen, job, sparseGenerationId, revision, stage2BatchSize);
+        try {
+            session.storeSession = store.beginStaging(repo, gen, job, sparseGenerationId, revision);
+            session.initialGenerationSeq = session.storeSession.getGenerationSeq();
+        } catch (Exception | StackOverflowError | LinkageError e) {
+            String reason = "Failed to initialize Stage 2 graph session '" + gen + "': " + e.getMessage();
+            session.incoherenceReason = reason;
+            log.warn("[STAGE2 CODE-GRAPH INIT INCOHERENT] {} (repo='{}')", reason, repo, e);
+            cleanupStage2Resources(session);
+        }
+        return session;
+    }
+
+    /**
+     * Hydrates and stages a single {@link ChunkMetadataView} into {@code code_graph_nodes} in bounded
+     * batches without retaining heavy full {@link GraphNodeRecord}s or hitting the 100k abort ceiling.
+     */
+    public void ingestStage2ChunkView(Stage2GraphSession session, ChunkMetadataView view) {
+        if (session == null || !session.isCoherentSoFar() || view == null) {
+            return;
+        }
+        GraphNodeRecord node = extractor.toGraphNode(session.repositoryId, session.generationId, view);
+        if (node != null) {
+            ingestStage2NodeInternal(session, node);
+        }
+    }
+
+    /**
+     * Stages a batch of pre-built {@link GraphNodeRecord}s through the bounded Stage 2 node buffer.
+     */
+    public void ingestStage2NodesBatch(Stage2GraphSession session, Collection<GraphNodeRecord> nodes) {
+        if (session == null || !session.isCoherentSoFar() || nodes == null || nodes.isEmpty()) {
+            return;
+        }
+        for (GraphNodeRecord node : nodes) {
+            if (!session.isCoherentSoFar()) {
+                return;
+            }
+            if (node != null) {
+                ingestStage2NodeInternal(session, node);
+            }
+        }
+    }
+
+    private void ingestStage2NodeInternal(Stage2GraphSession session, GraphNodeRecord node) {
+        try {
+            List<GraphNodeRecord> batchToFlush = null;
+            synchronized (session) {
+                if (!session.isCoherentSoFar()) {
+                    return;
+                }
+                session.catalog.addNode(node);
+                session.pendingNodeBatch.add(node);
+                if (session.pendingNodeBatch.size() >= stage2BatchSize) {
+                    batchToFlush = new ArrayList<>(session.pendingNodeBatch);
+                    session.pendingNodeBatch.clear();
+                }
+            }
+            if (batchToFlush != null) {
+                store.upsertStagedNodes(session.storeSession, batchToFlush);
+                synchronized (session) {
+                    session.persistedNodeCount += batchToFlush.size();
+                    session.nodeFlushBatchCount++;
+                }
+            }
+        } catch (Exception | StackOverflowError | LinkageError e) {
+            failStage2ToIncoherent(session,
+                    "Failed to stage Stage 2 node batch for generation '" + session.generationId + "': " + e.getMessage(),
+                    e);
+        }
+    }
+
+    /**
+     * Records pre-parsed per-file AST observations from Stage 2 single-parse workers into
+     * interned hierarchy/modifier structures and a bounded/spillable invocation stream.
+     */
+    public void recordStage2FileObservations(Stage2GraphSession session, CodeGraphExtractor.FileObservations obs) {
+        if (session == null || !session.isCoherentSoFar() || obs == null) {
+            return;
+        }
+        try {
+            synchronized (session) {
+                if (!session.isCoherentSoFar()) {
+                    return;
+                }
+                for (CodeGraphExtractor.TypeHierarchyObservation th : obs.typeHierarchies()) {
+                    session.hierarchies.add(internHierarchy(session.catalog, th));
+                }
+                for (CodeGraphExtractor.CallableModifiersObservation mod : obs.callableModifiers()) {
+                    CodeGraphExtractor.recordCallableFlags(session.callableFlags, mod);
+                }
+                String obsPath = session.catalog.intern(DocumentIdGenerator.normalizeFilePath(obs.filePath()));
+                for (CodeGraphExtractor.OverrideRelationObservation rel : obs.overrideRelations()) {
+                    CodeGraphExtractor.OverrideRelationObservation scoped =
+                            CodeGraphExtractor.normalizeOverrideRelation(rel, obsPath);
+                    session.genericOverridesBySubLogicalId
+                            .computeIfAbsent(scoped.subMethodLogicalId(), k -> new ArrayList<>(1))
+                            .add(scoped);
+                    session.genericOverridesByAncKey
+                            .computeIfAbsent(scoped.ancOwnerFqn() + "::" + scoped.ancIdentityKey(), k -> new ArrayList<>(1))
+                            .add(scoped);
+                }
+                appendStage2InvocationsLocked(session, obs.invocations());
+            }
+        } catch (Exception | StackOverflowError | LinkageError e) {
+            failStage2ToIncoherent(session,
+                    "Failed to record Stage 2 graph observations for generation '" + session.generationId + "': " + e.getMessage(),
+                    e);
+        }
+    }
+
+    /**
+     * Flushes any pending node batch, streams all cross-file edges through bounded batch writes,
+     * and releases all in-memory catalogs and temporary spill files.
+     */
+    public void flushAndStageStage2Edges(Stage2GraphSession session) {
+        if (session == null || !session.isCoherentSoFar()) {
+            return;
+        }
+        try {
+            List<GraphNodeRecord> tailNodes = null;
+            synchronized (session) {
+                if (!session.pendingNodeBatch.isEmpty()) {
+                    tailNodes = new ArrayList<>(session.pendingNodeBatch);
+                    session.pendingNodeBatch.clear();
+                }
+                closeSpillWriterLocked(session);
+            }
+            if (tailNodes != null) {
+                store.upsertStagedNodes(session.storeSession, tailNodes);
+                synchronized (session) {
+                    session.persistedNodeCount += tailNodes.size();
+                    session.nodeFlushBatchCount++;
+                }
+            }
+
+            int batchLimit = Math.max(1, stage2BatchSize);
+            List<GraphEdgeRecord> edgeBuffer = new ArrayList<>(batchLimit);
+            Consumer<GraphEdgeRecord> bufferedEdgeSink = edge -> {
+                edgeBuffer.add(edge);
+                if (edgeBuffer.size() >= batchLimit) {
+                    store.upsertStagedEdges(session.storeSession, edgeBuffer);
+                    session.persistedEdgeCount += edgeBuffer.size();
+                    session.edgeFlushBatchCount++;
+                    edgeBuffer.clear();
+                }
+            };
+
+            Consumer<Consumer<CodeGraphExtractor.InvocationObservation>> invocationStreamer = invConsumer -> {
+                for (CodeGraphExtractor.InvocationObservation inv : session.inMemoryInvocations) {
+                    invConsumer.accept(inv);
+                }
+                if (session.invocationSpillPath != null && Files.exists(session.invocationSpillPath)) {
+                    readSpilledInvocations(session.invocationSpillPath, invConsumer);
+                }
+            };
+
+            extractor.resolveEdgesStreaming(
+                    session.repositoryId,
+                    session.generationId,
+                    session.catalog,
+                    session.hierarchies,
+                    session.callableFlags,
+                    session.genericOverridesBySubLogicalId,
+                    session.genericOverridesByAncKey,
+                    invocationStreamer,
+                    bufferedEdgeSink);
+
+            if (!edgeBuffer.isEmpty()) {
+                store.upsertStagedEdges(session.storeSession, edgeBuffer);
+                session.persistedEdgeCount += edgeBuffer.size();
+                session.edgeFlushBatchCount++;
+                edgeBuffer.clear();
+            }
+            session.edgesStaged = true;
+            log.info("[STAGE2 CODE-GRAPH STAGED] Staged {} node(s) ({} batch(es)) and {} edge(s) ({} batch(es)) for '{}'@{}",
+                    session.persistedNodeCount, session.nodeFlushBatchCount,
+                    session.persistedEdgeCount, session.edgeFlushBatchCount,
+                    session.repositoryId, session.generationId);
+        } catch (Exception | StackOverflowError | LinkageError e) {
+            failStage2ToIncoherent(session,
+                    "Failed to resolve/stage Stage 2 edges for generation '" + session.generationId + "': " + e.getMessage(),
+                    e);
+        } finally {
+            cleanupStage2Resources(session);
+        }
+    }
+
+    /**
+     * Atomically publishes a coherent Stage 2 graph generation, or persists an incoherent marker
+     * when staging failed or aborted mid-run.
+     */
+    public void completeStage2Publication(Stage2GraphSession session) {
+        if (session == null) {
+            return;
+        }
+        cleanupStage2Resources(session);
+        if (session.isCoherentSoFar() && session.edgesStaged) {
+            try {
+                store.publishGeneration(session.storeSession);
+                session.published = true;
+                log.info("[STAGE2 CODE-GRAPH PUBLISH] Published coherent Stage 2 graph '{}' for repository '{}'",
+                        session.generationId, session.repositoryId);
+                return;
+            } catch (Exception e) {
+                failStage2ToIncoherent(session,
+                        "Stage 2 graph publication failed for generation '" + session.generationId + "': " + e.getMessage(),
+                        e);
+            }
+        }
+        String reason = session.incoherenceReason != null
+                ? session.incoherenceReason
+                : "Stage 2 graph generation '" + session.generationId + "' did not finish coherent edge staging";
+        recordIncoherentBestEffort(
+                session.repositoryId, session.generationId, session.jobId,
+                session.sparseGenerationId, session.revision, reason, session.initialGenerationSeq);
+    }
+
+    /**
+     * Discards an unpublished Stage 2 graph session and removes temporary node-spill files.
+     */
+    public void discardStage2Session(Stage2GraphSession session, String reason) {
+        if (session == null) {
+            return;
+        }
+        session.incoherenceReason = reason;
+        cleanupStage2Resources(session);
+        if (session.storeSession != null) {
+            store.discardStagingGeneration(session.storeSession, reason);
+            session.storeSession = null;
+        }
+    }
+
+    private void failStage2ToIncoherent(Stage2GraphSession session, String reason, Throwable cause) {
+        session.incoherenceReason = reason;
+        log.warn("[STAGE2 CODE-GRAPH INCOHERENT] {} (repo='{}')", reason, session.repositoryId, cause);
+        cleanupStage2Resources(session);
+        if (session.storeSession != null) {
+            store.discardStagingGeneration(session.storeSession, reason);
+            session.storeSession = null;
+        }
+    }
+
+    private void appendStage2InvocationsLocked(Stage2GraphSession session,
+                                               List<CodeGraphExtractor.InvocationObservation> incoming) throws IOException {
+        if (incoming == null || incoming.isEmpty()) {
+            return;
+        }
+        int limit = stage2InMemoryInvocationLimit;
+        if (session.invocationSpillOut == null && session.inMemoryInvocations.size() + incoming.size() <= limit) {
+            session.inMemoryInvocations.addAll(incoming);
+            session.invocationCount += incoming.size();
+            return;
+        }
+        if (session.invocationSpillOut == null) {
+            session.invocationSpillPath = Files.createTempFile("astra-stage2-inv-", ".bin");
+            session.invocationSpillOut = new DataOutputStream(
+                    new BufferedOutputStream(Files.newOutputStream(session.invocationSpillPath), 65_536));
+            for (CodeGraphExtractor.InvocationObservation existing : session.inMemoryInvocations) {
+                writeInvocationRecord(session.invocationSpillOut, existing);
+            }
+            session.inMemoryInvocations.clear();
+        }
+        for (CodeGraphExtractor.InvocationObservation inv : incoming) {
+            writeInvocationRecord(session.invocationSpillOut, inv);
+            session.invocationCount++;
+        }
+    }
+
+    private static CodeGraphExtractor.TypeHierarchyObservation internHierarchy(
+            CodeGraphExtractor.SlimNodeCatalog catalog,
+            CodeGraphExtractor.TypeHierarchyObservation th) {
+        List<String> directIfaces = new ArrayList<>(th.directInterfaceFqns().size());
+        for (String s : th.directInterfaceFqns()) {
+            directIfaces.add(catalog.intern(s));
+        }
+        List<String> allAncs = new ArrayList<>(th.allAncestorFqns().size());
+        for (String s : th.allAncestorFqns()) {
+            allAncs.add(catalog.intern(s));
+        }
+        return new CodeGraphExtractor.TypeHierarchyObservation(
+                catalog.intern(th.typeFqn()),
+                th.isInterface(),
+                catalog.intern(th.directSuperClassFqn()),
+                directIfaces,
+                allAncs,
+                catalog.intern(th.filePath()),
+                th.startLine());
+    }
+
+    private static void cleanupStage2Resources(Stage2GraphSession session) {
+        if (session == null) {
+            return;
+        }
+        synchronized (session) {
+            closeSpillWriterLocked(session);
+            if (session.invocationSpillPath != null) {
+                try {
+                    Files.deleteIfExists(session.invocationSpillPath);
+                } catch (IOException ignored) {
+                }
+                session.invocationSpillPath = null;
+            }
+            session.pendingNodeBatch.clear();
+            session.inMemoryInvocations.clear();
+            session.hierarchies.clear();
+            session.callableFlags.clear();
+            session.genericOverridesBySubLogicalId.clear();
+            session.genericOverridesByAncKey.clear();
+            session.catalog.releaseMaps();
+        }
+    }
+
+    private static void closeSpillWriterLocked(Stage2GraphSession session) {
+        if (session.invocationSpillOut != null) {
+            try {
+                session.invocationSpillOut.flush();
+                session.invocationSpillOut.close();
+            } catch (IOException ignored) {
+            }
+            session.invocationSpillOut = null;
+        }
+    }
+
+    private static void writeInvocationRecord(DataOutputStream out,
+                                              CodeGraphExtractor.InvocationObservation inv) throws IOException {
+        writeNullableString(out, inv.sourceLogicalChunkId());
+        writeNullableString(out, inv.sourceTypeFqn());
+        writeNullableString(out, inv.filePath());
+        out.writeInt(inv.callLine());
+        out.writeInt(inv.callColumn());
+        out.writeInt(inv.baseKind().ordinal());
+        writeNullableString(out, inv.resolutionMode());
+        writeNullableString(out, inv.calleeOwnerFqn());
+        writeNullableString(out, inv.calleeIdentityKey());
+        writeNullableString(out, inv.calleeMemberKind());
+        writeNullableString(out, inv.receiverTypeFqn());
+        out.writeBoolean(inv.staticCall());
+        out.writeBoolean(inv.superCall());
+        out.writeBoolean(inv.interfaceOwner());
+        out.writeBoolean(inv.privateTarget());
+        out.writeBoolean(inv.finalTarget());
+        writeNullableString(out, inv.snippet());
+    }
+
+    private static void readSpilledInvocations(Path spillPath,
+                                               Consumer<CodeGraphExtractor.InvocationObservation> consumer) {
+        GraphEdgeKind[] kinds = GraphEdgeKind.values();
+        try (DataInputStream in = new DataInputStream(
+                new BufferedInputStream(Files.newInputStream(spillPath), 65_536))) {
+            while (true) {
+                String sourceLogicalChunkId;
+                try {
+                    sourceLogicalChunkId = readNullableString(in);
+                } catch (EOFException eof) {
+                    break;
+                }
+                String sourceTypeFqn = readNullableString(in);
+                String filePath = readNullableString(in);
+                int callLine = in.readInt();
+                int callColumn = in.readInt();
+                GraphEdgeKind baseKind = kinds[in.readInt()];
+                String resolutionMode = readNullableString(in);
+                String calleeOwnerFqn = readNullableString(in);
+                String calleeIdentityKey = readNullableString(in);
+                String calleeMemberKind = readNullableString(in);
+                String receiverTypeFqn = readNullableString(in);
+                boolean staticCall = in.readBoolean();
+                boolean superCall = in.readBoolean();
+                boolean interfaceOwner = in.readBoolean();
+                boolean privateTarget = in.readBoolean();
+                boolean finalTarget = in.readBoolean();
+                String snippet = readNullableString(in);
+
+                consumer.accept(new CodeGraphExtractor.InvocationObservation(
+                        sourceLogicalChunkId,
+                        sourceTypeFqn,
+                        filePath,
+                        callLine,
+                        callColumn,
+                        baseKind,
+                        resolutionMode,
+                        calleeOwnerFqn,
+                        calleeIdentityKey,
+                        calleeMemberKind,
+                        receiverTypeFqn,
+                        staticCall,
+                        superCall,
+                        interfaceOwner,
+                        privateTarget,
+                        finalTarget,
+                        snippet));
+            }
+        } catch (IOException e) {
+            throw new IllegalStateException("Failed to read Stage 2 invocation spill file " + spillPath, e);
+        }
+    }
+
+    private static void writeNullableString(DataOutputStream out, String value) throws IOException {
+        if (value == null) {
+            out.writeInt(-1);
+            return;
+        }
+        byte[] utf8 = value.getBytes(StandardCharsets.UTF_8);
+        out.writeInt(utf8.length);
+        if (utf8.length > 0) {
+            out.write(utf8);
+        }
+    }
+
+    private static String readNullableString(DataInputStream in) throws IOException {
+        int len = in.readInt();
+        if (len < 0) {
+            return null;
+        }
+        if (len == 0) {
+            return "";
+        }
+        byte[] utf8 = in.readNBytes(len);
+        if (utf8.length != len) {
+            throw new EOFException("Unexpected EOF reading Stage 2 spill string");
+        }
+        return new String(utf8, StandardCharsets.UTF_8);
     }
 
     private static String requireRepo(String repositoryId) {

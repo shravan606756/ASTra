@@ -5,6 +5,7 @@ import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.stereotype.Repository;
@@ -163,6 +164,10 @@ public class CodeGraphStore {
 
     private static final int HUB_DEGREE_PIVOT = 8;
     private static final int DEFAULT_STARTUP_WARM_REPOSITORY_LIMIT = 8;
+    public static final int DEFAULT_STAGE_BATCH_SIZE = 2_000;
+    public static final int DEFAULT_SNAPSHOT_CACHE_MAX_NODES = 50_000;
+    public static final int DEFAULT_SNAPSHOT_CACHE_MAX_EDGES = 250_000;
+    public static final int DEFAULT_SNAPSHOT_CACHE_MAX_REPOSITORIES = 8;
 
     private final JdbcTemplate jdbcTemplate;
     private final TransactionTemplate transactionTemplate;
@@ -176,8 +181,16 @@ public class CodeGraphStore {
     private final Object schemaLock = new Object();
     private final Map<GenerationCacheKey, GenerationGraphSnapshot> snapshotCache = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<GenerationCacheKey, InFlightSnapshotLoad> inFlightSnapshotLoads = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<GenerationCacheKey, Long> snapshotAccessTicks = new ConcurrentHashMap<>();
+    private final AtomicLong snapshotAccessClock = new AtomicLong(0L);
+    private final Set<GenerationCacheKey> oversizedGenerations = ConcurrentHashMap.newKeySet();
+    private final Set<GenerationCacheKey> loggedOversizedGenerations = ConcurrentHashMap.newKeySet();
     private final ConcurrentHashMap<String, AtomicLong> repoCacheEpochs = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Object> repoCacheLocks = new ConcurrentHashMap<>();
+    private volatile int stageBatchSize = DEFAULT_STAGE_BATCH_SIZE;
+    private volatile int snapshotCacheMaxNodes = DEFAULT_SNAPSHOT_CACHE_MAX_NODES;
+    private volatile int snapshotCacheMaxEdges = DEFAULT_SNAPSHOT_CACHE_MAX_EDGES;
+    private volatile int snapshotCacheMaxRepositories = DEFAULT_SNAPSHOT_CACHE_MAX_REPOSITORIES;
     private final ExecutorService snapshotWarmExecutor = Executors.newFixedThreadPool(2, r -> {
         Thread t = new Thread(r, "code-graph-snapshot-warmer");
         t.setDaemon(true);
@@ -208,6 +221,53 @@ public class CodeGraphStore {
 
     public CodeGraphStore(JdbcTemplate jdbcTemplate) {
         this(jdbcTemplate, null);
+    }
+
+    @Value("${astra.graph.stage-batch-size:2000}")
+    public void setStageBatchSize(int stageBatchSize) {
+        this.stageBatchSize = Math.max(1, stageBatchSize);
+    }
+
+    public int getStageBatchSize() {
+        return stageBatchSize;
+    }
+
+    @Value("${astra.graph.snapshot-cache.max-nodes:50000}")
+    public void setSnapshotCacheMaxNodes(int snapshotCacheMaxNodes) {
+        this.snapshotCacheMaxNodes = Math.max(0, snapshotCacheMaxNodes);
+    }
+
+    public int getSnapshotCacheMaxNodes() {
+        return snapshotCacheMaxNodes;
+    }
+
+    @Value("${astra.graph.snapshot-cache.max-edges:250000}")
+    public void setSnapshotCacheMaxEdges(int snapshotCacheMaxEdges) {
+        this.snapshotCacheMaxEdges = Math.max(0, snapshotCacheMaxEdges);
+    }
+
+    public int getSnapshotCacheMaxEdges() {
+        return snapshotCacheMaxEdges;
+    }
+
+    @Value("${astra.graph.snapshot-cache.max-repositories:8}")
+    public void setSnapshotCacheMaxRepositories(int snapshotCacheMaxRepositories) {
+        this.snapshotCacheMaxRepositories = Math.max(0, snapshotCacheMaxRepositories);
+    }
+
+    public int getSnapshotCacheMaxRepositories() {
+        return snapshotCacheMaxRepositories;
+    }
+
+    public int getSnapshotCacheSize() {
+        return snapshotCache.size();
+    }
+
+    public boolean isGenerationMarkedOversized(String repositoryId, String generationId) {
+        if (repositoryId == null || repositoryId.isBlank() || generationId == null || generationId.isBlank()) {
+            return false;
+        }
+        return oversizedGenerations.contains(new GenerationCacheKey(repositoryId.trim(), generationId.trim()));
     }
 
     @PostConstruct
@@ -335,17 +395,24 @@ public class CodeGraphStore {
         ensureWritableSessionState(session);
         ensureSchema();
 
-        Map<String, GraphNodeRecord> deduped = new LinkedHashMap<>();
+        int maxSlice = Math.max(1, stageBatchSize);
+        Map<String, GraphNodeRecord> sliceMap = new LinkedHashMap<>(Math.min(maxSlice, nodes.size()));
         for (GraphNodeRecord node : nodes) {
-            if (node != null && node.nodeId() != null && !node.nodeId().isBlank()) {
-                deduped.put(node.nodeId(), node);
+            if (node == null || node.nodeId() == null || node.nodeId().isBlank()) {
+                continue;
+            }
+            sliceMap.put(node.nodeId(), node);
+            if (sliceMap.size() >= maxSlice) {
+                flushStagedNodesSlice(session, new ArrayList<>(sliceMap.values()));
+                sliceMap.clear();
             }
         }
-        if (deduped.isEmpty()) {
-            return;
+        if (!sliceMap.isEmpty()) {
+            flushStagedNodesSlice(session, new ArrayList<>(sliceMap.values()));
         }
-        List<GraphNodeRecord> batchList = new ArrayList<>(deduped.values());
+    }
 
+    private void flushStagedNodesSlice(GraphStagingSession session, List<GraphNodeRecord> batchList) {
         inTransactionVoid(status -> {
             assertStagingOwnershipLocked(session);
             String sql = """
@@ -395,8 +462,8 @@ public class CodeGraphStore {
     }
 
     /**
-     * Idempotently upserts staged edges into the session's {@code STAGING} generation.
-     * Completed generations and stale jobs are strictly rejected without modifying any rows.
+     * Idempotently upserts staged edges into the session's {@code STAGING} generation in bounded
+     * slices to avoid duplicating large edge collections in heap.
      */
     public void upsertStagedEdges(GraphStagingSession session, Collection<GraphEdgeRecord> edges) {
         if (session == null || edges == null || edges.isEmpty()) {
@@ -405,17 +472,24 @@ public class CodeGraphStore {
         ensureWritableSessionState(session);
         ensureSchema();
 
-        Map<String, GraphEdgeRecord> deduped = new LinkedHashMap<>();
+        int maxSlice = Math.max(1, stageBatchSize);
+        Map<String, GraphEdgeRecord> sliceMap = new LinkedHashMap<>(Math.min(maxSlice, edges.size()));
         for (GraphEdgeRecord edge : edges) {
-            if (edge != null && edge.edgeId() != null && !edge.edgeId().isBlank()) {
-                deduped.put(edge.edgeId(), edge);
+            if (edge == null || edge.edgeId() == null || edge.edgeId().isBlank()) {
+                continue;
+            }
+            sliceMap.put(edge.edgeId(), edge);
+            if (sliceMap.size() >= maxSlice) {
+                flushStagedEdgesSlice(session, new ArrayList<>(sliceMap.values()));
+                sliceMap.clear();
             }
         }
-        if (deduped.isEmpty()) {
-            return;
+        if (!sliceMap.isEmpty()) {
+            flushStagedEdgesSlice(session, new ArrayList<>(sliceMap.values()));
         }
-        List<GraphEdgeRecord> batchList = new ArrayList<>(deduped.values());
+    }
 
+    private void flushStagedEdgesSlice(GraphStagingSession session, List<GraphEdgeRecord> batchList) {
         inTransactionVoid(status -> {
             assertStagingOwnershipLocked(session);
             String sql = """
@@ -636,21 +710,107 @@ public class CodeGraphStore {
         long seconds = maxAge != null ? Math.max(0L, maxAge.toSeconds()) : 0L;
         ensureSchema();
         Integer removed = inTransaction(status -> {
-            int deletedGens = jdbcTemplate.update(
-                    """
-                    DELETE FROM code_graph_generations
-                    WHERE repository_id = ?
-                      AND is_active = FALSE
-                      AND status = 'STAGING'
-                      AND updated_at <= NOW() - (? * INTERVAL '1 second')
-                    """,
-                    repo, seconds
-            );
+            int deletedGens = seconds <= 0L
+                    ? jdbcTemplate.update(
+                            """
+                            DELETE FROM code_graph_generations
+                            WHERE repository_id = ?
+                              AND is_active = FALSE
+                              AND status = 'STAGING'
+                              AND updated_at <= NOW()
+                            """,
+                            repo
+                    )
+                    : jdbcTemplate.update(
+                            """
+                            DELETE FROM code_graph_generations
+                            WHERE repository_id = ?
+                              AND is_active = FALSE
+                              AND status = 'STAGING'
+                              AND updated_at <= NOW() - (? * INTERVAL '1 second')
+                            """,
+                            repo, seconds
+                    );
             int orphanChildren = purgeOrphanedChildRows(repo);
             return deletedGens + orphanChildren;
         });
         if (removed != null && removed > 0) {
             evictCache(repo);
+        }
+        return removed != null ? removed : 0;
+    }
+
+    /**
+     * Removes abandoned {@code STAGING} ({@code is_active = FALSE}) rows older than {@code maxAge}
+     * across all repositories without running schema DDL when graph tables are absent.
+     */
+    public int cleanupAbandonedSessions(java.time.Duration maxAge) {
+        if (jdbcTemplate == null || jdbcTemplate.getDataSource() == null) {
+            return 0;
+        }
+        GraphTablePresence tables = inspectGraphTablePresence();
+        if (!tables.generations()) {
+            return 0;
+        }
+        long seconds = maxAge != null ? Math.max(0L, maxAge.toSeconds()) : 0L;
+        List<String> affectedRepos = seconds <= 0L
+                ? jdbcTemplate.queryForList(
+                        """
+                        SELECT DISTINCT repository_id
+                        FROM code_graph_generations
+                        WHERE is_active = FALSE
+                          AND status = 'STAGING'
+                          AND updated_at <= NOW()
+                        """,
+                        String.class
+                )
+                : jdbcTemplate.queryForList(
+                        """
+                        SELECT DISTINCT repository_id
+                        FROM code_graph_generations
+                        WHERE is_active = FALSE
+                          AND status = 'STAGING'
+                          AND updated_at <= NOW() - (? * INTERVAL '1 second')
+                        """,
+                        String.class,
+                        seconds
+                );
+        if (affectedRepos.isEmpty()) {
+            return 0;
+        }
+        Integer removed = inTransaction(status -> {
+            int deletedGens = seconds <= 0L
+                    ? jdbcTemplate.update(
+                            """
+                            DELETE FROM code_graph_generations
+                            WHERE is_active = FALSE
+                              AND status = 'STAGING'
+                              AND updated_at <= NOW()
+                            """
+                    )
+                    : jdbcTemplate.update(
+                            """
+                            DELETE FROM code_graph_generations
+                            WHERE is_active = FALSE
+                              AND status = 'STAGING'
+                              AND updated_at <= NOW() - (? * INTERVAL '1 second')
+                            """,
+                            seconds
+                    );
+            int orphanChildren = 0;
+            if (tables.edges() && tables.nodes()) {
+                for (String repo : affectedRepos) {
+                    if (repo != null && !repo.isBlank()) {
+                        orphanChildren += purgeOrphanedChildRows(repo);
+                    }
+                }
+            }
+            return deletedGens + orphanChildren;
+        });
+        for (String repo : affectedRepos) {
+            if (repo != null && !repo.isBlank()) {
+                evictCache(repo);
+            }
         }
         return removed != null ? removed : 0;
     }
@@ -983,10 +1143,12 @@ public class CodeGraphStore {
                 }
                 if (activeOpt.isPresent()) {
                     GraphGenerationRecord active = activeOpt.get();
-                    return GraphCoherenceResult.mismatch(
-                            active.generationId(), expected,
-                            "Active graph generation '" + active.generationId() + "' (sparse='"
-                                    + active.sparseGenerationId() + "') does not match live sparse generation '" + expected + "'");
+                    String staleMsg = "Active graph generation '" + active.generationId() + "' (sparse='"
+                            + active.sparseGenerationId() + "') does not match live sparse generation '" + expected + "'";
+                    if (active.coherent() && active.status() == GraphGenerationStatus.ACTIVE) {
+                        return GraphCoherenceResult.staleSparseGeneration(active.generationId(), expected, staleMsg);
+                    }
+                    return GraphCoherenceResult.mismatch(active.generationId(), expected, staleMsg);
                 }
                 GraphGenerationRecord latest = latestOpt.get();
                 String why = firstNonBlank(latest.incoherenceReason(),
@@ -994,21 +1156,8 @@ public class CodeGraphStore {
                 return GraphCoherenceResult.incoherent(null, expected, why);
             }
 
-            // No sparse generation expectation (sparse disabled or absent)
-            if (latestOpt.isPresent()) {
-                GraphGenerationRecord latest = latestOpt.get();
-                if (latest.status() == GraphGenerationStatus.INCOHERENT
-                        || latest.status() == GraphGenerationStatus.FAILED) {
-                    if (activeOpt.isEmpty() || latest.generationSeq() > activeOpt.get().generationSeq()) {
-                        String why = firstNonBlank(latest.incoherenceReason(),
-                                "Latest graph generation '" + latest.generationId() + "' failed coherence (status=" + latest.status() + ")");
-                        return GraphCoherenceResult.incoherent(
-                                activeOpt.map(GraphGenerationRecord::generationId).orElse(null),
-                                latest.generationId(),
-                                why);
-                    }
-                }
-            }
+            // No sparse generation expectation (sparse disabled or absent): keep any coherent ACTIVE
+            // generation intact even if a subsequent retry attempt failed/recorded INCOHERENT.
             if (activeOpt.isPresent()) {
                 GraphGenerationRecord active = activeOpt.get();
                 if (!active.coherent() || active.status() != GraphGenerationStatus.ACTIVE) {
@@ -1019,12 +1168,30 @@ public class CodeGraphStore {
             }
 
             GraphGenerationRecord latest = latestOpt.get();
+            if (latest.status() == GraphGenerationStatus.INCOHERENT
+                    || latest.status() == GraphGenerationStatus.FAILED) {
+                String why = firstNonBlank(latest.incoherenceReason(),
+                        "Latest graph generation '" + latest.generationId() + "' failed coherence (status=" + latest.status() + ")");
+                return GraphCoherenceResult.incoherent(null, latest.generationId(), why);
+            }
             return GraphCoherenceResult.unavailable(
                     firstNonBlank(latest.incoherenceReason(),
                             "No active graph generation for repository '" + repo + "' (latest status=" + latest.status() + ")"));
         } catch (Exception e) {
             return GraphCoherenceResult.failed("Failed to query code graph coherence for '" + repo + "': " + e.getMessage());
         }
+    }
+
+    /**
+     * Returns {@code true} when {@code repositoryId} currently has a coherent {@code ACTIVE}
+     * code-graph generation that belongs to an older Stage 1 sparse generation than
+     * {@code expectedSparseGenerationId} (distinct from {@code INCOHERENT} corruption).
+     */
+    public boolean isStaleForSparseGeneration(String repositoryId, String expectedSparseGenerationId) {
+        if (expectedSparseGenerationId == null || expectedSparseGenerationId.isBlank()) {
+            return false;
+        }
+        return assessCoherence(repositoryId, expectedSparseGenerationId).isStaleSparseGeneration();
     }
 
     public Optional<GraphGenerationRecord> getActiveGeneration(String repositoryId) {
@@ -1193,6 +1360,7 @@ public class CodeGraphStore {
             GenerationCacheKey key = new GenerationCacheKey(repo, gen);
             GenerationGraphSnapshot snapshot = snapshotCache.get(key);
             if (snapshot != null) {
+                touchSnapshotAccess(key);
                 Set<String> resolvedSeeds = new LinkedHashSet<>(explicitSeeds);
                 if (!syms.isEmpty()) {
                     resolvedSeeds.addAll(snapshot.resolveSymbolNodeIds(syms));
@@ -1202,8 +1370,10 @@ public class CodeGraphStore {
                 }
                 return runBoundedTraversal(snapshot.nodesById(), snapshot.incidentEdgesByNode(), resolvedSeeds, effective, null, null);
             }
-            // Cold cache: warm snapshot asynchronously in the background and serve immediately via bounded indexed SQL
-            warmSnapshotAsync(repo, gen);
+            // Cold cache: warm snapshot asynchronously only when within cache caps and serve via bounded SQL
+            if (!oversizedGenerations.contains(key)) {
+                warmSnapshotAsync(repo, gen);
+            }
             return traverseGenerationUncachedSql(repo, gen, explicitSeeds, syms, effective);
         }
 
@@ -1219,6 +1389,9 @@ public class CodeGraphStore {
             cacheEpochCounter(repo).incrementAndGet();
             snapshotCache.keySet().removeIf(k -> k.repositoryId().equals(repo));
             inFlightSnapshotLoads.keySet().removeIf(k -> k.repositoryId().equals(repo));
+            snapshotAccessTicks.keySet().removeIf(k -> k.repositoryId().equals(repo));
+            oversizedGenerations.removeIf(k -> k.repositoryId().equals(repo));
+            loggedOversizedGenerations.removeIf(k -> k.repositoryId().equals(repo));
         }
     }
 
@@ -1228,6 +1401,9 @@ public class CodeGraphStore {
         }
         snapshotCache.clear();
         inFlightSnapshotLoads.clear();
+        snapshotAccessTicks.clear();
+        oversizedGenerations.clear();
+        loggedOversizedGenerations.clear();
     }
 
     private Object repoCacheLock(String repo) {
@@ -1402,7 +1578,8 @@ public class CodeGraphStore {
         String cleanRepo = repo.trim();
         String cleanGen = gen.trim();
         GenerationCacheKey key = new GenerationCacheKey(cleanRepo, cleanGen);
-        if (snapshotCache.containsKey(key)) {
+        if (snapshotCache.containsKey(key) || oversizedGenerations.contains(key)
+                || snapshotCacheMaxNodes <= 0 || snapshotCacheMaxEdges <= 0 || snapshotCacheMaxRepositories <= 0) {
             return CompletableFuture.completedFuture(null);
         }
         try {
@@ -1428,7 +1605,11 @@ public class CodeGraphStore {
         GenerationCacheKey key = new GenerationCacheKey(repo, gen);
         GenerationGraphSnapshot cached = snapshotCache.get(key);
         if (cached != null) {
+            touchSnapshotAccess(key);
             return cached;
+        }
+        if (isGenerationExceedingCacheThreshold(repo, gen, key)) {
+            return null;
         }
         ensureSchema();
 
@@ -1437,7 +1618,11 @@ public class CodeGraphStore {
         synchronized (repoCacheLock(repo)) {
             cached = snapshotCache.get(key);
             if (cached != null) {
+                touchSnapshotAccess(key);
                 return cached;
+            }
+            if (oversizedGenerations.contains(key)) {
+                return null;
             }
             long currentEpoch = cacheEpochCounter(repo).get();
             InFlightSnapshotLoad existing = inFlightSnapshotLoads.get(key);
@@ -1453,7 +1638,90 @@ public class CodeGraphStore {
         if (isLeader) {
             loadSnapshotSingleFlight(repo, gen, key, holder);
         }
-        return joinSnapshotFuture(holder.future());
+        GenerationGraphSnapshot loaded = joinSnapshotFuture(holder.future());
+        if (loaded != null) {
+            evictLeastRecentlyUsedSnapshotsIfNeeded(key);
+        }
+        return loaded;
+    }
+
+    private boolean isGenerationExceedingCacheThreshold(String repo, String gen, GenerationCacheKey key) {
+        if (snapshotCacheMaxNodes <= 0 || snapshotCacheMaxEdges <= 0 || snapshotCacheMaxRepositories <= 0) {
+            return true;
+        }
+        if (oversizedGenerations.contains(key)) {
+            return true;
+        }
+        if (jdbcTemplate == null || jdbcTemplate.getDataSource() == null) {
+            return false;
+        }
+        try {
+            List<Map<String, Object>> rows = jdbcTemplate.queryForList(
+                    """
+                    SELECT node_count, edge_count FROM code_graph_generations
+                    WHERE repository_id = ? AND generation_id = ? AND status = 'ACTIVE' AND is_active = TRUE
+                    """,
+                    repo, gen
+            );
+            if (rows.isEmpty()) {
+                return false;
+            }
+            Map<String, Object> row = rows.get(0);
+            int nodeCount = row.get("node_count") instanceof Number n ? n.intValue() : 0;
+            int edgeCount = row.get("edge_count") instanceof Number n ? n.intValue() : 0;
+            if (nodeCount > snapshotCacheMaxNodes || edgeCount > snapshotCacheMaxEdges) {
+                markOversizedAndLogOnce(key, nodeCount, edgeCount);
+                return true;
+            }
+        } catch (Exception e) {
+            log.debug("Unable to pre-check snapshot cache size for '{}'@{} ({})", repo, gen, e.getMessage());
+        }
+        return false;
+    }
+
+    private void markOversizedAndLogOnce(GenerationCacheKey key, int nodeCount, int edgeCount) {
+        oversizedGenerations.add(key);
+        if (loggedOversizedGenerations.add(key)) {
+            log.info(
+                    "Skipping snapshotCache load for '{}'@{} (nodes={}/{}, edges={}/{}); using indexed SQL traversal",
+                    key.repositoryId(), key.generationId(),
+                    nodeCount, snapshotCacheMaxNodes,
+                    edgeCount, snapshotCacheMaxEdges);
+        }
+    }
+
+    private void touchSnapshotAccess(GenerationCacheKey key) {
+        snapshotAccessTicks.put(key, snapshotAccessClock.incrementAndGet());
+    }
+
+    private void evictLeastRecentlyUsedSnapshotsIfNeeded(GenerationCacheKey keepKey) {
+        int maxRepos = snapshotCacheMaxRepositories;
+        if (maxRepos <= 0 || snapshotCache.size() <= maxRepos) {
+            return;
+        }
+        while (snapshotCache.size() > maxRepos) {
+            GenerationCacheKey lruKey = null;
+            long oldestTick = Long.MAX_VALUE;
+            for (GenerationCacheKey candidate : snapshotCache.keySet()) {
+                if (candidate.equals(keepKey)) {
+                    continue;
+                }
+                long tick = snapshotAccessTicks.getOrDefault(candidate, 0L);
+                if (tick < oldestTick) {
+                    oldestTick = tick;
+                    lruKey = candidate;
+                }
+            }
+            if (lruKey == null) {
+                break;
+            }
+            String evictRepo = lruKey.repositoryId();
+            synchronized (repoCacheLock(evictRepo)) {
+                snapshotCache.remove(lruKey);
+                snapshotAccessTicks.remove(lruKey);
+                cacheEpochCounter(evictRepo).incrementAndGet();
+            }
+        }
     }
 
     private void loadSnapshotSingleFlight(String repo,
@@ -1492,6 +1760,15 @@ public class CodeGraphStore {
                         "Code graph generation '" + gen + "' for repository '" + repo + "' is no longer active");
             }
 
+            if (loaded.nodes().size() > snapshotCacheMaxNodes || loaded.edges().size() > snapshotCacheMaxEdges) {
+                markOversizedAndLogOnce(key, loaded.nodes().size(), loaded.edges().size());
+                synchronized (repoCacheLock(repo)) {
+                    inFlightSnapshotLoads.remove(key, holder);
+                }
+                holder.future().complete(null);
+                return;
+            }
+
             Map<String, GraphNodeRecord> nodesById = new HashMap<>(Math.max(16, loaded.nodes().size() * 2));
             for (GraphNodeRecord node : loaded.nodes()) {
                 if (node != null && node.nodeId() != null) {
@@ -1523,6 +1800,7 @@ public class CodeGraphStore {
                 if (cacheEpochCounter(repo).get() == holder.epoch() && isGenerationCurrentlyActive(repo, gen)) {
                     GenerationGraphSnapshot existing = snapshotCache.putIfAbsent(key, snapshot);
                     winner = existing != null ? existing : snapshot;
+                    touchSnapshotAccess(key);
                 } else {
                     GenerationUnavailableException fenced = new GenerationUnavailableException(
                             "Code graph generation '" + gen + "' for repository '" + repo + "' was superseded during snapshot load");

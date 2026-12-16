@@ -128,7 +128,11 @@ public class JavaProjectParser {
         return chunks;
     }
 
-    private void attachRelativePath(CompilationUnit cu, Path path, Path projectRoot) {
+    /**
+     * Attaches the repository-relative normalized path to {@code cu} via
+     * {@link MetadataExtractor#RELATIVE_FILE_PATH_KEY} when {@code path} lies inside {@code projectRoot}.
+     */
+    public static void attachRelativePath(CompilationUnit cu, Path path, Path projectRoot) {
         if (projectRoot != null && path != null && cu != null) {
             try {
                 Path absPath = path.toAbsolutePath().normalize();

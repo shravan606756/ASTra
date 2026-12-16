@@ -199,14 +199,21 @@ public class GitServiceImpl implements GitService {
      */
     @Override
     public void cleanupRepository(Path directory) {
+        cleanupRepository(directory, false);
+    }
+
+    @Override
+    public void cleanupRepository(Path directory, boolean quiet) {
         if (directory != null && Files.exists(directory)) {
             String repoName = directory.getFileName() != null ? directory.getFileName().toString() : "unknown";
-            log.info("\n=========================================================\n" +
-                     "Git Repository Cleanup\n\n" +
-                     "Repository Id : {}\n" +
-                     "Directory     : {}\n\n" +
-                     "Cleanup Started...", repoName, directory);
-            
+            if (!quiet) {
+                log.info("\n=========================================================\n" +
+                         "Git Repository Cleanup\n\n" +
+                         "Repository Id : {}\n" +
+                         "Directory     : {}\n\n" +
+                         "Cleanup Started...", repoName, directory);
+            }
+
             long startTime = System.currentTimeMillis();
             try {
                 java.nio.file.Files.walkFileTree(directory, new java.nio.file.SimpleFileVisitor<Path>() {
@@ -224,25 +231,32 @@ public class GitServiceImpl implements GitService {
                     }
                 });
                 long duration = System.currentTimeMillis() - startTime;
-                
-                log.info("\nCleanup Completed\n\n" +
-                         "Elapsed Time : {} ms\n" +
-                         "Status       : SUCCESS\n" +
-                         "=========================================================", duration);
+
+                if (!quiet) {
+                    log.info("\nCleanup Completed\n\n" +
+                             "Elapsed Time : {} ms\n" +
+                             "Status       : SUCCESS\n" +
+                             "=========================================================", duration);
+                }
             } catch (Exception e) {
                 long duration = System.currentTimeMillis() - startTime;
-                
+
                 String exceptionName = e.getClass().getSimpleName();
                 String lockedFile = e.getMessage(); // In AccessDeniedException, message is often the locked file
-                
-                log.error("\n=========================================================\n" +
-                          "Git Repository Cleanup\n\n" +
-                          "Status : FAILED\n\n" +
-                          "Exception : {}\n\n" +
-                          "Locked File:\n" +
-                          "{}\n\n" +
-                          "Elapsed Time : {} ms\n" +
-                          "=========================================================", exceptionName, lockedFile, duration);
+
+                if (quiet) {
+                    log.warn("[STAGE-2 CLEANUP] Cleanup failed for dir='{}' elapsedMs={} error='{}: {}'",
+                            directory, duration, exceptionName, lockedFile);
+                } else {
+                    log.error("\n=========================================================\n" +
+                              "Git Repository Cleanup\n\n" +
+                              "Status : FAILED\n\n" +
+                              "Exception : {}\n\n" +
+                              "Locked File:\n" +
+                              "{}\n\n" +
+                              "Elapsed Time : {} ms\n" +
+                              "=========================================================", exceptionName, lockedFile, duration);
+                }
             }
         }
     }

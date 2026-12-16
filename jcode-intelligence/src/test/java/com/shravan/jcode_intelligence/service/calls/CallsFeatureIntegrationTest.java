@@ -1095,30 +1095,144 @@ class CallsFeatureIntegrationTest {
         assertTrue(directEx.getMessage().contains("1 record(s)"),
                 "Expected failure message after partial collection, got: " + directEx.getMessage());
 
-        // End-to-end through Stage 1 + Stage 2 StructuralEnrichmentService: fatal StackOverflowError discards staging generation
+        // End-to-end through Stage 1 + Stage 2 StructuralEnrichmentService:
+        // at least one healthy file reaches staging writer before StackOverflowError aborts extraction,
+        // cleanup removes stage-* data, FAILED state is settled (not BUILDING), and a retry succeeds.
+        writeJava(project, "com/example/HealthyCaller.java", """
+                package com.example;
+                public class HealthyCaller {
+                    private final PartialCaller target = new PartialCaller();
+                    public void invoke() {
+                        target.firstTarget();
+                    }
+                }
+                """);
+
+        java.util.concurrent.CountDownLatch writerReceivedHealthy = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicBoolean throwSoeOnPartial = new java.util.concurrent.atomic.AtomicBoolean(true);
+
+        CallSiteIndexStore callSiteStoreSpy = spy(callSiteStore);
+        doAnswer(inv -> {
+            Object res = inv.callRealMethod();
+            List<?> batch = inv.getArgument(1);
+            if (batch != null && !batch.isEmpty()) {
+                writerReceivedHealthy.countDown();
+            }
+            return res;
+        }).when(callSiteStoreSpy).addRecords(any(), anyList());
+
         CallSiteExtractor spyExtractor = spy(callSiteExtractor);
-        doThrow(new StackOverflowError("Overflow during compilation-unit extraction"))
-                .when(spyExtractor).extractFromCompilationUnit(any(), any(), any());
+        doAnswer(inv -> {
+            Path p = inv.getArgument(1);
+            if (throwSoeOnPartial.get() && "PartialCaller.java".equals(p.getFileName().toString())) {
+                assertTrue(writerReceivedHealthy.await(5, java.util.concurrent.TimeUnit.SECONDS),
+                        "Healthy file must reach staging writer before StackOverflowError triggers");
+                throw new StackOverflowError("Overflow during compilation-unit extraction");
+            }
+            return inv.callRealMethod();
+        }).when(spyExtractor).extractFromCompilationUnit(any(), any(), any());
+
+        java.util.Map<String, Object[]> stateRowHolder = new java.util.concurrent.ConcurrentHashMap<>();
+        JdbcTemplate stateJdbc = new JdbcTemplate() {
+            @Override
+            public void execute(String sql) {}
+
+            @Override
+            public synchronized int update(String sql, Object... args) {
+                if (sql.contains("INSERT INTO repository_enrichment_state")) {
+                    stateRowHolder.put((String) args[0], new Object[]{
+                            args[0], args[1], args[2], args[3], args[4], args[5],
+                            "ABSENT", null, null, null, null, java.sql.Timestamp.from(java.time.Instant.now())});
+                    return 1;
+                }
+                if (sql.contains("SET enrichment_status = 'BUILDING'")) {
+                    Object[] r = stateRowHolder.get(args[0]);
+                    if (r != null && args[1].equals(r[1]) && !"BUILDING".equals(r[6])) {
+                        r[6] = "BUILDING";
+                        r[9] = null;
+                        r[10] = java.sql.Timestamp.from(java.time.Instant.now());
+                        r[11] = java.sql.Timestamp.from(java.time.Instant.now());
+                        return 1;
+                    }
+                    return 0;
+                }
+                if (sql.contains("SET enrichment_status = ?")) {
+                    Object[] r = stateRowHolder.get(args[4]);
+                    if (r != null && args[5].equals(r[1])) {
+                        r[6] = args[0];
+                        r[7] = args[1];
+                        r[8] = args[2];
+                        r[9] = args[3];
+                        r[11] = java.sql.Timestamp.from(java.time.Instant.now());
+                        return 1;
+                    }
+                    return 0;
+                }
+                if (sql.contains("SET enrichment_status = 'FAILED'")) {
+                    Object[] r = stateRowHolder.get(args[1]);
+                    if (r != null && args[2].equals(r[1])) {
+                        r[6] = "FAILED";
+                        r[9] = args[0];
+                        r[11] = java.sql.Timestamp.from(java.time.Instant.now());
+                        return 1;
+                    }
+                }
+                return 0;
+            }
+
+            @Override
+            public synchronized <T> List<T> query(String sql, org.springframework.jdbc.core.RowMapper<T> rowMapper, Object... args) {
+                Object[] r = stateRowHolder.get(args[0]);
+                if (r == null) {
+                    return List.of();
+                }
+                try {
+                    java.sql.ResultSet rs = mock(java.sql.ResultSet.class);
+                    when(rs.getString("repository_id")).thenReturn((String) r[0]);
+                    when(rs.getString("sparse_generation_id")).thenReturn((String) r[1]);
+                    when(rs.getString("source_type")).thenReturn((String) r[2]);
+                    when(rs.getString("source_location")).thenReturn((String) r[3]);
+                    when(rs.getString("git_branch")).thenReturn((String) r[4]);
+                    when(rs.getString("commit_sha")).thenReturn((String) r[5]);
+                    when(rs.getString("enrichment_status")).thenReturn((String) r[6]);
+                    when(rs.getString("call_sites_generation_id")).thenReturn((String) r[7]);
+                    when(rs.getString("graph_generation_id")).thenReturn((String) r[8]);
+                    when(rs.getString("last_error")).thenReturn((String) r[9]);
+                    when(rs.getTimestamp("started_at")).thenReturn((java.sql.Timestamp) r[10]);
+                    when(rs.getTimestamp("updated_at")).thenReturn((java.sql.Timestamp) r[11]);
+                    return List.of(rowMapper.mapRow(rs, 0));
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+            }
+        };
+        RepositoryEnrichmentStateStore soeStateStore = new RepositoryEnrichmentStateStore(
+                stateJdbc,
+                new org.springframework.transaction.PlatformTransactionManager() {
+                    @Override public org.springframework.transaction.TransactionStatus getTransaction(org.springframework.transaction.TransactionDefinition def) {
+                        return new org.springframework.transaction.support.SimpleTransactionStatus();
+                    }
+                    @Override public void commit(org.springframework.transaction.TransactionStatus status) {}
+                    @Override public void rollback(org.springframework.transaction.TransactionStatus status) {}
+                });
 
         RepositoryConcurrencyManager soeCm = new RepositoryConcurrencyManager();
         IndexingServiceImpl partialIndexer = new IndexingServiceImpl(
                 parser, converter, vectorStore, mock(GitService.class), jdbcTemplate,
                 packageSummaryGenerator, statisticsCalculator, budgetValidator, chunkingConfig,
                 mock(RepositoryManagementService.class), soeCm,
-                null, null, null, null, null, sparseStore, null, null
+                null, null, null, null, null, sparseStore, null, null, null, soeStateStore, null
         );
         partialIndexer.indexProject(project.toString(), "repo-partial-soe");
+        String sparseGen = sparseStore.getCurrentGeneration("repo-partial-soe").orElseThrow();
 
-        RepositoryEnrichmentStateStore soeStateStore = mock(RepositoryEnrichmentStateStore.class);
-        when(soeStateStore.tryMarkBuilding(anyString(), anyString())).thenReturn(true);
-        when(soeStateStore.markCompleted(anyString(), anyString(), any(), any(), any(), any())).thenReturn(true);
         StructuralEnrichmentService failingEnricher = new StructuralEnrichmentService(
                 soeCm,
                 soeStateStore,
                 sparseStore,
                 new Stage1ChunkHydrator(sparseStore, null, new EmbeddingQueueConfig(), new LuceneDocumentMapper(), retrievalConfig),
                 spyExtractor,
-                callSiteStore,
+                callSiteStoreSpy,
                 null,
                 null,
                 mock(GitService.class),
@@ -1126,14 +1240,38 @@ class CallsFeatureIntegrationTest {
         );
         assertThrows(StackOverflowError.class,
                 () -> failingEnricher.enrichWithWorkspace("repo-partial-soe", project));
+        assertTrue(writerReceivedHealthy.getCount() == 0,
+                "HealthyCaller must have written staged records before StackOverflowError aborted Stage 2");
 
-        assertTrue(callSiteStore.getCurrentGeneration("repo-partial-soe").isEmpty(),
+        // Cleanup removes staged stage-* data, settles FAILED (never BUILDING), and leaves no active call-site generation
+        Path repoCallSiteDir = tempDir.resolve("call-sites").resolve("repo-partial-soe");
+        if (Files.exists(repoCallSiteDir)) {
+            try (var stream = Files.list(repoCallSiteDir)) {
+                List<Path> leftoverStage = stream.filter(p -> p.getFileName().toString().startsWith("stage-")).toList();
+                assertTrue(leftoverStage.isEmpty(), "Staged call-site directories must be removed after failure: " + leftoverStage);
+            }
+        }
+        assertTrue(callSiteStoreSpy.getCurrentGeneration("repo-partial-soe").isEmpty(),
                 "Partial call-site generation must not be published on extraction failure");
-        CallsService service = new CallsService(callSiteStore, sparseStore, null, null);
+        assertEquals(com.shravan.jcode_intelligence.model.enrichment.EnrichmentStatus.FAILED,
+                soeStateStore.getEffectiveStatus("repo-partial-soe", sparseGen),
+                "Failed Stage 2 run must not remain in BUILDING status");
+        CallsService service = new CallsService(callSiteStoreSpy, sparseStore, null, null,
+                new com.shravan.jcode_intelligence.llm.ResponseFormatter(), new IntentRetrievalConfig(), "vector_store", soeStateStore);
         CallLookupResponse lookup = service.lookup(ChatRequest.forCalls("PartialCaller.firstTarget", "repo-partial-soe"))
                 .getCallLookup();
-        assertNotEquals("NO_CALLERS", lookup.getStatus(),
-                "Incomplete extraction must not yield a false NO_CALLERS response");
+        assertEquals("ENRICHMENT_REQUIRED", lookup.getStatus(),
+                "Failed Stage 2 must report ENRICHMENT_REQUIRED rather than NO_CALLERS");
+
+        // Subsequent retry completes cleanly
+        throwSoeOnPartial.set(false);
+        var retryResp = failingEnricher.enrichWithWorkspace("repo-partial-soe", project);
+        assertEquals("READY", retryResp.getStatus());
+        assertEquals(com.shravan.jcode_intelligence.model.enrichment.EnrichmentStatus.READY,
+                soeStateStore.getEffectiveStatus("repo-partial-soe", sparseGen));
+        CallLookupResponse retryLookup = service.lookup(ChatRequest.forCalls("PartialCaller.firstTarget", "repo-partial-soe"))
+                .getCallLookup();
+        assertEquals("FOUND", retryLookup.getStatus());
     }
 
     @Test

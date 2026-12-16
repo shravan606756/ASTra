@@ -543,6 +543,11 @@ public class StreamingIndexingService {
                     if (sparseState == SparseLiveState.LIVE) {
                         sparsePublished = true;
                         sparseSession = null;
+                        if (stagedSparseGenId != null) {
+                            recordStage1PublishedSafely(
+                                    repoId, stagedSparseGenId, resolvedSourceType, resolvedSourceLocation,
+                                    resolvedBranch, resolvedRevision);
+                        }
                         log.warn("[STREAMING SPARSE POST-PUBLISH WARNING] Failure after sparse generation '{}' became live for '{}'; retaining live stores: {}",
                                 stagedSparseGenId, repoId, e.getMessage(), e);
                         throw new RuntimeException(

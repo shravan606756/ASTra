@@ -65,10 +65,59 @@ class TypeSolverSupportStreamingTest {
                     }
                 });
 
+        int expectedMaxWorkers = Math.min(4, Math.min(files.size(), Math.max(1, Runtime.getRuntime().availableProcessors())));
         assertEquals(1, linkageErrors.get());
         assertEquals(11, processedFiles.size(), "All 11 healthy files must still complete");
-        assertTrue(distinctContexts.size() >= 2 && distinctContexts.size() <= 4,
-                "Expected bounded per-worker contexts created across pool threads, got: " + distinctContexts.size());
+        assertTrue(distinctContexts.size() >= 1 && distinctContexts.size() <= expectedMaxWorkers,
+                "Expected bounded per-worker contexts matching CPU cap (" + expectedMaxWorkers + "), got: " + distinctContexts.size());
+    }
+
+    @Test
+    @DisplayName("forEachFileWithPerWorkerContext isolates per-thread WorkerContext across parallel workers when multiple CPUs are available")
+    void testParallelWorkerIsolationWhenMultipleCpusAvailable() throws IOException {
+        org.junit.jupiter.api.Assumptions.assumeTrue(
+                Runtime.getRuntime().availableProcessors() >= 2,
+                "Requires at least 2 CPUs to exercise parallel worker threads");
+
+        Path srcRoot = tempDir.resolve("parallel/src/main/java");
+        List<Path> files = new ArrayList<>();
+        for (int i = 0; i < 12; i++) {
+            Path f = srcRoot.resolve("com/example/ParallelItem" + i + ".java");
+            Files.createDirectories(f.getParent());
+            Files.writeString(f,
+                    "package com.example;\npublic class ParallelItem" + i + " {}\n",
+                    StandardCharsets.UTF_8);
+            files.add(f);
+        }
+
+        Set<TypeSolverSupport.WorkerContext> distinctContexts = ConcurrentHashMap.newKeySet();
+        Set<Long> workerThreadIds = ConcurrentHashMap.newKeySet();
+
+        TypeSolverSupport.forEachFileWithPerWorkerContext(
+                "parallel-isolation-test",
+                "repo-parallel",
+                files,
+                4,
+                () -> {
+                    var solver = TypeSolverSupport.createTypeSolver(TypeSolverSupport.inferSourceRoots(tempDir.resolve("parallel"), files));
+                    var ctx = new TypeSolverSupport.WorkerContext(tempDir.resolve("parallel"), solver, TypeSolverSupport.createJavaParser(solver));
+                    distinctContexts.add(ctx);
+                    return ctx;
+                },
+                (ctx, file) -> {
+                    workerThreadIds.add(Thread.currentThread().threadId());
+                    try {
+                        Thread.sleep(10);
+                    } catch (InterruptedException ignored) {
+                        Thread.currentThread().interrupt();
+                    }
+                });
+
+        int expectedMaxWorkers = Math.min(4, Math.min(files.size(), Runtime.getRuntime().availableProcessors()));
+        assertTrue(distinctContexts.size() >= 2 && distinctContexts.size() <= expectedMaxWorkers,
+                "Expected multiple per-worker contexts on multi-CPU host, got: " + distinctContexts.size());
+        assertEquals(workerThreadIds.size(), distinctContexts.size(),
+                "Each worker thread must receive exactly one isolated WorkerContext");
     }
 
     @Test

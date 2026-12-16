@@ -181,28 +181,39 @@ public class CallSiteIndexStore implements AutoCloseable {
         ensureOpen();
         String safeRepo = LuceneGenerationStore.validateRepositoryId(repositoryId);
         Path repoDir = baseDir.resolve(safeRepo);
-        Files.createDirectories(repoDir);
-
         String resolvedGenId = (generationId == null || generationId.isBlank())
                 ? UUID.randomUUID().toString()
                 : generationId.trim();
-        sweepOrphanStagingDirs(repoDir);
 
-        Path stagingDir = repoDir.resolve("stage-" + resolvedGenId);
-        if (Files.exists(stagingDir)) {
-            deleteDirectoryRecursively(stagingDir);
+        synchronized (lockForRepo(safeRepo)) {
+            Files.createDirectories(repoDir);
+            sweepOrphanStagingDirs(repoDir);
+
+            Path stagingDir = repoDir.resolve("stage-" + resolvedGenId);
+            if (Files.exists(stagingDir)) {
+                deleteDirectoryRecursively(stagingDir);
+            }
+            Files.createDirectories(stagingDir);
+
+            Directory dir = FSDirectory.open(stagingDir);
+            IndexWriter writer = null;
+            try {
+                IndexWriterConfig writerConfig = new IndexWriterConfig(new KeywordAnalyzer());
+                writerConfig.setOpenMode(IndexWriterConfig.OpenMode.CREATE);
+                writer = new IndexWriter(dir, writerConfig);
+            } catch (Throwable t) {
+                try {
+                    dir.close();
+                } catch (IOException ignored) {
+                }
+                throw t;
+            }
+
+            StagingSession session = new StagingSession(
+                    safeRepo, resolvedGenId, sparseGenerationId, revision, repoDir, stagingDir, dir, writer);
+            activeStagingSessions.add(session);
+            return session;
         }
-        Files.createDirectories(stagingDir);
-
-        Directory dir = FSDirectory.open(stagingDir);
-        IndexWriterConfig writerConfig = new IndexWriterConfig(new KeywordAnalyzer());
-        writerConfig.setOpenMode(IndexWriterConfig.OpenMode.CREATE);
-        IndexWriter writer = new IndexWriter(dir, writerConfig);
-
-        StagingSession session = new StagingSession(
-                safeRepo, resolvedGenId, sparseGenerationId, revision, repoDir, stagingDir, dir, writer);
-        activeStagingSessions.add(session);
-        return session;
     }
 
     public void addRecords(StagingSession session, List<CallSiteRecord> records) throws IOException {
@@ -231,6 +242,7 @@ public class CallSiteIndexStore implements AutoCloseable {
         if (session == null) {
             return;
         }
+        long publishStart = System.currentTimeMillis();
         session.sessionLock.writeLock().lock();
         try {
             ensureOpen();
@@ -265,8 +277,9 @@ public class CallSiteIndexStore implements AutoCloseable {
                     history.add(targetGenDirName);
                     cleanupOldGenerations(session.repoDir, targetGenDirName, previousGenDirName, history);
 
-                    log.info("Published call-site generation {} for repo='{}' (records={}, schema={})",
-                            session.generationId, session.repositoryId, session.recordCount.get(), SCHEMA_VERSION);
+                    long publishMs = System.currentTimeMillis() - publishStart;
+                    log.info("[STAGE-2 CALL-SITES PUBLISH] repo='{}' generation='{}' records={} schema={} publishMs={}",
+                            session.repositoryId, session.generationId, session.recordCount.get(), SCHEMA_VERSION, publishMs);
                 }
             } finally {
                 activeStagingSessions.remove(session);

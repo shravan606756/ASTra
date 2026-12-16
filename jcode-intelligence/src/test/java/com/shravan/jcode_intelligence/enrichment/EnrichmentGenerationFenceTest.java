@@ -253,6 +253,65 @@ class EnrichmentGenerationFenceTest {
         }
     }
 
+    @Test
+    @DisplayName("StackOverflowError settles BUILDING claim as FAILED before rethrow while other VirtualMachineErrors preserve claim")
+    void testStackOverflowErrorSettlesBuildingClaimAsFailedWhileOtherVmErrorsDoNot() throws Exception {
+        Path proj = tempDir.resolve("soe-repo");
+        Path src = proj.resolve("src/main/java/com/acme");
+        Files.createDirectories(src);
+        Files.writeString(src.resolve("Worker.java"),
+                "package com.acme; public class Worker { public void run() {} }",
+                StandardCharsets.UTF_8);
+
+        RetrievalConfig rc = new RetrievalConfig();
+        rc.setIndexDir(tempDir.resolve("sparse-soe").toString());
+        LuceneDocumentMapper mapper = new LuceneDocumentMapper();
+        LuceneGenerationStore luceneStore = new LuceneGenerationStore(rc, mapper, new LuceneQueryBuilder(rc));
+        CallSiteIndexStore callSiteStore = new CallSiteIndexStore(tempDir.resolve("callsites-soe"), luceneStore);
+
+        FenceJdbc jdbc = new FenceJdbc();
+        RepositoryEnrichmentStateStore stateStore = new RepositoryEnrichmentStateStore(jdbc, noopTx());
+        CodeGraphStore graphStore = new CodeGraphStore(jdbc, noopTx());
+        graphStore.shutdownSnapshotWarmer();
+        CodeGraphService graphService = new CodeGraphService(new CodeGraphExtractor(), graphStore);
+        Stage1ChunkHydrator hydratorSpy = spy(new Stage1ChunkHydrator(luceneStore, jdbc, new EmbeddingQueueConfig(), mapper, rc));
+
+        String repoId = "repo-soe";
+        String sparseGen = publishSparseGen(repoId, proj, "sha-1", luceneStore, stateStore);
+
+        AtomicReference<VirtualMachineError> errorToThrow = new AtomicReference<>(new StackOverflowError("deep AST recursion"));
+        doAnswer(inv -> {
+            throw errorToThrow.get();
+        }).when(hydratorSpy).streamStage1Chunks(any(), any(), any());
+
+        StructuralEnrichmentService service = new StructuralEnrichmentService(
+                new RepositoryConcurrencyManager(),
+                stateStore,
+                luceneStore,
+                hydratorSpy,
+                new CallSiteExtractor(),
+                callSiteStore,
+                new CodeGraphExtractor(),
+                graphService,
+                new GitServiceImpl(),
+                new JavaSourceDiscovery());
+
+        try {
+            assertThrows(StackOverflowError.class, () -> service.enrich(repoId));
+            assertEquals(EnrichmentStatus.FAILED, stateStore.getEffectiveStatus(repoId, sparseGen),
+                    "StackOverflowError must settle generation-scoped BUILDING claim to FAILED");
+
+            // Non-StackOverflowError VirtualMachineError must still clean staging and rethrow without changing claim handling
+            errorToThrow.set(new OutOfMemoryError("simulated OOM"));
+            assertThrows(OutOfMemoryError.class, () -> service.enrich(repoId));
+            assertEquals(EnrichmentStatus.BUILDING, stateStore.getEffectiveStatus(repoId, sparseGen));
+            assertTrue(jdbc.getGraphGenerations(repoId).stream().noneMatch(g -> "STAGING".equals(g.status)));
+        } finally {
+            callSiteStore.close();
+            luceneStore.close();
+        }
+    }
+
     private static String publishSparseGen(String repoId,
                                            Path projectRoot,
                                            String revision,

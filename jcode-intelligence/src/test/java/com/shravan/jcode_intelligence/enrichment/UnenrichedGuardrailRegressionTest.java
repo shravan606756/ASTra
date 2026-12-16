@@ -114,7 +114,7 @@ class UnenrichedGuardrailRegressionTest {
             when(stateStore.findByRepositoryId(repoId)).thenReturn(Optional.of(new RepositoryEnrichmentState(
                     repoId, sparseGen1, EnrichmentSourceType.LOCAL, "/tmp/src", null, null,
                     EnrichmentStatus.ABSENT, null, null, null, null, Instant.now())));
-            when(stateStore.getEffectiveStatus(repoId, sparseGen1)).thenReturn(EnrichmentStatus.ABSENT);
+            when(stateStore.getEffectiveStatus(anyString(), any())).thenCallRealMethod();
 
             LLMClient mockLlm = mock(LLMClient.class);
             JdbcTemplate jdbc = mock(JdbcTemplate.class);
@@ -131,7 +131,7 @@ class UnenrichedGuardrailRegressionTest {
             assertTrue(absentResp.getStatusMessage().toLowerCase().contains("enrichment"));
             verifyNoInteractions(mockLlm);
 
-            // 2. Stage 2 published for sparseGen1, THEN Stage 1 re-indexes to sparseGen2 leaving state ABSENT -> ENRICHMENT_REQUIRED (not false READY!)
+            // 2. Stage 2 published for sparseGen1, THEN Stage 1 re-indexes to sparseGen2 while stored state still references sparseGen1 (stale READY)
             var csStage = callSiteStore.stageGeneration(repoId, "cs-gen-1", sparseGen1, "rev1");
             callSiteStore.addRecords(csStage, List.of(new com.shravan.jcode_intelligence.model.calls.CallSiteRecord(
                     com.shravan.jcode_intelligence.model.calls.CallSiteRecord.ENTRY_CALL_SITE,
@@ -156,19 +156,18 @@ class UnenrichedGuardrailRegressionTest {
             String sparseGen2 = s2.getGenerationName();
 
             when(stateStore.findByRepositoryId(repoId)).thenReturn(Optional.of(new RepositoryEnrichmentState(
-                    repoId, sparseGen2, EnrichmentSourceType.LOCAL, "/tmp/src", null, null,
-                    EnrichmentStatus.FAILED, null, null, "Stage 2 crashed", null, Instant.now())));
-            when(stateStore.getEffectiveStatus(repoId, sparseGen2)).thenReturn(EnrichmentStatus.FAILED);
-
-            CallLookupResponse staleReindexResp = callsService.lookup(ChatRequest.forCalls("S.run", repoId)).getCallLookup();
-            assertEquals("ENRICHMENT_REQUIRED", staleReindexResp.getStatus());
-            assertTrue(staleReindexResp.getStatusMessage().toLowerCase().contains("enrichment"));
-
-            // 3. Genuine cross-store corruption (state still claims READY for old sparseGen1 while live sparse is sparseGen2) -> GENERATION_MISMATCH
-            when(stateStore.findByRepositoryId(repoId)).thenReturn(Optional.of(new RepositoryEnrichmentState(
                     repoId, sparseGen1, EnrichmentSourceType.LOCAL, "/tmp/src", null, null,
                     EnrichmentStatus.READY, csStage.getGenerationId(), sparseGen1, null, null, Instant.now())));
-            when(stateStore.getEffectiveStatus(repoId, sparseGen2)).thenReturn(EnrichmentStatus.READY);
+
+            CallLookupResponse staleReindexResp = callsService.lookup(ChatRequest.forCalls("S.run", repoId)).getCallLookup();
+            assertEquals("ENRICHMENT_REQUIRED", staleReindexResp.getStatus(),
+                    "Production effective-status calculation on stale stored sparseGen1 must produce ENRICHMENT_REQUIRED");
+            assertTrue(staleReindexResp.getStatusMessage().toLowerCase().contains("enrichment"));
+
+            // 3. Separate GENERATION_MISMATCH case: enrichment state is bound to live sparseGen2 READY while call-site index remains on old sparseGen1
+            when(stateStore.findByRepositoryId(repoId)).thenReturn(Optional.of(new RepositoryEnrichmentState(
+                    repoId, sparseGen2, EnrichmentSourceType.LOCAL, "/tmp/src", null, null,
+                    EnrichmentStatus.READY, csStage.getGenerationId(), sparseGen2, null, null, Instant.now())));
             CallLookupResponse mismatchResp = callsService.lookup(ChatRequest.forCalls("S.run", repoId)).getCallLookup();
             assertEquals("GENERATION_MISMATCH", mismatchResp.getStatus());
 

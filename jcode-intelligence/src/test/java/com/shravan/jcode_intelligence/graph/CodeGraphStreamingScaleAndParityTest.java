@@ -46,6 +46,7 @@ import java.sql.SQLException;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -293,6 +294,9 @@ class CodeGraphStreamingScaleAndParityTest {
         assertFalse(viaCacheFlag.isEmpty());
         assertEquals(0, store.getSnapshotCacheSize());
 
+        // Disable background snapshot warming before controlled LRU loads so async warm tasks cannot alter LRU access order
+        store.shutdownSnapshotWarmer();
+
         // LRU bound check: 3 small repos (below maxNodes=100) with maxRepositories=2 evicts oldest repo
         for (int r = 1; r <= 3; r++) {
             String smallRepo = "small-lru-" + r;
@@ -316,6 +320,332 @@ class CodeGraphStreamingScaleAndParityTest {
         assertFalse(store.hasCachedSnapshot("small-lru-1", "g-lru-1"), "Oldest small-lru-1 must be LRU-evicted");
         assertTrue(store.hasCachedSnapshot("small-lru-2", "g-lru-2"));
         assertTrue(store.hasCachedSnapshot("small-lru-3", "g-lru-3"));
+        store.shutdownSnapshotWarmer();
+    }
+
+    @Test
+    @DisplayName("Stage 2 callable flags are scoped by normalized declaration path across modules and shared with same-file fragments")
+    void testCrossModuleCallableFlagsAndFragmentsScopedByPath() {
+        String repo = "repo-flags-scope";
+        String gen = "g-flags";
+        String pathA = "module-a/src/main/java/com/acme/Worker.java";
+        String pathB = "module-b/src/main/java/com/acme/Worker.java";
+        String basePathA = "module-a/src/main/java/com/acme/BaseWorker.java";
+
+        List<GraphNodeRecord> nodes = List.of(
+                new GraphNodeRecord(repo, gen, "base-t-a", "com.acme.BaseWorker::INTERFACE", "com.acme.BaseWorker::INTERFACE",
+                        null, "INTERFACE", "com.acme", "BaseWorker", "BaseWorker", "interface BaseWorker", "BaseWorker",
+                        basePathA, 1, 10, null, List.of(), List.of("public")),
+                new GraphNodeRecord(repo, gen, "base-m-a", "com.acme.BaseWorker::METHOD::run()", "com.acme.BaseWorker::METHOD::run()",
+                        "com.acme.BaseWorker::INTERFACE", "METHOD", "com.acme", "BaseWorker", "run", "void run()", "run()",
+                        basePathA, 2, 4, null, List.of(), List.of("public")),
+                new GraphNodeRecord(repo, gen, "sub-t-a", "com.acme.Worker::CLASS", "com.acme.Worker::CLASS",
+                        null, "CLASS", "com.acme", "Worker", "Worker", "class Worker", "Worker",
+                        pathA, 1, 20, null, List.of("com.acme.BaseWorker"), List.of("public")),
+                new GraphNodeRecord(repo, gen, "sub-m-a", "com.acme.Worker::METHOD::run()", "com.acme.Worker::METHOD::run()",
+                        "com.acme.Worker::CLASS", "METHOD", "com.acme", "Worker", "run", "public void run()", "run()",
+                        pathA, 3, 18, null, List.of(), List.of("public")),
+                new GraphNodeRecord(repo, gen, "sub-f-a", "com.acme.Worker::METHOD::run()::frag-1", "com.acme.Worker::METHOD::run()",
+                        "com.acme.Worker::CLASS", "METHOD_FRAGMENT", "com.acme", "Worker", "run", "public void run()", "run()",
+                        pathA, 10, 18, null, List.of(), List.of("public")),
+                new GraphNodeRecord(repo, gen, "sub-t-b", "com.acme.Worker::CLASS", "com.acme.Worker::CLASS",
+                        null, "CLASS", "com.acme", "Worker", "Worker", "class Worker", "Worker",
+                        pathB, 1, 20, null, List.of(), List.of("public")),
+                new GraphNodeRecord(repo, gen, "sub-m-b", "com.acme.Worker::METHOD::run()", "com.acme.Worker::METHOD::run()",
+                        "com.acme.Worker::CLASS", "METHOD", "com.acme", "Worker", "run", "private void run()", "run()",
+                        pathB, 3, 10, null, List.of(), List.of("private"))
+        );
+
+        List<CodeGraphExtractor.FileObservations> obs = List.of(
+                new CodeGraphExtractor.FileObservations(
+                        basePathA,
+                        List.of(new CodeGraphExtractor.TypeHierarchyObservation(
+                                "com.acme.BaseWorker", true, null, List.of(), List.of(), basePathA, 1)),
+                        List.of(new CodeGraphExtractor.CallableModifiersObservation(
+                                "com.acme.BaseWorker::METHOD::run()", false, false, false, false, basePathA)),
+                        List.of()),
+                new CodeGraphExtractor.FileObservations(
+                        pathA,
+                        List.of(new CodeGraphExtractor.TypeHierarchyObservation(
+                                "com.acme.Worker", false, null, List.of("com.acme.BaseWorker"), List.of("com.acme.BaseWorker"), pathA, 1)),
+                        List.of(new CodeGraphExtractor.CallableModifiersObservation(
+                                "com.acme.Worker::METHOD::run()", false, false, false, false, pathA)),
+                        List.of()),
+                new CodeGraphExtractor.FileObservations(
+                        pathB,
+                        List.of(new CodeGraphExtractor.TypeHierarchyObservation(
+                                "com.acme.Worker", false, null, List.of(), List.of(), pathB, 1)),
+                        List.of(new CodeGraphExtractor.CallableModifiersObservation(
+                                "com.acme.Worker::METHOD::run()", false, true, false, false, pathB)),
+                        List.of())
+        );
+
+        CodeGraphExtractor extractor = new CodeGraphExtractor();
+        List<GraphEdgeRecord> edges = extractor.resolveEdges(repo, gen, nodes, obs);
+        assertTrue(edges.stream().anyMatch(e ->
+                        e.edgeKind() == GraphEdgeKind.OVERRIDES
+                                && "sub-m-a".equals(e.sourceNodeId())
+                                && "base-m-a".equals(e.targetNodeId())),
+                "module-a public override must not be suppressed by module-b private declaration with same logicalId");
+    }
+
+    @Test
+    @DisplayName("Stage 2 deduplicates cross-batch edges on staged key (DO NOTHING) and reports unique persistedEdgeCount when in-memory file set evicts")
+    void testBoundedEdgeDedupAndCrossBatchUniqueEdgeCount() {
+        InMemoryGraphJdbc jdbc = new InMemoryGraphJdbc();
+        CodeGraphStore store = new CodeGraphStore(jdbc, noopTxManager());
+        CodeGraphService service = new CodeGraphService(new CodeGraphExtractor(), store);
+        service.setStage2BatchSize(100);
+        service.setStage2InMemoryInvocationLimit(10_000);
+
+        String repo = "repo-dedup-count";
+        String gen = "gen-dedup";
+        CodeGraphService.Stage2GraphSession session = service.startStage2Session(repo, gen, "job-dedup", "sp-dedup", "rev-1");
+
+        String filePath = "src/main/java/com/acme/HugeCaller.java";
+        List<GraphNodeRecord> nodes = new ArrayList<>();
+        nodes.add(new GraphNodeRecord(repo, gen, "src-t", "com.acme.HugeCaller::CLASS", "com.acme.HugeCaller::CLASS",
+                null, "CLASS", "com.acme", "HugeCaller", "HugeCaller", "class HugeCaller", "HugeCaller",
+                filePath, 1, 9000, null, List.of(), List.of("public")));
+        nodes.add(new GraphNodeRecord(repo, gen, "src-m", "com.acme.HugeCaller::METHOD::drive()", "com.acme.HugeCaller::METHOD::drive()",
+                "com.acme.HugeCaller::CLASS", "METHOD", "com.acme", "HugeCaller", "drive", "void drive()", "drive()",
+                filePath, 2, 9000, null, List.of(), List.of("public")));
+        nodes.add(new GraphNodeRecord(repo, gen, "tgt-t", "com.acme.Callee::CLASS", "com.acme.Callee::CLASS",
+                null, "CLASS", "com.acme", "Callee", "Callee", "class Callee", "Callee",
+                "src/main/java/com/acme/Callee.java", 1, 20, null, List.of(), List.of("public")));
+        nodes.add(new GraphNodeRecord(repo, gen, "tgt-m", "com.acme.Callee::METHOD::step()", "com.acme.Callee::METHOD::step()",
+                "com.acme.Callee::CLASS", "METHOD", "com.acme", "Callee", "step", "void step()", "step()",
+                "src/main/java/com/acme/Callee.java", 2, 10, null, List.of(), List.of("public")));
+        service.ingestStage2NodesBatch(session, nodes);
+
+        // Emit 4,205 unique line invocations followed by a duplicate of line 10 (evicted after > 4,096 entries in seenInCurrentFile)
+        List<CodeGraphExtractor.InvocationObservation> invs = new ArrayList<>(4210);
+        for (int line = 10; line < 4215; line++) {
+            invs.add(new CodeGraphExtractor.InvocationObservation(
+                    "com.acme.HugeCaller::METHOD::drive()", "com.acme.HugeCaller", filePath, line, 5,
+                    GraphEdgeKind.CALLS, "EXACT_SYMBOL_SOLVER",
+                    "com.acme.Callee", "step()", "METHOD", "com.acme.Callee",
+                    false, false, false, false, false, "first-" + line));
+        }
+        invs.add(new CodeGraphExtractor.InvocationObservation(
+                "com.acme.HugeCaller::METHOD::drive()", "com.acme.HugeCaller", filePath, 10, 5,
+                GraphEdgeKind.CALLS, "EXACT_SYMBOL_SOLVER",
+                "com.acme.Callee", "step()", "METHOD", "com.acme.Callee",
+                false, false, false, false, false, "duplicate-later-line10"));
+
+        service.recordStage2FileObservations(session, new CodeGraphExtractor.FileObservations(
+                filePath, List.of(), List.of(), invs, List.of()));
+        service.flushAndStageStage2Edges(session);
+        service.completeStage2Publication(session);
+
+        assertTrue(session.isPublished());
+        assertEquals(4205, session.getPersistedEdgeCount(),
+                "persistedEdgeCount must reflect unique persisted edges rather than sink deliveries");
+        GraphEdgeRecord firstLine10 = jdbc.getActiveEdges(repo, gen).stream()
+                .filter(e -> e.callLine() == 10)
+                .findFirst()
+                .orElseThrow();
+        assertEquals("first-10", firstLine10.snippet(),
+                "First-wins duplicate-selection rule must be preserved across batches via DO NOTHING");
+        store.shutdownSnapshotWarmer();
+    }
+
+    @Test
+    @DisplayName("Stage 2 hierarchy budget degrades graph incoherently before full index allocation independently of invocation spill limit")
+    void testStage2HierarchyBudgetDegradesBeforeEdgeResolution() {
+        InMemoryGraphJdbc jdbc = new InMemoryGraphJdbc();
+        CodeGraphStore store = new CodeGraphStore(jdbc, noopTxManager());
+        CodeGraphService service = new CodeGraphService(new CodeGraphExtractor(), store);
+        service.setStage2InMemoryInvocationLimit(100_000);
+        service.setStage2HierarchyMemoryBudgetBytes(300L);
+
+        String repo = "repo-hier-budget";
+        String gen = "gen-hier-budget";
+        CodeGraphService.Stage2GraphSession session = service.startStage2Session(repo, gen, "job-hb", "sp-hb", "rev-hb");
+
+        for (int i = 0; i < 10 && session.isCoherentSoFar(); i++) {
+            service.recordStage2FileObservations(session, new CodeGraphExtractor.FileObservations(
+                    "src/main/java/com/acme/T" + i + ".java",
+                    List.of(new CodeGraphExtractor.TypeHierarchyObservation(
+                            "com.acme.T" + i, false, "com.acme.Base",
+                            List.of("com.acme.I1", "com.acme.I2"),
+                            List.of("com.acme.Base", "com.acme.I1", "com.acme.I2"),
+                            "src/main/java/com/acme/T" + i + ".java", 1)),
+                    List.of(), List.of(), List.of()));
+        }
+
+        assertFalse(session.isCoherentSoFar(),
+                "Exceeding independent hierarchy budget must mark Stage 2 graph incoherent before edge staging");
+        assertNotNull(session.getIncoherenceReason());
+        service.flushAndStageStage2Edges(session);
+        service.completeStage2Publication(session);
+        assertFalse(session.isPublished());
+        store.shutdownSnapshotWarmer();
+    }
+
+    @Test
+    @DisplayName("Missing or truncated Stage 2 invocation spill aborts edge staging and blocks graph publication")
+    void testCorruptedOrMissingInvocationSpillFailsStage2Publication() throws Exception {
+        InMemoryGraphJdbc jdbc = new InMemoryGraphJdbc();
+        CodeGraphStore store = new CodeGraphStore(jdbc, noopTxManager());
+        CodeGraphService service = new CodeGraphService(new CodeGraphExtractor(), store);
+        service.setStage2InMemoryInvocationLimit(1);
+
+        String repo = "repo-spill-corrupt";
+        String gen = "gen-spill-corrupt";
+        CodeGraphService.Stage2GraphSession session = service.startStage2Session(repo, gen, "job-sp", "sp-sp", "rev-sp");
+
+        String filePath = "src/main/java/com/acme/Caller.java";
+        service.ingestStage2NodesBatch(session, List.of(
+                new GraphNodeRecord(repo, gen, "n1", "com.acme.Caller::CLASS", "com.acme.Caller::CLASS",
+                        null, "CLASS", "com.acme", "Caller", "Caller", "class Caller", "Caller",
+                        filePath, 1, 20, null, List.of(), List.of()),
+                new GraphNodeRecord(repo, gen, "n2", "com.acme.Caller::METHOD::go()", "com.acme.Caller::METHOD::go()",
+                        "com.acme.Caller::CLASS", "METHOD", "com.acme", "Caller", "go", "void go()", "go()",
+                        filePath, 2, 10, null, List.of(), List.of())
+        ));
+        service.recordStage2FileObservations(session, new CodeGraphExtractor.FileObservations(
+                filePath,
+                List.of(),
+                List.of(),
+                List.of(
+                        new CodeGraphExtractor.InvocationObservation(
+                                "com.acme.Caller::METHOD::go()", "com.acme.Caller", filePath, 3, 5,
+                                GraphEdgeKind.CALLS, "EXACT", "com.acme.Caller", "go()", "METHOD",
+                                "com.acme.Caller", false, false, false, false, false, "go()"),
+                        new CodeGraphExtractor.InvocationObservation(
+                                "com.acme.Caller::METHOD::go()", "com.acme.Caller", filePath, 4, 5,
+                                GraphEdgeKind.CALLS, "EXACT", "com.acme.Caller", "go()", "METHOD",
+                                "com.acme.Caller", false, false, false, false, false, "go()")),
+                List.of()));
+
+        var spillField = CodeGraphService.Stage2GraphSession.class.getDeclaredField("invocationSpillPath");
+        spillField.setAccessible(true);
+        Path spillPath = (Path) spillField.get(session);
+        assertNotNull(spillPath);
+        assertTrue(Files.exists(spillPath));
+
+        // Corrupt spill file by deleting it before flushAndStageStage2Edges
+        Files.deleteIfExists(spillPath);
+
+        service.flushAndStageStage2Edges(session);
+        assertFalse(session.isCoherentSoFar(), "Missing invocation spill must mark Stage 2 session incoherent");
+        service.completeStage2Publication(session);
+        assertFalse(session.isPublished(), "Missing invocation spill must block graph publication");
+        store.shutdownSnapshotWarmer();
+    }
+
+    @Test
+    @DisplayName("Spill-writer cleanup closes underlying stream directly even when flush fails and clears reference")
+    void testSpillWriterCleanupClosesStreamDirectlyWhenFlushFails() throws Exception {
+        InMemoryGraphJdbc jdbc = new InMemoryGraphJdbc();
+        CodeGraphStore store = new CodeGraphStore(jdbc, noopTxManager());
+        CodeGraphService service = new CodeGraphService(new CodeGraphExtractor(), store);
+
+        CodeGraphService.Stage2GraphSession session = service.startStage2Session(
+                "repo-spill-close", "gen-spill-close", "job-sc", "sp-sc", "rev-sc");
+
+        AtomicBoolean underlyingClosed = new AtomicBoolean(false);
+        java.io.OutputStream failingOnFlushUnderlying = new java.io.OutputStream() {
+            @Override
+            public void write(int b) {}
+
+            @Override
+            public void flush() throws IOException {
+                throw new IOException("Simulated flush failure");
+            }
+
+            @Override
+            public void close() throws IOException {
+                underlyingClosed.set(true);
+            }
+        };
+
+        var spillOutField = CodeGraphService.Stage2GraphSession.class.getDeclaredField("invocationSpillOut");
+        spillOutField.setAccessible(true);
+        spillOutField.set(session, new java.io.DataOutputStream(failingOnFlushUnderlying));
+
+        service.flushAndStageStage2Edges(session);
+        assertTrue(underlyingClosed.get(),
+                "closeSpillWriterOrThrowLocked must invoke close() directly so underlying stream is closed even when flush throws");
+        assertNull(spillOutField.get(session), "invocationSpillOut reference must be cleared");
+        assertFalse(session.isCoherentSoFar(), "Spill close failure must mark session incoherent");
+        store.shutdownSnapshotWarmer();
+    }
+
+    @Test
+    @DisplayName("SlimNodeCatalog retains compact FIELD projection for resolveSourceNode so field initializer edges emit field UUID")
+    void testFieldInitializerInvocationResolvesToFieldUuidInStage2() throws Exception {
+        Path projectRoot = tempDir.resolve("field-init-repo");
+        Path src = projectRoot.resolve("src/main/java/com/acme");
+        Files.createDirectories(src);
+        Files.writeString(src.resolve("DepClient.java"), """
+                package com.acme;
+                public class DepClient {
+                    public DepClient() {}
+                }
+                """, StandardCharsets.UTF_8);
+        Files.writeString(src.resolve("OrderOwner.java"), """
+                package com.acme;
+                public class OrderOwner {
+                    private final DepClient client = new DepClient();
+                }
+                """, StandardCharsets.UTF_8);
+
+        MetadataExtractor me = new MetadataExtractor();
+        ChunkingConfig cc = new ChunkingConfig();
+        CharBasedBudgetEstimator be = new CharBasedBudgetEstimator(cc);
+        JavaProjectParser jpp = new JavaProjectParser(
+                new JavaParserConfig().javaParser(),
+                new AstVisitor(new ChunkGenerator(me, new ClassSummaryBuilder(be), new MethodFragmenter(me, be), be)));
+
+        String repo = "repo-field-init";
+        String gen = "gen-field-init";
+        List<CodeChunk> chunks = jpp.parse(projectRoot);
+        chunks.forEach(c -> c.setRepositoryId(repo));
+        List<Document> docs = new DocumentConverter().convert(chunks);
+
+        CodeGraphExtractor extractor = new CodeGraphExtractor(me);
+        List<GraphNodeRecord> nodes = extractor.toGraphNodes(repo, gen, docs);
+        GraphNodeRecord fieldNode = nodes.stream()
+                .filter(n -> "FIELD".equals(n.nodeType()) && "client".equals(n.elementName()))
+                .findFirst()
+                .orElseThrow();
+
+        CodeGraphExtractor.SlimNodeCatalog catalog = CodeGraphExtractor.SlimNodeCatalog.fromNodes(nodes);
+        assertTrue(catalog.byChunkId.containsKey(fieldNode.chunkId()),
+                "Compact FIELD projection must be present in byChunkId");
+        assertFalse(catalog.byLogicalId.containsKey(fieldNode.chunkId()),
+                "FIELD must not be indexed in byLogicalId");
+        assertFalse(catalog.typeNodesByFqn.containsKey(fieldNode.chunkId()),
+                "FIELD must not be added to typeNodesByFqn");
+        assertNull(catalog.findCallableNode("com.acme.OrderOwner", "FIELD", "client", fieldNode.filePath(), "com.acme"),
+                "FIELD must not be added to callablesByOwnerAndKey");
+        assertEquals(2, catalog.methodsByOwnerFqn.getOrDefault("com.acme.OrderOwner", List.of()).size() + 2,
+                "FIELD must not pollute methodsByOwnerFqn");
+        assertTrue(catalog.methodsByOwnerFqn.getOrDefault("com.acme.OrderOwner", List.of()).isEmpty(),
+                "OrderOwner without methods must have no entries in methodsByOwnerFqn");
+
+        List<Path> javaFiles = new JavaSourceDiscovery().discover(projectRoot);
+        List<CodeGraphExtractor.FileObservations> obs = extractor.extractObservationsAll(projectRoot, javaFiles, repo, gen);
+        List<GraphEdgeRecord> wholeRepoEdges = extractor.resolveEdges(repo, gen, nodes, obs);
+
+        InMemoryGraphJdbc jdbc = new InMemoryGraphJdbc();
+        CodeGraphStore store = new CodeGraphStore(jdbc, noopTxManager());
+        CodeGraphService service = new CodeGraphService(extractor, store);
+        CodeGraphService.Stage2GraphSession session = service.startStage2Session(repo, gen, "job-fi", "sp-fi", "rev-fi");
+        service.ingestStage2NodesBatch(session, nodes);
+        obs.forEach(fo -> service.recordStage2FileObservations(session, fo));
+        service.flushAndStageStage2Edges(session);
+        service.completeStage2Publication(session);
+
+        List<GraphEdgeRecord> stage2Edges = jdbc.getActiveEdges(repo, gen);
+        assertEquals(Set.copyOf(wholeRepoEdges), Set.copyOf(stage2Edges));
+        assertTrue(stage2Edges.stream().anyMatch(e ->
+                        e.edgeKind() == GraphEdgeKind.CONSTRUCTOR_CALL
+                                && fieldNode.nodeId().equals(e.sourceNodeId())
+                                && "DepClient()".equals(e.calleeIdentityKey())),
+                "Field initializer call edge must use the FIELD node UUID as sourceNodeId");
         store.shutdownSnapshotWarmer();
     }
 
@@ -381,9 +711,13 @@ class CodeGraphStreamingScaleAndParityTest {
                             .computeIfAbsent(n.repositoryId() + "|" + n.generationId(), k -> new LinkedHashMap<>())
                             .put(n.nodeId(), n);
                 } else if (item instanceof GraphEdgeRecord e) {
-                    edgesByRepoGen
-                            .computeIfAbsent(e.repositoryId() + "|" + e.generationId(), k -> new LinkedHashMap<>())
-                            .put(e.edgeId(), e);
+                    Map<String, GraphEdgeRecord> target = edgesByRepoGen
+                            .computeIfAbsent(e.repositoryId() + "|" + e.generationId(), k -> new LinkedHashMap<>());
+                    if (sql != null && sql.contains("DO NOTHING")) {
+                        target.putIfAbsent(e.edgeId(), e);
+                    } else {
+                        target.put(e.edgeId(), e);
+                    }
                 }
             }
             return new int[][]{{batchArgs.size()}};

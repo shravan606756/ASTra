@@ -4,6 +4,8 @@ import com.shravan.jcode_intelligence.config.EmbeddingQueueConfig;
 import com.shravan.jcode_intelligence.config.RetrievalConfig;
 import com.shravan.jcode_intelligence.sparse.mapper.LuceneDocumentMapper;
 import com.shravan.jcode_intelligence.sparse.store.LuceneGenerationStore;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
@@ -12,6 +14,7 @@ import java.io.IOException;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.function.Consumer;
 
 /**
@@ -21,7 +24,9 @@ import java.util.function.Consumer;
 @Component
 public class Stage1ChunkHydrator {
 
+    private static final Logger log = LoggerFactory.getLogger(Stage1ChunkHydrator.class);
     public static final int DEFAULT_SQL_PAGE_SIZE = 2000;
+    public static final String LEGACY_PGVECTOR_GEN_PREFIX = "legacy_pgvector_";
 
     public enum HydrationSource {
         LUCENE,
@@ -81,11 +86,25 @@ public class Stage1ChunkHydrator {
         if (expectedSparseGenerationId == null || expectedSparseGenerationId.isBlank()) {
             throw new IllegalArgumentException("expectedSparseGenerationId must not be null or blank");
         }
+        long startMs = System.currentTimeMillis();
         if (canUseLucene()) {
-            long count = luceneGenerationStore.streamMetadata(repositoryId, expectedSparseGenerationId, consumer);
-            return new HydrationResult(HydrationSource.LUCENE, count);
+            Optional<String> liveLuceneGen = luceneGenerationStore.getCurrentGeneration(repositoryId);
+            if (liveLuceneGen.isPresent() && !liveLuceneGen.get().isBlank()) {
+                long count = luceneGenerationStore.streamMetadata(repositoryId, expectedSparseGenerationId, consumer);
+                long hydrateMs = System.currentTimeMillis() - startMs;
+                log.info("[STAGE-2 HYDRATE] repo='{}' backend={} sparseGen='{}' chunks={} hydrateMs={}",
+                        repositoryId, HydrationSource.LUCENE, expectedSparseGenerationId, count, hydrateMs);
+                return new HydrationResult(HydrationSource.LUCENE, count);
+            }
+            if (jdbcTemplate == null) {
+                throw new LuceneGenerationStore.SparseGenerationMismatchException(
+                        "Lucene index has no active generation for repository '" + repositoryId + "'");
+            }
         }
         long count = streamFromVectorStore(repositoryId, expectedSparseGenerationId, consumer);
+        long hydrateMs = System.currentTimeMillis() - startMs;
+        log.info("[STAGE-2 HYDRATE] repo='{}' backend={} sparseGen='{}' chunks={} hydrateMs={}",
+                repositoryId, HydrationSource.VECTOR_STORE, expectedSparseGenerationId, count, hydrateMs);
         return new HydrationResult(HydrationSource.VECTOR_STORE, count);
     }
 
@@ -110,11 +129,15 @@ public class Stage1ChunkHydrator {
         String repo = repositoryId.trim();
         String gen = expectedSparseGenerationId.trim();
         int pageSize = Math.max(1, sqlPageSize);
+        boolean legacyNullGenAllowed = gen.startsWith(LEGACY_PGVECTOR_GEN_PREFIX);
+        String genPredicate = legacyNullGenAllowed
+                ? "(metadata->>'generationId' = ? OR metadata->>'generationId' IS NULL)"
+                : "metadata->>'generationId' = ?";
 
         String firstPageSql = "SELECT id::text AS doc_id, metadata::text AS metadata_json FROM " + vectorTableName
-                + " WHERE metadata->>'repositoryId' = ? AND metadata->>'generationId' = ? ORDER BY id ASC LIMIT ?";
+                + " WHERE metadata->>'repositoryId' = ? AND " + genPredicate + " ORDER BY id ASC LIMIT ?";
         String nextPageSql = "SELECT id::text AS doc_id, metadata::text AS metadata_json FROM " + vectorTableName
-                + " WHERE metadata->>'repositoryId' = ? AND metadata->>'generationId' = ? AND id > ?::uuid ORDER BY id ASC LIMIT ?";
+                + " WHERE metadata->>'repositoryId' = ? AND " + genPredicate + " AND id > ?::uuid ORDER BY id ASC LIMIT ?";
 
         String lastId = null;
         long total = 0L;
@@ -150,6 +173,7 @@ public class Stage1ChunkHydrator {
 
     private boolean canUseLucene() {
         return luceneGenerationStore != null
+                && luceneGenerationStore.isSparseEnabled()
                 && (retrievalConfig == null || retrievalConfig.isSparseEnabled());
     }
 }

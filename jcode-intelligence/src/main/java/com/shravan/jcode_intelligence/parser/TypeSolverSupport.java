@@ -63,6 +63,7 @@ public final class TypeSolverSupport {
     private static final int POSITIVE_TYPE_CACHE_LIMIT = 256;
     private static final int NEGATIVE_TYPE_CACHE_LIMIT = 16_384;
     private static final int PROGRESS_LOG_INTERVAL = 200;
+    private static final long SLOW_FILE_WARN_THRESHOLD_MS = 2_000L;
 
     private TypeSolverSupport() {
     }
@@ -279,6 +280,7 @@ public final class TypeSolverSupport {
         forEachFileWithPerWorkerContext(
                 stageName,
                 repositoryId,
+                projectRoot,
                 files,
                 maxWorkers,
                 () -> {
@@ -299,11 +301,34 @@ public final class TypeSolverSupport {
             int maxWorkers,
             Supplier<C> workerContextSupplier,
             BiConsumer<C, Path> fileConsumer) {
+        forEachFileWithPerWorkerContext(
+                stageName,
+                repositoryId,
+                null,
+                files,
+                maxWorkers,
+                workerContextSupplier,
+                fileConsumer);
+    }
+
+    /**
+     * Streams {@code files} across up to {@code maxWorkers} threads with explicit {@code projectRoot}
+     * for relative-path worker telemetry without accumulating per-file results in memory.
+     */
+    public static <C> void forEachFileWithPerWorkerContext(
+            String stageName,
+            String repositoryId,
+            Path projectRoot,
+            List<Path> files,
+            int maxWorkers,
+            Supplier<C> workerContextSupplier,
+            BiConsumer<C, Path> fileConsumer) {
         Objects.requireNonNull(workerContextSupplier, "workerContextSupplier must not be null");
         Objects.requireNonNull(fileConsumer, "fileConsumer must not be null");
         executeFilesWithPerWorkerContext(
                 stageName,
                 repositoryId,
+                projectRoot,
                 files,
                 maxWorkers,
                 workerContextSupplier,
@@ -326,6 +351,7 @@ public final class TypeSolverSupport {
         executeFilesWithPerWorkerContext(
                 stageName,
                 repositoryId,
+                null,
                 files,
                 maxWorkers,
                 workerContextSupplier,
@@ -349,6 +375,7 @@ public final class TypeSolverSupport {
     private static <C> void executeFilesWithPerWorkerContext(
             String stageName,
             String repositoryId,
+            Path projectRoot,
             List<Path> files,
             int maxWorkers,
             Supplier<C> workerContextSupplier,
@@ -357,32 +384,88 @@ public final class TypeSolverSupport {
         if (files == null || files.isEmpty()) {
             return;
         }
+        Path normalizedRoot = projectRoot != null ? projectRoot.toAbsolutePath().normalize() : null;
         int total = files.size();
         int available = Math.max(1, Runtime.getRuntime().availableProcessors());
-        int workers = Math.min(Math.max(1, maxWorkers), Math.min(total, available));
-        if (total < 4 || workers <= 1) {
-            C ctx = workerContextSupplier.get();
-            for (int i = 0; i < total; i++) {
-                Path file = files.get(i);
-                if (indexedTask != null) {
-                    indexedTask.accept(ctx, i, file);
-                } else {
-                    unindexedConsumer.accept(ctx, file);
+        int configuredWorkers = Math.min(Math.max(1, maxWorkers), Math.min(total, available));
+        int effectiveWorkers = (total < 4 || configuredWorkers <= 1) ? 1 : configuredWorkers;
+        boolean streamingMode = (indexedTask == null);
+
+        if (streamingMode) {
+            log.info("[STAGE-2 EXTRACT] repo='{}' files={} workers={}", repositoryId, total, effectiveWorkers);
+        } else if (effectiveWorkers > 1) {
+            log.info("Starting {} across {} file(s) using {} worker(s) (repo='{}')",
+                    stageName, total, effectiveWorkers, repositoryId);
+        }
+
+        long startNanos = System.nanoTime();
+        AtomicInteger totalFailed = new AtomicInteger(0);
+        AtomicInteger completed = new AtomicInteger(0);
+
+        if (effectiveWorkers <= 1) {
+            String workerName = Thread.currentThread().getName();
+            long workerStartNanos = System.nanoTime();
+            int workerProcessed = 0;
+            int workerFailed = 0;
+            if (streamingMode) {
+                log.info("[STAGE-2 WORKER START] repo='{}' worker='{}'", repositoryId, workerName);
+            }
+            try {
+                C ctx = workerContextSupplier.get();
+                for (int i = 0; i < total; i++) {
+                    Path file = files.get(i);
+                    String relFile = formatTelemetryFilePath(normalizedRoot, file);
+                    long fileStartNanos = System.nanoTime();
+                    try {
+                        if (indexedTask != null) {
+                            indexedTask.accept(ctx, i, file);
+                        } else {
+                            unindexedConsumer.accept(ctx, file);
+                        }
+                        workerProcessed++;
+                        long fileElapsedMs = (System.nanoTime() - fileStartNanos) / 1_000_000L;
+                        if (streamingMode) {
+                            logWorkerFileTiming(repositoryId, workerName, relFile, fileElapsedMs);
+                        }
+                        int done = completed.incrementAndGet();
+                        if (streamingMode && (done % PROGRESS_LOG_INTERVAL == 0 || done == total)) {
+                            int pct = (int) Math.round(done * 100.0 / total);
+                            log.info("[STAGE-2 EXTRACT] repo='{}' progress={}/{} ({}%)",
+                                    repositoryId, done, total, pct);
+                        }
+                    } catch (Throwable t) {
+                        if (t instanceof Exception || t instanceof LinkageError) {
+                            workerFailed++;
+                            totalFailed.incrementAndGet();
+                            if (streamingMode) {
+                                logWorkerFileError(repositoryId, workerName, relFile, t);
+                            }
+                        }
+                        throw t;
+                    }
                 }
+            } finally {
+                if (streamingMode) {
+                    long workerElapsedMs = (System.nanoTime() - workerStartNanos) / 1_000_000L;
+                    double avgMs = workerProcessed > 0 ? (double) workerElapsedMs / workerProcessed : 0.0;
+                    log.info("[STAGE-2 WORKER DONE] repo='{}' worker='{}' files={} failed={} elapsedMs={} avgMs={}",
+                            repositoryId, workerName, workerProcessed, workerFailed, workerElapsedMs,
+                            String.format(Locale.ROOT, "%.1f", avgMs));
+                }
+            }
+            if (streamingMode) {
+                long extractMs = (System.nanoTime() - startNanos) / 1_000_000L;
+                log.info("[STAGE-2 EXTRACT] repo='{}' completed files={} failed={} extractMs={}",
+                        repositoryId, completed.get(), totalFailed.get(), extractMs);
             }
             return;
         }
 
-        log.info("Starting {} across {} file(s) using {} worker(s) (repo='{}')",
-                stageName, total, workers, repositoryId);
-        long startNanos = System.nanoTime();
-
         AtomicInteger nextIndex = new AtomicInteger(0);
-        AtomicInteger completed = new AtomicInteger(0);
         AtomicReference<Throwable> firstError = new AtomicReference<>();
 
         AtomicInteger threadNum = new AtomicInteger(1);
-        ExecutorService pool = Executors.newFixedThreadPool(workers, runnable -> {
+        ExecutorService pool = Executors.newFixedThreadPool(effectiveWorkers, runnable -> {
             Thread t = new Thread(runnable, stageName + "-worker-" + threadNum.getAndIncrement());
             t.setDaemon(true);
             return t;
@@ -390,9 +473,16 @@ public final class TypeSolverSupport {
 
         try {
             CompletionService<Void> completionService = new ExecutorCompletionService<>(pool);
-            List<Future<Void>> futures = new ArrayList<>(workers);
-            for (int w = 0; w < workers; w++) {
+            List<Future<Void>> futures = new ArrayList<>(effectiveWorkers);
+            for (int w = 0; w < effectiveWorkers; w++) {
                 futures.add(completionService.submit(() -> {
+                    String workerName = Thread.currentThread().getName();
+                    long workerStartNanos = System.nanoTime();
+                    int workerProcessed = 0;
+                    int workerFailed = 0;
+                    if (streamingMode) {
+                        log.info("[STAGE-2 WORKER START] repo='{}' worker='{}'", repositoryId, workerName);
+                    }
                     try {
                         C ctx = workerContextSupplier.get();
                         while (firstError.get() == null) {
@@ -401,24 +491,56 @@ public final class TypeSolverSupport {
                                 break;
                             }
                             Path file = files.get(idx);
-                            if (indexedTask != null) {
-                                indexedTask.accept(ctx, idx, file);
-                            } else {
-                                unindexedConsumer.accept(ctx, file);
+                            String relFile = formatTelemetryFilePath(normalizedRoot, file);
+                            long fileStartNanos = System.nanoTime();
+                            try {
+                                if (indexedTask != null) {
+                                    indexedTask.accept(ctx, idx, file);
+                                } else {
+                                    unindexedConsumer.accept(ctx, file);
+                                }
+                                workerProcessed++;
+                                long fileElapsedMs = (System.nanoTime() - fileStartNanos) / 1_000_000L;
+                                if (streamingMode) {
+                                    logWorkerFileTiming(repositoryId, workerName, relFile, fileElapsedMs);
+                                }
+                            } catch (Throwable fileEx) {
+                                if (fileEx instanceof Exception || fileEx instanceof LinkageError) {
+                                    workerFailed++;
+                                    totalFailed.incrementAndGet();
+                                    if (streamingMode) {
+                                        logWorkerFileError(repositoryId, workerName, relFile, fileEx);
+                                    }
+                                }
+                                throw fileEx;
                             }
                             int done = completed.incrementAndGet();
                             if (done % PROGRESS_LOG_INTERVAL == 0 || done == total) {
-                                log.info("{} progress: {}/{} file(s) (repo='{}')",
-                                        stageName, done, total, repositoryId);
+                                if (streamingMode) {
+                                    int pct = (int) Math.round(done * 100.0 / total);
+                                    log.info("[STAGE-2 EXTRACT] repo='{}' progress={}/{} ({}%)",
+                                            repositoryId, done, total, pct);
+                                } else {
+                                    log.info("{} progress: {}/{} file(s) (repo='{}')",
+                                            stageName, done, total, repositoryId);
+                                }
                             }
                         }
                     } catch (Throwable t) {
                         firstError.compareAndSet(null, t);
+                    } finally {
+                        if (streamingMode) {
+                            long workerElapsedMs = (System.nanoTime() - workerStartNanos) / 1_000_000L;
+                            double avgMs = workerProcessed > 0 ? (double) workerElapsedMs / workerProcessed : 0.0;
+                            log.info("[STAGE-2 WORKER DONE] repo='{}' worker='{}' files={} failed={} elapsedMs={} avgMs={}",
+                                    repositoryId, workerName, workerProcessed, workerFailed, workerElapsedMs,
+                                    String.format(Locale.ROOT, "%.1f", avgMs));
+                        }
                     }
                     return null;
                 }));
             }
-            for (int w = 0; w < workers; w++) {
+            for (int w = 0; w < effectiveWorkers; w++) {
                 try {
                     Future<Void> completedFuture = completionService.take();
                     completedFuture.get();
@@ -460,8 +582,46 @@ public final class TypeSolverSupport {
         }
 
         long elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L;
-        log.info("Completed {} across {} file(s) in {} ms (repo='{}')",
-                stageName, total, elapsedMs, repositoryId);
+        if (streamingMode) {
+            log.info("[STAGE-2 EXTRACT] repo='{}' completed files={} failed={} extractMs={}",
+                    repositoryId, completed.get(), totalFailed.get(), elapsedMs);
+        } else {
+            log.info("Completed {} across {} file(s) in {} ms (repo='{}')",
+                    stageName, total, elapsedMs, repositoryId);
+        }
+    }
+
+    private static void logWorkerFileTiming(String repositoryId, String workerName, String relFile, long elapsedMs) {
+        if (elapsedMs >= SLOW_FILE_WARN_THRESHOLD_MS) {
+            log.warn("[STAGE-2 WORKER SLOW] repo='{}' worker='{}' file='{}' elapsedMs={}",
+                    repositoryId, workerName, relFile, elapsedMs);
+        } else if (log.isDebugEnabled()) {
+            log.debug("[STAGE-2 WORKER FILE] repo='{}' worker='{}' file='{}' elapsedMs={}",
+                    repositoryId, workerName, relFile, elapsedMs);
+        }
+    }
+
+    private static void logWorkerFileError(String repositoryId, String workerName, String relFile, Throwable t) {
+        String errDetail = t.getClass().getSimpleName() + (t.getMessage() != null ? ": " + t.getMessage() : "");
+        log.warn("[STAGE-2 WORKER ERROR] repo='{}' worker='{}' file='{}' error='{}'",
+                repositoryId, workerName, relFile, errDetail);
+    }
+
+    private static String formatTelemetryFilePath(Path normalizedRoot, Path file) {
+        if (file == null) {
+            return "<unknown>";
+        }
+        try {
+            if (normalizedRoot != null) {
+                Path absFile = file.toAbsolutePath().normalize();
+                if (absFile.startsWith(normalizedRoot)) {
+                    return normalizedRoot.relativize(absFile).toString().replace('\\', '/');
+                }
+            }
+        } catch (Exception ignored) {
+            // Fall back to filename below
+        }
+        return file.getFileName() != null ? file.getFileName().toString() : file.toString();
     }
 
     /**

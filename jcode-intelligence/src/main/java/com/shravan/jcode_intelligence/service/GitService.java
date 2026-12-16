@@ -57,5 +57,16 @@ public interface GitService {
      * @param directory the path to the repository directory to clean up
      */
     void cleanupRepository(Path directory);
+
+    /**
+     * Recursively removes the specified repository directory, optionally suppressing the
+     * multi-line banner log when callers emit their own single-line cleanup telemetry.
+     *
+     * @param directory the path to the repository directory to clean up
+     * @param quiet     if {@code true}, suppresses the multi-line cleanup banner log
+     */
+    default void cleanupRepository(Path directory, boolean quiet) {
+        cleanupRepository(directory);
+    }
 }
 

@@ -9,13 +9,12 @@ public class ApiException extends RuntimeException {
     private final int statusCode;
 
     public ApiException(String message) {
-        super(message);
-        this.statusCode = 0;
+        this(message, -1);
     }
 
     public ApiException(String message, Throwable cause) {
         super(message, cause);
-        this.statusCode = 0;
+        this.statusCode = -1;
     }
 
     public ApiException(String message, int statusCode) {

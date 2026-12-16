@@ -2,15 +2,25 @@ package com.shravan.jcode_intelligence.cli.client;
 
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import com.google.gson.JsonSyntaxException;
+import com.shravan.jcode_intelligence.dto.request.EnrichRequest;
+import com.shravan.jcode_intelligence.dto.response.EnrichResponse;
 
 import java.io.IOException;
 import java.net.ConnectException;
 import java.net.URI;
+import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
 
 /**
  * Centralized HTTP client for communicating with the ASTra REST backend.
@@ -25,12 +35,17 @@ public class ApiClient {
     private final Duration indexTimeout;
     private final Duration benchmarkTimeout;
     private final Duration generationBenchmarkTimeout;
+    private final Duration enrichTimeout;
 
     public ApiClient(String baseUrl) {
-        this(baseUrl, Duration.ofSeconds(30), Duration.ofMinutes(25), Duration.ofMinutes(10), Duration.ofMinutes(30));
+        this(baseUrl, Duration.ofSeconds(30), Duration.ofMinutes(25), Duration.ofMinutes(10), Duration.ofMinutes(30), Duration.ofMinutes(25));
     }
 
     public ApiClient(String baseUrl, Duration requestTimeout, Duration indexTimeout, Duration benchmarkTimeout, Duration generationBenchmarkTimeout) {
+        this(baseUrl, requestTimeout, indexTimeout, benchmarkTimeout, generationBenchmarkTimeout, Duration.ofMinutes(25));
+    }
+
+    public ApiClient(String baseUrl, Duration requestTimeout, Duration indexTimeout, Duration benchmarkTimeout, Duration generationBenchmarkTimeout, Duration enrichTimeout) {
         this.baseUrl = baseUrl.replaceAll("/$", "");
         this.httpClient = HttpClient.newBuilder()
                 .connectTimeout(Duration.ofSeconds(5))
@@ -40,6 +55,11 @@ public class ApiClient {
         this.indexTimeout = (indexTimeout != null) ? indexTimeout : Duration.ofMinutes(25);
         this.benchmarkTimeout = (benchmarkTimeout != null) ? benchmarkTimeout : Duration.ofMinutes(10);
         this.generationBenchmarkTimeout = (generationBenchmarkTimeout != null) ? generationBenchmarkTimeout : Duration.ofMinutes(30);
+        this.enrichTimeout = (enrichTimeout != null) ? enrichTimeout : Duration.ofMinutes(25);
+    }
+
+    public Duration getEnrichTimeout() {
+        return enrichTimeout;
     }
 
     /**
@@ -103,8 +123,7 @@ public class ApiClient {
         if (repositoryId == null || repositoryId.isBlank()) {
             return false;
         }
-        String encoded = java.net.URLEncoder.encode(repositoryId.trim(), java.nio.charset.StandardCharsets.UTF_8)
-                .replace("+", "%20");
+        String encoded = encodePathSegment(repositoryId);
         Boolean usable = get("/api/v1/repositories/" + encoded + "/usable", Boolean.class);
         if (usable == null) {
             throw new ApiException("Backend returned an invalid usability response.");
@@ -118,7 +137,7 @@ public class ApiClient {
      * @return true if removed, false if not found.
      */
     public boolean removeRepository(String repositoryId) {
-        return delete("/api/v1/repositories/" + repositoryId);
+        return delete("/api/v1/repositories/" + encodePathSegment(repositoryId));
     }
 
     /**
@@ -126,8 +145,27 @@ public class ApiClient {
      */
     @SuppressWarnings("unchecked")
     public com.shravan.jcode_intelligence.dto.response.RepositoryStatsDTO getRepositoryStats(String repositoryId) {
-        return get("/api/v1/repositories/" + repositoryId + "/stats",
+        return get("/api/v1/repositories/" + encodePathSegment(repositoryId) + "/stats",
                 com.shravan.jcode_intelligence.dto.response.RepositoryStatsDTO.class);
+    }
+
+    /**
+     * Triggers Stage 2 structural enrichment (call sites and code graph) for an indexed repository.
+     */
+    public EnrichResponse enrichRepository(String repositoryId, EnrichRequest request) {
+        if (repositoryId == null || repositoryId.isBlank()) {
+            throw new ApiException("Repository ID must not be blank.");
+        }
+        EnrichRequest payload = (request != null) ? request : new EnrichRequest();
+        return post("/api/v1/repositories/" + encodePathSegment(repositoryId) + "/enrich",
+                payload, EnrichResponse.class, enrichTimeout);
+    }
+
+    static String encodePathSegment(String value) {
+        if (value == null) {
+            return "";
+        }
+        return URLEncoder.encode(value.trim(), StandardCharsets.UTF_8).replace("+", "%20");
     }
 
     /**
@@ -257,13 +295,70 @@ public class ApiClient {
     }
 
     private void handleErrorResponse(HttpResponse<String> response) {
-        if (response.statusCode() >= 400 && response.statusCode() < 500) {
-            throw new ApiException("Client Error (" + response.statusCode() + "): " + response.body(),
-                    response.statusCode());
-        } else if (response.statusCode() >= 500) {
-            throw new ApiException("Server Error (" + response.statusCode() + "): " + response.body(),
-                    response.statusCode());
+        int status = response.statusCode();
+        if (status >= 400) {
+            String message = extractErrorMessage(status, response.body());
+            throw new ApiException(message, status);
         }
+    }
+
+    static String extractErrorMessage(int statusCode, String rawBody) {
+        if (rawBody != null && !rawBody.isBlank()) {
+            try {
+                JsonElement parsed = JsonParser.parseString(rawBody);
+                if (parsed != null && parsed.isJsonObject()) {
+                    JsonObject obj = parsed.getAsJsonObject();
+                    String msg = getNonBlankString(obj, "message");
+                    if (msg == null) {
+                        msg = getNonBlankString(obj, "error");
+                    }
+                    String details = formatErrorDetails(obj.get("details"));
+                    if (msg != null && !msg.isBlank()) {
+                        return (details != null && !details.isBlank()) ? msg + " (" + details + ")" : msg;
+                    }
+                    if (details != null && !details.isBlank()) {
+                        return details;
+                    }
+                }
+            } catch (Exception ignored) {
+                // Non-JSON or malformed error body: fall back to raw text below
+            }
+            return rawBody.trim();
+        }
+        return "HTTP " + statusCode;
+    }
+
+    private static String getNonBlankString(JsonObject obj, String member) {
+        JsonElement el = obj.get(member);
+        if (el != null && el.isJsonPrimitive()) {
+            String val = el.getAsString();
+            if (val != null && !val.isBlank()) {
+                return val.trim();
+            }
+        }
+        return null;
+    }
+
+    private static String formatErrorDetails(JsonElement detailsEl) {
+        if (detailsEl == null || detailsEl.isJsonNull()) {
+            return null;
+        }
+        if (detailsEl.isJsonObject()) {
+            JsonObject detailsObj = detailsEl.getAsJsonObject();
+            List<String> parts = new ArrayList<>();
+            for (Map.Entry<String, JsonElement> entry : detailsObj.entrySet()) {
+                String val = entry.getValue() != null && entry.getValue().isJsonPrimitive()
+                        ? entry.getValue().getAsString()
+                        : String.valueOf(entry.getValue());
+                parts.add(entry.getKey() + ": " + val);
+            }
+            return parts.isEmpty() ? null : String.join("; ", parts);
+        }
+        if (detailsEl.isJsonPrimitive()) {
+            String s = detailsEl.getAsString();
+            return (s != null && !s.isBlank()) ? s.trim() : null;
+        }
+        return detailsEl.toString();
     }
 
     // Lightweight internal DTO for parsing Actuator /actuator/health response

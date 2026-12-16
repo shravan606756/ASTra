@@ -5,6 +5,7 @@ import com.shravan.jcode_intelligence.cli.client.ApiException;
 import com.shravan.jcode_intelligence.cli.shell.CommandResult;
 import com.shravan.jcode_intelligence.cli.shell.ShellContext;
 import com.shravan.jcode_intelligence.cli.ui.ConsoleUI;
+import com.shravan.jcode_intelligence.dto.response.RepositoryStatsDTO;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -334,5 +335,42 @@ class UseCommandTest {
         assertEquals("resi1", context.getCurrentRepository());
         assertTrue(outContent.toString().contains("Repository 'res1' is not indexed."));
         assertFalse(outContent.toString().contains("Did you mean"));
+    }
+
+    @Test
+    @DisplayName("Switching to usable repository prints Stage 2 enrichment notice when status is ABSENT or FAILED")
+    void testSwitchToUnenrichedRepositoryPrintsNotice() {
+        ApiClient client = new ApiClient("http://localhost:8080") {
+            @Override
+            public List<String> listRepositories() {
+                return List.of("repo-stage1", "repo-ready");
+            }
+
+            @Override
+            public boolean hasUsableIndex(String repositoryId) {
+                return true;
+            }
+
+            @Override
+            public RepositoryStatsDTO getRepositoryStats(String repositoryId) {
+                RepositoryStatsDTO dto = new RepositoryStatsDTO();
+                dto.setTotalChunks(20);
+                dto.setEnrichmentStatus("repo-stage1".equals(repositoryId) ? "ABSENT" : "READY");
+                return dto;
+            }
+        };
+
+        UseCommand cmd = new UseCommand(client, context, consoleUI);
+        assertEquals(CommandResult.SUCCESS, cmd.execute(List.of("repo-stage1")));
+        assertEquals("repo-stage1", context.getCurrentRepository());
+        String outStage1 = outContent.toString();
+        assertTrue(outStage1.contains("Switched to repository: repo-stage1"));
+        assertTrue(outStage1.contains("Stage 2 structural enrichment is ABSENT"));
+        assertTrue(outStage1.contains("run 'enrich repo-stage1'"));
+
+        outContent.reset();
+        assertEquals(CommandResult.SUCCESS, cmd.execute(List.of("repo-ready")));
+        assertEquals("repo-ready", context.getCurrentRepository());
+        assertFalse(outContent.toString().contains("Stage 2 structural enrichment is"));
     }
 }

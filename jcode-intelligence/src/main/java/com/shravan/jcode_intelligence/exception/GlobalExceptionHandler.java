@@ -56,6 +56,42 @@ public class GlobalExceptionHandler {
         return ResponseEntity.status(HttpStatus.CONFLICT).body(body);
     }
 
+    /** Maps concurrent Stage 1 generation advances during Stage 2 enrichment to HTTP {@code 409 Conflict}. */
+    @ExceptionHandler(EnrichmentGenerationFenceException.class)
+    public ResponseEntity<Map<String, Object>> handleEnrichmentFence(EnrichmentGenerationFenceException ex) {
+        Map<String, Object> body = new HashMap<>();
+        body.put("timestamp", LocalDateTime.now());
+        body.put("status", HttpStatus.CONFLICT.value());
+        body.put("error", "Conflict");
+        body.put("message", ex.getMessage());
+
+        return ResponseEntity.status(HttpStatus.CONFLICT).body(body);
+    }
+
+    /** Maps Stage 2 enrichment requests against unindexed repositories to HTTP {@code 404 Not Found}. */
+    @ExceptionHandler(EnrichmentNotIndexedException.class)
+    public ResponseEntity<Map<String, Object>> handleEnrichmentNotIndexed(EnrichmentNotIndexedException ex) {
+        Map<String, Object> body = new HashMap<>();
+        body.put("timestamp", LocalDateTime.now());
+        body.put("status", HttpStatus.NOT_FOUND.value());
+        body.put("error", "Not Found");
+        body.put("message", ex.getMessage());
+
+        return ResponseEntity.status(HttpStatus.NOT_FOUND).body(body);
+    }
+
+    /** Maps missing source workspaces or drifted Git commits to HTTP {@code 422 Unprocessable Entity}. */
+    @ExceptionHandler(EnrichmentSourceException.class)
+    public ResponseEntity<Map<String, Object>> handleEnrichmentSourceError(EnrichmentSourceException ex) {
+        Map<String, Object> body = new HashMap<>();
+        body.put("timestamp", LocalDateTime.now());
+        body.put("status", HttpStatus.UNPROCESSABLE_ENTITY.value());
+        body.put("error", "Unprocessable Entity");
+        body.put("message", ex.getMessage());
+
+        return ResponseEntity.status(HttpStatus.UNPROCESSABLE_ENTITY).body(body);
+    }
+
     @ExceptionHandler(IllegalArgumentException.class)
     public ResponseEntity<Map<String, Object>> handleIllegalArgumentException(IllegalArgumentException ex) {
         Map<String, Object> body = new HashMap<>();

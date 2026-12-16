@@ -13,7 +13,6 @@ import com.shravan.jcode_intelligence.graph.CodeGraphStore;
 import com.shravan.jcode_intelligence.graph.GraphCoherenceResult;
 import com.shravan.jcode_intelligence.graph.GraphEdgeRecord;
 import com.shravan.jcode_intelligence.graph.GraphNodeRecord;
-import com.shravan.jcode_intelligence.graph.GraphStagingSession;
 import com.shravan.jcode_intelligence.model.CodeChunk;
 import com.shravan.jcode_intelligence.model.enrichment.EnrichmentSourceType;
 import com.shravan.jcode_intelligence.model.enrichment.EnrichmentStatus;
@@ -174,6 +173,15 @@ class EnrichmentGenerationFenceTest {
         FenceJdbc jdbc = new FenceJdbc();
         RepositoryEnrichmentStateStore stateStore = new RepositoryEnrichmentStateStore(jdbc, noopTx());
         CodeGraphStore graphStoreSpy = spy(new CodeGraphStore(jdbc, noopTx()));
+        // Disable background snapshot warming on the Mockito spy so warmer threads never race Mockito invocation state.
+        graphStoreSpy.shutdownSnapshotWarmer();
+        AtomicBoolean failPublish = new AtomicBoolean(false);
+        doAnswer(inv -> {
+            if (failPublish.get()) {
+                throw new IllegalStateException("Simulated DB timeout publishing G2");
+            }
+            return inv.callRealMethod();
+        }).when(graphStoreSpy).publishGeneration(any());
         CodeGraphService graphService = new CodeGraphService(new CodeGraphExtractor(), graphStoreSpy);
         Stage1ChunkHydrator hydrator = new Stage1ChunkHydrator(luceneStore, jdbc, new EmbeddingQueueConfig(), mapper, rc);
 
@@ -204,15 +212,8 @@ class EnrichmentGenerationFenceTest {
             assertEquals("COHERENT", c1.status());
             assertEquals(g1, c1.activeGenerationId());
 
-            // Run 2: Force failure inside CallSiteIndexStore/CodeGraphStore during G2 retry
-            AtomicBoolean failPublish = new AtomicBoolean(true);
-            doAnswer(inv -> {
-                GraphStagingSession session = inv.getArgument(0);
-                if (failPublish.get() && !g1.equals(session.getGenerationId())) {
-                    throw new IllegalStateException("Simulated DB timeout publishing G2");
-                }
-                return inv.callRealMethod();
-            }).when(graphStoreSpy).publishGeneration(any());
+            // Run 2: Force failure inside CodeGraphStore during G2 retry
+            failPublish.set(true);
 
             EnrichResponse second = service.enrich(repoId);
             assertEquals("DEGRADED", second.getStatus(),

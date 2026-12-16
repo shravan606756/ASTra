@@ -1,0 +1,529 @@
+package com.shravan.jcode_intelligence.enrichment;
+
+import com.shravan.jcode_intelligence.model.enrichment.EnrichmentSourceType;
+import com.shravan.jcode_intelligence.model.enrichment.EnrichmentStatus;
+import com.shravan.jcode_intelligence.model.enrichment.RepositoryEnrichmentState;
+import jakarta.annotation.PostConstruct;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.stereotype.Repository;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionCallback;
+import org.springframework.transaction.support.TransactionTemplate;
+
+import javax.sql.DataSource;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Timestamp;
+import java.time.Instant;
+import java.util.List;
+import java.util.Locale;
+import java.util.Optional;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+/**
+ * ACID PostgreSQL store tracking repository Stage 1 provenance and Stage 2 structural
+ * enrichment status ({@code ABSENT}, {@code BUILDING}, {@code READY}, {@code DEGRADED}, {@code FAILED})
+ * fenced against stale {@code sparse_generation_id} transitions.
+ */
+@Repository
+public class RepositoryEnrichmentStateStore {
+
+    private static final Logger log = LoggerFactory.getLogger(RepositoryEnrichmentStateStore.class);
+    private static final String TABLE_NAME = "repository_enrichment_state";
+
+    private static final List<String> DDL_STATEMENTS = List.of(
+            """
+            CREATE TABLE IF NOT EXISTS repository_enrichment_state (
+                repository_id VARCHAR(255) PRIMARY KEY,
+                sparse_generation_id VARCHAR(255),
+                source_type VARCHAR(32),
+                source_location TEXT,
+                git_branch VARCHAR(255),
+                commit_sha VARCHAR(128),
+                enrichment_status VARCHAR(32) NOT NULL,
+                call_sites_generation_id VARCHAR(255),
+                graph_generation_id VARCHAR(255),
+                last_error TEXT,
+                started_at TIMESTAMPTZ,
+                updated_at TIMESTAMPTZ NOT NULL
+            )
+            """,
+            "ALTER TABLE repository_enrichment_state ADD COLUMN IF NOT EXISTS sparse_generation_id VARCHAR(255)",
+            "ALTER TABLE repository_enrichment_state ADD COLUMN IF NOT EXISTS source_type VARCHAR(32)",
+            "ALTER TABLE repository_enrichment_state ADD COLUMN IF NOT EXISTS source_location TEXT",
+            "ALTER TABLE repository_enrichment_state ADD COLUMN IF NOT EXISTS git_branch VARCHAR(255)",
+            "ALTER TABLE repository_enrichment_state ADD COLUMN IF NOT EXISTS commit_sha VARCHAR(128)",
+            "ALTER TABLE repository_enrichment_state ADD COLUMN IF NOT EXISTS enrichment_status VARCHAR(32)",
+            "ALTER TABLE repository_enrichment_state ADD COLUMN IF NOT EXISTS call_sites_generation_id VARCHAR(255)",
+            "ALTER TABLE repository_enrichment_state ADD COLUMN IF NOT EXISTS graph_generation_id VARCHAR(255)",
+            "ALTER TABLE repository_enrichment_state ADD COLUMN IF NOT EXISTS last_error TEXT",
+            "ALTER TABLE repository_enrichment_state ADD COLUMN IF NOT EXISTS started_at TIMESTAMPTZ",
+            "ALTER TABLE repository_enrichment_state ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ"
+    );
+
+    private final JdbcTemplate jdbcTemplate;
+    private final TransactionTemplate transactionTemplate;
+    private final AtomicBoolean schemaInitialized = new AtomicBoolean(false);
+    private final Object schemaLock = new Object();
+
+    @Autowired
+    public RepositoryEnrichmentStateStore(
+            @Autowired(required = false) JdbcTemplate jdbcTemplate,
+            @Autowired(required = false) PlatformTransactionManager transactionManager) {
+        this.jdbcTemplate = jdbcTemplate;
+        PlatformTransactionManager resolvedTxMgr = transactionManager;
+        if (resolvedTxMgr == null && jdbcTemplate != null) {
+            DataSource ds = jdbcTemplate.getDataSource();
+            if (ds != null) {
+                resolvedTxMgr = new DataSourceTransactionManager(ds);
+            }
+        }
+        this.transactionTemplate = resolvedTxMgr != null ? new TransactionTemplate(resolvedTxMgr) : null;
+    }
+
+    public RepositoryEnrichmentStateStore(JdbcTemplate jdbcTemplate) {
+        this(jdbcTemplate, null);
+    }
+
+    /**
+     * Best-effort schema bootstrap during bean initialization; logs and defers if the database is not ready yet.
+     */
+    @PostConstruct
+    public void initBestEffort() {
+        if (jdbcTemplate == null || jdbcTemplate.getDataSource() == null) {
+            return;
+        }
+        try {
+            initializeSchema();
+        } catch (Exception e) {
+            log.warn("Deferring repository enrichment state schema initialization until database is ready: {}",
+                    e.getMessage());
+        }
+    }
+
+    /**
+     * Applies additive DDL statements for {@code repository_enrichment_state} idempotently.
+     */
+    public void initializeSchema() {
+        if (jdbcTemplate == null) {
+            return;
+        }
+        synchronized (schemaLock) {
+            for (String ddl : DDL_STATEMENTS) {
+                jdbcTemplate.execute(ddl);
+            }
+            schemaInitialized.set(true);
+        }
+    }
+
+    /**
+     * Ensures the {@code repository_enrichment_state} schema exists before executing queries or updates.
+     */
+    public void ensureSchema() {
+        if (jdbcTemplate == null) {
+            throw new IllegalStateException("JdbcTemplate is not configured for RepositoryEnrichmentStateStore");
+        }
+        if (!schemaInitialized.get()) {
+            initializeSchema();
+        }
+    }
+
+    /**
+     * Atomically upserts Stage 1 publication metadata and resets Stage 2 enrichment status to {@code ABSENT}.
+     */
+    public void recordStage1Published(String repositoryId,
+                                      String sparseGenerationId,
+                                      EnrichmentSourceType sourceType,
+                                      String sourceLocation,
+                                      String gitBranch,
+                                      String commitSha) {
+        String repo = requireNonBlank(repositoryId, "repositoryId");
+        String sparseGen = trimToNull(sparseGenerationId);
+        String srcType = sourceType != null ? sourceType.name() : null;
+        String srcLoc = trimToNull(sourceLocation);
+        String branch = trimToNull(gitBranch);
+        String sha = trimToNull(commitSha);
+
+        ensureSchema();
+        inTransactionVoid(() -> jdbcTemplate.update(
+                """
+                INSERT INTO repository_enrichment_state (
+                    repository_id, sparse_generation_id, source_type, source_location,
+                    git_branch, commit_sha, enrichment_status,
+                    call_sites_generation_id, graph_generation_id, last_error, started_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 'ABSENT', NULL, NULL, NULL, NULL, NOW())
+                ON CONFLICT (repository_id) DO UPDATE SET
+                    sparse_generation_id = EXCLUDED.sparse_generation_id,
+                    source_type = EXCLUDED.source_type,
+                    source_location = EXCLUDED.source_location,
+                    git_branch = EXCLUDED.git_branch,
+                    commit_sha = EXCLUDED.commit_sha,
+                    enrichment_status = 'ABSENT',
+                    call_sites_generation_id = NULL,
+                    graph_generation_id = NULL,
+                    last_error = NULL,
+                    started_at = NULL,
+                    updated_at = NOW()
+                """,
+                repo, sparseGen, srcType, srcLoc, branch, sha
+        ));
+    }
+
+    /**
+     * Atomically acquires the {@code BUILDING} state transition for {@code expectedSparseGenerationId}.
+     *
+     * @return {@code true} if transitioned from non-{@code BUILDING} on matching {@code sparse_generation_id}
+     */
+    public boolean tryMarkBuilding(String repositoryId, String expectedSparseGenerationId) {
+        if (jdbcTemplate == null) {
+            return false;
+        }
+        String repo = trimToNull(repositoryId);
+        String expected = trimToNull(expectedSparseGenerationId);
+        if (repo == null || expected == null) {
+            return false;
+        }
+        ensureSchema();
+        Integer updated = inTransaction(() -> jdbcTemplate.update(
+                """
+                UPDATE repository_enrichment_state
+                SET enrichment_status = 'BUILDING',
+                    started_at = NOW(),
+                    updated_at = NOW(),
+                    last_error = NULL
+                WHERE repository_id = ?
+                  AND sparse_generation_id = ?
+                  AND enrichment_status <> 'BUILDING'
+                """,
+                repo, expected
+        ));
+        return updated != null && updated == 1;
+    }
+
+    /**
+     * Atomically completes enrichment as {@code READY} or {@code DEGRADED} only when
+     * {@code sparse_generation_id} still matches {@code expectedSparseGenerationId}.
+     */
+    public boolean markCompleted(String repositoryId,
+                                 String expectedSparseGenerationId,
+                                 EnrichmentStatus finalStatus,
+                                 String callSitesGenerationId,
+                                 String graphGenerationId,
+                                 String diagnosticNote) {
+        if (finalStatus != EnrichmentStatus.READY && finalStatus != EnrichmentStatus.DEGRADED) {
+            throw new IllegalArgumentException(
+                    "markCompleted finalStatus must be READY or DEGRADED, got: " + finalStatus);
+        }
+        if (jdbcTemplate == null) {
+            return false;
+        }
+        String repo = trimToNull(repositoryId);
+        String expected = trimToNull(expectedSparseGenerationId);
+        if (repo == null || expected == null) {
+            return false;
+        }
+        String csGen = trimToNull(callSitesGenerationId);
+        String graphGen = trimToNull(graphGenerationId);
+        String note = trimToNull(diagnosticNote);
+
+        ensureSchema();
+        Integer updated = inTransaction(() -> jdbcTemplate.update(
+                """
+                UPDATE repository_enrichment_state
+                SET enrichment_status = ?,
+                    call_sites_generation_id = ?,
+                    graph_generation_id = ?,
+                    last_error = ?,
+                    updated_at = NOW()
+                WHERE repository_id = ?
+                  AND sparse_generation_id = ?
+                """,
+                finalStatus.name(), csGen, graphGen, note, repo, expected
+        ));
+        return updated != null && updated == 1;
+    }
+
+    /**
+     * Atomically records Stage 2 failure as {@code FAILED} only when {@code sparse_generation_id} matches.
+     */
+    public boolean markFailed(String repositoryId, String expectedSparseGenerationId, String errorMessage) {
+        if (jdbcTemplate == null) {
+            return false;
+        }
+        String repo = trimToNull(repositoryId);
+        String expected = trimToNull(expectedSparseGenerationId);
+        if (repo == null || expected == null) {
+            return false;
+        }
+        String err = trimToNull(errorMessage);
+        if (err == null) {
+            err = "Stage 2 enrichment failed";
+        }
+        final String safeErr = err;
+
+        ensureSchema();
+        Integer updated = inTransaction(() -> jdbcTemplate.update(
+                """
+                UPDATE repository_enrichment_state
+                SET enrichment_status = 'FAILED',
+                    last_error = ?,
+                    updated_at = NOW()
+                WHERE repository_id = ?
+                  AND sparse_generation_id = ?
+                """,
+                safeErr, repo, expected
+        ));
+        return updated != null && updated == 1;
+    }
+
+    /**
+     * Fetches the persisted Stage 1 provenance and Stage 2 enrichment state for {@code repositoryId}.
+     *
+     * @param repositoryId target repository identifier
+     * @return stored state if present, otherwise empty
+     */
+    public Optional<RepositoryEnrichmentState> findByRepositoryId(String repositoryId) {
+        String repo = trimToNull(repositoryId);
+        if (repo == null || jdbcTemplate == null) {
+            return Optional.empty();
+        }
+        ensureSchema();
+        List<RepositoryEnrichmentState> rows = jdbcTemplate.query(
+                """
+                SELECT repository_id, sparse_generation_id, source_type, source_location,
+                       git_branch, commit_sha, enrichment_status, call_sites_generation_id,
+                       graph_generation_id, last_error, started_at, updated_at
+                FROM repository_enrichment_state
+                WHERE repository_id = ?
+                """,
+                this::mapRow,
+                repo
+        );
+        return rows.stream().findFirst();
+    }
+
+    /**
+     * Returns the effective readiness against {@code liveSparseGenerationId}, automatically resetting
+     * to {@code ABSENT} whenever no state row exists or the live sparse generation has advanced past
+     * the recorded {@code sparse_generation_id}.
+     */
+    public EnrichmentStatus getEffectiveStatus(String repositoryId, String liveSparseGenerationId) {
+        Optional<RepositoryEnrichmentState> stateOpt = findByRepositoryId(repositoryId);
+        if (stateOpt.isEmpty()) {
+            return EnrichmentStatus.ABSENT;
+        }
+        RepositoryEnrichmentState state = stateOpt.get();
+        String liveGen = trimToNull(liveSparseGenerationId);
+        if (liveGen != null && !liveGen.equals(state.sparseGenerationId())) {
+            return EnrichmentStatus.ABSENT;
+        }
+        return state.enrichmentStatus() != null ? state.enrichmentStatus() : EnrichmentStatus.ABSENT;
+    }
+
+    /**
+     * Transitions any orphaned {@code BUILDING} rows left behind by a prior server crash to {@code FAILED}.
+     */
+    public int recoverAbandonedBuildingStates() {
+        if (jdbcTemplate == null) {
+            return 0;
+        }
+        ensureSchema();
+        Integer recovered = inTransaction(() -> jdbcTemplate.update(
+                """
+                UPDATE repository_enrichment_state
+                SET enrichment_status = 'FAILED',
+                    last_error = 'Aborted due to server restart while enrichment was in progress',
+                    updated_at = NOW()
+                WHERE enrichment_status = 'BUILDING'
+                """
+        ));
+        return recovered != null ? recovered : 0;
+    }
+
+    /**
+     * Deletes the enrichment state row for {@code repositoryId} without emitting schema DDL if the table
+     * does not exist yet (safe for transactionally guarded repository removals).
+     */
+    public int deleteByRepositoryId(String repositoryId) {
+        String repo = trimToNull(repositoryId);
+        if (repo == null || jdbcTemplate == null) {
+            return 0;
+        }
+        if (jdbcTemplate.getDataSource() != null && !isTablePresent()) {
+            return 0;
+        }
+        Integer deleted = inTransaction(() -> jdbcTemplate.update(
+                "DELETE FROM repository_enrichment_state WHERE repository_id = ?",
+                repo
+        ));
+        return deleted != null ? deleted : 0;
+    }
+
+    private boolean isTablePresent() {
+        Boolean present = jdbcTemplate.execute((java.sql.Connection conn) -> {
+            var meta = conn.getMetaData();
+            String schema = conn.getSchema();
+            try (var rs = meta.getTables(null, schema, TABLE_NAME, new String[]{"TABLE"})) {
+                if (rs.next()) {
+                    return true;
+                }
+            }
+            try (var rsUpper = meta.getTables(null, schema != null ? schema.toUpperCase(Locale.ROOT) : null,
+                    TABLE_NAME.toUpperCase(Locale.ROOT), new String[]{"TABLE"})) {
+                return rsUpper.next();
+            }
+        });
+        return Boolean.TRUE.equals(present);
+    }
+
+    private RepositoryEnrichmentState mapRow(ResultSet rs, int rowNum) throws SQLException {
+        String rawType = trimToNull(rs.getString("source_type"));
+        EnrichmentSourceType srcType = null;
+        if (rawType != null) {
+            srcType = EnrichmentSourceType.valueOf(rawType.toUpperCase(Locale.ROOT));
+        }
+        String rawStatus = trimToNull(rs.getString("enrichment_status"));
+        EnrichmentStatus status = rawStatus != null
+                ? EnrichmentStatus.valueOf(rawStatus.toUpperCase(Locale.ROOT))
+                : EnrichmentStatus.ABSENT;
+        return new RepositoryEnrichmentState(
+                rs.getString("repository_id"),
+                rs.getString("sparse_generation_id"),
+                srcType,
+                rs.getString("source_location"),
+                rs.getString("git_branch"),
+                rs.getString("commit_sha"),
+                status,
+                rs.getString("call_sites_generation_id"),
+                rs.getString("graph_generation_id"),
+                rs.getString("last_error"),
+                toInstant(rs.getTimestamp("started_at")),
+                toInstant(rs.getTimestamp("updated_at"))
+        );
+    }
+
+    private static Instant toInstant(Timestamp ts) {
+        return ts != null ? ts.toInstant() : null;
+    }
+
+    private void inTransactionVoid(Runnable action) {
+        if (transactionTemplate != null) {
+            transactionTemplate.executeWithoutResult(status -> action.run());
+        } else {
+            action.run();
+        }
+    }
+
+    private <T> T inTransaction(java.util.function.Supplier<T> supplier) {
+        if (transactionTemplate != null) {
+            return transactionTemplate.execute((TransactionCallback<T>) status -> supplier.get());
+        }
+        return supplier.get();
+    }
+
+    private static String requireNonBlank(String value, String name) {
+        String trimmed = trimToNull(value);
+        if (trimmed == null) {
+            throw new IllegalArgumentException(name + " must not be null or blank");
+        }
+        return trimmed;
+    }
+
+    private static String trimToNull(String value) {
+        if (value == null) {
+            return null;
+        }
+        String trimmed = value.trim();
+        return trimmed.isEmpty() ? null : trimmed;
+    }
+
+    /**
+     * Best-effort Stage 1 state recording used by indexing pipelines so enrichment state persistence
+     * never obscures or rolls back a live sparse/dense publication.
+     */
+    public void recordStage1PublishedSafely(String repositoryId,
+                                            String sparseGenerationId,
+                                            EnrichmentSourceType sourceType,
+                                            String sourceLocation,
+                                            String gitBranch,
+                                            String commitSha) {
+        try {
+            recordStage1Published(repositoryId, sparseGenerationId, sourceType, sourceLocation, gitBranch, commitSha);
+        } catch (Exception e) {
+            log.warn("Best-effort Stage 1 enrichment state recording failed for '{}' ({}): {}",
+                    repositoryId, sparseGenerationId, e.getMessage());
+        }
+    }
+
+    /**
+     * Best-effort atomic {@code BUILDING} transition returning {@code false} on error instead of throwing.
+     */
+    public boolean tryMarkBuildingSafely(String repositoryId, String expectedSparseGenerationId) {
+        try {
+            return tryMarkBuilding(repositoryId, expectedSparseGenerationId);
+        } catch (Exception e) {
+            log.warn("Best-effort BUILDING transition failed for '{}' ({}): {}",
+                    repositoryId, expectedSparseGenerationId, e.getMessage());
+            return false;
+        }
+    }
+
+    /**
+     * Finalizes inline Stage 2 enrichment status as {@code READY}, {@code DEGRADED}, or {@code FAILED}.
+     */
+    public void completeInlineStage2Safely(String repositoryId,
+                                            String sparseGenerationId,
+                                            boolean hasCallSiteStore,
+                                            boolean callSitePublished,
+                                            String callSitesGenerationId,
+                                            boolean hasGraphService,
+                                            boolean graphPublished,
+                                            String graphGenerationId,
+                                            String graphFailureReason) {
+        try {
+            boolean callSiteOk = !hasCallSiteStore || callSitePublished;
+            boolean graphOk = !hasGraphService || graphPublished;
+            if (callSiteOk && graphOk) {
+                markCompleted(
+                        repositoryId,
+                        sparseGenerationId,
+                        EnrichmentStatus.READY,
+                        hasCallSiteStore ? callSitesGenerationId : null,
+                        hasGraphService ? graphGenerationId : null,
+                        null);
+                return;
+            }
+            boolean partialOk = (hasCallSiteStore && callSitePublished) || (hasGraphService && graphPublished);
+            if (partialOk) {
+                markCompleted(
+                        repositoryId,
+                        sparseGenerationId,
+                        EnrichmentStatus.DEGRADED,
+                        callSitePublished ? callSitesGenerationId : null,
+                        graphPublished ? graphGenerationId : null,
+                        graphFailureReason);
+                return;
+            }
+            markFailed(repositoryId, sparseGenerationId, graphFailureReason);
+        } catch (Exception e) {
+            log.warn("Best-effort inline Stage 2 completion update failed for '{}' ({}): {}",
+                    repositoryId, sparseGenerationId, e.getMessage());
+        }
+    }
+
+    /**
+     * Best-effort {@code FAILED} transition used in failure/cleanup paths so {@code BUILDING} never leaks.
+     */
+    public void markFailedSafely(String repositoryId, String expectedSparseGenerationId, String errorMessage) {
+        try {
+            markFailed(repositoryId, expectedSparseGenerationId, errorMessage);
+        } catch (Exception e) {
+            log.warn("Best-effort FAILED transition failed for '{}' ({}): {}",
+                    repositoryId, expectedSparseGenerationId, e.getMessage());
+        }
+    }
+}

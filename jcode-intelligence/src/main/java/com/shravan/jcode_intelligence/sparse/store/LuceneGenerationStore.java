@@ -1,15 +1,22 @@
 package com.shravan.jcode_intelligence.sparse.store;
 
 import com.shravan.jcode_intelligence.config.RetrievalConfig;
+import com.shravan.jcode_intelligence.enrichment.ChunkMetadataView;
 import com.shravan.jcode_intelligence.sparse.analyzer.JavaSourceAnalyzer;
 import com.shravan.jcode_intelligence.sparse.mapper.LuceneDocumentMapper;
 import com.shravan.jcode_intelligence.sparse.query.LuceneQueryBuilder;
 import jakarta.annotation.PreDestroy;
 import org.apache.lucene.index.DirectoryReader;
+import org.apache.lucene.index.FieldInfo;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
+import org.apache.lucene.index.LeafReader;
+import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.MultiReader;
+import org.apache.lucene.index.StoredFieldVisitor;
+import org.apache.lucene.index.StoredFields;
 import org.apache.lucene.index.Term;
+import org.apache.lucene.util.Bits;
 import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.IndexSearcher;
@@ -44,8 +51,11 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Consumer;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -1328,6 +1338,99 @@ public class LuceneGenerationStore implements AutoCloseable {
             return -1;
         }
         return holder.reader.getRefCount();
+    }
+
+    public static final class SparseGenerationMismatchException extends IllegalStateException {
+        public SparseGenerationMismatchException(String message) {
+            super(message);
+        }
+    }
+
+    /**
+     * Streams chunk IDs and metadata JSON maps from the active Lucene generation without loading
+     * document {@code content} or accumulating documents in memory, strictly fencing against
+     * {@code expectedSparseGenerationId}.
+     */
+    public long streamMetadata(String repositoryId,
+                               String expectedSparseGenerationId,
+                               Consumer<ChunkMetadataView> consumer) throws IOException {
+        Objects.requireNonNull(consumer, "consumer must not be null");
+        ensureOpen();
+        if (!config.isSparseEnabled()) {
+            throw new SparseGenerationMismatchException("Sparse Lucene store is disabled");
+        }
+        String safeRepoId = validateNonBlankRepositoryId(repositoryId);
+        if (expectedSparseGenerationId == null || expectedSparseGenerationId.isBlank()) {
+            throw new SparseGenerationMismatchException(
+                    "expectedSparseGenerationId must not be null or blank for '" + safeRepoId + "'");
+        }
+        String expected = expectedSparseGenerationId.trim();
+
+        SearcherHolder holder = acquireSearcher(safeRepoId);
+        if (holder == null) {
+            throw new SparseGenerationMismatchException(
+                    "No active sparse generation available for repository '" + safeRepoId + "'");
+        }
+        try {
+            if (!expected.equals(holder.genName)) {
+                throw new SparseGenerationMismatchException(
+                        "Leased sparse generation '" + holder.genName + "' does not match expected '"
+                                + expected + "' for repository '" + safeRepoId + "'");
+            }
+
+            long count = 0L;
+            MetadataOnlyStoredFieldVisitor visitor = new MetadataOnlyStoredFieldVisitor();
+            for (LeafReaderContext leafCtx : holder.reader.leaves()) {
+                LeafReader leaf = leafCtx.reader();
+                Bits liveDocs = leaf.getLiveDocs();
+                StoredFields storedFields = leaf.storedFields();
+                int maxDoc = leaf.maxDoc();
+                for (int docId = 0; docId < maxDoc; docId++) {
+                    if (liveDocs != null && !liveDocs.get(docId)) {
+                        continue;
+                    }
+                    visitor.reset();
+                    storedFields.document(docId, visitor);
+                    if (visitor.id == null || visitor.id.isBlank()) {
+                        continue;
+                    }
+                    Map<String, Object> metadata = mapper.parseMetadataJson(visitor.metadataJson);
+                    consumer.accept(new ChunkMetadataView(visitor.id, metadata));
+                    count++;
+                }
+            }
+            return count;
+        } finally {
+            holder.releaseRef();
+        }
+    }
+
+    private static final class MetadataOnlyStoredFieldVisitor extends StoredFieldVisitor {
+        String id;
+        String metadataJson;
+
+        void reset() {
+            this.id = null;
+            this.metadataJson = null;
+        }
+
+        @Override
+        public Status needsField(FieldInfo fieldInfo) {
+            String name = fieldInfo.name;
+            if ("id".equals(name) || "_metadata_json".equals(name)) {
+                return Status.YES;
+            }
+            return Status.NO;
+        }
+
+        @Override
+        public void stringField(FieldInfo fieldInfo, String value) {
+            if ("id".equals(fieldInfo.name)) {
+                this.id = value;
+            } else if ("_metadata_json".equals(fieldInfo.name)) {
+                this.metadataJson = value;
+            }
+        }
     }
 
     private static class SearcherHolder {

@@ -3,6 +3,12 @@ package com.shravan.jcode_intelligence.service.impl;
 import com.shravan.jcode_intelligence.service.GitService;
 import org.eclipse.jgit.api.CloneCommand;
 import org.eclipse.jgit.api.Git;
+import org.eclipse.jgit.api.Status;
+import org.eclipse.jgit.lib.Constants;
+import org.eclipse.jgit.lib.ObjectId;
+import org.eclipse.jgit.lib.Ref;
+import org.eclipse.jgit.lib.Repository;
+import org.eclipse.jgit.storage.file.FileRepositoryBuilder;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
@@ -151,6 +157,66 @@ public class GitServiceImpl implements GitService {
         return branchRef;
     }
 
+    @Override
+    public GitOriginMetadata resolveRepositoryOrigin(Path directory) {
+        return inspectGitOrigin(directory);
+    }
+
+    @Override
+    public GitWorktreeStatus resolveWorktreeStatus(Path directory) {
+        return inspectGitWorktreeStatus(directory);
+    }
+
+    /**
+     * Best-effort inspection of checked-out branch and HEAD commit SHA when {@code directory}
+     * itself contains a Git metadata entry ({@code .git}). Closed cleanly for Windows safety.
+     */
+    public static GitOriginMetadata inspectGitOrigin(Path directory) {
+        GitWorktreeStatus status = inspectGitWorktreeStatus(directory, false);
+        return new GitOriginMetadata(status.gitBranch(), status.commitSha());
+    }
+
+    /**
+     * Inspects checked-out branch, HEAD commit SHA, and whether the Git working tree has
+     * uncommitted modifications or untracked files.
+     */
+    public static GitWorktreeStatus inspectGitWorktreeStatus(Path directory) {
+        return inspectGitWorktreeStatus(directory, true);
+    }
+
+    private static GitWorktreeStatus inspectGitWorktreeStatus(Path directory, boolean checkDirty) {
+        if (directory == null || !Files.isDirectory(directory)) {
+            return GitWorktreeStatus.unknown();
+        }
+        Path gitMarker = directory.resolve(".git");
+        if (!Files.exists(gitMarker)) {
+            return GitWorktreeStatus.unknown();
+        }
+        try (Repository repo = new FileRepositoryBuilder()
+                .setWorkTree(directory.toFile())
+                .setMustExist(true)
+                .build()) {
+            ObjectId headId = repo.resolve(Constants.HEAD);
+            String commitSha = headId != null ? headId.getName() : null;
+            Ref headRef = repo.exactRef(Constants.HEAD);
+            String branch = null;
+            if (headRef != null && headRef.isSymbolic() && headRef.getTarget() != null) {
+                branch = Repository.shortenRefName(headRef.getTarget().getName());
+            }
+            boolean dirty = false;
+            if (checkDirty) {
+                try (Git git = new Git(repo)) {
+                    Status st = git.status().call();
+                    dirty = !st.isClean();
+                }
+            }
+            return new GitWorktreeStatus(branch, commitSha, dirty);
+        } catch (Exception e) {
+            log.debug("Unable to inspect Git metadata for '{}': {}", directory, e.getMessage());
+            return GitWorktreeStatus.unknown();
+        }
+    }
+
     /**
      * {@inheritDoc}
      * <p>
@@ -159,14 +225,21 @@ public class GitServiceImpl implements GitService {
      */
     @Override
     public void cleanupRepository(Path directory) {
+        cleanupRepository(directory, false);
+    }
+
+    @Override
+    public void cleanupRepository(Path directory, boolean quiet) {
         if (directory != null && Files.exists(directory)) {
             String repoName = directory.getFileName() != null ? directory.getFileName().toString() : "unknown";
-            log.info("\n=========================================================\n" +
-                     "Git Repository Cleanup\n\n" +
-                     "Repository Id : {}\n" +
-                     "Directory     : {}\n\n" +
-                     "Cleanup Started...", repoName, directory);
-            
+            if (!quiet) {
+                log.info("\n=========================================================\n" +
+                         "Git Repository Cleanup\n\n" +
+                         "Repository Id : {}\n" +
+                         "Directory     : {}\n\n" +
+                         "Cleanup Started...", repoName, directory);
+            }
+
             long startTime = System.currentTimeMillis();
             try {
                 java.nio.file.Files.walkFileTree(directory, new java.nio.file.SimpleFileVisitor<Path>() {
@@ -184,25 +257,32 @@ public class GitServiceImpl implements GitService {
                     }
                 });
                 long duration = System.currentTimeMillis() - startTime;
-                
-                log.info("\nCleanup Completed\n\n" +
-                         "Elapsed Time : {} ms\n" +
-                         "Status       : SUCCESS\n" +
-                         "=========================================================", duration);
+
+                if (!quiet) {
+                    log.info("\nCleanup Completed\n\n" +
+                             "Elapsed Time : {} ms\n" +
+                             "Status       : SUCCESS\n" +
+                             "=========================================================", duration);
+                }
             } catch (Exception e) {
                 long duration = System.currentTimeMillis() - startTime;
-                
+
                 String exceptionName = e.getClass().getSimpleName();
                 String lockedFile = e.getMessage(); // In AccessDeniedException, message is often the locked file
-                
-                log.error("\n=========================================================\n" +
-                          "Git Repository Cleanup\n\n" +
-                          "Status : FAILED\n\n" +
-                          "Exception : {}\n\n" +
-                          "Locked File:\n" +
-                          "{}\n\n" +
-                          "Elapsed Time : {} ms\n" +
-                          "=========================================================", exceptionName, lockedFile, duration);
+
+                if (quiet) {
+                    log.warn("[STAGE-2 CLEANUP] Cleanup failed for dir='{}' elapsedMs={} error='{}: {}'",
+                            directory, duration, exceptionName, lockedFile);
+                } else {
+                    log.error("\n=========================================================\n" +
+                              "Git Repository Cleanup\n\n" +
+                              "Status : FAILED\n\n" +
+                              "Exception : {}\n\n" +
+                              "Locked File:\n" +
+                              "{}\n\n" +
+                              "Elapsed Time : {} ms\n" +
+                              "=========================================================", exceptionName, lockedFile, duration);
+                }
             }
         }
     }

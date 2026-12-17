@@ -1,5 +1,6 @@
 package com.shravan.jcode_intelligence.dto.request;
 
+import com.fasterxml.jackson.annotation.JsonAlias;
 import jakarta.validation.constraints.Positive;
 import java.util.ArrayList;
 import java.util.List;
@@ -30,6 +31,7 @@ public class BenchmarkRequest {
     private String repositoryName;
     private String repositoryId;
 
+    @JsonAlias({"suite", "dataset"})
     private String suiteName = "default";
 
     private List<String> questions = new ArrayList<>();

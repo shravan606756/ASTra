@@ -1,17 +1,22 @@
 package com.shravan.jcode_intelligence.service.impl;
 
+import com.shravan.jcode_intelligence.dto.response.EnrichResponse;
+import com.shravan.jcode_intelligence.enrichment.RepositoryEnrichmentStateStore;
+import com.shravan.jcode_intelligence.enrichment.WorkspaceFingerprint;
 import com.shravan.jcode_intelligence.graph.CodeGraphService;
-import com.shravan.jcode_intelligence.model.calls.CallSiteRecord;
+import com.shravan.jcode_intelligence.model.enrichment.EnrichmentSourceType;
+import com.shravan.jcode_intelligence.model.enrichment.EnrichmentStatus;
+import com.shravan.jcode_intelligence.model.enrichment.Stage1Provenance;
+import com.shravan.jcode_intelligence.parser.JavaSourceDiscovery;
+import com.shravan.jcode_intelligence.service.enrichment.StructuralEnrichmentService;
 import com.shravan.jcode_intelligence.parser.CallSiteExtractor;
 import com.shravan.jcode_intelligence.sparse.store.CallSiteIndexStore;
 import com.shravan.jcode_intelligence.config.ChunkingConfig;
 import com.shravan.jcode_intelligence.converter.DocumentConverter;
 import com.shravan.jcode_intelligence.model.CodeChunk;
-import com.shravan.jcode_intelligence.model.EmbeddedRecord;
 import com.shravan.jcode_intelligence.model.IndexingStatistics;
 import com.shravan.jcode_intelligence.parser.EmbeddingBudgetValidator;
 import com.shravan.jcode_intelligence.parser.JavaProjectParser;
-import com.shravan.jcode_intelligence.parser.JavaSourceDiscovery;
 import com.shravan.jcode_intelligence.parser.PackageSummaryGenerator;
 import com.shravan.jcode_intelligence.parser.IndexingStatisticsCalculator;
 import com.shravan.jcode_intelligence.service.BatchEmbeddingHelper;
@@ -39,13 +44,17 @@ import org.springframework.lang.Nullable;
 import org.springframework.stereotype.Service;
 
 import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
@@ -101,15 +110,23 @@ public class IndexingServiceImpl implements IndexingService {
     private final IndexingPipelineSelector selector;
     private final StreamingIndexingService streamingIndexingService;
     private final LuceneGenerationStore luceneGenerationStore;
-    private final CallSiteExtractor callSiteExtractor;
-    private final CallSiteIndexStore callSiteIndexStore;
-    private final CodeGraphService codeGraphService;
+    private final RepositoryEnrichmentStateStore repositoryEnrichmentStateStore;
+    private final StructuralEnrichmentService structuralEnrichmentService;
+    private final JavaSourceDiscovery javaSourceDiscovery = new JavaSourceDiscovery();
+    private final ThreadLocal<SourceOrigin> pendingGitOrigin = new ThreadLocal<>();
+
+    private record SourceOrigin(
+            EnrichmentSourceType sourceType,
+            String sourceLocation,
+            String gitBranch,
+            String commitSha) {
+    }
 
     /**
      * Primary constructor with all dependencies including classification, queue
      * persistence,
      * optional streaming service, optional sparse Lucene generation store, optional
-     * call-site index store, and optional code-graph service.
+     * call-site index store, optional code-graph service, and optional enrichment state store.
      */
     @Autowired
     public IndexingServiceImpl(
@@ -132,7 +149,9 @@ public class IndexingServiceImpl implements IndexingService {
             @Autowired(required = false) LuceneGenerationStore luceneGenerationStore,
             @Autowired(required = false) CallSiteExtractor callSiteExtractor,
             @Autowired(required = false) CallSiteIndexStore callSiteIndexStore,
-            @Autowired(required = false) CodeGraphService codeGraphService) {
+            @Autowired(required = false) CodeGraphService codeGraphService,
+            @Autowired(required = false) RepositoryEnrichmentStateStore repositoryEnrichmentStateStore,
+            @Autowired(required = false) StructuralEnrichmentService structuralEnrichmentService) {
         this.parser = parser;
         this.converter = converter;
         this.vectorStore = vectorStore;
@@ -150,9 +169,73 @@ public class IndexingServiceImpl implements IndexingService {
         this.selector = selector;
         this.streamingIndexingService = streamingIndexingService;
         this.luceneGenerationStore = luceneGenerationStore;
-        this.callSiteExtractor = callSiteExtractor;
-        this.callSiteIndexStore = callSiteIndexStore;
-        this.codeGraphService = codeGraphService;
+        this.repositoryEnrichmentStateStore = repositoryEnrichmentStateStore;
+        this.structuralEnrichmentService = structuralEnrichmentService;
+    }
+
+    /**
+     * 21-argument constructor delegating with null structural enrichment service.
+     */
+    public IndexingServiceImpl(
+            JavaProjectParser parser,
+            DocumentConverter converter,
+            VectorStore vectorStore,
+            GitService gitService,
+            JdbcTemplate jdbcTemplate,
+            PackageSummaryGenerator packageSummaryGenerator,
+            IndexingStatisticsCalculator statisticsCalculator,
+            EmbeddingBudgetValidator budgetValidator,
+            ChunkingConfig chunkingConfig,
+            com.shravan.jcode_intelligence.service.RepositoryManagementService repositoryManagementService,
+            RepositoryConcurrencyManager concurrencyManager,
+            EmbeddingQueue embeddingQueue,
+            ObjectProvider<EmbeddingModel> embeddingModelProvider,
+            RepositoryClassifier classifier,
+            IndexingPipelineSelector selector,
+            StreamingIndexingService streamingIndexingService,
+            LuceneGenerationStore luceneGenerationStore,
+            CallSiteExtractor callSiteExtractor,
+            CallSiteIndexStore callSiteIndexStore,
+            CodeGraphService codeGraphService,
+            RepositoryEnrichmentStateStore repositoryEnrichmentStateStore) {
+        this(parser, converter, vectorStore, gitService, jdbcTemplate,
+                packageSummaryGenerator, statisticsCalculator, budgetValidator,
+                chunkingConfig, repositoryManagementService, concurrencyManager,
+                embeddingQueue, embeddingModelProvider, classifier, selector,
+                streamingIndexingService, luceneGenerationStore, callSiteExtractor, callSiteIndexStore,
+                codeGraphService, repositoryEnrichmentStateStore, null);
+    }
+
+    /**
+     * 20-argument constructor delegating with null enrichment state store.
+     */
+    public IndexingServiceImpl(
+            JavaProjectParser parser,
+            DocumentConverter converter,
+            VectorStore vectorStore,
+            GitService gitService,
+            JdbcTemplate jdbcTemplate,
+            PackageSummaryGenerator packageSummaryGenerator,
+            IndexingStatisticsCalculator statisticsCalculator,
+            EmbeddingBudgetValidator budgetValidator,
+            ChunkingConfig chunkingConfig,
+            com.shravan.jcode_intelligence.service.RepositoryManagementService repositoryManagementService,
+            RepositoryConcurrencyManager concurrencyManager,
+            EmbeddingQueue embeddingQueue,
+            ObjectProvider<EmbeddingModel> embeddingModelProvider,
+            RepositoryClassifier classifier,
+            IndexingPipelineSelector selector,
+            StreamingIndexingService streamingIndexingService,
+            LuceneGenerationStore luceneGenerationStore,
+            CallSiteExtractor callSiteExtractor,
+            CallSiteIndexStore callSiteIndexStore,
+            CodeGraphService codeGraphService) {
+        this(parser, converter, vectorStore, gitService, jdbcTemplate,
+                packageSummaryGenerator, statisticsCalculator, budgetValidator,
+                chunkingConfig, repositoryManagementService, concurrencyManager,
+                embeddingQueue, embeddingModelProvider, classifier, selector,
+                streamingIndexingService, luceneGenerationStore, callSiteExtractor, callSiteIndexStore,
+                codeGraphService, null);
     }
 
     /**
@@ -329,8 +412,55 @@ public class IndexingServiceImpl implements IndexingService {
      */
     @Override
     public int indexProject(String projectPath, String repositoryId) throws IOException {
+        return indexProjectStage1WithOutcome(projectPath, repositoryId).indexedChunksCount();
+    }
+
+    @Override
+    public IndexExecutionResult indexProject(String projectPath, String repositoryId, boolean includeGraph)
+            throws IOException {
+        if (!includeGraph) {
+            return new IndexExecutionResult(indexProject(projectPath, repositoryId), null, null);
+        }
+        String safeRepoId = LuceneGenerationStore.validateRepositoryId(repositoryId);
+        Stage1ExecutionOutcome stage1 = indexProjectStage1WithOutcome(projectPath, safeRepoId);
+        return runInlineStage2Safely(
+                safeRepoId, Path.of(projectPath), stage1.indexedChunksCount(), stage1.sparseGenerationId());
+    }
+
+    private record Stage1ExecutionOutcome(int indexedChunksCount, String sparseGenerationId) {
+    }
+
+    private IndexExecutionResult runInlineStage2Safely(String safeRepoId,
+                                                       Path workspaceRoot,
+                                                       int chunksCount,
+                                                       String expectedSparseGenId) {
+        if (structuralEnrichmentService == null) {
+            return new IndexExecutionResult(
+                    chunksCount,
+                    EnrichmentStatus.FAILED.name(),
+                    "StructuralEnrichmentService is not configured; Stage 1 index remains active.");
+        }
+        try {
+            EnrichResponse resp = (expectedSparseGenId != null && !expectedSparseGenId.isBlank())
+                    ? structuralEnrichmentService.enrichWithWorkspace(safeRepoId, workspaceRoot, expectedSparseGenId)
+                    : structuralEnrichmentService.enrichWithWorkspace(safeRepoId, workspaceRoot);
+            return new IndexExecutionResult(chunksCount, resp.getStatus(), resp.getMessage());
+        } catch (VirtualMachineError vme) {
+            throw vme;
+        } catch (Throwable t) {
+            String err = t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName();
+            log.warn("[INLINE STAGE 2 FAILED] Stage 1 succeeded ({} chunks) for repository '{}', but Stage 2 enrichment failed: {}",
+                    chunksCount, safeRepoId, err, t);
+            return new IndexExecutionResult(chunksCount, EnrichmentStatus.FAILED.name(), err);
+        }
+    }
+
+    private Stage1ExecutionOutcome indexProjectStage1WithOutcome(String projectPath, String repositoryId)
+            throws IOException {
         long startTime = System.currentTimeMillis();
         String safeRepoId = LuceneGenerationStore.validateRepositoryId(repositoryId);
+
+        SourceOrigin origin = consumeOrResolveOrigin(projectPath);
 
         if (concurrencyManager != null) {
             concurrencyManager.acquireOrThrow(safeRepoId);
@@ -352,7 +482,7 @@ public class IndexingServiceImpl implements IndexingService {
                     selection = selector.selectFailure("classification failed");
                     log.info("[STEP 1] Parsing repository source files at path: {} (classification failed fallback)",
                             rootPath);
-                    return executeExistingPipeline(rootPath, safeRepoId, null, startTime);
+                    return executeExistingPipeline(rootPath, safeRepoId, null, origin, startTime);
                 }
                 logClassificationInfo(safeRepoId, classificationResult, selection);
             }
@@ -366,14 +496,23 @@ public class IndexingServiceImpl implements IndexingService {
                     log.info(
                             "[LARGE REPO - STREAMING] Dispatching repository '{}' to STREAMING pipeline with {} eligible file(s)",
                             safeRepoId, classificationResult.eligibleFileCount());
-                    return streamingIndexingService.index(safeRepoId, rootPath, classificationResult.eligibleFiles());
+                    streamingIndexingService.setPendingOrigin(
+                            origin.sourceType(), origin.sourceLocation(), origin.gitBranch(), origin.commitSha());
+                    try {
+                        int count = streamingIndexingService.index(
+                                safeRepoId, rootPath, classificationResult.eligibleFiles());
+                        String sparseGen = resolveLiveSparseGenerationSafely(safeRepoId);
+                        return new Stage1ExecutionOutcome(count, sparseGen);
+                    } finally {
+                        streamingIndexingService.clearPendingOrigin();
+                    }
                 } else {
                     log.warn(
                             "STREAMING pipeline selected for repository '{}', but streaming components are unavailable (service={}, queue={}, model={}); falling back to existing pipeline with discovered files",
                             safeRepoId, streamingIndexingService != null, embeddingQueue != null,
                             embeddingModel != null);
                     return executeExistingPipeline(rootPath, safeRepoId, classificationResult.eligibleFiles(),
-                            startTime);
+                            origin, startTime);
                 }
             }
 
@@ -381,11 +520,22 @@ public class IndexingServiceImpl implements IndexingService {
             log.info(
                     "[NORMAL REPO - ONE PASS] Dispatching repository '{}' to whole-repository single-pass pipeline ({} eligible file(s))",
                     safeRepoId, (filesToParse != null ? filesToParse.size() : "all"));
-            return executeExistingPipeline(rootPath, safeRepoId, filesToParse, startTime);
+            return executeExistingPipeline(rootPath, safeRepoId, filesToParse, origin, startTime);
         } finally {
             if (concurrencyManager != null) {
                 concurrencyManager.release(safeRepoId);
             }
+        }
+    }
+
+    private String resolveLiveSparseGenerationSafely(String safeRepoId) {
+        if (luceneGenerationStore == null) {
+            return null;
+        }
+        try {
+            return luceneGenerationStore.getCurrentGeneration(safeRepoId).orElse(null);
+        } catch (Exception e) {
+            return null;
         }
     }
 
@@ -402,8 +552,13 @@ public class IndexingServiceImpl implements IndexingService {
      * in-flight retry producers
      * submit records to a cleaned-up job.
      */
-    private int executeExistingPipeline(Path rootPath, String safeRepoId, List<Path> eligibleFiles, long startTime)
+    private Stage1ExecutionOutcome executeExistingPipeline(Path rootPath,
+                                                            String safeRepoId,
+                                                            List<Path> eligibleFiles,
+                                                            SourceOrigin origin,
+                                                            long startTime)
             throws IOException {
+        String revision = (origin != null) ? origin.commitSha() : null;
         // [STEP 1] Parse repository source files into element chunks
         List<CodeChunk> elementChunks;
         if (eligibleFiles != null) {
@@ -440,14 +595,24 @@ public class IndexingServiceImpl implements IndexingService {
         log.info("[STEP 4 COMPLETE] All {} document(s) passed pre-embedding budget validation", documents.size());
 
         // Stage validated converted documents into sparse index before dense deletion
+        WorkspaceFingerprint.Result fingerprintResult = computeStage1FingerprintBestEffort(rootPath, eligibleFiles);
+        String workspaceFingerprint = fingerprintResult != null ? fingerprintResult.fingerprint() : null;
+        int indexedFileCount = (fingerprintResult != null && (fingerprintResult.fileCount() > 0 || elementChunks.isEmpty()))
+                ? fingerprintResult.fileCount()
+                : countIndexedFiles(eligibleFiles, elementChunks);
         LuceneGenerationStore.StagingSession sparseSession = null;
         String stagedSparseGenName = null;
+        Stage1Provenance stage1Provenance = null;
         if (luceneGenerationStore != null) {
             try {
                 log.info("[SPARSE STAGING] Staging {} validated document(s) for repository '{}'...", documents.size(),
                         safeRepoId);
-                sparseSession = luceneGenerationStore.stageGeneration(safeRepoId);
+                sparseSession = (revision != null)
+                        ? luceneGenerationStore.stageGeneration(safeRepoId, revision)
+                        : luceneGenerationStore.stageGeneration(safeRepoId);
                 stagedSparseGenName = sparseSession.getGenerationName();
+                stage1Provenance = buildAndValidateStage1Provenance(
+                        stagedSparseGenName, origin, workspaceFingerprint, indexedFileCount);
                 sparseSession.writeDocuments(documents);
                 log.info("[SPARSE STAGING COMPLETE] Successfully staged {} document(s) in generation '{}'",
                         documents.size(), sparseSession.getGenerationName());
@@ -462,62 +627,10 @@ public class IndexingServiceImpl implements IndexingService {
             }
         }
 
-        String priorCallSiteGenDir = null;
-        String newCallSiteGenId = null;
-        CallSiteIndexStore.StagingSession callSiteSession = null;
-        if (callSiteIndexStore != null) {
-            try {
-                priorCallSiteGenDir = callSiteIndexStore.readPriorGenerationOrThrow(safeRepoId).orElse(null);
-                String sparseGenId = (sparseSession != null) ? sparseSession.getGenerationName() : null;
-                callSiteSession = callSiteIndexStore.stageGeneration(safeRepoId, sparseGenId, sparseGenId, null);
-                newCallSiteGenId = callSiteSession.getGenerationId();
-                CallSiteExtractor extractor = (callSiteExtractor != null) ? callSiteExtractor : new CallSiteExtractor();
-                List<Path> callSiteFiles = (eligibleFiles != null)
-                        ? eligibleFiles
-                        : new JavaSourceDiscovery().discover(rootPath);
-                List<CallSiteRecord> callSiteRecords = extractor.extractAll(
-                        rootPath, callSiteFiles, safeRepoId, callSiteSession.getGenerationId(), null);
-                callSiteIndexStore.addRecords(callSiteSession, callSiteRecords);
-                log.info("[CALL-SITE STAGING COMPLETE] Staged {} call-site record(s) in generation '{}' for repository '{}'",
-                        callSiteSession.getRecordCount(), callSiteSession.getGenerationId(), safeRepoId);
-            } catch (Exception e) {
-                log.error("[CALL-SITE STAGING ERROR] Failed to stage call-site generation for repository '{}': {}",
-                        safeRepoId, e.getMessage(), e);
-                if (callSiteSession != null) {
-                    callSiteIndexStore.discardGeneration(callSiteSession);
-                    callSiteSession = null;
-                }
-                if (sparseSession != null && luceneGenerationStore != null) {
-                    luceneGenerationStore.discardGeneration(sparseSession);
-                    sparseSession = null;
-                }
-                throw new RuntimeException("Failed to stage call-site index generation for repository " + safeRepoId, e);
-            }
-        }
-
         final LuceneGenerationStore.StagingSession stagedSparseSession = sparseSession;
         String runJobId = "job-" + safeRepoId + "-" + System.currentTimeMillis();
-        CodeGraphService.WholeRepoSession graphSession = null;
-        if (codeGraphService != null) {
-            String graphGenId = (stagedSparseGenName != null)
-                    ? stagedSparseGenName
-                    : ((newCallSiteGenId != null) ? newCallSiteGenId : java.util.UUID.randomUUID().toString());
-            List<Path> graphSourceFiles = null;
-            Throwable discoveryFailure = null;
-            try {
-                graphSourceFiles = resolveSourceFilesForGraph(rootPath, eligibleFiles);
-            } catch (Throwable t) {
-                discoveryFailure = t;
-            }
-            graphSession = (discoveryFailure != null)
-                    ? codeGraphService.failWholeRepositorySession(
-                            safeRepoId, graphGenId, runJobId, stagedSparseGenName, null, discoveryFailure)
-                    : codeGraphService.stageWholeRepository(
-                            safeRepoId, graphGenId, runJobId, stagedSparseGenName, null,
-                            rootPath, graphSourceFiles, documents);
-        }
-        boolean callSitePublished = false;
         boolean sparsePublished = false;
+        boolean stateRecorded = false;
         boolean denseRollbackHandled = false;
         try {
             // [STEP 5] Delete existing vectors for this repository
@@ -689,55 +802,22 @@ public class IndexingServiceImpl implements IndexingService {
                     "[STEP 6 COMPLETE] Successfully embedded & indexed {} document(s) across {} batch(es) in {} ms using {} worker(s)",
                     totalDocs, totalBatches, embeddingDuration, workerCount);
 
-            // Publish call-site generation before sparse generation so any sparse publish failure
-            // can cleanly restore the prior call-site generation alongside the untouched prior sparse index.
-            if (callSiteSession != null && callSiteIndexStore != null) {
-                try {
-                    callSiteIndexStore.publishGeneration(callSiteSession);
-                    callSitePublished = true;
-                    callSiteSession = null;
-                } catch (Exception e) {
-                    log.error("[CALL-SITE PUBLISH ERROR] Failed to publish call-site generation for repository '{}': {}",
-                            safeRepoId, e.getMessage(), e);
-                    callSiteIndexStore.discardGeneration(callSiteSession);
-                    callSiteSession = null;
-                    if (sparseSession != null && luceneGenerationStore != null) {
-                        luceneGenerationStore.discardGeneration(sparseSession);
-                        sparseSession = null;
-                    }
-                    if (graphSession != null && codeGraphService != null) {
-                        codeGraphService.discardWholeRepositoryStaging(graphSession,
-                                "Call-site publish failed: " + e.getMessage());
-                        graphSession = null;
-                    }
-                    try {
-                        deleteExistingRepositoryVectors(safeRepoId);
-                        denseRollbackHandled = true;
-                    } catch (Exception delEx) {
-                        log.error("Failed to clean up dense vectors after call-site publication failure for '{}': {}",
-                                safeRepoId, delEx.getMessage());
-                    }
-                    if (repositoryManagementService != null) {
-                        try {
-                            repositoryManagementService.markRepositoryInconsistent(safeRepoId,
-                                    "Call-site publish failed after dense storage: " + e.getMessage());
-                        } catch (Exception markEx) {
-                            log.error("Failed to mark repository '{}' inconsistent: {}", safeRepoId, markEx.getMessage());
-                        }
-                    }
-                    throw new RuntimeException("Failed to publish call-site generation for repository " + safeRepoId, e);
-                }
-            }
-
             // Publish sparse generation after queue persistence or all fallback writes and
             // before statistics
             if (sparseSession != null && luceneGenerationStore != null) {
                 try {
+                    if (stage1Provenance != null) {
+                        sparseSession.setProvenance(stage1Provenance);
+                    }
                     luceneGenerationStore.publishGeneration(sparseSession);
                     sparsePublished = true;
                     sparseSession = null;
                     log.info("[SPARSE PUBLISH COMPLETE] Published sparse generation '{}' for repository '{}'",
                             stagedSparseGenName, safeRepoId);
+                    if (stage1Provenance != null) {
+                        recordStage1PublishedSafely(safeRepoId, stage1Provenance);
+                        stateRecorded = true;
+                    }
 
                     int sparseCount = luceneGenerationStore.getDocumentCount(safeRepoId);
                     if (sparseCount != documents.size()) {
@@ -751,6 +831,10 @@ public class IndexingServiceImpl implements IndexingService {
                     if (sparseState == SparseLiveState.LIVE) {
                         sparsePublished = true;
                         sparseSession = null;
+                        if (!stateRecorded && stage1Provenance != null) {
+                            recordStage1PublishedSafely(safeRepoId, stage1Provenance);
+                            stateRecorded = true;
+                        }
                         log.warn(
                                 "[SPARSE POST-PUBLISH WARNING] Failure after sparse generation '{}' became live for repository '{}'; retaining live stores: {}",
                                 stagedSparseGenName, safeRepoId, e.getMessage(), e);
@@ -763,7 +847,7 @@ public class IndexingServiceImpl implements IndexingService {
                         sparseSession = null;
                         denseRollbackHandled = true;
                         log.error(
-                                "[INDEX INCONSISTENCY] Unable to determine whether sparse generation '{}' became live for repository '{}'; preserving staged sparse and dense rows without rolling back call sites: {}",
+                                "[INDEX INCONSISTENCY] Unable to determine whether sparse generation '{}' became live for repository '{}'; preserving staged sparse and dense rows: {}",
                                 stagedSparseGenName, safeRepoId, e.getMessage(), e);
                         if (repositoryManagementService != null) {
                             try {
@@ -784,12 +868,6 @@ public class IndexingServiceImpl implements IndexingService {
                         luceneGenerationStore.discardGeneration(sparseSession);
                         sparseSession = null;
                     }
-                    boolean callSiteRollbackFailed = false;
-                    if (callSitePublished && callSiteIndexStore != null) {
-                        callSiteRollbackFailed = !rollbackCallSiteGeneration(
-                                safeRepoId, priorCallSiteGenDir, newCallSiteGenId);
-                        callSitePublished = false;
-                    }
                     // Remove newly written dense rows only because the new sparse generation was confirmed not live
                     try {
                         deleteExistingRepositoryVectors(safeRepoId);
@@ -800,41 +878,25 @@ public class IndexingServiceImpl implements IndexingService {
                                 safeRepoId, delEx.getMessage());
                     }
                     if (repositoryManagementService != null) {
-                        String reason = "Sparse publish failed after dense storage: " + e.getMessage()
-                                + (callSiteRollbackFailed
-                                ? " (call-site rollback to '" + priorCallSiteGenDir + "' failed)"
-                                : "");
                         try {
-                            repositoryManagementService.markRepositoryInconsistent(safeRepoId, reason);
+                            repositoryManagementService.markRepositoryInconsistent(safeRepoId,
+                                    "Sparse publish failed after dense storage: " + e.getMessage());
                         } catch (Exception markEx) {
                             log.error("Failed to mark repository '{}' inconsistent: {}", safeRepoId,
                                     markEx.getMessage());
                         }
                     }
-                    String failureMessage = callSiteRollbackFailed
-                            ? "Failed to publish sparse generation and failed to roll back call-site generation for repository " + safeRepoId
-                            : "Failed to publish sparse generation for repository " + safeRepoId;
-                    throw new RuntimeException(failureMessage, e);
+                    throw new RuntimeException("Failed to publish sparse generation for repository " + safeRepoId, e);
                 }
             }
-            if (graphSession != null && codeGraphService != null) {
-                codeGraphService.completeWholeRepositoryPublication(graphSession);
-                graphSession = null;
+            if (sparsePublished && !stateRecorded && stage1Provenance != null) {
+                recordStage1PublishedSafely(safeRepoId, stage1Provenance);
+                stateRecorded = true;
             }
         } catch (Throwable t) {
             SparseLiveState sparseState = assessSparseLiveState(
                     safeRepoId, stagedSparseGenName, sparsePublished, stagedSparseSession);
-            boolean newGenerationLive = (sparseState == SparseLiveState.LIVE)
-                    || (luceneGenerationStore == null && callSitePublished);
-            if (graphSession != null && codeGraphService != null) {
-                if (!newGenerationLive) {
-                    codeGraphService.discardWholeRepositoryStaging(graphSession,
-                            "Indexing failed before generation became live: " + t.getMessage());
-                } else {
-                    codeGraphService.completeWholeRepositoryPublication(graphSession);
-                }
-                graphSession = null;
-            }
+            boolean newGenerationLive = (sparseState == SparseLiveState.LIVE);
             if (sparseState == SparseLiveState.UNKNOWN) {
                 log.error(
                         "[INDEX INCONSISTENCY] Indexing run failed for repository '{}' with unknown sparse publication status; skipping destructive rollback: {}",
@@ -852,21 +914,6 @@ public class IndexingServiceImpl implements IndexingService {
                 log.error(
                         "[INDEX INCONSISTENCY] Indexing run failed for repository '{}' before new generation became live: {}",
                         safeRepoId, t.getMessage());
-                if (callSiteSession != null && callSiteIndexStore != null) {
-                    try {
-                        callSiteIndexStore.discardGeneration(callSiteSession);
-                    } catch (Exception discardEx) {
-                        log.debug("Error discarding call-site session on failure for {}: {}", safeRepoId,
-                                discardEx.getMessage());
-                    }
-                    callSiteSession = null;
-                }
-                boolean callSiteRollbackFailed = false;
-                if (callSitePublished && callSiteIndexStore != null) {
-                    callSiteRollbackFailed = !rollbackCallSiteGeneration(
-                            safeRepoId, priorCallSiteGenDir, newCallSiteGenId);
-                    callSitePublished = false;
-                }
                 if (sparseSession != null && luceneGenerationStore != null) {
                     try {
                         luceneGenerationStore.discardGeneration(sparseSession);
@@ -885,21 +932,14 @@ public class IndexingServiceImpl implements IndexingService {
                                 cleanupEx.getMessage());
                     }
                 }
-                if ((!denseRollbackHandled || callSiteRollbackFailed) && repositoryManagementService != null) {
-                    String reason = "Indexing failed after sparse staging: " + t.getMessage()
-                            + (callSiteRollbackFailed
-                            ? " (call-site rollback to '" + priorCallSiteGenDir + "' failed)"
-                            : "");
+                if (!denseRollbackHandled && repositoryManagementService != null) {
                     try {
-                        repositoryManagementService.markRepositoryInconsistent(safeRepoId, reason);
+                        repositoryManagementService.markRepositoryInconsistent(safeRepoId,
+                                "Indexing failed after sparse staging: " + t.getMessage());
                     } catch (Exception statusEx) {
                         log.error("Failed to persist inconsistent repository status for '{}': {}", safeRepoId,
                                 statusEx.getMessage());
                     }
-                }
-                if (callSiteRollbackFailed) {
-                    t.addSuppressed(new IllegalStateException(
-                            "Call-site rollback to '" + priorCallSiteGenDir + "' failed for repository " + safeRepoId));
                 }
             } else {
                 log.warn("Post-publish step failed for repository '{}' while generation is already live; retaining live vectors: {}",
@@ -918,7 +958,11 @@ public class IndexingServiceImpl implements IndexingService {
             repositoryManagementService.saveRepositoryStats(safeRepoId, stats);
         }
 
-        return documents.size();
+        return new Stage1ExecutionOutcome(
+                documents.size(),
+                sparsePublished && stagedSparseGenName != null
+                        ? stagedSparseGenName
+                        : resolveLiveSparseGenerationSafely(safeRepoId));
     }
 
     private enum SparseLiveState {
@@ -955,39 +999,6 @@ public class IndexingServiceImpl implements IndexingService {
         }
     }
 
-    private boolean rollbackCallSiteGeneration(String safeRepoId,
-                                               String priorCallSiteGenDir,
-                                               String newCallSiteGenId) {
-        if (callSiteIndexStore == null) {
-            return true;
-        }
-        try {
-            boolean rolledBack = callSiteIndexStore.rollbackToGeneration(
-                    safeRepoId, priorCallSiteGenDir, newCallSiteGenId);
-            if (!rolledBack) {
-                log.error(
-                        "[INDEX INCONSISTENCY] Failed to roll back call-site generation '{}' to '{}' for repository '{}'",
-                        newCallSiteGenId, priorCallSiteGenDir, safeRepoId);
-            }
-            return rolledBack;
-        } catch (Exception rollbackEx) {
-            log.error(
-                    "[INDEX INCONSISTENCY] Call-site rollback threw an exception for repository '{}' (failedGen='{}', priorGen='{}'): {}",
-                    safeRepoId, newCallSiteGenId, priorCallSiteGenDir, rollbackEx.getMessage(), rollbackEx);
-            return false;
-        }
-    }
-
-    private List<Path> resolveSourceFilesForGraph(Path rootPath, List<Path> eligibleFiles) throws IOException {
-        if (eligibleFiles != null) {
-            return eligibleFiles;
-        }
-        if (rootPath != null && java.nio.file.Files.exists(rootPath)) {
-            return new JavaSourceDiscovery().discover(rootPath);
-        }
-        return List.of();
-    }
-
     private void deleteExistingRepositoryVectors(String repositoryId) {
         log.info("Deleting existing vectors for repositoryId: {} via SQL", repositoryId);
         String sql = "DELETE FROM vector_store WHERE metadata->>'repositoryId' = ?";
@@ -1013,13 +1024,47 @@ public class IndexingServiceImpl implements IndexingService {
 
     @Override
     public int indexGitRepository(String gitUrl, String repositoryId, String branch) throws IOException {
+        return indexGitRepositoryInternal(gitUrl, repositoryId, branch, false).indexedChunksCount();
+    }
+
+    @Override
+    public IndexExecutionResult indexGitRepository(String gitUrl, String repositoryId, String branch,
+                                                   boolean includeGraph) throws IOException {
+        return indexGitRepositoryInternal(gitUrl, repositoryId, branch, includeGraph);
+    }
+
+    private IndexExecutionResult indexGitRepositoryInternal(String gitUrl, String repositoryId, String branch,
+                                                            boolean includeGraph) throws IOException {
         Path tempDir = null;
         try {
             log.info("Cloning Git repository: {}, branch: {}", gitUrl,
                     (branch != null && !branch.isBlank() ? branch.trim() : "DEFAULT"));
             tempDir = gitService.cloneRepository(gitUrl, branch);
-            return indexProject(tempDir.toString(), repositoryId);
+            GitService.GitOriginMetadata gitMeta = gitService.resolveRepositoryOrigin(tempDir);
+            if (gitMeta == null || trimToNull(gitMeta.commitSha()) == null) {
+                GitService.GitOriginMetadata inspected = GitServiceImpl.inspectGitOrigin(tempDir);
+                if (inspected != null && trimToNull(inspected.commitSha()) != null) {
+                    gitMeta = new GitService.GitOriginMetadata(
+                            firstNonBlank(gitMeta != null ? gitMeta.gitBranch() : null, inspected.gitBranch()),
+                            inspected.commitSha());
+                }
+            }
+            String resolvedBranch = firstNonBlank(
+                    gitMeta != null ? gitMeta.gitBranch() : null,
+                    branch);
+            String resolvedSha = (gitMeta != null) ? gitMeta.commitSha() : null;
+            pendingGitOrigin.set(new SourceOrigin(
+                    EnrichmentSourceType.GIT,
+                    trimToNull(gitUrl),
+                    trimToNull(resolvedBranch),
+                    trimToNull(resolvedSha)));
+            if (includeGraph) {
+                return indexProject(tempDir.toString(), repositoryId, true);
+            }
+            int count = indexProject(tempDir.toString(), repositoryId);
+            return new IndexExecutionResult(count, null, null);
         } finally {
+            pendingGitOrigin.remove();
             if (tempDir != null) {
                 log.info("Cleaning up temporary git directory: {}", tempDir);
                 gitService.cleanupRepository(tempDir);
@@ -1120,5 +1165,115 @@ public class IndexingServiceImpl implements IndexingService {
                 result.classification(),
                 selection.selectedPipeline(),
                 result.overrideUsed());
+    }
+
+    private SourceOrigin consumeOrResolveOrigin(String projectPath) {
+        SourceOrigin origin = pendingGitOrigin.get();
+        pendingGitOrigin.remove();
+        if (origin != null) {
+            return origin;
+        }
+        Path normalizedRoot = Path.of(projectPath).toAbsolutePath().normalize();
+        GitService.GitOriginMetadata localGit = (gitService != null)
+                ? gitService.resolveRepositoryOrigin(normalizedRoot)
+                : GitServiceImpl.inspectGitOrigin(normalizedRoot);
+        return new SourceOrigin(
+                EnrichmentSourceType.LOCAL,
+                normalizedRoot.toString(),
+                localGit != null ? trimToNull(localGit.gitBranch()) : null,
+                localGit != null ? trimToNull(localGit.commitSha()) : null);
+    }
+
+    private WorkspaceFingerprint.Result computeStage1FingerprintBestEffort(Path rootPath, List<Path> eligibleFiles) {
+        if (rootPath == null || !Files.isDirectory(rootPath)) {
+            return null;
+        }
+        try {
+            List<Path> filesToHash = (eligibleFiles != null) ? eligibleFiles : javaSourceDiscovery.discover(rootPath);
+            if (filesToHash != null) {
+                for (Path p : filesToHash) {
+                    if (p == null || !Files.isRegularFile(p)) {
+                        return null;
+                    }
+                }
+            }
+            return WorkspaceFingerprint.compute(rootPath, filesToHash);
+        } catch (Exception e) {
+            log.debug("Skipping workspace fingerprint for '{}': {}", rootPath, e.getMessage());
+            return null;
+        }
+    }
+
+    private Stage1Provenance buildAndValidateStage1Provenance(String sparseGenId,
+                                                              SourceOrigin origin,
+                                                              String workspaceFingerprint,
+                                                              int indexedFileCount) {
+        EnrichmentSourceType srcType = (origin != null && origin.sourceType() != null)
+                ? origin.sourceType()
+                : EnrichmentSourceType.LOCAL;
+        Stage1Provenance provenance = new Stage1Provenance(
+                sparseGenId,
+                srcType,
+                origin != null ? origin.sourceLocation() : null,
+                origin != null ? origin.gitBranch() : null,
+                origin != null ? origin.commitSha() : null,
+                workspaceFingerprint,
+                Math.max(0, indexedFileCount),
+                Instant.now());
+        provenance.validateForPublication(sparseGenId);
+        return provenance;
+    }
+
+    private static int countIndexedFiles(List<Path> eligibleFiles, List<CodeChunk> elementChunks) {
+        if (eligibleFiles != null) {
+            return eligibleFiles.size();
+        }
+        if (elementChunks == null || elementChunks.isEmpty()) {
+            return 0;
+        }
+        Set<String> paths = new HashSet<>();
+        for (CodeChunk chunk : elementChunks) {
+            if (chunk != null && chunk.getFilePath() != null && !chunk.getFilePath().isBlank()) {
+                paths.add(chunk.getFilePath().trim());
+            }
+        }
+        return paths.size();
+    }
+
+    private void recordStage1PublishedSafely(String repoId, Stage1Provenance provenance) {
+        if (repositoryEnrichmentStateStore == null || provenance == null) {
+            return;
+        }
+        if (provenance.workspaceFingerprint() != null) {
+            repositoryEnrichmentStateStore.recordStage1PublishedSafely(
+                    repoId,
+                    provenance.sparseGenerationId(),
+                    provenance.sourceType(),
+                    provenance.location(),
+                    provenance.branch(),
+                    provenance.commitSha(),
+                    provenance.workspaceFingerprint());
+        } else {
+            repositoryEnrichmentStateStore.recordStage1PublishedSafely(
+                    repoId,
+                    provenance.sparseGenerationId(),
+                    provenance.sourceType(),
+                    provenance.location(),
+                    provenance.branch(),
+                    provenance.commitSha());
+        }
+    }
+
+    private static String firstNonBlank(String first, String second) {
+        String a = trimToNull(first);
+        return a != null ? a : trimToNull(second);
+    }
+
+    private static String trimToNull(String value) {
+        if (value == null) {
+            return null;
+        }
+        String trimmed = value.trim();
+        return trimmed.isEmpty() ? null : trimmed;
     }
 }

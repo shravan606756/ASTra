@@ -62,6 +62,8 @@ public class BenchmarkDatasetProvider {
                             loadedSuites.putIfAbsent(baseName, suite);
                             if ("default-benchmark".equals(baseName)) {
                                 loadedSuites.putIfAbsent("default", suite);
+                            } else if ("structural-benchmark".equals(baseName)) {
+                                loadedSuites.putIfAbsent("structural", suite);
                             }
                         }
                         log.info("Loaded benchmark suite '{}' with {} queries from {}",

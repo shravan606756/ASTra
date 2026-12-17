@@ -2685,6 +2685,102 @@ class RetrievalStrategySelectorTest {
     }
 
     @Test
+    @DisplayName("Non-WORKFLOW seeds bound to 8+8 prioritizing extraSeeds & consensus, RELATIONSHIP maxCandidates<=12, selective skips concrete/unmatched queries")
+    void testBoundedNonWorkflowSeedsRelationshipCapAndSelectiveExplicitMention() {
+        String repoId = "repo-bounded-seeds";
+        RetrievalConfig retConfig = new RetrievalConfig();
+        retConfig.setGraphEnabled(true);
+        retConfig.setSparseEnabled(true);
+        assertEquals(0.32, retConfig.getGraphWeight(QueryIntent.RELATIONSHIP), 1e-9);
+
+        TestVectorStore vs = new TestVectorStore();
+        TestLuceneStore ls = new TestLuceneStore(retConfig);
+        List<Document> dense = new ArrayList<>();
+        List<Document> sparse = new ArrayList<>();
+        for (int i = 1; i <= 15; i++) {
+            dense.add(Document.builder().id("d-" + i).text("class Dense" + i + " {}")
+                    .metadata(Map.of("repositoryId", repoId, "type", "CLASS", "className", "Dense" + i,
+                            "filePath", "src/main/java/Dense" + i + ".java"))
+                    .score(0.95 - i * 0.01).build());
+            sparse.add(Document.builder().id("s-" + i).text("class Sparse" + i + " {}")
+                    .metadata(Map.of("repositoryId", repoId, "type", "CLASS", "className", "Sparse" + i,
+                            "filePath", "src/main/java/Sparse" + i + ".java"))
+                    .score(10.0 - i * 0.2).build());
+        }
+        // Dual-channel consensus doc appearing late (rank 12 dense, rank 12 sparse) must still be prioritized into top-8 seeds
+        Document dualLate = Document.builder().id("dual-late").text("class DualLate {}")
+                .metadata(Map.of("repositoryId", repoId, "type", "CLASS", "className", "DualLate",
+                        "filePath", "src/main/java/DualLate.java"))
+                .score(0.75).build();
+        dense.set(11, dualLate);
+        sparse.set(11, dualLate);
+        vs.defaultSearchResults = dense;
+        ls.defaultSearchResults = sparse;
+
+        Document extraSeed = Document.builder().id("extra-sym").text("class ExtraTarget {}")
+                .metadata(Map.of("repositoryId", repoId, "type", "CLASS", "className", "ExtraTarget", "elementName", "ExtraTarget",
+                        "filePath", "src/main/java/ExtraTarget.java"))
+                .build();
+        TestJdbcTemplate seedJdbc = new TestJdbcTemplate();
+        seedJdbc.defaultClassResponse = List.of(extraSeed);
+
+        List<List<String>> capturedSeeds = new ArrayList<>();
+        List<com.shravan.jcode_intelligence.graph.GraphTraversalOptions> capturedOpts = new ArrayList<>();
+        com.shravan.jcode_intelligence.graph.CodeGraphService spyGraph =
+                mock(com.shravan.jcode_intelligence.graph.CodeGraphService.class);
+        when(spyGraph.expandConnectedNodes(org.mockito.ArgumentMatchers.eq(repoId), any(), any(), any()))
+                .thenAnswer(inv -> {
+                    capturedSeeds.add(inv.getArgument(1));
+                    capturedOpts.add(inv.getArgument(3));
+                    return new com.shravan.jcode_intelligence.graph.CodeGraphService.GraphRetrievalOutcome(
+                            com.shravan.jcode_intelligence.graph.GraphCoherenceResult.coherent("gen-b", "gen-b"),
+                            List.of(), List.of());
+                });
+
+        RetrievalStrategySelector sel = new RetrievalStrategySelector(
+                vs, seedJdbc, symbolExtractor, config, archBuilder,
+                new ObjectMapper(), Runnable::run, ls, new ReciprocalRankFusion(retConfig),
+                retConfig, null, null, null, spyGraph);
+
+        sel.retrieveWithOutcome("How does ExtraTarget interact with callers?", QueryIntent.RELATIONSHIP, repoId, RetrievalStrategy.HYBRID);
+        assertEquals(1, capturedSeeds.size());
+        List<String> relSeeds = capturedSeeds.get(0);
+        assertTrue(relSeeds.contains("extra-sym"), "extraSeeds must be prioritized");
+        assertTrue(relSeeds.contains("dual-late"), "Dual-channel consensus doc must be prioritized inside bounded branch seeds");
+        assertTrue(relSeeds.size() <= 16, "RELATIONSHIP seeds must be bounded to extraSeeds + 8 dense + 8 sparse (deduped), got " + relSeeds.size());
+        assertFalse(relSeeds.contains("d-15") || relSeeds.contains("s-15"), "Tail rank-15 docs must not launch graph expansion");
+        assertTrue(capturedOpts.get(0).maxCandidates() <= 12,
+                "RELATIONSHIP maxCandidates must be capped <= 12, got " + capturedOpts.get(0).maxCandidates());
+
+        // Selective CLASS/METHOD must NOT trigger when querySymbols is empty or for concrete class localization even if abstract Node is in seedDocs
+        Document abstractNode = Document.builder().id("abs-node").text("abstract class Node {}")
+                .metadata(Map.of("type", "CLASS", "className", "Node", "elementName", "Node", "modifiers", List.of("abstract")))
+                .build();
+        Document concreteParser = Document.builder().id("cls-jp").text("class JavaParser {}")
+                .metadata(Map.of("type", "CLASS", "className", "JavaParser", "elementName", "JavaParser", "modifiers", List.of("public")))
+                .build();
+        Document ifaceSolver = Document.builder().id("iface-ts").text("interface TypeSolver {}")
+                .metadata(Map.of("type", "INTERFACE", "className", "TypeSolver", "elementName", "TypeSolver", "modifiers", List.of("public")))
+                .build();
+
+        assertFalse(RetrievalStrategySelector.shouldActivateSelectiveClassOrMethodGraph(
+                        "how are syntax nodes structured", QueryIntent.CLASS, List.of(abstractNode), List.of()),
+                "Empty querySymbols must not activate selective graph via abstract seed alone");
+        assertFalse(RetrievalStrategySelector.shouldActivateSelectiveClassOrMethodGraph(
+                        "Show JavaParser configuration fields", QueryIntent.CLASS, List.of(concreteParser, abstractNode), List.of("JavaParser")),
+                "Concrete single-class localization query must not activate selective graph");
+        assertFalse(RetrievalStrategySelector.shouldActivateSelectiveClassOrMethodGraph(
+                        "Show JavaParser configuration fields", QueryIntent.CLASS, List.of(abstractNode), List.of("Node")),
+                "Abstract seed matched only via querySymbols must stay off when neither named in query nor accompanied by hierarchy/caller cues");
+        assertTrue(RetrievalStrategySelector.shouldActivateSelectiveClassOrMethodGraph(
+                        "Show TypeSolver class members", QueryIntent.CLASS, List.of(ifaceSolver), List.of("TypeSolver")),
+                "Explicitly named interface in query may activate selective graph");
+        assertTrue(RetrievalStrategySelector.shouldActivateSelectiveClassOrMethodGraph(
+                        "Show Node subclass options", QueryIntent.CLASS, List.of(abstractNode), List.of("Node")),
+                "Explicitly named abstract type with hierarchy cue must activate selective graph");
+    }
+
+    @Test
     @DisplayName("no-graph parent mode isolates DENSE, SPARSE, and HYBRID from CallSiteIndexStore and CodeGraphService while preserving on-graph behavior")
     void testNoGraphIsolationVsOnGraphNonRegressionAcrossAllStrategies() {
         String repoId = "isolation-repo";

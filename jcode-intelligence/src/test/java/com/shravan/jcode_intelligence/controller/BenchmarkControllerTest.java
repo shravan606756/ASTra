@@ -104,5 +104,19 @@ class BenchmarkControllerTest {
                 () -> controller.runBenchmark(request));
         assertTrue(ex.getMessage().contains("is not indexed"));
     }
+
+    @Test
+    @DisplayName("BenchmarkRequest binds suiteName, suite, and dataset aliases while defaulting to default")
+    void testBenchmarkRequestSuiteAliasesAndDefault() throws Exception {
+        com.fasterxml.jackson.databind.ObjectMapper mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+        BenchmarkRequest omitted = mapper.readValue("{\"repositoryId\":\"jpAftGraphImpl\"}", BenchmarkRequest.class);
+        assertEquals("default", omitted.getSuiteName());
+
+        BenchmarkRequest bySuite = mapper.readValue("{\"repositoryId\":\"jpAftGraphImpl\",\"suite\":\"structural\"}", BenchmarkRequest.class);
+        assertEquals("structural", bySuite.getSuiteName());
+
+        BenchmarkRequest byDataset = mapper.readValue("{\"repositoryId\":\"jpAftGraphImpl\",\"dataset\":\"structural\"}", BenchmarkRequest.class);
+        assertEquals("structural", byDataset.getSuiteName());
+    }
 }
 

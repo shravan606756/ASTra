@@ -3,7 +3,9 @@ package com.shravan.jcode_intelligence.cli.commands;
 import com.shravan.jcode_intelligence.cli.client.ApiClient;
 import com.shravan.jcode_intelligence.cli.client.ApiException;
 import com.shravan.jcode_intelligence.cli.shell.CommandResult;
+import com.shravan.jcode_intelligence.cli.shell.ShellContext;
 import com.shravan.jcode_intelligence.cli.ui.ConsoleUI;
+import com.shravan.jcode_intelligence.dto.response.RepositoryStatsDTO;
 
 import java.util.List;
 
@@ -14,10 +16,16 @@ public class StatsCommand implements Command {
 
     private final ApiClient apiClient;
     private final ConsoleUI consoleUI;
+    private final ShellContext context;
 
     public StatsCommand(ApiClient apiClient, ConsoleUI consoleUI) {
+        this(apiClient, consoleUI, new ShellContext());
+    }
+
+    public StatsCommand(ApiClient apiClient, ConsoleUI consoleUI, ShellContext context) {
         this.apiClient = apiClient;
         this.consoleUI = consoleUI;
+        this.context = context;
     }
 
     @Override
@@ -27,21 +35,24 @@ public class StatsCommand implements Command {
 
     @Override
     public String description() {
-        return "Show indexing statistics for a repository";
+        return "Show indexing and enrichment statistics for a repository";
     }
 
     @Override
     public CommandResult execute(List<String> args) {
-        if (args.isEmpty()) {
-            consoleUI.printError("Usage: stats <repositoryId>");
+        String repoId = (args != null && !args.isEmpty() && args.get(0) != null && !args.get(0).isBlank())
+                ? args.get(0).trim()
+                : (context != null ? context.getCurrentRepository() : null);
+
+        if (repoId == null || repoId.isBlank()) {
+            consoleUI.printError("Usage: stats [repositoryId]");
             return CommandResult.SUCCESS;
         }
 
-        String repoId = args.get(0);
         try {
-            com.shravan.jcode_intelligence.dto.response.RepositoryStatsDTO stats = apiClient.getRepositoryStats(repoId);
-            
-            if (stats.getTotalChunks() == 0) {
+            RepositoryStatsDTO stats = apiClient.getRepositoryStats(repoId);
+
+            if (stats == null || stats.getTotalChunks() == 0) {
                 consoleUI.printInfo("Repository '" + repoId + "' not found or contains no indexed chunks.");
                 return CommandResult.SUCCESS;
             }

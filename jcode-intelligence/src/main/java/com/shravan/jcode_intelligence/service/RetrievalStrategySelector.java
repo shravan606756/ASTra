@@ -2,12 +2,16 @@ package com.shravan.jcode_intelligence.service;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.ObjectReader;
+import com.shravan.jcode_intelligence.enrichment.RepositoryEnrichmentStateStore;
 import com.shravan.jcode_intelligence.graph.CodeGraphService;
 import com.shravan.jcode_intelligence.graph.EdgeTraversalProfile;
+import com.shravan.jcode_intelligence.graph.GraphCoherenceResult;
 import com.shravan.jcode_intelligence.graph.GraphTraversalHit;
 import com.shravan.jcode_intelligence.graph.GraphTraversalOptions;
 import com.shravan.jcode_intelligence.model.calls.CallSiteRecord;
 import com.shravan.jcode_intelligence.model.calls.CallTarget;
+import com.shravan.jcode_intelligence.model.enrichment.EnrichmentStatus;
+import com.shravan.jcode_intelligence.model.enrichment.RepositoryEnrichmentState;
 import com.shravan.jcode_intelligence.service.calls.CallTargetParser;
 import com.shravan.jcode_intelligence.sparse.store.CallSiteIndexStore;
 import com.shravan.jcode_intelligence.config.EmbeddingQueueConfig;
@@ -76,6 +80,7 @@ public class RetrievalStrategySelector {
     private final EmbeddingQueueConfig embeddingQueueConfig;
     private final CallSiteIndexStore callSiteIndexStore;
     private final CodeGraphService codeGraphService;
+    private final RepositoryEnrichmentStateStore repositoryEnrichmentStateStore;
     private final String targetTableName;
     private final ThreadLocal<CodeGraphService.GraphRetrievalOutcome> lastGraphOutcome = new ThreadLocal<>();
     private final ThreadLocal<Integer> requestedTopKOverride = new ThreadLocal<>();
@@ -95,7 +100,8 @@ public class RetrievalStrategySelector {
                                       @Autowired(required = false) VectorStoreConfig vectorStoreConfig,
                                       @Autowired(required = false) EmbeddingQueueConfig embeddingQueueConfig,
                                       @Autowired(required = false) CallSiteIndexStore callSiteIndexStore,
-                                      @Autowired(required = false) CodeGraphService codeGraphService) {
+                                      @Autowired(required = false) CodeGraphService codeGraphService,
+                                      @Autowired(required = false) RepositoryEnrichmentStateStore repositoryEnrichmentStateStore) {
         this.vectorStore = vectorStore;
         this.jdbcTemplate = jdbcTemplate;
         this.symbolExtractor = symbolExtractor;
@@ -112,6 +118,7 @@ public class RetrievalStrategySelector {
         this.embeddingQueueConfig = embeddingQueueConfig;
         this.callSiteIndexStore = callSiteIndexStore;
         this.codeGraphService = codeGraphService;
+        this.repositoryEnrichmentStateStore = repositoryEnrichmentStateStore;
 
         if (vectorStoreConfig != null) {
             this.targetTableName = vectorStoreConfig.getQualifiedTableName();
@@ -120,6 +127,25 @@ public class RetrievalStrategySelector {
         } else {
             this.targetTableName = "public.vector_store";
         }
+    }
+
+    public RetrievalStrategySelector(VectorStore vectorStore,
+                                      JdbcTemplate jdbcTemplate,
+                                      SymbolExtractor symbolExtractor,
+                                      IntentRetrievalConfig config,
+                                      ArchitectureContextBuilder architectureContextBuilder,
+                                      ObjectMapper objectMapper,
+                                      Executor retrievalExecutor,
+                                      LuceneGenerationStore luceneStore,
+                                      ReciprocalRankFusion rrf,
+                                      RetrievalConfig retrievalConfig,
+                                      VectorStoreConfig vectorStoreConfig,
+                                      EmbeddingQueueConfig embeddingQueueConfig,
+                                      CallSiteIndexStore callSiteIndexStore,
+                                      CodeGraphService codeGraphService) {
+        this(vectorStore, jdbcTemplate, symbolExtractor, config, architectureContextBuilder,
+                objectMapper, retrievalExecutor, luceneStore, rrf, retrievalConfig,
+                vectorStoreConfig, embeddingQueueConfig, callSiteIndexStore, codeGraphService, null);
     }
 
     public RetrievalStrategySelector(VectorStore vectorStore,
@@ -334,14 +360,21 @@ public class RetrievalStrategySelector {
         if (effectiveStrategy == RetrievalStrategy.HYBRID
                 && retrievalConfig != null
                 && retrievalConfig.isGraphEnabled()
-                && retrievalConfig.getGraphWeight(intent) <= 0.0
                 && queryGraphOutcome.get() == null) {
-            queryGraphOutcome.set(new CodeGraphService.GraphRetrievalOutcome(
-                    com.shravan.jcode_intelligence.graph.GraphCoherenceResult.skippedByIntent(
-                            "Graph expansion skipped for intent " + intent.name()
-                                    + " (graphWeight=" + retrievalConfig.getGraphWeight(intent) + ")"),
-                    List.of(),
-                    List.of()));
+            if (isUnenrichedForActiveSparseGeneration(repositoryId) && retrievalConfig.getGraphWeight(intent) > 0.0) {
+                queryGraphOutcome.set(new CodeGraphService.GraphRetrievalOutcome(
+                        GraphCoherenceResult.skippedUnenriched(
+                                "Structural enrichment has not been built for repository '" + repositoryId + "'"),
+                        List.of(),
+                        List.of()));
+            } else if (retrievalConfig.getGraphWeight(intent) <= 0.0) {
+                queryGraphOutcome.set(new CodeGraphService.GraphRetrievalOutcome(
+                        com.shravan.jcode_intelligence.graph.GraphCoherenceResult.skippedByIntent(
+                                "Graph expansion skipped for intent " + intent.name()
+                                        + " (graphWeight=" + retrievalConfig.getGraphWeight(intent) + ")"),
+                        List.of(),
+                        List.of()));
+            }
         }
         return new RetrievalOutcome(docs, queryGraphOutcome.get());
     }
@@ -677,7 +710,9 @@ public class RetrievalStrategySelector {
     }
 
     private static final int WORKFLOW_BRANCH_SEED_LIMIT = 12;
+    private static final int NON_WORKFLOW_BRANCH_SEED_LIMIT = 8;
     private static final int WORKFLOW_GRAPH_CANDIDATE_CAP = 12;
+    private static final int RELATIONSHIP_GRAPH_CANDIDATE_CAP = 12;
     private static final int WORKFLOW_GRAPH_MAX_TIER = 1;
     private static final int SELECTIVE_CLASS_METHOD_MAX_HOPS = 1;
     private static final int SELECTIVE_CLASS_METHOD_MAX_TIER = 1;
@@ -695,6 +730,12 @@ public class RetrievalStrategySelector {
             "\\b(when\\s+is\\s+it\\s+thrown|thrown?|comput\\w*|resolv\\w*|resolution|delegat\\w*"
                     + "|implements?|implementing|implemented|extends?|extending|extended"
                     + "|calls?|uses?|used|contain\\w*|caller\\w*|invok\\w*)\\b",
+            Pattern.CASE_INSENSITIVE
+    );
+
+    private static final Pattern HIERARCHY_OR_CALLER_CUE_PATTERN = Pattern.compile(
+            "\\b(hierarch\\w*|subclass\\w*|subtype\\w*|superclass\\w*|supertype\\w*|interface\\w*|abstract"
+                    + "|overrid\\w*|implementations?|callee\\w*|dispatch\\w*)\\b",
             Pattern.CASE_INSENSITIVE
     );
 
@@ -728,7 +769,7 @@ public class RetrievalStrategySelector {
             return SELECTIVE_CLASS_METHOD_MAX_CANDIDATES;
         }
         if (intent == QueryIntent.RELATIONSHIP) {
-            return Math.max(rawTopK, 15);
+            return Math.min(Math.max(rawTopK, 12), RELATIONSHIP_GRAPH_CANDIDATE_CAP);
         }
         if (intent == QueryIntent.WORKFLOW) {
             return Math.min(Math.max(rawTopK, 10), WORKFLOW_GRAPH_CANDIDATE_CAP);
@@ -1247,7 +1288,9 @@ public class RetrievalStrategySelector {
                                                    AtomicReference<CodeGraphService.GraphRetrievalOutcome> queryGraphOutcome) {
         List<String> symbols = symbolExtractor.extractAll(query);
 
-        final boolean allowCallSiteLookup = shouldLookupCallSitesForRelationship();
+        final boolean allowCallSiteLookup = shouldLookupCallSitesForRelationship()
+                && !(retrievalConfig != null && retrievalConfig.isGraphEnabled()
+                        && isUnenrichedForActiveSparseGeneration(repositoryId));
         final Boolean callerCallSitesOverride = (retrievalConfig != null)
                 ? retrievalConfig.getCallSitesEnabledOverride()
                 : null;
@@ -2002,6 +2045,9 @@ public class RetrievalStrategySelector {
             return;
         }
         String cleanRepo = repositoryId.trim();
+        if (isUnenrichedForActiveSparseGeneration(cleanRepo)) {
+            return;
+        }
         if (earlyWarmRequestedRepos.add(cleanRepo)) {
             codeGraphService.warmActiveGenerationAsync(cleanRepo);
         }
@@ -2047,29 +2093,84 @@ public class RetrievalStrategySelector {
                                                     List<Document> extraSeeds,
                                                     List<Document> denseDocs,
                                                     List<Document> sparseDocs) {
-        if (intent != QueryIntent.WORKFLOW) {
-            List<Document> filtered = new ArrayList<>();
-            appendFilteredSeeds(filtered, extraSeeds, Integer.MAX_VALUE);
-            appendFilteredSeeds(filtered, denseDocs, Integer.MAX_VALUE);
-            appendFilteredSeeds(filtered, sparseDocs, Integer.MAX_VALUE);
-            return filtered;
-        }
+        int branchLimit = (intent == QueryIntent.WORKFLOW)
+                ? WORKFLOW_BRANCH_SEED_LIMIT
+                : NON_WORKFLOW_BRANCH_SEED_LIMIT;
+        Set<String> dualChannelIds = collectDualChannelSeedIds(denseDocs, sparseDocs);
         List<Document> highSignal = new ArrayList<>();
-        appendFilteredSeeds(highSignal, extraSeeds, Integer.MAX_VALUE);
-        appendFilteredSeeds(highSignal, denseDocs, WORKFLOW_BRANCH_SEED_LIMIT);
-        appendFilteredSeeds(highSignal, sparseDocs, WORKFLOW_BRANCH_SEED_LIMIT);
+        appendFilteredSeeds(highSignal, extraSeeds, Integer.MAX_VALUE, Set.of());
+        appendFilteredSeeds(highSignal, denseDocs, branchLimit, dualChannelIds);
+        appendFilteredSeeds(highSignal, sparseDocs, branchLimit, dualChannelIds);
         return highSignal;
     }
 
-    private static void appendFilteredSeeds(List<Document> dest, List<Document> source, int limit) {
+    private static Set<String> collectDualChannelSeedIds(List<Document> denseDocs, List<Document> sparseDocs) {
+        if (denseDocs == null || denseDocs.isEmpty() || sparseDocs == null || sparseDocs.isEmpty()) {
+            return Set.of();
+        }
+        Set<String> denseIds = new HashSet<>();
+        for (Document doc : denseDocs) {
+            if (doc != null && doc.getId() != null && !doc.getId().isBlank()) {
+                denseIds.add(doc.getId().trim());
+            }
+        }
+        if (denseIds.isEmpty()) {
+            return Set.of();
+        }
+        Set<String> dualIds = new HashSet<>();
+        for (Document doc : sparseDocs) {
+            if (doc != null && doc.getId() != null && !doc.getId().isBlank()) {
+                String id = doc.getId().trim();
+                if (denseIds.contains(id)) {
+                    dualIds.add(id);
+                }
+            }
+        }
+        return dualIds.isEmpty() ? Set.of() : dualIds;
+    }
+
+    private static void appendFilteredSeeds(List<Document> dest,
+                                            List<Document> source,
+                                            int limit,
+                                            Set<String> priorityIds) {
         if (source == null || source.isEmpty() || limit <= 0) {
             return;
         }
-        int added = 0;
+        List<Document> eligible = new ArrayList<>();
         for (Document doc : source) {
             if (doc == null || isFieldChunk(doc) || isTestDocumentPath(doc)) {
                 continue;
             }
+            eligible.add(doc);
+        }
+        if (eligible.isEmpty()) {
+            return;
+        }
+        int added = 0;
+        if (priorityIds != null && !priorityIds.isEmpty()) {
+            for (Document doc : eligible) {
+                String id = doc.getId() != null ? doc.getId().trim() : null;
+                if (id != null && priorityIds.contains(id)) {
+                    dest.add(doc);
+                    added++;
+                    if (added >= limit) {
+                        return;
+                    }
+                }
+            }
+            for (Document doc : eligible) {
+                String id = doc.getId() != null ? doc.getId().trim() : null;
+                if (id == null || !priorityIds.contains(id)) {
+                    dest.add(doc);
+                    added++;
+                    if (added >= limit) {
+                        return;
+                    }
+                }
+            }
+            return;
+        }
+        for (Document doc : eligible) {
             dest.add(doc);
             added++;
             if (added >= limit) {
@@ -2115,7 +2216,13 @@ public class RetrievalStrategySelector {
         if (!normalized.isEmpty() && RELATIONAL_OR_BEHAVIORAL_CUE_PATTERN.matcher(normalized).find()) {
             return true;
         }
-        return seedsInterfaceOrAbstractType(seedDocs, querySymbols);
+        if (!seedsInterfaceOrAbstractType(seedDocs, querySymbols)) {
+            return false;
+        }
+        if (!normalized.isEmpty() && HIERARCHY_OR_CALLER_CUE_PATTERN.matcher(normalized).find()) {
+            return true;
+        }
+        return hasExplicitQueryTypeMention(normalized, seedDocs, querySymbols);
     }
 
     private GraphTraversalOptions buildGraphTraversalOptions(QueryIntent intent,
@@ -2131,6 +2238,8 @@ public class RetrievalStrategySelector {
             maxCand = Math.min(maxCand, SELECTIVE_CLASS_METHOD_MAX_CANDIDATES);
         } else if (intent == QueryIntent.WORKFLOW) {
             maxCand = Math.min(maxCand, WORKFLOW_GRAPH_CANDIDATE_CAP);
+        } else if (intent == QueryIntent.RELATIONSHIP) {
+            maxCand = Math.min(maxCand, RELATIONSHIP_GRAPH_CANDIDATE_CAP);
         }
         maxCand = Math.min(maxCand, configuredMaxVisited);
         int maxHops = selectiveClassOrMethod
@@ -2175,6 +2284,17 @@ public class RetrievalStrategySelector {
                 || repositoryId.isBlank()) {
             return List.of();
         }
+        if (isUnenrichedForActiveSparseGeneration(repositoryId)) {
+            CodeGraphService.GraphRetrievalOutcome unenriched = new CodeGraphService.GraphRetrievalOutcome(
+                    GraphCoherenceResult.skippedUnenriched(
+                            "Code graph skipped: structural enrichment has not been built for repository '"
+                                    + repositoryId + "' (status=ABSENT)"),
+                    List.of(),
+                    List.of());
+            recordGraphOutcome(queryGraphOutcome, unenriched);
+            log.debug("[CODE-GRAPH SKIP] Repository '{}' is unenriched (ABSENT); serving 2-list HYBRID RRF", repositoryId);
+            return List.of();
+        }
         List<String> seedNodeIds = extractSeedIds(seedDocs);
         List<String> querySymbols = (symbolExtractor != null && query != null)
                 ? symbolExtractor.extractAll(query)
@@ -2185,11 +2305,27 @@ public class RetrievalStrategySelector {
         CodeGraphService.GraphRetrievalOutcome outcome = codeGraphService.expandConnectedNodes(
                 repositoryId, seedNodeIds, querySymbols,
                 buildGraphTraversalOptions(intent, maxGraphDocs, profile, selectiveClassOrMethod));
+        if (outcome == null) {
+            return List.of();
+        }
         recordGraphOutcome(queryGraphOutcome, outcome);
 
         if (!outcome.isUsable()) {
             String status = outcome.coherence() != null ? outcome.coherence().status() : "UNAVAILABLE";
             String reason = outcome.coherence() != null ? outcome.coherence().reason() : "Unknown reason";
+            if ("UNAVAILABLE".equals(status) && hasLiveSparseGeneration(repositoryId)
+                    && hasAbsentOrMissingEnrichmentState(repositoryId)) {
+                CodeGraphService.GraphRetrievalOutcome unenriched = new CodeGraphService.GraphRetrievalOutcome(
+                        GraphCoherenceResult.skippedUnenriched(
+                                "Code graph skipped: structural enrichment has not been built for repository '"
+                                        + repositoryId + "'"),
+                        List.of(),
+                        List.of());
+                recordGraphOutcome(queryGraphOutcome, unenriched);
+                log.debug("[CODE-GRAPH SKIP] Repository '{}' has live Stage 1 index without Stage 2 graph; serving 2-list HYBRID RRF",
+                        repositoryId);
+                return List.of();
+            }
             if ("INCOHERENT".equals(status) || "GENERATION_MISMATCH".equals(status) || "FAILED".equals(status)) {
                 log.warn("[CODE-GRAPH FALLBACK] Repository '{}' cannot supply coherent graph ({}): {}; serving existing retrieval path",
                         repositoryId, status, reason);
@@ -2213,6 +2349,53 @@ public class RetrievalStrategySelector {
         String genId = outcome.coherence() != null ? outcome.coherence().activeGenerationId() : null;
         String expGenId = outcome.coherence() != null ? outcome.coherence().expectedGenerationId() : null;
         return hydrateGraphHits(repositoryId, genId, expGenId, hits, Set.of(), queryGraphOutcome);
+    }
+
+    private boolean isUnenrichedForActiveSparseGeneration(String repositoryId) {
+        if (repositoryEnrichmentStateStore == null || repositoryId == null || repositoryId.isBlank()) {
+            return false;
+        }
+        String cleanRepo = repositoryId.trim();
+        try {
+            Optional<RepositoryEnrichmentState> stateOpt = repositoryEnrichmentStateStore.findByRepositoryId(cleanRepo);
+            if (stateOpt.isEmpty()) {
+                return false;
+            }
+            String liveSparseGen = resolveLiveSparseGeneration(cleanRepo);
+            EnrichmentStatus eff = repositoryEnrichmentStateStore.getEffectiveStatus(cleanRepo, liveSparseGen);
+            return eff == EnrichmentStatus.ABSENT || eff == EnrichmentStatus.PROVENANCE_MISSING;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private boolean hasLiveSparseGeneration(String repositoryId) {
+        String live = resolveLiveSparseGeneration(repositoryId);
+        return live != null && !live.isBlank();
+    }
+
+    private boolean hasAbsentOrMissingEnrichmentState(String repositoryId) {
+        if (repositoryEnrichmentStateStore == null || repositoryId == null || repositoryId.isBlank()) {
+            return false;
+        }
+        try {
+            String live = resolveLiveSparseGeneration(repositoryId.trim());
+            EnrichmentStatus eff = repositoryEnrichmentStateStore.getEffectiveStatus(repositoryId.trim(), live);
+            return eff == EnrichmentStatus.ABSENT || eff == EnrichmentStatus.PROVENANCE_MISSING;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private String resolveLiveSparseGeneration(String repositoryId) {
+        if (luceneStore == null || !LuceneGenerationStore.isValidRepositoryId(repositoryId)) {
+            return null;
+        }
+        try {
+            return luceneStore.getCurrentGeneration(repositoryId.trim()).orElse(null);
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     private List<Document> hydrateGraphHits(String repositoryId,
@@ -2397,16 +2580,17 @@ public class RetrievalStrategySelector {
     }
 
     private static boolean seedsInterfaceOrAbstractType(List<Document> seedDocs, List<String> querySymbols) {
-        if (seedDocs == null || seedDocs.isEmpty()) {
+        if (seedDocs == null || seedDocs.isEmpty() || querySymbols == null || querySymbols.isEmpty()) {
             return false;
         }
         Set<String> symSet = new HashSet<>();
-        if (querySymbols != null) {
-            for (String s : querySymbols) {
-                if (s != null && !s.isBlank()) {
-                    symSet.add(s.trim().toLowerCase(Locale.ROOT));
-                }
+        for (String s : querySymbols) {
+            if (s != null && !s.isBlank()) {
+                symSet.add(s.trim().toLowerCase(Locale.ROOT));
             }
+        }
+        if (symSet.isEmpty()) {
+            return false;
         }
         int inspected = 0;
         for (Document doc : seedDocs) {
@@ -2423,13 +2607,63 @@ public class RetrievalStrategySelector {
             inspected++;
             String type = meta.get("type") != null ? String.valueOf(meta.get("type")).trim() : "";
             boolean isAbstract = hasAbstractModifier(meta.get("modifiers"));
-            if ("INTERFACE".equalsIgnoreCase(type) || isAbstract) {
-                if (symSet.isEmpty() || matchesQuerySym) {
+            if (("INTERFACE".equalsIgnoreCase(type) || isAbstract) && matchesQuerySym) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasExplicitQueryTypeMention(String query,
+                                                       List<Document> seedDocs,
+                                                       List<String> querySymbols) {
+        if (query == null || query.isBlank() || seedDocs == null || seedDocs.isEmpty()
+                || querySymbols == null || querySymbols.isEmpty()) {
+            return false;
+        }
+        Set<String> symSet = new HashSet<>();
+        for (String s : querySymbols) {
+            if (s != null && !s.isBlank()) {
+                symSet.add(s.trim().toLowerCase(Locale.ROOT));
+            }
+        }
+        if (symSet.isEmpty()) {
+            return false;
+        }
+        int inspected = 0;
+        for (Document doc : seedDocs) {
+            if (doc == null || doc.getMetadata() == null) {
+                continue;
+            }
+            Map<String, Object> meta = doc.getMetadata();
+            String className = meta.get("className") != null ? String.valueOf(meta.get("className")).trim() : "";
+            String elementName = meta.get("elementName") != null ? String.valueOf(meta.get("elementName")).trim() : "";
+            String classLower = className.toLowerCase(Locale.ROOT);
+            String elemLower = elementName.toLowerCase(Locale.ROOT);
+            boolean matchesQuerySym = symSet.contains(classLower) || symSet.contains(elemLower);
+            if (inspected >= 3 && !matchesQuerySym) {
+                continue;
+            }
+            inspected++;
+            String type = meta.get("type") != null ? String.valueOf(meta.get("type")).trim() : "";
+            boolean isAbstract = hasAbstractModifier(meta.get("modifiers"));
+            if (("INTERFACE".equalsIgnoreCase(type) || isAbstract) && matchesQuerySym) {
+                if ((symSet.contains(classLower) && containsWordIgnoreCase(query, className))
+                        || (symSet.contains(elemLower) && containsWordIgnoreCase(query, elementName))) {
                     return true;
                 }
             }
         }
         return false;
+    }
+
+    private static boolean containsWordIgnoreCase(String text, String token) {
+        if (text == null || text.isBlank() || token == null || token.isBlank()) {
+            return false;
+        }
+        return Pattern.compile("(?i)(?<![A-Za-z0-9_])" + Pattern.quote(token) + "(?![A-Za-z0-9_])")
+                .matcher(text)
+                .find();
     }
 
     private static boolean hasAbstractModifier(Object modifiersObj) {

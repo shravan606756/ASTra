@@ -1552,6 +1552,148 @@ class CodeGraphResolutionAndFallbackTest {
         }
     }
 
+    @Test
+    @DisplayName("Failed Stage 2 retry does not poison coherent ACTIVE generation, stale sparse is distinguished from INCOHERENT, and global cleanupAbandonedSessions sweeps STAGING rows")
+    void testRetryNonPoisoningStaleSparseDistinctionAndGlobalStagingCleanup() throws Exception {
+        String repo = "repo-retry-stale";
+        GraphGenerationRecord activeG1 = new GraphGenerationRecord(
+                repo, "g1", "job-1", "sparse-gen-1", "sha-1", 1L,
+                GraphGenerationStatus.ACTIVE, true, null, true, 10, 20);
+        GraphGenerationRecord failedRetryG2 = new GraphGenerationRecord(
+                repo, "g2", "job-2", "sparse-gen-1", "sha-1", 2L,
+                GraphGenerationStatus.INCOHERENT, false, "Retry OOM", false, 0, 0);
+
+        @SuppressWarnings("unchecked")
+        JdbcTemplate coherenceJdbc = new JdbcTemplate() {
+            @Override
+            public void execute(String sql) {}
+
+            @Override
+            public javax.sql.DataSource getDataSource() {
+                return mock(javax.sql.DataSource.class);
+            }
+
+            @Override
+            public <T> List<T> query(String sql, org.springframework.jdbc.core.RowMapper<T> rowMapper, Object... args) {
+                if (sql != null && sql.contains("FROM code_graph_generations")) {
+                    try {
+                        List<T> rows = new ArrayList<>();
+                        for (GraphGenerationRecord rec : List.of(failedRetryG2, activeG1)) {
+                            rows.add(rowMapper.mapRow(mockGenerationResultSet(rec), rows.size()));
+                        }
+                        return rows;
+                    } catch (Exception e) {
+                        throw new RuntimeException(e);
+                    }
+                }
+                return List.of();
+            }
+        };
+
+        CodeGraphStore store = new CodeGraphStore(coherenceJdbc);
+
+        // 1. Failed retry G2 (seq 2 > G1 seq 1) must NOT poison coherent ACTIVE G1 for sparse-gen-1 OR null expectation
+        GraphCoherenceResult nullSparseResult = store.assessCoherence(repo, null);
+        assertTrue(nullSparseResult.usable(), "Failed retry must not poison coherent ACTIVE G1 when expectedSparse is null: " + nullSparseResult);
+        assertEquals("COHERENT", nullSparseResult.status());
+        assertEquals("g1", nullSparseResult.activeGenerationId());
+
+        GraphCoherenceResult matchingSparseResult = store.assessCoherence(repo, "sparse-gen-1");
+        assertTrue(matchingSparseResult.usable());
+        assertEquals("COHERENT", matchingSparseResult.status());
+        assertFalse(matchingSparseResult.isStaleSparseGeneration());
+
+        // 2. Newer Stage 1 sparse-gen-2 with G1 still bound to sparse-gen-1 reports GENERATION_MISMATCH + STALE_SPARSE_GENERATION
+        GraphCoherenceResult staleResult = store.assessCoherence(repo, "sparse-gen-2");
+        assertFalse(staleResult.usable());
+        assertEquals("GENERATION_MISMATCH", staleResult.status());
+        assertTrue(staleResult.isStaleSparseGeneration(), "Expected stale sparse distinction: " + staleResult);
+        assertEquals(GraphCoherenceResult.STATUS_DETAIL_STALE_SPARSE_GENERATION, staleResult.effectiveDetailStatus());
+        assertTrue(store.isStaleForSparseGeneration(repo, "sparse-gen-2"));
+
+        // 3. Real INCOHERENT row for sparse-gen-2 is NOT misclassified as clean STALE_SPARSE_GENERATION
+        GraphGenerationRecord failedG2NewSparse = new GraphGenerationRecord(
+                repo, "g3", "job-3", "sparse-gen-2", "sha-2", 3L,
+                GraphGenerationStatus.INCOHERENT, false, "Parser crashed", false, 0, 0);
+        JdbcTemplate incoherentNewSparseJdbc = new JdbcTemplate() {
+            @Override public void execute(String sql) {}
+            @Override public javax.sql.DataSource getDataSource() { return mock(javax.sql.DataSource.class); }
+            @Override
+            public <T> List<T> query(String sql, org.springframework.jdbc.core.RowMapper<T> rowMapper, Object... args) {
+                try {
+                    List<T> rows = new ArrayList<>();
+                    for (GraphGenerationRecord rec : List.of(failedG2NewSparse, activeG1)) {
+                        rows.add(rowMapper.mapRow(mockGenerationResultSet(rec), rows.size()));
+                    }
+                    return rows;
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+            }
+        };
+        CodeGraphStore incoherentStore = new CodeGraphStore(incoherentNewSparseJdbc);
+        GraphCoherenceResult incoherentRes = incoherentStore.assessCoherence(repo, "sparse-gen-2");
+        assertEquals("INCOHERENT", incoherentRes.status());
+        assertFalse(incoherentRes.isStaleSparseGeneration());
+        assertFalse(incoherentStore.isStaleForSparseGeneration(repo, "sparse-gen-2"));
+
+        // 4. cleanupAbandonedSessions(Duration.ZERO) skips DDL if graph tables are absent, and deletes STAGING rows across repos when present
+        JdbcTemplate noTableJdbc = mock(JdbcTemplate.class);
+        javax.sql.DataSource noTableDs = mock(javax.sql.DataSource.class);
+        java.sql.Connection noTableConn = mock(java.sql.Connection.class);
+        java.sql.DatabaseMetaData noTableMeta = mock(java.sql.DatabaseMetaData.class);
+        java.sql.ResultSet emptyRs = mock(java.sql.ResultSet.class);
+        when(emptyRs.next()).thenReturn(false);
+        when(noTableMeta.getTables(any(), any(), anyString(), any())).thenReturn(emptyRs);
+        when(noTableConn.getMetaData()).thenReturn(noTableMeta);
+        when(noTableDs.getConnection()).thenReturn(noTableConn);
+        when(noTableJdbc.getDataSource()).thenReturn(noTableDs);
+        when(noTableJdbc.execute(any(org.springframework.jdbc.core.ConnectionCallback.class))).thenAnswer(inv ->
+                ((org.springframework.jdbc.core.ConnectionCallback<?>) inv.getArgument(0)).doInConnection(noTableConn));
+        assertEquals(0, new CodeGraphStore(noTableJdbc).cleanupAbandonedSessions(java.time.Duration.ZERO));
+        verify(noTableJdbc, never()).execute(contains("CREATE TABLE"));
+
+        JdbcTemplate stagingJdbc = mock(JdbcTemplate.class);
+        javax.sql.DataSource stagingDs = mock(javax.sql.DataSource.class);
+        java.sql.Connection stagingConn = mock(java.sql.Connection.class);
+        java.sql.DatabaseMetaData stagingMeta = mock(java.sql.DatabaseMetaData.class);
+        java.sql.ResultSet presentRs = mock(java.sql.ResultSet.class);
+        when(presentRs.next()).thenReturn(true, false, true, false, true, false);
+        when(stagingMeta.getTables(any(), any(), anyString(), any())).thenReturn(presentRs);
+        when(stagingConn.getMetaData()).thenReturn(stagingMeta);
+        when(stagingDs.getConnection()).thenReturn(stagingConn);
+        when(stagingJdbc.getDataSource()).thenReturn(stagingDs);
+        when(stagingJdbc.execute(any(org.springframework.jdbc.core.ConnectionCallback.class))).thenAnswer(inv ->
+                ((org.springframework.jdbc.core.ConnectionCallback<?>) inv.getArgument(0)).doInConnection(stagingConn));
+        when(stagingJdbc.queryForList(contains("status = 'STAGING'"), eq(String.class)))
+                .thenReturn(List.of("repo-1", "repo-2"));
+        when(stagingJdbc.update(contains("DELETE FROM code_graph_generations"))).thenReturn(2);
+        when(stagingJdbc.update(contains("DELETE FROM code_graph_edges"), anyString())).thenReturn(1);
+        when(stagingJdbc.update(contains("DELETE FROM code_graph_nodes"), anyString())).thenReturn(1);
+
+        CodeGraphStore cleanupStore = new CodeGraphStore(stagingJdbc);
+        int cleaned = cleanupStore.cleanupAbandonedSessions(java.time.Duration.ZERO);
+        assertEquals(6, cleaned);
+        verify(stagingJdbc).update(contains("DELETE FROM code_graph_generations"));
+    }
+
+    private static java.sql.ResultSet mockGenerationResultSet(GraphGenerationRecord rec) throws java.sql.SQLException {
+        java.sql.ResultSet rs = mock(java.sql.ResultSet.class);
+        when(rs.getString("repository_id")).thenReturn(rec.repositoryId());
+        when(rs.getString("generation_id")).thenReturn(rec.generationId());
+        when(rs.getString("job_id")).thenReturn(rec.jobId());
+        when(rs.getString("sparse_generation_id")).thenReturn(rec.sparseGenerationId());
+        when(rs.getString("revision")).thenReturn(rec.revision());
+        when(rs.getLong("generation_seq")).thenReturn(rec.generationSeq());
+        when(rs.getString("status")).thenReturn(rec.status().name());
+        when(rs.getBoolean("coherent")).thenReturn(rec.coherent());
+        when(rs.getString("incoherence_reason")).thenReturn(rec.incoherenceReason());
+        when(rs.getBoolean("is_active")).thenReturn(rec.active());
+        when(rs.getInt("node_count")).thenReturn(rec.nodeCount());
+        when(rs.getInt("edge_count")).thenReturn(rec.edgeCount());
+        return rs;
+    }
+
     private static void writeJava(Path root, String relativePath, String content) throws IOException {
         Path file = root.resolve(relativePath);
         java.nio.file.Files.createDirectories(file.getParent());

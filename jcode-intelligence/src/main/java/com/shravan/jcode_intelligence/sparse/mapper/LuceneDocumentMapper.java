@@ -84,20 +84,21 @@ public class LuceneDocumentMapper {
         return luceneDoc;
     }
 
+    public Map<String, Object> parseMetadataJson(String metaJson) {
+        if (metaJson == null || metaJson.isBlank()) {
+            return new HashMap<>();
+        }
+        Map<String, Object> parsed = gson.fromJson(metaJson, MAP_TYPE);
+        return parsed != null ? parsed : new HashMap<>();
+    }
+
     /**
      * Converts a Lucene Document back into a Spring AI Document with score.
      */
     public org.springframework.ai.document.Document toSpringAiDocument(Document luceneDoc, float score) {
         String id = luceneDoc.get("id");
         String content = luceneDoc.get("content");
-        String metaJson = luceneDoc.get("_metadata_json");
-
-        Map<String, Object> metadata;
-        if (metaJson != null && !metaJson.isBlank()) {
-            metadata = gson.fromJson(metaJson, MAP_TYPE);
-        } else {
-            metadata = new HashMap<>();
-        }
+        Map<String, Object> metadata = parseMetadataJson(luceneDoc.get("_metadata_json"));
 
         metadata.put("score", (double) score);
         metadata.put("sparse_score", (double) score);

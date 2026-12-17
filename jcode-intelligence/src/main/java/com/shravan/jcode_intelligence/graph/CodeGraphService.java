@@ -41,6 +41,7 @@ public class CodeGraphService {
     public static final int DEFAULT_STAGE2_BATCH_SIZE = 2_000;
     public static final int DEFAULT_STAGE2_IN_MEMORY_INVOCATION_LIMIT = 20_000;
     public static final long DEFAULT_STAGE2_HIERARCHY_MEMORY_BUDGET_BYTES = computeDefaultStreamingBudget();
+    public static final long DEFAULT_STAGE2_OVERRIDE_MEMORY_BUDGET_BYTES = computeDefaultStreamingBudget();
 
     private final CodeGraphExtractor extractor;
     private final CodeGraphStore store;
@@ -51,6 +52,7 @@ public class CodeGraphService {
     private volatile int stage2BatchSize = DEFAULT_STAGE2_BATCH_SIZE;
     private volatile int stage2InMemoryInvocationLimit = DEFAULT_STAGE2_IN_MEMORY_INVOCATION_LIMIT;
     private volatile long stage2HierarchyMemoryBudgetBytes = DEFAULT_STAGE2_HIERARCHY_MEMORY_BUDGET_BYTES;
+    private volatile long stage2OverrideMemoryBudgetBytes = DEFAULT_STAGE2_OVERRIDE_MEMORY_BUDGET_BYTES;
 
     private static long computeDefaultStreamingBudget() {
         long maxMem = Runtime.getRuntime().maxMemory();
@@ -90,6 +92,14 @@ public class CodeGraphService {
 
     public long getStage2HierarchyMemoryBudgetBytes() {
         return stage2HierarchyMemoryBudgetBytes;
+    }
+
+    public void setStage2OverrideMemoryBudgetBytes(long budgetBytes) {
+        this.stage2OverrideMemoryBudgetBytes = Math.max(256L, budgetBytes);
+    }
+
+    public long getStage2OverrideMemoryBudgetBytes() {
+        return stage2OverrideMemoryBudgetBytes;
     }
 
     @Autowired
@@ -853,6 +863,7 @@ public class CodeGraphService {
         private DataOutputStream invocationSpillOut;
         private long invocationCount = 0L;
         private long hierarchyRetainedBytes = 0L;
+        private long overrideRetainedBytes = 0L;
         private int persistedNodeCount = 0;
         private int persistedEdgeCount = 0;
         private int nodeFlushBatchCount = 0;
@@ -1034,12 +1045,24 @@ public class CodeGraphService {
                 }
                 for (CodeGraphExtractor.OverrideRelationObservation rel : obs.overrideRelations()) {
                     CodeGraphExtractor.OverrideRelationObservation scoped =
-                            CodeGraphExtractor.normalizeOverrideRelation(rel, obsPath);
+                            internOverrideRelation(session.catalog, rel, obsPath);
+                    String ancKey = session.catalog.intern(scoped.ancOwnerFqn() + "::" + scoped.ancIdentityKey());
+                    long overrideBytes = estimateOverrideRelationBytes(scoped, ancKey);
+                    if (session.overrideRetainedBytes + overrideBytes > stage2OverrideMemoryBudgetBytes) {
+                        failStage2ToIncoherent(session,
+                                "Stage 2 override retention budget exceeded ("
+                                        + (session.overrideRetainedBytes + overrideBytes)
+                                        + " > " + stage2OverrideMemoryBudgetBytes + " bytes) for generation '"
+                                        + session.generationId + "'",
+                                null);
+                        return;
+                    }
+                    session.overrideRetainedBytes += overrideBytes;
                     session.genericOverridesBySubLogicalId
                             .computeIfAbsent(scoped.subMethodLogicalId(), k -> new ArrayList<>(1))
                             .add(scoped);
                     session.genericOverridesByAncKey
-                            .computeIfAbsent(scoped.ancOwnerFqn() + "::" + scoped.ancIdentityKey(), k -> new ArrayList<>(1))
+                            .computeIfAbsent(ancKey, k -> new ArrayList<>(1))
                             .add(scoped);
                 }
                 appendStage2InvocationsLocked(session, obs.invocations());
@@ -1234,18 +1257,87 @@ public class CodeGraphService {
     private static CodeGraphExtractor.TypeHierarchyObservation internHierarchy(
             CodeGraphExtractor.SlimNodeCatalog catalog,
             CodeGraphExtractor.TypeHierarchyObservation th) {
+        String internedTypeFqn = catalog.intern(th.typeFqn());
+        String internedSuperFqn = catalog.intern(th.directSuperClassFqn());
         List<String> directIfaces = new ArrayList<>(th.directInterfaceFqns().size());
         for (String s : th.directInterfaceFqns()) {
             directIfaces.add(catalog.intern(s));
         }
+
+        boolean catalogEmpty = catalog.typeNodesByFqn.isEmpty();
+        boolean missingDirectSuper = internedSuperFqn != null
+                && !internedSuperFqn.isBlank()
+                && !catalog.typeNodesByFqn.containsKey(internedSuperFqn);
+        boolean missingDirectIface = false;
+        if (!missingDirectSuper) {
+            for (String iface : directIfaces) {
+                if (iface != null && !iface.isBlank() && !catalog.typeNodesByFqn.containsKey(iface)) {
+                    missingDirectIface = true;
+                    break;
+                }
+            }
+        }
+
+        List<String> bridgeAncestors = List.of();
+        if ((catalogEmpty || missingDirectSuper || missingDirectIface)
+                && th.allAncestorFqns() != null
+                && !th.allAncestorFqns().isEmpty()) {
+            List<String> retained = null;
+            for (String anc : th.allAncestorFqns()) {
+                if (anc == null || anc.isBlank()
+                        || anc.equals(internedTypeFqn)
+                        || anc.equals(internedSuperFqn)
+                        || directIfaces.contains(anc)) {
+                    continue;
+                }
+                if (catalogEmpty || catalog.typeNodesByFqn.containsKey(anc)) {
+                    if (retained == null) {
+                        retained = new ArrayList<>(2);
+                    }
+                    retained.add(catalog.intern(anc));
+                }
+            }
+            if (retained != null) {
+                bridgeAncestors = List.copyOf(retained);
+            }
+        }
+
         return new CodeGraphExtractor.TypeHierarchyObservation(
-                catalog.intern(th.typeFqn()),
+                internedTypeFqn,
                 th.isInterface(),
-                catalog.intern(th.directSuperClassFqn()),
+                internedSuperFqn,
                 directIfaces,
-                List.of(),
+                bridgeAncestors,
                 catalog.intern(th.filePath()),
                 th.startLine());
+    }
+
+    private static CodeGraphExtractor.OverrideRelationObservation internOverrideRelation(
+            CodeGraphExtractor.SlimNodeCatalog catalog,
+            CodeGraphExtractor.OverrideRelationObservation rel,
+            String obsPath) {
+        CodeGraphExtractor.OverrideRelationObservation normalized =
+                CodeGraphExtractor.normalizeOverrideRelation(rel, obsPath);
+        return new CodeGraphExtractor.OverrideRelationObservation(
+                catalog.intern(normalized.subMethodLogicalId()),
+                catalog.intern(normalized.subTypeFqn()),
+                catalog.intern(normalized.ancOwnerFqn()),
+                catalog.intern(normalized.ancIdentityKey()),
+                catalog.intern(normalized.filePath()));
+    }
+
+    private static long estimateOverrideRelationBytes(CodeGraphExtractor.OverrideRelationObservation rel,
+                                                      String ancKey) {
+        if (rel == null) {
+            return 0L;
+        }
+        return 192L
+                + estimateStringBytes(rel.subMethodLogicalId())
+                + estimateStringBytes(rel.subTypeFqn())
+                + estimateStringBytes(rel.ancOwnerFqn())
+                + estimateStringBytes(rel.ancIdentityKey())
+                + estimateStringBytes(rel.filePath())
+                + estimateStringBytes(ancKey);
     }
 
     private static long estimateDirectHierarchyBytes(CodeGraphExtractor.TypeHierarchyObservation th) {
@@ -1256,7 +1348,8 @@ public class CodeGraphService {
                 + estimateStringBytes(th.typeFqn())
                 + estimateStringBytes(th.directSuperClassFqn())
                 + estimateStringBytes(th.filePath())
-                + estimateStringListBytes(th.directInterfaceFqns());
+                + estimateStringListBytes(th.directInterfaceFqns())
+                + estimateStringListBytes(th.allAncestorFqns());
     }
 
     private static void cleanupStage2Resources(Stage2GraphSession session) {
@@ -1276,6 +1369,7 @@ public class CodeGraphService {
             session.inMemoryInvocations.clear();
             session.hierarchies.clear();
             session.hierarchyRetainedBytes = 0L;
+            session.overrideRetainedBytes = 0L;
             session.callableFlags.clear();
             session.genericOverridesBySubLogicalId.clear();
             session.genericOverridesByAncKey.clear();

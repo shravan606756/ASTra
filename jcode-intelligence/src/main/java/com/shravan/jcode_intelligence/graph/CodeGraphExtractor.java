@@ -537,18 +537,10 @@ public class CodeGraphExtractor {
                 }
             }
 
-            // Index direct hierarchies temporarily to compute transitive closure per type without retaining allAncestorFqns
-            Map<String, List<TypeHierarchyObservation>> hierarchiesByFqn = null;
-            for (TypeHierarchyObservation th : allHierarchies) {
-                if (th.allAncestorFqns() == null || th.allAncestorFqns().isEmpty()) {
-                    if (hierarchiesByFqn == null) {
-                        hierarchiesByFqn = new HashMap<>(allHierarchies.size());
-                        for (TypeHierarchyObservation h : allHierarchies) {
-                            hierarchiesByFqn.computeIfAbsent(h.typeFqn(), k -> new ArrayList<>(1)).add(h);
-                        }
-                    }
-                    break;
-                }
+            // Index hierarchies temporarily to resolve transitive closure (including bridge ancestors across excluded types)
+            Map<String, List<TypeHierarchyObservation>> hierarchiesByFqn = new HashMap<>(allHierarchies.size());
+            for (TypeHierarchyObservation h : allHierarchies) {
+                hierarchiesByFqn.computeIfAbsent(h.typeFqn(), k -> new ArrayList<>(1)).add(h);
             }
 
             // 2. Method OVERRIDES edges & ancestor->subtype index (computed per type and immediately discarded)
@@ -821,15 +813,6 @@ public class CodeGraphExtractor {
             SlimNode rootTypeNode,
             Map<String, List<TypeHierarchyObservation>> hierarchiesByFqn,
             SlimNodeCatalog catalog) {
-        if (root.allAncestorFqns() != null && !root.allAncestorFqns().isEmpty()) {
-            List<String> internalAncestors = new ArrayList<>();
-            for (String anc : root.allAncestorFqns()) {
-                if (!anc.equals(root.typeFqn()) && catalog.typeNodesByFqn.containsKey(anc)) {
-                    internalAncestors.add(anc);
-                }
-            }
-            return internalAncestors;
-        }
         List<String> internalAncestors = new ArrayList<>();
         Set<String> visitedFqns = new HashSet<>();
         visitedFqns.add(root.typeFqn());
@@ -837,13 +820,21 @@ public class CodeGraphExtractor {
         queue.add(root);
         while (!queue.isEmpty()) {
             TypeHierarchyObservation current = queue.poll();
-            List<String> directParents = new ArrayList<>(1 + current.directInterfaceFqns().size());
+            int cap = 1
+                    + (current.directInterfaceFqns() != null ? current.directInterfaceFqns().size() : 0)
+                    + (current.allAncestorFqns() != null ? current.allAncestorFqns().size() : 0);
+            List<String> candidateAncestors = new ArrayList<>(cap);
             if (current.directSuperClassFqn() != null && !current.directSuperClassFqn().isBlank()) {
-                directParents.add(current.directSuperClassFqn());
+                candidateAncestors.add(current.directSuperClassFqn());
             }
-            directParents.addAll(current.directInterfaceFqns());
-            for (String parentFqn : directParents) {
-                if (!visitedFqns.add(parentFqn)) {
+            if (current.directInterfaceFqns() != null) {
+                candidateAncestors.addAll(current.directInterfaceFqns());
+            }
+            if (current.allAncestorFqns() != null) {
+                candidateAncestors.addAll(current.allAncestorFqns());
+            }
+            for (String parentFqn : candidateAncestors) {
+                if (parentFqn == null || parentFqn.isBlank() || !visitedFqns.add(parentFqn)) {
                     continue;
                 }
                 if (catalog.typeNodesByFqn.containsKey(parentFqn)) {

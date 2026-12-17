@@ -256,6 +256,10 @@ public class CallsService {
                             repoId.trim(), liveSparseGen);
                     if (!sameGeneration) {
                         // A Stage 1 re-index advanced sparse_generation_id without Stage 2 being built for it yet
+                        if (effectiveStatus == EnrichmentStatus.PROVENANCE_MISSING) {
+                            return "Stage 1 source provenance is missing for repository '" + repoId
+                                    + "'. Re-index Stage 1 to restore provenance.";
+                        }
                         if (effectiveStatus == EnrichmentStatus.ABSENT
                                 || effectiveStatus == EnrichmentStatus.FAILED
                                 || effectiveStatus == EnrichmentStatus.BUILDING) {
@@ -265,11 +269,26 @@ public class CallsService {
                         // Otherwise state still claims READY/DEGRADED for a different sparseGenerationId -> genuine mismatch
                         return null;
                     }
+                    if (effectiveStatus == EnrichmentStatus.PROVENANCE_MISSING) {
+                        return "Stage 1 source provenance is missing for repository '" + repoId
+                                + "'. Re-index Stage 1 to restore provenance.";
+                    }
                     if (effectiveStatus == EnrichmentStatus.ABSENT
                             || effectiveStatus == EnrichmentStatus.FAILED
                             || effectiveStatus == EnrichmentStatus.BUILDING) {
                         return "Call-site index has not been built for repository '" + repoId
                                 + "'. Run structural enrichment first.";
+                    }
+                    if (state.callSitesGenerationId() == null || state.callSitesGenerationId().isBlank()) {
+                        return "Call-site index has not been built for repository '" + repoId
+                                + "'. Run structural enrichment first.";
+                    }
+                    if (inspection != null && inspection.isReady()
+                            && state.sparseGenerationId() != null && inspection.sparseGenerationId() != null
+                            && !state.sparseGenerationId().equals(inspection.sparseGenerationId())) {
+                        return "Call-site index generation (" + inspection.sparseGenerationId()
+                                + ") is out of sync with enriched generation (" + state.sparseGenerationId()
+                                + ") for repository '" + repoId + "'. Run structural enrichment first.";
                     }
                 } else if (liveSparseGen != null && !liveSparseGen.isBlank()
                         && (inspection == null || !inspection.isReady())) {

@@ -175,9 +175,20 @@ public class EnrichCommand implements Command {
     private static String formatApiError(String repoId, ApiException e) {
         int code = e.getStatusCode();
         String msg = (e.getMessage() != null && !e.getMessage().isBlank()) ? e.getMessage() : "Unknown error";
+        String errorCode = e.getErrorCode() != null ? e.getErrorCode().trim().toUpperCase(Locale.ROOT) : null;
         return switch (code) {
             case 404 -> "Repository '" + repoId + "' is not indexed yet. Run 'index <path_or_url> " + repoId + "' first.";
-            case 409 -> "Enrichment blocked: " + msg + " (wait for active indexing/enrichment to finish, or retry).";
+            case 409 -> {
+                if ("SOURCE_DRIFT_DETECTED".equals(errorCode)
+                        || (errorCode == null && msg.contains("Re-run 'index'"))) {
+                    yield "Workspace modified since Stage 1 indexing for '" + repoId + "'. Re-run 'index' before 'enrich'.";
+                }
+                if ("WORKSPACE_MISMATCH".equals(errorCode)
+                        || (errorCode == null && msg.toLowerCase(Locale.ROOT).contains("does not match"))) {
+                    yield "Workspace mismatch for '" + repoId + "': " + msg + " Re-index Stage 1 to analyze different source.";
+                }
+                yield "Enrichment blocked: " + msg + " (wait for active indexing/enrichment to finish, or retry).";
+            }
             case 422 -> "Source unavailable: " + msg + ". Re-run with: enrich " + repoId + " --path <local_project_path>";
             default -> "Enrichment failed: " + msg;
         };

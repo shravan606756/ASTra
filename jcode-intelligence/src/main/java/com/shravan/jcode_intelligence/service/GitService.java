@@ -21,10 +21,30 @@ public interface GitService {
     }
 
     /**
+     * Worktree metadata including resolved branch, HEAD commit SHA, and cleanliness flag.
+     */
+    record GitWorktreeStatus(String gitBranch, String commitSha, boolean dirty) {
+        public static GitWorktreeStatus unknown() {
+            return new GitWorktreeStatus(null, null, false);
+        }
+    }
+
+    /**
      * Best-effort inspection of checked-out branch and HEAD commit SHA for a repository directory.
      */
     default GitOriginMetadata resolveRepositoryOrigin(Path directory) {
         return GitOriginMetadata.empty();
+    }
+
+    /**
+     * Best-effort inspection of checked-out branch, HEAD commit SHA, and dirty worktree status.
+     */
+    default GitWorktreeStatus resolveWorktreeStatus(Path directory) {
+        GitOriginMetadata origin = resolveRepositoryOrigin(directory);
+        return new GitWorktreeStatus(
+                origin != null ? origin.gitBranch() : null,
+                origin != null ? origin.commitSha() : null,
+                false);
     }
 
     /**

@@ -15,6 +15,7 @@ import com.shravan.jcode_intelligence.graph.CodeGraphStore;
 import com.shravan.jcode_intelligence.graph.GraphEdgeRecord;
 import com.shravan.jcode_intelligence.graph.GraphNodeRecord;
 import com.shravan.jcode_intelligence.model.CodeChunk;
+import com.shravan.jcode_intelligence.model.enrichment.EnrichmentAttemptStatus;
 import com.shravan.jcode_intelligence.model.enrichment.EnrichmentSourceType;
 import com.shravan.jcode_intelligence.model.enrichment.EnrichmentStatus;
 import com.shravan.jcode_intelligence.parser.AstVisitor;
@@ -186,7 +187,7 @@ class EnrichmentControllerTest {
                     .andExpect(jsonPath("$.status").value("READY"))
                     .andExpect(jsonPath("$.sparseGenerationId").value(gitGen));
 
-            // 5. Remote commit_sha drifts -> 422 Unprocessable Entity + FAILED
+            // 5. Remote commit_sha drifts on already-READY repo -> 422 Unprocessable Entity, preserves READY + generation IDs, records attempt_status=FAILED
             Files.writeString(remoteGit.resolve("src/main/java/com/acme/GitSvc.java"),
                     "package com.acme; public class GitSvc { public void m1() { m3(); } private void m3() {} }",
                     StandardCharsets.UTF_8);
@@ -198,7 +199,13 @@ class EnrichmentControllerTest {
             mvc.perform(post("/api/v1/repositories/repo-git-ok/enrich"))
                     .andExpect(status().isUnprocessableEntity())
                     .andExpect(jsonPath("$.message", containsString("SHA mismatch")));
-            assertEquals(EnrichmentStatus.FAILED, stateStore.getEffectiveStatus("repo-git-ok", gitGen));
+            assertEquals(EnrichmentStatus.READY, stateStore.getEffectiveStatus("repo-git-ok", gitGen));
+            var preservedGit = stateStore.findByRepositoryId("repo-git-ok").orElseThrow();
+            assertEquals(EnrichmentStatus.READY, preservedGit.enrichmentStatus());
+            assertNotNull(preservedGit.callSitesGenerationId());
+            assertNotNull(preservedGit.graphGenerationId());
+            assertEquals(EnrichmentAttemptStatus.FAILED, preservedGit.attemptStatus());
+            assertTrue(preservedGit.attemptError() != null && preservedGit.attemptError().contains("SHA mismatch"));
 
             // 6. Active lock conflict -> 409 Conflict
             concurrencyManager.acquireOrThrow("repo-local-ok");
@@ -303,38 +310,55 @@ class EnrichmentControllerTest {
                 r.gitBranch = (String) args[4];
                 r.commitSha = (String) args[5];
                 r.enrichmentStatus = "ABSENT";
+                r.attemptStatus = "IDLE";
+                r.attemptError = null;
                 r.updatedAt = Instant.now();
                 states.put(r.repositoryId, r);
                 return 1;
             }
-            if (sql.contains("SET enrichment_status = 'BUILDING'")) {
+            if (sql.contains("attempt_status = 'BUILDING'") && sql.contains("WHERE repository_id = ?")) {
                 MutableStateRow r = states.get(args[0]);
-                if (r != null && args[1].equals(r.sparseGenerationId) && !"BUILDING".equals(r.enrichmentStatus)) {
-                    r.enrichmentStatus = "BUILDING";
+                String curAttempt = r != null && r.attemptStatus != null ? r.attemptStatus : "IDLE";
+                if (r != null && args[1].equals(r.sparseGenerationId)
+                        && !"BUILDING".equals(r.enrichmentStatus)
+                        && !"BUILDING".equals(curAttempt)) {
+                    boolean alreadyPublished = "READY".equals(r.enrichmentStatus) || "DEGRADED".equals(r.enrichmentStatus);
+                    if (!alreadyPublished) {
+                        r.enrichmentStatus = "BUILDING";
+                        r.lastError = null;
+                    }
+                    r.attemptStatus = "BUILDING";
+                    r.attemptError = null;
                     r.startedAt = Instant.now();
                     r.updatedAt = Instant.now();
-                    r.lastError = null;
                     return 1;
                 }
                 return 0;
             }
             if (sql.contains("SET enrichment_status = ?")) {
-                MutableStateRow r = states.get(args[4]);
-                if (r != null && args[5].equals(r.sparseGenerationId)) {
+                MutableStateRow r = states.get(args[5]);
+                if (r != null && args[6].equals(r.sparseGenerationId)) {
                     r.enrichmentStatus = (String) args[0];
                     r.callSitesGenerationId = (String) args[1];
                     r.graphGenerationId = (String) args[2];
                     r.lastError = (String) args[3];
+                    r.attemptStatus = "SUCCEEDED";
+                    r.attemptError = (String) args[4];
                     r.updatedAt = Instant.now();
                     return 1;
                 }
                 return 0;
             }
-            if (sql.contains("SET enrichment_status = 'FAILED'") && sql.contains("WHERE repository_id = ?")) {
-                MutableStateRow r = states.get(args[1]);
-                if (r != null && args[2].equals(r.sparseGenerationId)) {
-                    r.enrichmentStatus = "FAILED";
-                    r.lastError = (String) args[0];
+            if (sql.contains("attempt_status = 'FAILED'") && sql.contains("WHERE repository_id = ?")) {
+                MutableStateRow r = states.get(args[2]);
+                if (r != null && args[3].equals(r.sparseGenerationId)) {
+                    boolean alreadyPublished = "READY".equals(r.enrichmentStatus) || "DEGRADED".equals(r.enrichmentStatus);
+                    if (!alreadyPublished) {
+                        r.enrichmentStatus = "FAILED";
+                        r.lastError = (String) args[0];
+                    }
+                    r.attemptStatus = "FAILED";
+                    r.attemptError = (String) args[1];
                     r.updatedAt = Instant.now();
                     return 1;
                 }
@@ -430,6 +454,8 @@ class EnrichmentControllerTest {
                     when(rs.getString("call_sites_generation_id")).thenReturn(r.callSitesGenerationId);
                     when(rs.getString("graph_generation_id")).thenReturn(r.graphGenerationId);
                     when(rs.getString("last_error")).thenReturn(r.lastError);
+                    when(rs.getString("attempt_status")).thenReturn(r.attemptStatus);
+                    when(rs.getString("attempt_error")).thenReturn(r.attemptError);
                     when(rs.getTimestamp("started_at")).thenReturn(r.startedAt != null ? Timestamp.from(r.startedAt) : null);
                     when(rs.getTimestamp("updated_at")).thenReturn(r.updatedAt != null ? Timestamp.from(r.updatedAt) : null);
                     return List.of(rowMapper.mapRow(rs, 0));
@@ -479,6 +505,8 @@ class EnrichmentControllerTest {
             String callSitesGenerationId;
             String graphGenerationId;
             String lastError;
+            String attemptStatus;
+            String attemptError;
             Instant startedAt;
             Instant updatedAt;
         }

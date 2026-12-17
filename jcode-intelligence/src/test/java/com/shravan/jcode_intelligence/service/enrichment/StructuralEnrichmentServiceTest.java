@@ -5,13 +5,16 @@ import com.github.javaparser.ParseResult;
 import com.github.javaparser.resolution.TypeSolver;
 import com.shravan.jcode_intelligence.config.ChunkingConfig;
 import com.shravan.jcode_intelligence.config.EmbeddingQueueConfig;
+import com.shravan.jcode_intelligence.config.IntentRetrievalConfig;
 import com.shravan.jcode_intelligence.config.JavaParserConfig;
 import com.shravan.jcode_intelligence.config.RetrievalConfig;
 import com.shravan.jcode_intelligence.converter.DocumentConverter;
+import com.shravan.jcode_intelligence.dto.request.ChatRequest;
 import com.shravan.jcode_intelligence.dto.response.EnrichResponse;
 import com.shravan.jcode_intelligence.enrichment.RepositoryEnrichmentStateStore;
 import com.shravan.jcode_intelligence.enrichment.Stage1ChunkHydrator;
 import com.shravan.jcode_intelligence.enrichment.ChunkMetadataView;
+import com.shravan.jcode_intelligence.exception.EnrichmentGenerationFenceException;
 import com.shravan.jcode_intelligence.exception.EnrichmentNotIndexedException;
 import com.shravan.jcode_intelligence.exception.EnrichmentSourceException;
 import com.shravan.jcode_intelligence.exception.IndexingConflictException;
@@ -22,6 +25,7 @@ import com.shravan.jcode_intelligence.graph.GraphEdgeRecord;
 import com.shravan.jcode_intelligence.graph.GraphNodeRecord;
 import com.shravan.jcode_intelligence.parser.TypeSolverSupport;
 import com.shravan.jcode_intelligence.model.CodeChunk;
+import com.shravan.jcode_intelligence.model.enrichment.EnrichmentAttemptStatus;
 import com.shravan.jcode_intelligence.model.enrichment.EnrichmentSourceType;
 import com.shravan.jcode_intelligence.model.enrichment.EnrichmentStatus;
 import com.shravan.jcode_intelligence.model.enrichment.RepositoryEnrichmentState;
@@ -41,6 +45,7 @@ import com.shravan.jcode_intelligence.service.IndexingService;
 import com.shravan.jcode_intelligence.service.RepositoryConcurrencyManager;
 import com.shravan.jcode_intelligence.service.RepositoryManagementService;
 import com.shravan.jcode_intelligence.service.RetrievalConstants;
+import com.shravan.jcode_intelligence.service.calls.CallsService;
 import com.shravan.jcode_intelligence.service.impl.GitServiceImpl;
 import com.shravan.jcode_intelligence.service.impl.IndexingServiceImpl;
 import com.shravan.jcode_intelligence.sparse.mapper.LuceneDocumentMapper;
@@ -166,20 +171,15 @@ class StructuralEnrichmentServiceTest {
                 new GitServiceImpl(),
                 new JavaSourceDiscovery()) {
             @Override
-            JavaParser createWorkerJavaParser(TypeSolver solver) {
-                JavaParser realParser = super.createWorkerJavaParser(solver);
-                JavaParser parserSpy = spy(realParser);
-                try {
-                    doAnswer(inv -> {
-                        Path file = inv.getArgument(0);
-                        totalParses.incrementAndGet();
-                        parseCountsByFile.computeIfAbsent(file.getFileName().toString(), k -> new AtomicInteger()).incrementAndGet();
-                        return inv.callRealMethod();
-                    }).when(parserSpy).parse(any(Path.class));
-                } catch (IOException e) {
-                    throw new java.io.UncheckedIOException(e);
-                }
-                return parserSpy;
+            ParseResult<com.github.javaparser.ast.CompilationUnit> parseWorkerFile(
+                    JavaParser javaParser,
+                    Path workspaceRoot,
+                    Path file,
+                    Map<String, com.shravan.jcode_intelligence.enrichment.WorkspaceFingerprint.FileEntry> observedDigests)
+                    throws IOException {
+                totalParses.incrementAndGet();
+                parseCountsByFile.computeIfAbsent(file.getFileName().toString(), k -> new AtomicInteger()).incrementAndGet();
+                return super.parseWorkerFile(javaParser, workspaceRoot, file, observedDigests);
             }
         };
         service.setWorkerCount(4);
@@ -625,7 +625,7 @@ class StructuralEnrichmentServiceTest {
             // Simulate temporary DB failure during Stage 1 provenance write
             doThrow(new RuntimeException("Temporary DB outage"))
                     .doCallRealMethod()
-                    .when(stateStoreSpy).recordStage1Published(eq("repo-prov-rec"), any(), any(), any(), any(), any());
+                    .when(stateStoreSpy).recordStage1Published(eq("repo-prov-rec"), any(), any(), any(), any(), any(), any());
 
             int indexed = indexer.indexProject(project.toString(), "repo-prov-rec");
             assertTrue(indexed > 0, "Stage 1 must complete and stay committed when provenance DB write fails");
@@ -637,12 +637,21 @@ class StructuralEnrichmentServiceTest {
             assertEquals("READY", firstEnrich.getStatus());
             assertEquals(sparseGen1, firstEnrich.getSparseGenerationId());
 
-            // Now simulate stale DB row from an earlier generation (without in-memory pending entry) + re-index
+            // Re-index G2 WITH durable provenance.json while DB row still points to sparseGen1 (e.g., DB write skipped/failed)
             LuceneGenerationStore.StagingSession g2Stage = luceneStore.stageGeneration("repo-prov-rec");
             g2Stage.writeDocuments(List.of(new Document("svc-doc", "void call() {}", Map.of(
                     "repositoryId", "repo-prov-rec", "generationId", g2Stage.getGenerationName(),
                     "filePath", "src/main/java/com/acme/Svc.java", "className", "Svc",
                     "elementName", "call", "type", "METHOD", "chunkId", "com.acme.Svc::METHOD::call()"))));
+            g2Stage.setProvenance(new com.shravan.jcode_intelligence.model.enrichment.Stage1Provenance(
+                    g2Stage.getGenerationName(),
+                    EnrichmentSourceType.LOCAL,
+                    project.toAbsolutePath().normalize().toString(),
+                    null,
+                    null,
+                    null,
+                    1,
+                    Instant.now()));
             luceneStore.publishGeneration(g2Stage);
             String sparseGen2 = g2Stage.getGenerationName();
             // DB row still points at sparseGen1!
@@ -651,7 +660,22 @@ class StructuralEnrichmentServiceTest {
             EnrichResponse repairedEnrich = enrichmentService.enrich("repo-prov-rec");
             assertEquals("READY", repairedEnrich.getStatus());
             assertEquals(sparseGen2, repairedEnrich.getSparseGenerationId(),
-                    "Enrichment must repair stale Stage 1 provenance row and complete READY for sparseGen2");
+                    "Enrichment must reconstruct stale Stage 1 DB state from G2's durable provenance.json");
+
+            // Now activate G3 WITHOUT provenance.json while DB holds tracked G2 -> must fail closed (PROVENANCE_MISSING)
+            LuceneGenerationStore.StagingSession g3Stage = luceneStore.stageGeneration("repo-prov-rec");
+            g3Stage.writeDocuments(List.of(new Document("svc-doc-3", "void call() {}", Map.of(
+                    "repositoryId", "repo-prov-rec", "generationId", g3Stage.getGenerationName(),
+                    "filePath", "src/main/java/com/acme/Svc.java", "className", "Svc",
+                    "elementName", "call", "type", "METHOD", "chunkId", "com.acme.Svc::METHOD::call()"))));
+            luceneStore.publishGeneration(g3Stage);
+            String sparseGen3 = g3Stage.getGenerationName();
+            assertThrows(EnrichmentSourceException.class, () -> enrichmentService.enrich("repo-prov-rec"),
+                    "Active generation without provenance.json must fail closed instead of inheriting G2 origin");
+            RepositoryEnrichmentState missingState = stateStoreSpy.findByRepositoryId("repo-prov-rec").orElseThrow();
+            assertEquals(sparseGen3, missingState.sparseGenerationId());
+            assertEquals(EnrichmentStatus.PROVENANCE_MISSING, missingState.enrichmentStatus());
+            assertNull(missingState.sourceLocation());
         } finally {
             callSiteStore.close();
             luceneStore.close();
@@ -712,11 +736,13 @@ class StructuralEnrichmentServiceTest {
             assertThrows(EnrichmentSourceException.class,
                     () -> service.enrichWithWorkspace(repoId, invalidOverride));
             verify(stateStoreSpy, never()).tryMarkBuilding(repoId, sparseGen);
-            verify(stateStoreSpy, never()).markFailedSafely(any(), any(), any());
             RepositoryEnrichmentState preserved = stateStoreSpy.findByRepositoryId(repoId).orElseThrow();
             assertEquals(EnrichmentStatus.READY, preserved.enrichmentStatus());
             assertEquals(csGen, preserved.callSitesGenerationId());
             assertEquals(graphGen, preserved.graphGenerationId());
+            assertEquals(EnrichmentAttemptStatus.FAILED, preserved.attemptStatus());
+            assertNotNull(preserved.attemptError());
+            assertFalse(preserved.attemptError().isBlank());
 
             // 4. Rebuild requires successful BUILDING claim before running
             doReturn(false).when(stateStoreSpy).tryMarkBuilding(repoId, sparseGen);
@@ -858,6 +884,14 @@ class StructuralEnrichmentServiceTest {
             assertEquals(project.toAbsolutePath().normalize().toString(), saved.sourceLocation());
             assertEquals("gen-legacy-42", saved.sparseGenerationId());
 
+            CallsService callsService = new CallsService(
+                    callSiteStore, luceneStore, jdbc, null,
+                    new com.shravan.jcode_intelligence.llm.ResponseFormatter(),
+                    new IntentRetrievalConfig(), "vector_store", stateStore);
+            assertEquals("FOUND",
+                    callsService.lookup(ChatRequest.forCalls("LegacySvc.helper", "jp-gen")).getCallLookup().getStatus(),
+                    "CallsService must serve FOUND (not GENERATION_MISMATCH) for adopted legacy repo with Lucene absent");
+
             // Subsequent enrich without --path uses remembered LOCAL provenance cleanly
             EnrichResponse retry = service.enrich("jp-gen");
             assertEquals("READY", retry.getStatus());
@@ -910,9 +944,291 @@ class StructuralEnrichmentServiceTest {
             RepositoryEnrichmentState saved = stateStore.findByRepositoryId("jp-null").orElseThrow();
             assertEquals("legacy_pgvector_jp-null", saved.sparseGenerationId());
             assertEquals(EnrichmentStatus.READY, saved.enrichmentStatus());
+
+            CallsService callsService = new CallsService(
+                    callSiteStore, luceneStore, jdbc, null,
+                    new com.shravan.jcode_intelligence.llm.ResponseFormatter(),
+                    new IntentRetrievalConfig(), "vector_store", stateStore);
+            assertEquals("FOUND",
+                    callsService.lookup(ChatRequest.forCalls("LegacyNull.b", "jp-null")).getCallLookup().getStatus(),
+                    "CallsService must serve FOUND for adopted untagged legacy_pgvector repository");
+
+            // storedGen fallback must validate vector rows against the stored generation predicate (rejecting mismatched storedGen)
+            seedLegacyVectorChunks("jp-gen-mismatch", project, "gen-actual-only", jdbc);
+            stateStore.recordStage1Published(
+                    "jp-gen-mismatch", "gen-stale-missing", EnrichmentSourceType.LOCAL,
+                    project.toAbsolutePath().normalize().toString(), null, null);
+            assertThrows(EnrichmentNotIndexedException.class,
+                    () -> service.enrich("jp-gen-mismatch", project),
+                    "storedGen with 0 matching vector_store chunks must be rejected instead of adopting unrelated generation rows");
         } finally {
             callSiteStore.close();
             luceneStore.close();
+        }
+    }
+
+    @Test
+    @DisplayName("Failed enrich retry on READY repo (source refusal or mid-extraction) preserves READY, generation IDs, and CallsService results; successful retry clears attempt error")
+    void testRetryFailurePreservesReadyStateAndCallsServiceLookups() throws Exception {
+        Path remoteGit = tempDir.resolve("retry-ready-git");
+        Path pkg = remoteGit.resolve("src/main/java/com/acme");
+        Files.createDirectories(pkg);
+        Files.writeString(pkg.resolve("Billing.java"), """
+                package com.acme;
+                public class Billing {
+                    public void charge() { settle(); }
+                    private void settle() {}
+                }
+                """, StandardCharsets.UTF_8);
+
+        String sha1;
+        String branch;
+        try (Git git = Git.init().setDirectory(remoteGit.toFile()).setInitialBranch("main").call()) {
+            git.add().addFilepattern(".").call();
+            sha1 = git.commit().setMessage("v1").setAuthor("t", "t@e.com").setCommitter("t", "t@e.com").call().getId().getName();
+            branch = git.getRepository().getBranch();
+        }
+
+        RetrievalConfig rc = new RetrievalConfig();
+        rc.setIndexDir(tempDir.resolve("sparse-retry-ready").toString());
+        LuceneDocumentMapper mapper = new LuceneDocumentMapper();
+        LuceneGenerationStore luceneStore = new LuceneGenerationStore(rc, mapper, new LuceneQueryBuilder(rc));
+        CallSiteIndexStore callSiteStore = new CallSiteIndexStore(tempDir.resolve("cs-retry-ready"), luceneStore);
+
+        InMemoryJdbc jdbc = new InMemoryJdbc();
+        RepositoryEnrichmentStateStore stateStoreSpy = spy(new RepositoryEnrichmentStateStore(jdbc, noopTxManager()));
+        CodeGraphStore graphStore = new CodeGraphStore(jdbc, noopTxManager());
+        graphStore.shutdownSnapshotWarmer();
+        CodeGraphService graphService = new CodeGraphService(new CodeGraphExtractor(), graphStore, luceneStore);
+        Stage1ChunkHydrator hydratorSpy = spy(new Stage1ChunkHydrator(luceneStore, jdbc, new EmbeddingQueueConfig(), mapper, rc));
+
+        String repoId = "repo-retry-ready";
+        MetadataExtractor me = new MetadataExtractor();
+        ChunkingConfig cc = new ChunkingConfig();
+        CharBasedBudgetEstimator be = new CharBasedBudgetEstimator(cc);
+        JavaProjectParser jpp = new JavaProjectParser(
+                new JavaParserConfig().javaParser(),
+                new AstVisitor(new ChunkGenerator(me, new ClassSummaryBuilder(be), new MethodFragmenter(me, be), be)));
+        IndexingServiceImpl indexer = new IndexingServiceImpl(
+                jpp, new DocumentConverter(), mock(VectorStore.class), new GitServiceImpl(), jdbc,
+                new PackageSummaryGenerator(), new IndexingStatisticsCalculator(),
+                new EmbeddingBudgetValidator(be), cc, mock(RepositoryManagementService.class),
+                new RepositoryConcurrencyManager(), null, null, null, null, null,
+                luceneStore, null, null, null, stateStoreSpy, null);
+
+        indexer.indexGitRepository(remoteGit.toUri().toString(), repoId, branch);
+        String sparseGen1 = luceneStore.getCurrentGeneration(repoId).orElseThrow();
+
+        StructuralEnrichmentService service = new StructuralEnrichmentService(
+                new RepositoryConcurrencyManager(), stateStoreSpy, luceneStore, hydratorSpy,
+                new CallSiteExtractor(), callSiteStore,
+                new CodeGraphExtractor(), graphService,
+                new GitServiceImpl(), new JavaSourceDiscovery());
+
+        CallsService callsService = new CallsService(
+                callSiteStore, luceneStore, null, null,
+                new com.shravan.jcode_intelligence.llm.ResponseFormatter(),
+                new IntentRetrievalConfig(), "vector_store", stateStoreSpy);
+
+        try {
+            // 1. Initial enrichment reaches READY
+            EnrichResponse initial = service.enrich(repoId);
+            assertEquals("READY", initial.getStatus());
+            String csGen1 = initial.getCallSitesGenerationId();
+            String graphGen1 = initial.getGraphGenerationId();
+            assertNotNull(csGen1);
+            assertNotNull(graphGen1);
+            assertEquals("FOUND", callsService.lookup(ChatRequest.forCalls("Billing.settle", repoId)).getCallLookup().getStatus());
+            clearInvocations(stateStoreSpy);
+
+            // 2. Advance Git branch past recorded commit SHA -> source resolution refuses retry BEFORE tryMarkBuilding
+            Files.writeString(pkg.resolve("Billing.java"), """
+                    package com.acme;
+                    public class Billing {
+                        public void charge() { refund(); }
+                        private void refund() {}
+                    }
+                    """, StandardCharsets.UTF_8);
+            try (Git git = Git.open(remoteGit.toFile())) {
+                git.add().addFilepattern(".").call();
+                git.commit().setMessage("v2").setAuthor("t", "t@e.com").setCommitter("t", "t@e.com").call();
+            }
+
+            EnrichmentSourceException srcEx = assertThrows(EnrichmentSourceException.class, () -> service.enrich(repoId));
+            assertTrue(srcEx.getMessage().contains("SHA mismatch"));
+            verify(stateStoreSpy, never()).tryMarkBuilding(repoId, sparseGen1);
+
+            RepositoryEnrichmentState afterSourceFail = stateStoreSpy.findByRepositoryId(repoId).orElseThrow();
+            assertEquals(EnrichmentStatus.READY, afterSourceFail.enrichmentStatus());
+            assertEquals(csGen1, afterSourceFail.callSitesGenerationId());
+            assertEquals(graphGen1, afterSourceFail.graphGenerationId());
+            assertEquals(EnrichmentAttemptStatus.FAILED, afterSourceFail.attemptStatus());
+            assertNotNull(afterSourceFail.attemptError());
+            assertFalse(afterSourceFail.attemptError().isBlank());
+            assertEquals("FOUND", callsService.lookup(ChatRequest.forCalls("Billing.settle", repoId)).getCallLookup().getStatus());
+
+            // 3. Reset Git remote to sha1 so source resolution succeeds, then fail mid-extraction BEFORE publish
+            try (Git git = Git.open(remoteGit.toFile())) {
+                git.reset().setMode(org.eclipse.jgit.api.ResetCommand.ResetType.HARD).setRef(sha1).call();
+            }
+            AtomicBoolean sawReadyAndBuildingDuringExtraction = new AtomicBoolean(false);
+            doAnswer(inv -> {
+                RepositoryEnrichmentState midRun = stateStoreSpy.findByRepositoryId(repoId).orElseThrow();
+                if (midRun.enrichmentStatus() == EnrichmentStatus.READY
+                        && midRun.attemptStatus() == EnrichmentAttemptStatus.BUILDING) {
+                    sawReadyAndBuildingDuringExtraction.set(true);
+                }
+                throw new IllegalStateException("Simulated mid-extraction hydration crash");
+            }).when(hydratorSpy).streamStage1Chunks(eq(repoId), eq(sparseGen1), any());
+
+            assertThrows(IllegalStateException.class, () -> service.enrich(repoId));
+            assertTrue(sawReadyAndBuildingDuringExtraction.get(),
+                    "During retry on READY repo, status must remain READY while attempt_status is BUILDING");
+
+            RepositoryEnrichmentState afterMidFail = stateStoreSpy.findByRepositoryId(repoId).orElseThrow();
+            assertEquals(EnrichmentStatus.READY, afterMidFail.enrichmentStatus());
+            assertEquals(csGen1, afterMidFail.callSitesGenerationId());
+            assertEquals(graphGen1, afterMidFail.graphGenerationId());
+            assertEquals(EnrichmentAttemptStatus.FAILED, afterMidFail.attemptStatus());
+            assertTrue(afterMidFail.attemptError() != null
+                    && afterMidFail.attemptError().contains("Simulated mid-extraction hydration crash"));
+            assertEquals("FOUND", callsService.lookup(ChatRequest.forCalls("Billing.settle", repoId)).getCallLookup().getStatus());
+
+            // 4. Subsequent clean retry succeeds, clears attempt_error, and sets attempt_status=SUCCEEDED
+            doCallRealMethod().when(hydratorSpy).streamStage1Chunks(eq(repoId), eq(sparseGen1), any());
+            EnrichResponse recovered = service.enrich(repoId);
+            assertEquals("READY", recovered.getStatus());
+            RepositoryEnrichmentState afterSuccess = stateStoreSpy.findByRepositoryId(repoId).orElseThrow();
+            assertEquals(EnrichmentStatus.READY, afterSuccess.enrichmentStatus());
+            assertEquals(EnrichmentAttemptStatus.SUCCEEDED, afterSuccess.attemptStatus());
+            assertNull(afterSuccess.attemptError());
+            assertEquals("FOUND", callsService.lookup(ChatRequest.forCalls("Billing.settle", repoId)).getCallLookup().getStatus());
+        } finally {
+            callSiteStore.close();
+            luceneStore.close();
+            graphStore.shutdownSnapshotWarmer();
+        }
+    }
+
+    @Test
+    @DisplayName("First-time ABSENT failure blocks CallsService (ENRICHMENT_REQUIRED), Stage 1 advance invalidates prior READY, and stale completion write throws conflict")
+    void testFirstTimeFailureStage1AdvanceAndStaleCompletionFence() throws Exception {
+        Path project = tempDir.resolve("first-fail-and-fence-proj");
+        Path pkg = project.resolve("src/main/java/com/acme");
+        Files.createDirectories(pkg);
+        Files.writeString(pkg.resolve("Flow.java"), """
+                package com.acme;
+                public class Flow {
+                    public void run() { work(); }
+                    private void work() {}
+                }
+                """, StandardCharsets.UTF_8);
+
+        RetrievalConfig rc = new RetrievalConfig();
+        rc.setIndexDir(tempDir.resolve("sparse-first-fail").toString());
+        LuceneDocumentMapper mapper = new LuceneDocumentMapper();
+        LuceneGenerationStore luceneStore = new LuceneGenerationStore(rc, mapper, new LuceneQueryBuilder(rc));
+        CallSiteIndexStore callSiteStore = new CallSiteIndexStore(tempDir.resolve("cs-first-fail"), luceneStore);
+
+        InMemoryJdbc jdbc = new InMemoryJdbc();
+        RepositoryEnrichmentStateStore stateStoreSpy = spy(new RepositoryEnrichmentStateStore(jdbc, noopTxManager()));
+        CodeGraphStore graphStore = new CodeGraphStore(jdbc, noopTxManager());
+        graphStore.shutdownSnapshotWarmer();
+        CodeGraphService graphService = new CodeGraphService(new CodeGraphExtractor(), graphStore, luceneStore);
+        Stage1ChunkHydrator hydrator = new Stage1ChunkHydrator(luceneStore, jdbc, new EmbeddingQueueConfig(), mapper, rc);
+
+        StructuralEnrichmentService service = new StructuralEnrichmentService(
+                new RepositoryConcurrencyManager(), stateStoreSpy, luceneStore, hydrator,
+                new CallSiteExtractor(), callSiteStore,
+                new CodeGraphExtractor(), graphService,
+                new GitServiceImpl(), new JavaSourceDiscovery());
+        CallsService callsService = new CallsService(
+                callSiteStore, luceneStore, null, null,
+                new com.shravan.jcode_intelligence.llm.ResponseFormatter(),
+                new IntentRetrievalConfig(), "vector_store", stateStoreSpy);
+
+        try {
+            // 1. First-time ABSENT repo fails during source resolution -> FAILED + ENRICHMENT_REQUIRED
+            String repoFailFirst = "repo-absent-fail";
+            Path remoteGit = tempDir.resolve("absent-fail-git");
+            Files.createDirectories(remoteGit.resolve("src/main/java/com/acme"));
+            Files.writeString(remoteGit.resolve("src/main/java/com/acme/Flow.java"),
+                    Files.readString(pkg.resolve("Flow.java")), StandardCharsets.UTF_8);
+            String branch;
+            try (Git git = Git.init().setDirectory(remoteGit.toFile()).setInitialBranch("main").call()) {
+                git.add().addFilepattern(".").call();
+                git.commit().setMessage("init").setAuthor("t", "t@e.com").setCommitter("t", "t@e.com").call();
+                branch = git.getRepository().getBranch();
+            }
+            MetadataExtractor me = new MetadataExtractor();
+            ChunkingConfig cc = new ChunkingConfig();
+            CharBasedBudgetEstimator be = new CharBasedBudgetEstimator(cc);
+            JavaProjectParser jpp = new JavaProjectParser(
+                    new JavaParserConfig().javaParser(),
+                    new AstVisitor(new ChunkGenerator(me, new ClassSummaryBuilder(be), new MethodFragmenter(me, be), be)));
+            IndexingServiceImpl indexer = new IndexingServiceImpl(
+                    jpp, new DocumentConverter(), mock(VectorStore.class), new GitServiceImpl(), jdbc,
+                    new PackageSummaryGenerator(), new IndexingStatisticsCalculator(),
+                    new EmbeddingBudgetValidator(be), cc, mock(RepositoryManagementService.class),
+                    new RepositoryConcurrencyManager(), null, null, null, null, null,
+                    luceneStore, null, null, null, stateStoreSpy, null);
+            indexer.indexGitRepository(remoteGit.toUri().toString(), repoFailFirst, branch);
+
+            // Advance remote HEAD so first-time enrich fails during source resolution
+            Files.writeString(remoteGit.resolve("src/main/java/com/acme/Flow.java"),
+                    "package com.acme; public class Flow { public void run() { work2(); } private void work2() {} }",
+                    StandardCharsets.UTF_8);
+            try (Git git = Git.open(remoteGit.toFile())) {
+                git.add().addFilepattern(".").call();
+                git.commit().setMessage("advance").setAuthor("t", "t@e.com").setCommitter("t", "t@e.com").call();
+            }
+
+            assertThrows(EnrichmentSourceException.class, () -> service.enrich(repoFailFirst));
+            RepositoryEnrichmentState absentFailedState = stateStoreSpy.findByRepositoryId(repoFailFirst).orElseThrow();
+            assertEquals(EnrichmentStatus.FAILED, absentFailedState.enrichmentStatus());
+            assertEquals(EnrichmentAttemptStatus.FAILED, absentFailedState.attemptStatus());
+            assertEquals("ENRICHMENT_REQUIRED",
+                    callsService.lookup(ChatRequest.forCalls("Flow.work", repoFailFirst)).getCallLookup().getStatus());
+
+            // 2. Stage 1 advance G1 (READY) -> G2 (unenriched) invalidates CallsService usability
+            String repoAdvance = "repo-stage1-advance";
+            indexer.indexProject(project.toString(), repoAdvance);
+            EnrichResponse readyG1 = service.enrich(repoAdvance);
+            assertEquals("READY", readyG1.getStatus());
+            assertEquals("FOUND",
+                    callsService.lookup(ChatRequest.forCalls("Flow.work", repoAdvance)).getCallLookup().getStatus());
+
+            Files.writeString(pkg.resolve("Flow.java"),
+                    "package com.acme; public class Flow { public void run() { work(); } private void work() {} public void extra() {} }",
+                    StandardCharsets.UTF_8);
+            indexer.indexProject(project.toString(), repoAdvance);
+            assertEquals("ENRICHMENT_REQUIRED",
+                    callsService.lookup(ChatRequest.forCalls("Flow.work", repoAdvance)).getCallLookup().getStatus(),
+                    "Advancing Stage 1 to G2 must immediately require re-enrichment for CallsService");
+
+            // 3. Stale DB completion rejection (sparse_generation_id advances right before markCompleted commits)
+            String repoStaleComplete = "repo-stale-completion";
+            indexer.indexProject(project.toString(), repoStaleComplete);
+            String sparseG1 = luceneStore.getCurrentGeneration(repoStaleComplete).orElseThrow();
+
+            doAnswer(inv -> {
+                // Simulate concurrent Stage 1 DB update to G2 right before markCompleted executes
+                stateStoreSpy.recordStage1Published(
+                        repoStaleComplete, sparseG1 + "-newer", EnrichmentSourceType.LOCAL,
+                        project.toAbsolutePath().normalize().toString(), null, null);
+                return inv.callRealMethod();
+            }).when(stateStoreSpy).markCompleted(eq(repoStaleComplete), eq(sparseG1), any(), any(), any(), any());
+
+            assertThrows(EnrichmentGenerationFenceException.class,
+                    () -> service.enrich(repoStaleComplete),
+                    "Stale completion write rejected by DB must throw instead of returning READY");
+            RepositoryEnrichmentState newerRow = stateStoreSpy.findByRepositoryId(repoStaleComplete).orElseThrow();
+            assertEquals(sparseG1 + "-newer", newerRow.sparseGenerationId());
+            assertEquals(EnrichmentStatus.ABSENT, newerRow.enrichmentStatus());
+        } finally {
+            callSiteStore.close();
+            luceneStore.close();
+            graphStore.shutdownSnapshotWarmer();
         }
     }
 
@@ -1016,6 +1332,39 @@ class StructuralEnrichmentServiceTest {
 
         @Override
         public synchronized int update(String sql, Object... args) {
+            if (sql.contains("enrichment_status = 'PROVENANCE_MISSING'")) {
+                if (sql.contains("UPDATE repository_enrichment_state")) {
+                    MutableStateRow r = states.get(args[2]);
+                    if (r == null) {
+                        return 0;
+                    }
+                    r.sparseGenerationId = (String) args[0];
+                    r.sourceType = null;
+                    r.sourceLocation = null;
+                    r.gitBranch = null;
+                    r.commitSha = null;
+                    r.workspaceFingerprint = null;
+                    r.enrichmentStatus = "PROVENANCE_MISSING";
+                    r.callSitesGenerationId = null;
+                    r.graphGenerationId = null;
+                    r.lastError = (String) args[1];
+                    r.attemptStatus = "IDLE";
+                    r.attemptError = null;
+                    r.startedAt = null;
+                    r.updatedAt = Instant.now();
+                    return 1;
+                }
+                MutableStateRow r = new MutableStateRow();
+                r.repositoryId = (String) args[0];
+                r.sparseGenerationId = (String) args[1];
+                r.enrichmentStatus = "PROVENANCE_MISSING";
+                r.lastError = (String) args[2];
+                r.attemptStatus = "IDLE";
+                r.attemptError = null;
+                r.updatedAt = Instant.now();
+                states.put(r.repositoryId, r);
+                return 1;
+            }
             if (sql.contains("INSERT INTO repository_enrichment_state")) {
                 MutableStateRow r = new MutableStateRow();
                 r.repositoryId = (String) args[0];
@@ -1024,39 +1373,57 @@ class StructuralEnrichmentServiceTest {
                 r.sourceLocation = (String) args[3];
                 r.gitBranch = (String) args[4];
                 r.commitSha = (String) args[5];
+                r.workspaceFingerprint = args.length > 6 ? (String) args[6] : null;
                 r.enrichmentStatus = "ABSENT";
+                r.attemptStatus = "IDLE";
+                r.attemptError = null;
                 r.updatedAt = Instant.now();
                 states.put(r.repositoryId, r);
                 return 1;
             }
-            if (sql.contains("SET enrichment_status = 'BUILDING'")) {
+            if (sql.contains("attempt_status = 'BUILDING'") && sql.contains("WHERE repository_id = ?")) {
                 MutableStateRow r = states.get(args[0]);
-                if (r != null && args[1].equals(r.sparseGenerationId) && !"BUILDING".equals(r.enrichmentStatus)) {
-                    r.enrichmentStatus = "BUILDING";
+                String curAttempt = r != null && r.attemptStatus != null ? r.attemptStatus : "IDLE";
+                if (r != null && args[1].equals(r.sparseGenerationId)
+                        && !"BUILDING".equals(r.enrichmentStatus)
+                        && !"BUILDING".equals(curAttempt)) {
+                    boolean alreadyPublished = "READY".equals(r.enrichmentStatus) || "DEGRADED".equals(r.enrichmentStatus);
+                    if (!alreadyPublished) {
+                        r.enrichmentStatus = "BUILDING";
+                        r.lastError = null;
+                    }
+                    r.attemptStatus = "BUILDING";
+                    r.attemptError = null;
                     r.startedAt = Instant.now();
                     r.updatedAt = Instant.now();
-                    r.lastError = null;
                     return 1;
                 }
                 return 0;
             }
             if (sql.contains("SET enrichment_status = ?")) {
-                MutableStateRow r = states.get(args[4]);
-                if (r != null && args[5].equals(r.sparseGenerationId)) {
+                MutableStateRow r = states.get(args[5]);
+                if (r != null && args[6].equals(r.sparseGenerationId)) {
                     r.enrichmentStatus = (String) args[0];
                     r.callSitesGenerationId = (String) args[1];
                     r.graphGenerationId = (String) args[2];
                     r.lastError = (String) args[3];
+                    r.attemptStatus = "SUCCEEDED";
+                    r.attemptError = (String) args[4];
                     r.updatedAt = Instant.now();
                     return 1;
                 }
                 return 0;
             }
-            if (sql.contains("SET enrichment_status = 'FAILED'") && sql.contains("WHERE repository_id = ?")) {
-                MutableStateRow r = states.get(args[1]);
-                if (r != null && args[2].equals(r.sparseGenerationId)) {
-                    r.enrichmentStatus = "FAILED";
-                    r.lastError = (String) args[0];
+            if (sql.contains("attempt_status = 'FAILED'") && sql.contains("WHERE repository_id = ?")) {
+                MutableStateRow r = states.get(args[2]);
+                if (r != null && args[3].equals(r.sparseGenerationId)) {
+                    boolean alreadyPublished = "READY".equals(r.enrichmentStatus) || "DEGRADED".equals(r.enrichmentStatus);
+                    if (!alreadyPublished) {
+                        r.enrichmentStatus = "FAILED";
+                        r.lastError = (String) args[0];
+                    }
+                    r.attemptStatus = "FAILED";
+                    r.attemptError = (String) args[1];
                     r.updatedAt = Instant.now();
                     return 1;
                 }
@@ -1149,8 +1516,22 @@ class StructuralEnrichmentServiceTest {
             if (sql.contains("SELECT COUNT(*) FROM code_graph_edges")) {
                 return requiredType.cast(graphEdges.getOrDefault(args[0] + "|" + args[1], Map.of()).size());
             }
+            if (sql.contains("SELECT EXISTS(SELECT 1 FROM") && sql.contains("vector_store")) {
+                String repo = String.valueOf(args[0]);
+                boolean exists = vectorRows.stream().anyMatch(r -> repo.equals(r.repoId));
+                return requiredType.cast(exists);
+            }
             if (sql.contains("SELECT COUNT(*) FROM") && sql.contains("vector_store")) {
                 String repo = String.valueOf(args[0]);
+                if (args.length >= 2) {
+                    String gen = String.valueOf(args[1]);
+                    boolean allowNull = sql.contains("IS NULL");
+                    int cnt = (int) vectorRows.stream()
+                            .filter(r -> repo.equals(r.repoId))
+                            .filter(r -> gen.equals(r.generationId) || (allowNull && r.generationId == null))
+                            .count();
+                    return requiredType.cast(cnt);
+                }
                 int cnt = (int) vectorRows.stream().filter(r -> repo.equals(r.repoId)).count();
                 return requiredType.cast(cnt);
             }
@@ -1183,10 +1564,13 @@ class StructuralEnrichmentServiceTest {
                     when(rs.getString("source_location")).thenReturn(r.sourceLocation);
                     when(rs.getString("git_branch")).thenReturn(r.gitBranch);
                     when(rs.getString("commit_sha")).thenReturn(r.commitSha);
+                    when(rs.getString("workspace_fingerprint")).thenReturn(r.workspaceFingerprint);
                     when(rs.getString("enrichment_status")).thenReturn(r.enrichmentStatus);
                     when(rs.getString("call_sites_generation_id")).thenReturn(r.callSitesGenerationId);
                     when(rs.getString("graph_generation_id")).thenReturn(r.graphGenerationId);
                     when(rs.getString("last_error")).thenReturn(r.lastError);
+                    when(rs.getString("attempt_status")).thenReturn(r.attemptStatus);
+                    when(rs.getString("attempt_error")).thenReturn(r.attemptError);
                     when(rs.getTimestamp("started_at")).thenReturn(r.startedAt != null ? Timestamp.from(r.startedAt) : null);
                     when(rs.getTimestamp("updated_at")).thenReturn(r.updatedAt != null ? Timestamp.from(r.updatedAt) : null);
                     return List.of(rowMapper.mapRow(rs, 0));
@@ -1273,10 +1657,13 @@ class StructuralEnrichmentServiceTest {
             String sourceLocation;
             String gitBranch;
             String commitSha;
+            String workspaceFingerprint;
             String enrichmentStatus;
             String callSitesGenerationId;
             String graphGenerationId;
             String lastError;
+            String attemptStatus;
+            String attemptError;
             Instant startedAt;
             Instant updatedAt;
         }

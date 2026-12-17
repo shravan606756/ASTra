@@ -140,7 +140,10 @@ public class UseCommand implements Command {
                 return;
             }
             String status = stats.getEnrichmentStatus().trim().toUpperCase(Locale.ROOT);
-            if ("ABSENT".equals(status) || "FAILED".equals(status)
+            if ("PROVENANCE_MISSING".equals(status)) {
+                consoleUI.printWarning("Note: Stage 1 source provenance is missing (re-index '" + repoId
+                        + "' to restore provenance before running 'enrich').");
+            } else if ("ABSENT".equals(status) || "FAILED".equals(status)
                     || "BUILDING".equals(status) || "DEGRADED".equals(status)) {
                 consoleUI.printInfo("Note: Stage 2 structural enrichment is " + status
                         + " (semantic/BM25/hybrid Q&A ready; run 'enrich " + repoId

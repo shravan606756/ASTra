@@ -68,6 +68,21 @@ public class GlobalExceptionHandler {
         return ResponseEntity.status(HttpStatus.CONFLICT).body(body);
     }
 
+    /** Maps Stage 2 workspace drift or override mismatches against Stage 1 to HTTP {@code 409 Conflict}. */
+    @ExceptionHandler(EnrichmentParityException.class)
+    public ResponseEntity<Map<String, Object>> handleEnrichmentParity(EnrichmentParityException ex) {
+        Map<String, Object> body = new HashMap<>();
+        body.put("timestamp", LocalDateTime.now());
+        body.put("status", HttpStatus.CONFLICT.value());
+        body.put("error", "Conflict");
+        if (ex.getErrorCode() != null) {
+            body.put("errorCode", ex.getErrorCode().name());
+        }
+        body.put("message", ex.getMessage());
+
+        return ResponseEntity.status(HttpStatus.CONFLICT).body(body);
+    }
+
     /** Maps Stage 2 enrichment requests against unindexed repositories to HTTP {@code 404 Not Found}. */
     @ExceptionHandler(EnrichmentNotIndexedException.class)
     public ResponseEntity<Map<String, Object>> handleEnrichmentNotIndexed(EnrichmentNotIndexedException ex) {

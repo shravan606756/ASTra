@@ -23,7 +23,7 @@ class ApiClientTest {
         String[] bodies = {
                 "{\"status\":400,\"error\":\"Bad Request\",\"message\":\"Validation failed\",\"details\":{\"topK\":\"must be positive\"}}",
                 "{\"status\":404,\"error\":\"Not Found\",\"message\":\"Repository 'missing-repo' is not indexed\"}",
-                "{\"status\":409,\"error\":\"Conflict\",\"message\":\"Another enrichment job is running\"}",
+                "{\"status\":409,\"error\":\"Conflict\",\"errorCode\":\"SOURCE_DRIFT_DETECTED\",\"message\":\"Workspace modified\"}",
                 "{\"status\":422,\"error\":\"Unprocessable Entity\",\"message\":\"Source directory not found\"}"
         };
 
@@ -45,6 +45,11 @@ class ApiClientTest {
                 ApiException ex = assertThrows(ApiException.class,
                         () -> client.enrichRepository("repo-1", new EnrichRequest()));
                 assertEquals(code, ex.getStatusCode());
+                if (code == 409) {
+                    assertEquals("SOURCE_DRIFT_DETECTED", ex.getErrorCode());
+                } else {
+                    assertNull(ex.getErrorCode());
+                }
                 assertFalse(ex.getMessage().contains("{"));
                 assertFalse(ex.getMessage().contains("\"status\""));
                 if (code == 400) {

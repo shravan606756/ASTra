@@ -483,7 +483,9 @@ public class ConsoleUI {
         summaryTable.addRow("Stage 2 Enrichment", enrichmentStatus);
         printTable(summaryTable);
 
-        if ("ABSENT".equalsIgnoreCase(enrichmentStatus) || "FAILED".equalsIgnoreCase(enrichmentStatus)) {
+        if ("PROVENANCE_MISSING".equalsIgnoreCase(enrichmentStatus)) {
+            printWarning("Stage 1 source provenance is missing; re-index '" + repositoryId + "' before running 'enrich'.");
+        } else if ("ABSENT".equalsIgnoreCase(enrichmentStatus) || "FAILED".equalsIgnoreCase(enrichmentStatus)) {
             printInfo("Tip: Run 'enrich " + repositoryId + "' to build call-site and code-graph indexes.");
         }
     }

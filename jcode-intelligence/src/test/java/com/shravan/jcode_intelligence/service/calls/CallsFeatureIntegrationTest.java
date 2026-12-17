@@ -785,7 +785,6 @@ class CallsFeatureIntegrationTest {
                 .when(spySparse).publishGeneration(any(LuceneGenerationStore.StagingSession.class));
 
         CallSiteIndexStore spyCallSite = spy(callSiteStore);
-        doReturn(false).when(spyCallSite).rollbackToGeneration(eq(repoId), any(), any());
 
         RepositoryManagementService mockRepoMgmt = mock(RepositoryManagementService.class);
         IndexingServiceImpl failingReindexer = new IndexingServiceImpl(
@@ -799,7 +798,7 @@ class CallsFeatureIntegrationTest {
                 () -> failingReindexer.indexProject(fixture.toString(), repoId));
         assertEquals(gen1CallSiteDir, spyCallSite.getCurrentGeneration(repoId).orElse(null));
         assertEquals(gen1SparseDir, spySparse.getCurrentGeneration(repoId).orElse(null));
-        assertFalse(spyCallSite.rollbackToGeneration(repoId, gen1CallSiteDir, "g-failed"));
+        verify(spyCallSite, never()).rollbackToGeneration(anyString(), any(), any());
         verify(mockRepoMgmt).markRepositoryInconsistent(eq(repoId), anyString());
     }
 
@@ -1142,38 +1141,51 @@ class CallsFeatureIntegrationTest {
                 if (sql.contains("INSERT INTO repository_enrichment_state")) {
                     stateRowHolder.put((String) args[0], new Object[]{
                             args[0], args[1], args[2], args[3], args[4], args[5],
-                            "ABSENT", null, null, null, null, java.sql.Timestamp.from(java.time.Instant.now())});
+                            "ABSENT", null, null, null, null, java.sql.Timestamp.from(java.time.Instant.now()), "IDLE", null});
                     return 1;
                 }
-                if (sql.contains("SET enrichment_status = 'BUILDING'")) {
+                if (sql.contains("attempt_status = 'BUILDING'") && sql.contains("WHERE repository_id = ?")) {
                     Object[] r = stateRowHolder.get(args[0]);
-                    if (r != null && args[1].equals(r[1]) && !"BUILDING".equals(r[6])) {
-                        r[6] = "BUILDING";
-                        r[9] = null;
+                    String curAttempt = r != null && r[12] != null ? (String) r[12] : "IDLE";
+                    if (r != null && args[1].equals(r[1]) && !"BUILDING".equals(r[6]) && !"BUILDING".equals(curAttempt)) {
+                        boolean alreadyPublished = "READY".equals(r[6]) || "DEGRADED".equals(r[6]);
+                        if (!alreadyPublished) {
+                            r[6] = "BUILDING";
+                            r[9] = null;
+                        }
                         r[10] = java.sql.Timestamp.from(java.time.Instant.now());
                         r[11] = java.sql.Timestamp.from(java.time.Instant.now());
+                        r[12] = "BUILDING";
+                        r[13] = null;
                         return 1;
                     }
                     return 0;
                 }
                 if (sql.contains("SET enrichment_status = ?")) {
-                    Object[] r = stateRowHolder.get(args[4]);
-                    if (r != null && args[5].equals(r[1])) {
+                    Object[] r = stateRowHolder.get(args[5]);
+                    if (r != null && args[6].equals(r[1])) {
                         r[6] = args[0];
                         r[7] = args[1];
                         r[8] = args[2];
                         r[9] = args[3];
                         r[11] = java.sql.Timestamp.from(java.time.Instant.now());
+                        r[12] = "SUCCEEDED";
+                        r[13] = args[4];
                         return 1;
                     }
                     return 0;
                 }
-                if (sql.contains("SET enrichment_status = 'FAILED'")) {
-                    Object[] r = stateRowHolder.get(args[1]);
-                    if (r != null && args[2].equals(r[1])) {
-                        r[6] = "FAILED";
-                        r[9] = args[0];
+                if (sql.contains("attempt_status = 'FAILED'") && sql.contains("WHERE repository_id = ?")) {
+                    Object[] r = stateRowHolder.get(args[2]);
+                    if (r != null && args[3].equals(r[1])) {
+                        boolean alreadyPublished = "READY".equals(r[6]) || "DEGRADED".equals(r[6]);
+                        if (!alreadyPublished) {
+                            r[6] = "FAILED";
+                            r[9] = args[0];
+                        }
                         r[11] = java.sql.Timestamp.from(java.time.Instant.now());
+                        r[12] = "FAILED";
+                        r[13] = args[1];
                         return 1;
                     }
                 }
@@ -1200,6 +1212,8 @@ class CallsFeatureIntegrationTest {
                     when(rs.getString("last_error")).thenReturn((String) r[9]);
                     when(rs.getTimestamp("started_at")).thenReturn((java.sql.Timestamp) r[10]);
                     when(rs.getTimestamp("updated_at")).thenReturn((java.sql.Timestamp) r[11]);
+                    when(rs.getString("attempt_status")).thenReturn((String) r[12]);
+                    when(rs.getString("attempt_error")).thenReturn((String) r[13]);
                     return List.of(rowMapper.mapRow(rs, 0));
                 } catch (Exception e) {
                     throw new RuntimeException(e);

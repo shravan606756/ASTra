@@ -3,6 +3,7 @@ package com.shravan.jcode_intelligence.service.impl;
 import com.shravan.jcode_intelligence.service.GitService;
 import org.eclipse.jgit.api.CloneCommand;
 import org.eclipse.jgit.api.Git;
+import org.eclipse.jgit.api.Status;
 import org.eclipse.jgit.lib.Constants;
 import org.eclipse.jgit.lib.ObjectId;
 import org.eclipse.jgit.lib.Ref;
@@ -161,17 +162,35 @@ public class GitServiceImpl implements GitService {
         return inspectGitOrigin(directory);
     }
 
+    @Override
+    public GitWorktreeStatus resolveWorktreeStatus(Path directory) {
+        return inspectGitWorktreeStatus(directory);
+    }
+
     /**
      * Best-effort inspection of checked-out branch and HEAD commit SHA when {@code directory}
      * itself contains a Git metadata entry ({@code .git}). Closed cleanly for Windows safety.
      */
     public static GitOriginMetadata inspectGitOrigin(Path directory) {
+        GitWorktreeStatus status = inspectGitWorktreeStatus(directory, false);
+        return new GitOriginMetadata(status.gitBranch(), status.commitSha());
+    }
+
+    /**
+     * Inspects checked-out branch, HEAD commit SHA, and whether the Git working tree has
+     * uncommitted modifications or untracked files.
+     */
+    public static GitWorktreeStatus inspectGitWorktreeStatus(Path directory) {
+        return inspectGitWorktreeStatus(directory, true);
+    }
+
+    private static GitWorktreeStatus inspectGitWorktreeStatus(Path directory, boolean checkDirty) {
         if (directory == null || !Files.isDirectory(directory)) {
-            return GitOriginMetadata.empty();
+            return GitWorktreeStatus.unknown();
         }
         Path gitMarker = directory.resolve(".git");
         if (!Files.exists(gitMarker)) {
-            return GitOriginMetadata.empty();
+            return GitWorktreeStatus.unknown();
         }
         try (Repository repo = new FileRepositoryBuilder()
                 .setWorkTree(directory.toFile())
@@ -184,10 +203,17 @@ public class GitServiceImpl implements GitService {
             if (headRef != null && headRef.isSymbolic() && headRef.getTarget() != null) {
                 branch = Repository.shortenRefName(headRef.getTarget().getName());
             }
-            return new GitOriginMetadata(branch, commitSha);
+            boolean dirty = false;
+            if (checkDirty) {
+                try (Git git = new Git(repo)) {
+                    Status st = git.status().call();
+                    dirty = !st.isClean();
+                }
+            }
+            return new GitWorktreeStatus(branch, commitSha, dirty);
         } catch (Exception e) {
             log.debug("Unable to inspect Git metadata for '{}': {}", directory, e.getMessage());
-            return GitOriginMetadata.empty();
+            return GitWorktreeStatus.unknown();
         }
     }
 

@@ -345,7 +345,8 @@ public class BenchmarkCommand implements Command {
                 return null;
             }
             String status = stats.getEnrichmentStatus().trim().toUpperCase(Locale.ROOT);
-            if ("ABSENT".equals(status) || "FAILED".equals(status) || "BUILDING".equals(status)) {
+            if ("ABSENT".equals(status) || "FAILED".equals(status)
+                    || "BUILDING".equals(status) || "PROVENANCE_MISSING".equals(status)) {
                 return status;
             }
         } catch (Exception ignored) {

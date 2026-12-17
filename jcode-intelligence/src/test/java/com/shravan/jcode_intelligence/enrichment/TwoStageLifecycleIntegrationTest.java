@@ -20,6 +20,7 @@ import com.shravan.jcode_intelligence.graph.GraphGenerationStatus;
 import com.shravan.jcode_intelligence.graph.GraphNodeRecord;
 import com.shravan.jcode_intelligence.model.QueryIntent;
 import com.shravan.jcode_intelligence.model.RetrievalStrategy;
+import com.shravan.jcode_intelligence.model.enrichment.EnrichmentAttemptStatus;
 import com.shravan.jcode_intelligence.model.enrichment.EnrichmentStatus;
 import com.shravan.jcode_intelligence.model.enrichment.RepositoryEnrichmentState;
 import com.shravan.jcode_intelligence.parser.AstVisitor;
@@ -304,11 +305,27 @@ class TwoStageLifecycleIntegrationTest {
             assertTrue(sparseStore.getCurrentGeneration("inline-fail-repo").isPresent(),
                     "Stage 1 must stay committed when inline Stage 2 fails");
 
-            // 6. Startup recovery recovers abandoned BUILDING states & removeRepository cleans repository_enrichment_state
+            // 6. Startup recovery preserves READY while recovering abandoned retry attempt BUILDING -> FAILED,
+            //    and flips unenriched BUILDING -> FAILED, then removeRepository cleans repository_enrichment_state
             stateStore.tryMarkBuilding(repoId, sparseGen2);
-            assertEquals("BUILDING", repoMgmt.getRepositoryStats(repoId).getEnrichmentStatus());
+            assertEquals("READY", repoMgmt.getRepositoryStats(repoId).getEnrichmentStatus());
+            assertEquals(EnrichmentAttemptStatus.BUILDING,
+                    stateStore.findByRepositoryId(repoId).orElseThrow().attemptStatus());
             assertEquals(1, stateStore.recoverAbandonedBuildingStates());
-            assertEquals("FAILED", repoMgmt.getRepositoryStats(repoId).getEnrichmentStatus());
+            assertEquals("READY", repoMgmt.getRepositoryStats(repoId).getEnrichmentStatus());
+            assertEquals(EnrichmentAttemptStatus.FAILED,
+                    stateStore.findByRepositoryId(repoId).orElseThrow().attemptStatus());
+            assertEquals("FOUND",
+                    callsService.lookup(ChatRequest.forCalls("LedgerClient.post", repoId)).getCallLookup().getStatus());
+
+            String inlineFailSparseGen = sparseStore.getCurrentGeneration("inline-fail-repo").orElseThrow();
+            assertTrue(stateStore.tryMarkBuilding("inline-fail-repo", inlineFailSparseGen));
+            assertEquals("BUILDING", repoMgmt.getRepositoryStats("inline-fail-repo").getEnrichmentStatus());
+            assertEquals(1, stateStore.recoverAbandonedBuildingStates());
+            assertEquals("FAILED", repoMgmt.getRepositoryStats("inline-fail-repo").getEnrichmentStatus());
+            assertEquals("ENRICHMENT_REQUIRED",
+                    callsService.lookup(ChatRequest.forCalls("LedgerClient.post", "inline-fail-repo"))
+                            .getCallLookup().getStatus());
 
             assertTrue(repoMgmt.removeRepository(repoId));
             assertTrue(stateStore.findByRepositoryId(repoId).isEmpty());
@@ -550,41 +567,80 @@ class TwoStageLifecycleIntegrationTest {
                         repo, (String) args[1],
                         args[2] != null ? com.shravan.jcode_intelligence.model.enrichment.EnrichmentSourceType.valueOf((String) args[2]) : null,
                         (String) args[3], (String) args[4], (String) args[5],
-                        EnrichmentStatus.ABSENT, null, null, null, null, Instant.now()));
+                        args.length > 6 ? (String) args[6] : null,
+                        EnrichmentStatus.ABSENT, null, null, null, null, Instant.now(),
+                        EnrichmentAttemptStatus.IDLE, null));
                 return 1;
             }
-            if (sql.contains("SET enrichment_status = 'BUILDING'")) {
+            if (sql.contains("attempt_status = 'BUILDING'") && sql.contains("WHERE repository_id = ?")) {
                 RepositoryEnrichmentState cur = states.get((String) args[0]);
-                if (cur != null && args[1].equals(cur.sparseGenerationId()) && cur.enrichmentStatus() != EnrichmentStatus.BUILDING) {
+                EnrichmentAttemptStatus curAttempt = cur != null && cur.attemptStatus() != null
+                        ? cur.attemptStatus()
+                        : EnrichmentAttemptStatus.IDLE;
+                if (cur != null && args[1].equals(cur.sparseGenerationId())
+                        && cur.enrichmentStatus() != EnrichmentStatus.BUILDING
+                        && curAttempt != EnrichmentAttemptStatus.BUILDING) {
+                    boolean alreadyPublished = cur.enrichmentStatus() == EnrichmentStatus.READY
+                            || cur.enrichmentStatus() == EnrichmentStatus.DEGRADED;
                     states.put(cur.repositoryId(), new RepositoryEnrichmentState(
                             cur.repositoryId(), cur.sparseGenerationId(), cur.sourceType(), cur.sourceLocation(),
-                            cur.gitBranch(), cur.commitSha(), EnrichmentStatus.BUILDING, null, null, null, Instant.now(), Instant.now()));
+                            cur.gitBranch(), cur.commitSha(), cur.workspaceFingerprint(),
+                            alreadyPublished ? cur.enrichmentStatus() : EnrichmentStatus.BUILDING,
+                            cur.callSitesGenerationId(), cur.graphGenerationId(),
+                            alreadyPublished ? cur.lastError() : null,
+                            Instant.now(), Instant.now(),
+                            EnrichmentAttemptStatus.BUILDING, null));
                     return 1;
                 }
                 return 0;
             }
             if (sql.contains("SET enrichment_status = ?") && sql.contains("call_sites_generation_id")) {
-                RepositoryEnrichmentState cur = states.get((String) args[4]);
-                if (cur != null && args[5].equals(cur.sparseGenerationId())) {
+                RepositoryEnrichmentState cur = states.get((String) args[5]);
+                if (cur != null && args[6].equals(cur.sparseGenerationId())) {
                     states.put(cur.repositoryId(), new RepositoryEnrichmentState(
                             cur.repositoryId(), cur.sparseGenerationId(), cur.sourceType(), cur.sourceLocation(),
-                            cur.gitBranch(), cur.commitSha(), EnrichmentStatus.valueOf((String) args[0]),
-                            (String) args[1], (String) args[2], (String) args[3], cur.startedAt(), Instant.now()));
+                            cur.gitBranch(), cur.commitSha(), cur.workspaceFingerprint(),
+                            EnrichmentStatus.valueOf((String) args[0]),
+                            (String) args[1], (String) args[2], (String) args[3],
+                            cur.startedAt(), Instant.now(),
+                            EnrichmentAttemptStatus.SUCCEEDED, (String) args[4]));
                     return 1;
                 }
                 return 0;
             }
-            if (sql.contains("enrichment_status = 'FAILED'") && sql.contains("enrichment_status = 'BUILDING'")) {
+            if (sql.contains("attempt_status = 'FAILED'") && sql.contains("WHERE repository_id = ?")) {
+                RepositoryEnrichmentState cur = states.get((String) args[2]);
+                if (cur != null && args[3].equals(cur.sparseGenerationId())) {
+                    boolean alreadyPublished = cur.enrichmentStatus() == EnrichmentStatus.READY
+                            || cur.enrichmentStatus() == EnrichmentStatus.DEGRADED;
+                    states.put(cur.repositoryId(), new RepositoryEnrichmentState(
+                            cur.repositoryId(), cur.sparseGenerationId(), cur.sourceType(), cur.sourceLocation(),
+                            cur.gitBranch(), cur.commitSha(), cur.workspaceFingerprint(),
+                            alreadyPublished ? cur.enrichmentStatus() : EnrichmentStatus.FAILED,
+                            cur.callSitesGenerationId(), cur.graphGenerationId(),
+                            alreadyPublished ? cur.lastError() : (String) args[0],
+                            cur.startedAt(), Instant.now(),
+                            EnrichmentAttemptStatus.FAILED, (String) args[1]));
+                    return 1;
+                }
+                return 0;
+            }
+            if (sql.contains("attempt_status = 'FAILED'") && sql.contains("OR attempt_status = 'BUILDING'")) {
                 int recovered = 0;
                 for (Map.Entry<String, RepositoryEnrichmentState> e : states.entrySet()) {
                     RepositoryEnrichmentState s = e.getValue();
-                    if (s.enrichmentStatus() == EnrichmentStatus.BUILDING) {
+                    if (s.enrichmentStatus() == EnrichmentStatus.BUILDING
+                            || s.attemptStatus() == EnrichmentAttemptStatus.BUILDING) {
+                        boolean wasBuilding = s.enrichmentStatus() == EnrichmentStatus.BUILDING;
                         states.put(e.getKey(), new RepositoryEnrichmentState(
                                 s.repositoryId(), s.sparseGenerationId(), s.sourceType(), s.sourceLocation(),
-                                s.gitBranch(), s.commitSha(), EnrichmentStatus.FAILED,
+                                s.gitBranch(), s.commitSha(), s.workspaceFingerprint(),
+                                wasBuilding ? EnrichmentStatus.FAILED : s.enrichmentStatus(),
                                 s.callSitesGenerationId(), s.graphGenerationId(),
-                                "Aborted due to server restart while enrichment was in progress",
-                                s.startedAt(), Instant.now()));
+                                wasBuilding ? "Aborted due to server restart while enrichment was in progress" : s.lastError(),
+                                s.startedAt(), Instant.now(),
+                                EnrichmentAttemptStatus.FAILED,
+                                "Aborted due to server restart while enrichment was in progress"));
                         recovered++;
                     }
                 }

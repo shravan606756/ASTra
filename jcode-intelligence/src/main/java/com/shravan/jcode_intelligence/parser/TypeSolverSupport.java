@@ -1,7 +1,9 @@
 package com.shravan.jcode_intelligence.parser;
 
 import com.github.javaparser.JavaParser;
+import com.github.javaparser.ParseResult;
 import com.github.javaparser.ParserConfiguration;
+import com.github.javaparser.ast.CompilationUnit;
 import com.github.javaparser.resolution.TypeSolver;
 import com.github.javaparser.resolution.declarations.ResolvedReferenceTypeDeclaration;
 import com.github.javaparser.resolution.model.SymbolReference;
@@ -9,11 +11,15 @@ import com.github.javaparser.symbolsolver.JavaSymbolSolver;
 import com.github.javaparser.symbolsolver.resolution.typesolvers.CombinedTypeSolver;
 import com.github.javaparser.symbolsolver.resolution.typesolvers.JavaParserTypeSolver;
 import com.github.javaparser.symbolsolver.resolution.typesolvers.ReflectionTypeSolver;
+import com.shravan.jcode_intelligence.enrichment.WorkspaceFingerprint;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.io.InputStreamReader;
+import java.nio.charset.Charset;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -246,6 +252,37 @@ public final class TypeSolverSupport {
             config.setSymbolResolver(new JavaSymbolSolver(typeSolver));
         }
         return new JavaParser(config);
+    }
+
+    /**
+     * Reads {@code file} bytes once, records the SHA-256 file digest for TOCTOU parity verification,
+     * and parses those exact same bytes with {@code javaParser} while preserving compilation-unit storage metadata.
+     */
+    public static ParseResult<CompilationUnit> parseAndDigestFile(
+            JavaParser javaParser,
+            Path workspaceRoot,
+            Path file,
+            Map<String, WorkspaceFingerprint.FileEntry> observedDigests) throws IOException {
+        Objects.requireNonNull(javaParser, "javaParser must not be null");
+        Objects.requireNonNull(file, "file must not be null");
+
+        Path absFile = file.toAbsolutePath().normalize();
+        byte[] rawBytes = Files.readAllBytes(absFile);
+        if (observedDigests != null && workspaceRoot != null) {
+            WorkspaceFingerprint.FileEntry entry = WorkspaceFingerprint.digestBytes(workspaceRoot, absFile, rawBytes);
+            observedDigests.put(entry.relativePath(), entry);
+        }
+        Charset encoding = javaParser.getParserConfiguration().getCharacterEncoding();
+        ParseResult<CompilationUnit> result;
+        try (ByteArrayInputStream bais = new ByteArrayInputStream(rawBytes);
+             InputStreamReader reader = new InputStreamReader(bais, encoding)) {
+            result = javaParser.parse(reader);
+        }
+        result.getResult().ifPresent(cu -> {
+            cu.setStorage(absFile, encoding);
+            JavaProjectParser.attachRelativePath(cu, absFile, workspaceRoot);
+        });
+        return result;
     }
 
     /**

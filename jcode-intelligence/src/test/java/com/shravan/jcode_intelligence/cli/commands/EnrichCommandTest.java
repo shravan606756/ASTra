@@ -122,6 +122,28 @@ class EnrichCommandTest {
             assertTrue(outContent.toString().contains(expectedSnippets[i]),
                     "Expected snippet for HTTP " + code + " in: " + outContent);
         }
+
+        // 409 with SOURCE_DRIFT_DETECTED & WORKSPACE_MISMATCH surface actionable re-index guidance
+        outContent.reset();
+        EnrichCommand driftCmd = new EnrichCommand(new ApiClient("http://localhost:8080") {
+            @Override
+            public EnrichResponse enrichRepository(String repositoryId, EnrichRequest request) {
+                throw new ApiException("Local files edited", 409, "SOURCE_DRIFT_DETECTED");
+            }
+        }, consoleUI, context);
+        assertEquals(CommandResult.SUCCESS, driftCmd.execute(List.of("repo-x")));
+        assertTrue(outContent.toString().contains("Workspace modified since Stage 1 indexing for 'repo-x'. Re-run 'index' before 'enrich'."));
+
+        outContent.reset();
+        EnrichCommand mismatchCmd = new EnrichCommand(new ApiClient("http://localhost:8080") {
+            @Override
+            public EnrichResponse enrichRepository(String repositoryId, EnrichRequest request) {
+                throw new ApiException("Wrong commit tree", 409, "WORKSPACE_MISMATCH");
+            }
+        }, consoleUI, context);
+        assertEquals(CommandResult.SUCCESS, mismatchCmd.execute(List.of("repo-x")));
+        assertTrue(outContent.toString().contains("Workspace mismatch for 'repo-x'"));
+        assertTrue(outContent.toString().contains("Re-index Stage 1 to analyze different source."));
     }
 
     @Test

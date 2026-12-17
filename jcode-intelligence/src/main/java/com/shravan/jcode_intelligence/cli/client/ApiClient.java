@@ -298,8 +298,22 @@ public class ApiClient {
         int status = response.statusCode();
         if (status >= 400) {
             String message = extractErrorMessage(status, response.body());
-            throw new ApiException(message, status);
+            String errorCode = extractErrorCode(response.body());
+            throw new ApiException(message, status, errorCode);
         }
+    }
+
+    static String extractErrorCode(String rawBody) {
+        if (rawBody != null && !rawBody.isBlank()) {
+            try {
+                JsonElement parsed = JsonParser.parseString(rawBody);
+                if (parsed != null && parsed.isJsonObject()) {
+                    return getNonBlankString(parsed.getAsJsonObject(), "errorCode");
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        return null;
     }
 
     static String extractErrorMessage(int statusCode, String rawBody) {

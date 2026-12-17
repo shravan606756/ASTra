@@ -2,6 +2,7 @@ package com.shravan.jcode_intelligence.enrichment;
 
 import com.shravan.jcode_intelligence.graph.CodeGraphStore;
 import com.shravan.jcode_intelligence.sparse.store.CallSiteIndexStore;
+import com.shravan.jcode_intelligence.sparse.store.LuceneGenerationStore;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -28,21 +29,38 @@ public class EnrichmentStartupRecovery {
      * @param cleanedGraphSessions    abandoned {@code STAGING} code-graph sessions purged
      * @param sweptCallSiteDirs       leftover temporary {@code stage-*} call-site directories deleted
      */
-    public record RecoverySummary(int recoveredBuildingStates, int cleanedGraphSessions, int sweptCallSiteDirs) {
+    public record RecoverySummary(
+            int recoveredBuildingStates,
+            int cleanedGraphSessions,
+            int sweptCallSiteDirs,
+            int reconciledProvenanceRepos) {
+        public RecoverySummary(int recoveredBuildingStates, int cleanedGraphSessions, int sweptCallSiteDirs) {
+            this(recoveredBuildingStates, cleanedGraphSessions, sweptCallSiteDirs, 0);
+        }
     }
 
     private final RepositoryEnrichmentStateStore repositoryEnrichmentStateStore;
     private final CodeGraphStore codeGraphStore;
     private final CallSiteIndexStore callSiteIndexStore;
+    private final LuceneGenerationStore luceneGenerationStore;
+
+    public EnrichmentStartupRecovery(
+            RepositoryEnrichmentStateStore repositoryEnrichmentStateStore,
+            CodeGraphStore codeGraphStore,
+            CallSiteIndexStore callSiteIndexStore) {
+        this(repositoryEnrichmentStateStore, codeGraphStore, callSiteIndexStore, null);
+    }
 
     @Autowired
     public EnrichmentStartupRecovery(
             @Autowired(required = false) RepositoryEnrichmentStateStore repositoryEnrichmentStateStore,
             @Autowired(required = false) CodeGraphStore codeGraphStore,
-            @Autowired(required = false) CallSiteIndexStore callSiteIndexStore) {
+            @Autowired(required = false) CallSiteIndexStore callSiteIndexStore,
+            @Autowired(required = false) LuceneGenerationStore luceneGenerationStore) {
         this.repositoryEnrichmentStateStore = repositoryEnrichmentStateStore;
         this.codeGraphStore = codeGraphStore;
         this.callSiteIndexStore = callSiteIndexStore;
+        this.luceneGenerationStore = luceneGenerationStore;
     }
 
     /**
@@ -87,11 +105,22 @@ public class EnrichmentStartupRecovery {
             }
         }
 
-        if (recoveredStates > 0 || cleanedGraph > 0 || sweptCallSites > 0) {
-            log.info(
-                    "[ENRICHMENT STARTUP RECOVERY] Recovered {} abandoned BUILDING state(s), cleaned {} orphaned graph STAGING row(s), swept {} call-site stage dir(s)",
-                    recoveredStates, cleanedGraph, sweptCallSites);
+        int reconciledProvenance = 0;
+        if (repositoryEnrichmentStateStore != null && luceneGenerationStore != null) {
+            try {
+                reconciledProvenance = Stage1ProvenanceReconciler.reconcileAll(
+                        repositoryEnrichmentStateStore, luceneGenerationStore);
+            } catch (Exception e) {
+                log.debug("Skipping Stage 1 provenance reconciliation during startup recovery (database not ready): {}",
+                        e.getMessage());
+            }
         }
-        return new RecoverySummary(recoveredStates, cleanedGraph, sweptCallSites);
+
+        if (recoveredStates > 0 || cleanedGraph > 0 || sweptCallSites > 0 || reconciledProvenance > 0) {
+            log.info(
+                    "[ENRICHMENT STARTUP RECOVERY] Recovered {} abandoned BUILDING state(s), reconciled {} repo provenance state(s), cleaned {} orphaned graph STAGING row(s), swept {} call-site stage dir(s)",
+                    recoveredStates, reconciledProvenance, cleanedGraph, sweptCallSites);
+        }
+        return new RecoverySummary(recoveredStates, cleanedGraph, sweptCallSites, reconciledProvenance);
     }
 }

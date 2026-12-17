@@ -1,8 +1,10 @@
 package com.shravan.jcode_intelligence.service.streaming;
 
 import com.shravan.jcode_intelligence.enrichment.RepositoryEnrichmentStateStore;
+import com.shravan.jcode_intelligence.enrichment.WorkspaceFingerprint;
 import com.shravan.jcode_intelligence.graph.CodeGraphService;
 import com.shravan.jcode_intelligence.model.enrichment.EnrichmentSourceType;
+import com.shravan.jcode_intelligence.model.enrichment.Stage1Provenance;
 import com.shravan.jcode_intelligence.parser.CallSiteExtractor;
 import com.shravan.jcode_intelligence.service.GitService;
 import com.shravan.jcode_intelligence.service.impl.GitServiceImpl;
@@ -31,15 +33,16 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.*;
@@ -395,6 +398,11 @@ public class StreamingIndexingService {
                 ? luceneGenerationStore.getCurrentGeneration(repoId).orElse(null)
                 : null;
 
+        if (resolvedSourceType == EnrichmentSourceType.GIT && (resolvedRevision == null || resolvedRevision.isBlank())) {
+            throw new IllegalStateException(
+                    "Non-legacy GIT Stage 1 streaming indexing requires a non-blank commitSha for repository '" + repoId + "'");
+        }
+
         LuceneGenerationStore.StagingSession sparseSession = null;
         if (luceneGenerationStore != null) {
             try {
@@ -414,6 +422,8 @@ public class StreamingIndexingService {
         String stagedSparseGenId = (sparseSession != null) ? sparseSession.getGenerationName() : null;
         boolean jobRegistered = false;
         boolean sparsePublished = false;
+        boolean stateRecorded = false;
+        Stage1Provenance stage1Provenance = null;
 
         Semaphore semaphore = new Semaphore(configuredWorkers);
         AtomicReference<Throwable> firstFailureRef = new AtomicReference<>();
@@ -531,22 +541,41 @@ public class StreamingIndexingService {
 
             // Publish sparse generation after dense persistence
             if (sparseSession != null && luceneGenerationStore != null) {
+                if (stagedSparseGenId != null) {
+                    WorkspaceFingerprint.Result fpResult = computeStreamingFingerprintBestEffort(projectRoot);
+                    String workspaceFingerprint = fpResult != null ? fpResult.fingerprint() : null;
+                    int indexedFileCount = fpResult != null ? fpResult.fileCount() : processedFiles;
+                    stage1Provenance = new Stage1Provenance(
+                            stagedSparseGenId,
+                            resolvedSourceType,
+                            resolvedSourceLocation,
+                            resolvedBranch,
+                            resolvedRevision,
+                            workspaceFingerprint,
+                            indexedFileCount,
+                            Instant.now());
+                    stage1Provenance.validateForPublication(stagedSparseGenId);
+                    sparseSession.setProvenance(stage1Provenance);
+                }
                 try {
                     luceneGenerationStore.publishGeneration(sparseSession);
                     sparsePublished = true;
                     log.info("[STREAMING SPARSE PUBLISH COMPLETE] Published sparse generation '{}' for repository '{}'",
                             sparseSession.getGenerationName(), repoId);
                     sparseSession = null;
+                    if (stage1Provenance != null) {
+                        recordStage1PublishedSafely(repoId, stage1Provenance);
+                        stateRecorded = true;
+                    }
                 } catch (Exception e) {
                     SparseLiveState sparseState = assessStreamingSparseLiveState(
                             repoId, stagedSparseGenId, sparsePublished, stagedSparseSession);
                     if (sparseState == SparseLiveState.LIVE) {
                         sparsePublished = true;
                         sparseSession = null;
-                        if (stagedSparseGenId != null) {
-                            recordStage1PublishedSafely(
-                                    repoId, stagedSparseGenId, resolvedSourceType, resolvedSourceLocation,
-                                    resolvedBranch, resolvedRevision);
+                        if (!stateRecorded && stage1Provenance != null) {
+                            recordStage1PublishedSafely(repoId, stage1Provenance);
+                            stateRecorded = true;
                         }
                         log.warn("[STREAMING SPARSE POST-PUBLISH WARNING] Failure after sparse generation '{}' became live for '{}'; retaining live stores: {}",
                                 stagedSparseGenId, repoId, e.getMessage(), e);
@@ -569,10 +598,9 @@ public class StreamingIndexingService {
                 }
             }
 
-            if (sparsePublished && stagedSparseGenId != null) {
-                recordStage1PublishedSafely(
-                        repoId, stagedSparseGenId, resolvedSourceType, resolvedSourceLocation,
-                        resolvedBranch, resolvedRevision);
+            if (sparsePublished && !stateRecorded && stage1Provenance != null) {
+                recordStage1PublishedSafely(repoId, stage1Provenance);
+                stateRecorded = true;
             }
 
             // Post-success cleanup for re-indexing: remove obsolete dense rows from previous runs
@@ -1012,15 +1040,39 @@ public class StreamingIndexingService {
         }
     }
 
-    private void recordStage1PublishedSafely(String repoId,
-                                              String sparseGenId,
-                                              EnrichmentSourceType sourceType,
-                                              String sourceLocation,
-                                              String gitBranch,
-                                              String commitSha) {
-        if (repositoryEnrichmentStateStore != null) {
+    private WorkspaceFingerprint.Result computeStreamingFingerprintBestEffort(Path projectRoot) {
+        if (projectRoot == null || !Files.isDirectory(projectRoot)) {
+            return null;
+        }
+        try {
+            return WorkspaceFingerprint.compute(projectRoot);
+        } catch (Exception e) {
+            log.debug("Skipping streaming workspace fingerprint for '{}': {}", projectRoot, e.getMessage());
+            return null;
+        }
+    }
+
+    private void recordStage1PublishedSafely(String repoId, Stage1Provenance provenance) {
+        if (repositoryEnrichmentStateStore == null || provenance == null) {
+            return;
+        }
+        if (provenance.workspaceFingerprint() != null) {
             repositoryEnrichmentStateStore.recordStage1PublishedSafely(
-                    repoId, sparseGenId, sourceType, sourceLocation, gitBranch, commitSha);
+                    repoId,
+                    provenance.sparseGenerationId(),
+                    provenance.sourceType(),
+                    provenance.location(),
+                    provenance.branch(),
+                    provenance.commitSha(),
+                    provenance.workspaceFingerprint());
+        } else {
+            repositoryEnrichmentStateStore.recordStage1PublishedSafely(
+                    repoId,
+                    provenance.sparseGenerationId(),
+                    provenance.sourceType(),
+                    provenance.location(),
+                    provenance.branch(),
+                    provenance.commitSha());
         }
     }
 }

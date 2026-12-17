@@ -1,8 +1,10 @@
 package com.shravan.jcode_intelligence.enrichment;
 
+import com.shravan.jcode_intelligence.model.enrichment.EnrichmentAttemptStatus;
 import com.shravan.jcode_intelligence.model.enrichment.EnrichmentSourceType;
 import com.shravan.jcode_intelligence.model.enrichment.EnrichmentStatus;
 import com.shravan.jcode_intelligence.model.enrichment.RepositoryEnrichmentState;
+import com.shravan.jcode_intelligence.model.enrichment.Stage1Provenance;
 import jakarta.annotation.PostConstruct;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -22,13 +24,12 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * ACID PostgreSQL store tracking repository Stage 1 provenance and Stage 2 structural
- * enrichment status ({@code ABSENT}, {@code BUILDING}, {@code READY}, {@code DEGRADED}, {@code FAILED})
- * fenced against stale {@code sparse_generation_id} transitions.
+ * enrichment status ({@code ABSENT}, {@code BUILDING}, {@code READY}, {@code DEGRADED},
+ * {@code FAILED}, {@code PROVENANCE_MISSING}) fenced against stale {@code sparse_generation_id} transitions.
  */
 @Repository
 public class RepositoryEnrichmentStateStore {
@@ -45,10 +46,13 @@ public class RepositoryEnrichmentStateStore {
                 source_location TEXT,
                 git_branch VARCHAR(255),
                 commit_sha VARCHAR(128),
+                workspace_fingerprint VARCHAR(128),
                 enrichment_status VARCHAR(32) NOT NULL,
                 call_sites_generation_id VARCHAR(255),
                 graph_generation_id VARCHAR(255),
                 last_error TEXT,
+                attempt_status VARCHAR(32),
+                attempt_error TEXT,
                 started_at TIMESTAMPTZ,
                 updated_at TIMESTAMPTZ NOT NULL
             )
@@ -58,10 +62,13 @@ public class RepositoryEnrichmentStateStore {
             "ALTER TABLE repository_enrichment_state ADD COLUMN IF NOT EXISTS source_location TEXT",
             "ALTER TABLE repository_enrichment_state ADD COLUMN IF NOT EXISTS git_branch VARCHAR(255)",
             "ALTER TABLE repository_enrichment_state ADD COLUMN IF NOT EXISTS commit_sha VARCHAR(128)",
+            "ALTER TABLE repository_enrichment_state ADD COLUMN IF NOT EXISTS workspace_fingerprint VARCHAR(128)",
             "ALTER TABLE repository_enrichment_state ADD COLUMN IF NOT EXISTS enrichment_status VARCHAR(32)",
             "ALTER TABLE repository_enrichment_state ADD COLUMN IF NOT EXISTS call_sites_generation_id VARCHAR(255)",
             "ALTER TABLE repository_enrichment_state ADD COLUMN IF NOT EXISTS graph_generation_id VARCHAR(255)",
             "ALTER TABLE repository_enrichment_state ADD COLUMN IF NOT EXISTS last_error TEXT",
+            "ALTER TABLE repository_enrichment_state ADD COLUMN IF NOT EXISTS attempt_status VARCHAR(32)",
+            "ALTER TABLE repository_enrichment_state ADD COLUMN IF NOT EXISTS attempt_error TEXT",
             "ALTER TABLE repository_enrichment_state ADD COLUMN IF NOT EXISTS started_at TIMESTAMPTZ",
             "ALTER TABLE repository_enrichment_state ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ"
     );
@@ -70,7 +77,6 @@ public class RepositoryEnrichmentStateStore {
     private final TransactionTemplate transactionTemplate;
     private final AtomicBoolean schemaInitialized = new AtomicBoolean(false);
     private final Object schemaLock = new Object();
-    private final ConcurrentHashMap<String, RepositoryEnrichmentState> pendingStage1Provenance = new ConcurrentHashMap<>();
 
     @Autowired
     public RepositoryEnrichmentStateStore(
@@ -143,41 +149,102 @@ public class RepositoryEnrichmentStateStore {
                                       String sourceLocation,
                                       String gitBranch,
                                       String commitSha) {
+        recordStage1PublishedInternal(
+                repositoryId, sparseGenerationId, sourceType, sourceLocation, gitBranch, commitSha, null);
+    }
+
+    /**
+     * Atomically upserts Stage 1 publication metadata (including {@code workspaceFingerprint})
+     * and resets Stage 2 enrichment status to {@code ABSENT}.
+     */
+    public void recordStage1Published(String repositoryId,
+                                      String sparseGenerationId,
+                                      EnrichmentSourceType sourceType,
+                                      String sourceLocation,
+                                      String gitBranch,
+                                      String commitSha,
+                                      String workspaceFingerprint) {
+        if (trimToNull(workspaceFingerprint) == null) {
+            recordStage1Published(
+                    repositoryId, sparseGenerationId, sourceType, sourceLocation, gitBranch, commitSha);
+            return;
+        }
+        recordStage1PublishedInternal(
+                repositoryId, sparseGenerationId, sourceType, sourceLocation, gitBranch, commitSha,
+                workspaceFingerprint);
+    }
+
+    /**
+     * Atomically upserts Stage 1 publication metadata strictly from a durable {@link Stage1Provenance} manifest.
+     */
+    public void recordStage1Published(String repositoryId, Stage1Provenance provenance) {
+        if (provenance == null) {
+            throw new IllegalArgumentException("provenance must not be null");
+        }
+        recordStage1Published(
+                repositoryId,
+                provenance.sparseGenerationId(),
+                provenance.sourceType(),
+                provenance.location(),
+                provenance.branch(),
+                provenance.commitSha(),
+                provenance.workspaceFingerprint());
+    }
+
+    private void recordStage1PublishedInternal(String repositoryId,
+                                               String sparseGenerationId,
+                                               EnrichmentSourceType sourceType,
+                                               String sourceLocation,
+                                               String gitBranch,
+                                               String commitSha,
+                                               String workspaceFingerprint) {
         String repo = requireNonBlank(repositoryId, "repositoryId");
         String sparseGen = trimToNull(sparseGenerationId);
         String srcType = sourceType != null ? sourceType.name() : null;
         String srcLoc = trimToNull(sourceLocation);
         String branch = trimToNull(gitBranch);
         String sha = trimToNull(commitSha);
+        String fingerprint = trimToNull(workspaceFingerprint);
+
+        if (sourceType == EnrichmentSourceType.GIT && sha == null) {
+            throw new IllegalArgumentException(
+                    "Non-legacy GIT Stage 1 provenance requires a non-blank commitSha for repository '" + repo + "'");
+        }
 
         ensureSchema();
         inTransactionVoid(() -> jdbcTemplate.update(
                 """
                 INSERT INTO repository_enrichment_state (
                     repository_id, sparse_generation_id, source_type, source_location,
-                    git_branch, commit_sha, enrichment_status,
-                    call_sites_generation_id, graph_generation_id, last_error, started_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, 'ABSENT', NULL, NULL, NULL, NULL, NOW())
+                    git_branch, commit_sha, workspace_fingerprint, enrichment_status,
+                    call_sites_generation_id, graph_generation_id, last_error,
+                    attempt_status, attempt_error, started_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'ABSENT', NULL, NULL, NULL, 'IDLE', NULL, NULL, NOW())
                 ON CONFLICT (repository_id) DO UPDATE SET
                     sparse_generation_id = EXCLUDED.sparse_generation_id,
                     source_type = EXCLUDED.source_type,
                     source_location = EXCLUDED.source_location,
                     git_branch = EXCLUDED.git_branch,
                     commit_sha = EXCLUDED.commit_sha,
+                    workspace_fingerprint = EXCLUDED.workspace_fingerprint,
                     enrichment_status = 'ABSENT',
                     call_sites_generation_id = NULL,
                     graph_generation_id = NULL,
                     last_error = NULL,
+                    attempt_status = 'IDLE',
+                    attempt_error = NULL,
                     started_at = NULL,
                     updated_at = NOW()
                 """,
-                repo, sparseGen, srcType, srcLoc, branch, sha
+                repo, sparseGen, srcType, srcLoc, branch, sha, fingerprint
         ));
-        pendingStage1Provenance.remove(repo);
     }
 
     /**
-     * Atomically acquires the {@code BUILDING} state transition for {@code expectedSparseGenerationId}.
+     * Atomically acquires the {@code BUILDING} attempt lock for {@code expectedSparseGenerationId}.
+     * Reader-facing {@code enrichment_status} transitions to {@code BUILDING} only when no published
+     * {@code READY} or {@code DEGRADED} enrichment already exists for {@code expectedSparseGenerationId};
+     * otherwise only {@code attempt_status} / {@code attempt_error} are updated so published reads remain usable.
      *
      * @return {@code true} if transitioned from non-{@code BUILDING} on matching {@code sparse_generation_id}
      */
@@ -194,13 +261,22 @@ public class RepositoryEnrichmentStateStore {
         Integer updated = inTransaction(() -> jdbcTemplate.update(
                 """
                 UPDATE repository_enrichment_state
-                SET enrichment_status = 'BUILDING',
+                SET enrichment_status = CASE
+                        WHEN enrichment_status IN ('READY', 'DEGRADED') THEN enrichment_status
+                        ELSE 'BUILDING'
+                    END,
+                    last_error = CASE
+                        WHEN enrichment_status IN ('READY', 'DEGRADED') THEN last_error
+                        ELSE NULL
+                    END,
+                    attempt_status = 'BUILDING',
+                    attempt_error = NULL,
                     started_at = NOW(),
-                    updated_at = NOW(),
-                    last_error = NULL
+                    updated_at = NOW()
                 WHERE repository_id = ?
                   AND sparse_generation_id = ?
                   AND enrichment_status <> 'BUILDING'
+                  AND COALESCE(attempt_status, 'IDLE') <> 'BUILDING'
                 """,
                 repo, expected
         ));
@@ -241,17 +317,22 @@ public class RepositoryEnrichmentStateStore {
                     call_sites_generation_id = ?,
                     graph_generation_id = ?,
                     last_error = ?,
+                    attempt_status = 'SUCCEEDED',
+                    attempt_error = ?,
                     updated_at = NOW()
                 WHERE repository_id = ?
                   AND sparse_generation_id = ?
                 """,
-                finalStatus.name(), csGen, graphGen, note, repo, expected
+                finalStatus.name(), csGen, graphGen, note, note, repo, expected
         ));
         return updated != null && updated == 1;
     }
 
     /**
-     * Atomically records Stage 2 failure as {@code FAILED} only when {@code sparse_generation_id} matches.
+     * Atomically records Stage 2 attempt failure when {@code sparse_generation_id} matches.
+     * Preserves already-published {@code READY}/{@code DEGRADED} readiness and generation IDs,
+     * updating only {@code attempt_status} and {@code attempt_error}; otherwise transitions
+     * {@code enrichment_status} to {@code FAILED}.
      */
     public boolean markFailed(String repositoryId, String expectedSparseGenerationId, String errorMessage) {
         if (jdbcTemplate == null) {
@@ -272,13 +353,21 @@ public class RepositoryEnrichmentStateStore {
         Integer updated = inTransaction(() -> jdbcTemplate.update(
                 """
                 UPDATE repository_enrichment_state
-                SET enrichment_status = 'FAILED',
-                    last_error = ?,
+                SET enrichment_status = CASE
+                        WHEN enrichment_status IN ('READY', 'DEGRADED') THEN enrichment_status
+                        ELSE 'FAILED'
+                    END,
+                    last_error = CASE
+                        WHEN enrichment_status IN ('READY', 'DEGRADED') THEN last_error
+                        ELSE ?
+                    END,
+                    attempt_status = 'FAILED',
+                    attempt_error = ?,
                     updated_at = NOW()
                 WHERE repository_id = ?
                   AND sparse_generation_id = ?
                 """,
-                safeErr, repo, expected
+                safeErr, safeErr, repo, expected
         ));
         return updated != null && updated == 1;
     }
@@ -298,8 +387,8 @@ public class RepositoryEnrichmentStateStore {
         List<RepositoryEnrichmentState> rows = jdbcTemplate.query(
                 """
                 SELECT repository_id, sparse_generation_id, source_type, source_location,
-                       git_branch, commit_sha, enrichment_status, call_sites_generation_id,
-                       graph_generation_id, last_error, started_at, updated_at
+                       git_branch, commit_sha, workspace_fingerprint, enrichment_status, call_sites_generation_id,
+                       graph_generation_id, last_error, attempt_status, attempt_error, started_at, updated_at
                 FROM repository_enrichment_state
                 WHERE repository_id = ?
                 """,
@@ -316,15 +405,6 @@ public class RepositoryEnrichmentStateStore {
      */
     public EnrichmentStatus getEffectiveStatus(String repositoryId, String liveSparseGenerationId) {
         Optional<RepositoryEnrichmentState> stateOpt = findByRepositoryId(repositoryId);
-        String repo = trimToNull(repositoryId);
-        if (repo != null && pendingStage1Provenance != null) {
-            RepositoryEnrichmentState pending = pendingStage1Provenance.get(repo);
-            if (pending != null) {
-                if (stateOpt.isEmpty() || !java.util.Objects.equals(stateOpt.get().sparseGenerationId(), pending.sparseGenerationId())) {
-                    return EnrichmentStatus.ABSENT;
-                }
-            }
-        }
         if (stateOpt.isEmpty()) {
             return EnrichmentStatus.ABSENT;
         }
@@ -337,7 +417,9 @@ public class RepositoryEnrichmentStateStore {
     }
 
     /**
-     * Transitions any orphaned {@code BUILDING} rows left behind by a prior server crash to {@code FAILED}.
+     * Transitions any orphaned {@code BUILDING} states left behind by a prior server crash to {@code FAILED},
+     * while preserving already-published {@code READY}/{@code DEGRADED} rows and settling their
+     * {@code attempt_status} to {@code FAILED}.
      */
     public int recoverAbandonedBuildingStates() {
         if (jdbcTemplate == null) {
@@ -347,10 +429,20 @@ public class RepositoryEnrichmentStateStore {
         Integer recovered = inTransaction(() -> jdbcTemplate.update(
                 """
                 UPDATE repository_enrichment_state
-                SET enrichment_status = 'FAILED',
-                    last_error = 'Aborted due to server restart while enrichment was in progress',
+                SET enrichment_status = CASE
+                        WHEN enrichment_status = 'BUILDING' THEN 'FAILED'
+                        ELSE enrichment_status
+                    END,
+                    last_error = CASE
+                        WHEN enrichment_status = 'BUILDING'
+                            THEN 'Aborted due to server restart while enrichment was in progress'
+                        ELSE last_error
+                    END,
+                    attempt_status = 'FAILED',
+                    attempt_error = 'Aborted due to server restart while enrichment was in progress',
                     updated_at = NOW()
                 WHERE enrichment_status = 'BUILDING'
+                   OR attempt_status = 'BUILDING'
                 """
         ));
         return recovered != null ? recovered : 0;
@@ -365,7 +457,6 @@ public class RepositoryEnrichmentStateStore {
         if (repo == null) {
             return 0;
         }
-        pendingStage1Provenance.remove(repo);
         if (jdbcTemplate == null) {
             return 0;
         }
@@ -406,6 +497,10 @@ public class RepositoryEnrichmentStateStore {
         EnrichmentStatus status = rawStatus != null
                 ? EnrichmentStatus.valueOf(rawStatus.toUpperCase(Locale.ROOT))
                 : EnrichmentStatus.ABSENT;
+        String rawAttemptStatus = trimToNull(rs.getString("attempt_status"));
+        EnrichmentAttemptStatus attemptStatus = rawAttemptStatus != null
+                ? EnrichmentAttemptStatus.valueOf(rawAttemptStatus.toUpperCase(Locale.ROOT))
+                : defaultAttemptStatusFor(status);
         return new RepositoryEnrichmentState(
                 rs.getString("repository_id"),
                 rs.getString("sparse_generation_id"),
@@ -413,13 +508,28 @@ public class RepositoryEnrichmentStateStore {
                 rs.getString("source_location"),
                 rs.getString("git_branch"),
                 rs.getString("commit_sha"),
+                rs.getString("workspace_fingerprint"),
                 status,
                 rs.getString("call_sites_generation_id"),
                 rs.getString("graph_generation_id"),
                 rs.getString("last_error"),
                 toInstant(rs.getTimestamp("started_at")),
-                toInstant(rs.getTimestamp("updated_at"))
+                toInstant(rs.getTimestamp("updated_at")),
+                attemptStatus,
+                rs.getString("attempt_error")
         );
+    }
+
+    private static EnrichmentAttemptStatus defaultAttemptStatusFor(EnrichmentStatus status) {
+        if (status == null) {
+            return EnrichmentAttemptStatus.IDLE;
+        }
+        return switch (status) {
+            case BUILDING -> EnrichmentAttemptStatus.BUILDING;
+            case READY, DEGRADED -> EnrichmentAttemptStatus.SUCCEEDED;
+            case FAILED -> EnrichmentAttemptStatus.FAILED;
+            case ABSENT, PROVENANCE_MISSING -> EnrichmentAttemptStatus.IDLE;
+        };
     }
 
     private static Instant toInstant(Timestamp ts) {
@@ -458,8 +568,8 @@ public class RepositoryEnrichmentStateStore {
     }
 
     /**
-     * Best-effort Stage 1 state recording used by indexing pipelines so enrichment state persistence
-     * never obscures or rolls back a live sparse/dense publication.
+     * Best-effort Stage 1 state recording used by indexing pipelines so transient database failures
+     * never obscure a live sparse publication whose durable {@code provenance.json} manifest is already on disk.
      */
     public void recordStage1PublishedSafely(String repositoryId,
                                             String sparseGenerationId,
@@ -467,61 +577,127 @@ public class RepositoryEnrichmentStateStore {
                                             String sourceLocation,
                                             String gitBranch,
                                             String commitSha) {
+        recordStage1PublishedSafely(
+                repositoryId, sparseGenerationId, sourceType, sourceLocation, gitBranch, commitSha, null);
+    }
+
+    /**
+     * Best-effort Stage 1 state recording including {@code workspaceFingerprint}.
+     */
+    public void recordStage1PublishedSafely(String repositoryId,
+                                            String sparseGenerationId,
+                                            EnrichmentSourceType sourceType,
+                                            String sourceLocation,
+                                            String gitBranch,
+                                            String commitSha,
+                                            String workspaceFingerprint) {
         try {
-            recordStage1Published(repositoryId, sparseGenerationId, sourceType, sourceLocation, gitBranch, commitSha);
+            recordStage1Published(
+                    repositoryId, sparseGenerationId, sourceType, sourceLocation, gitBranch, commitSha,
+                    workspaceFingerprint);
         } catch (Exception e) {
-            String repo = trimToNull(repositoryId);
-            String sparseGen = trimToNull(sparseGenerationId);
-            if (repo != null && sparseGen != null) {
-                pendingStage1Provenance.put(repo, new RepositoryEnrichmentState(
-                        repo,
-                        sparseGen,
-                        sourceType,
-                        trimToNull(sourceLocation),
-                        trimToNull(gitBranch),
-                        trimToNull(commitSha),
-                        EnrichmentStatus.ABSENT,
-                        null,
-                        null,
-                        "Pending Stage 1 provenance retry after write failure: " + e.getMessage(),
-                        null,
-                        Instant.now()));
-            }
-            log.warn("Best-effort Stage 1 enrichment state recording failed for '{}' ({}); retained pending provenance for enrichment recovery: {}",
+            log.warn("Best-effort Stage 1 enrichment state DB write failed for '{}' ({}); durable Lucene provenance manifest remains authoritative for recovery: {}",
                     repositoryId, sparseGenerationId, e.getMessage());
         }
     }
 
     /**
-     * Retries persisting any buffered Stage 1 provenance left behind by a transient database failure
-     * when its {@code sparseGenerationId} matches {@code liveSparseGenerationId}.
-     *
-     * @return refreshed database state if pending provenance was persisted, otherwise empty
+     * Best-effort Stage 1 state recording strictly from a durable {@link Stage1Provenance} manifest.
      */
-    public Optional<RepositoryEnrichmentState> flushPendingStage1ProvenanceIfMatching(
-            String repositoryId, String liveSparseGenerationId) {
-        String repo = trimToNull(repositoryId);
-        String liveGen = trimToNull(liveSparseGenerationId);
-        if (repo == null || liveGen == null) {
-            return Optional.empty();
+    public void recordStage1PublishedSafely(String repositoryId, Stage1Provenance provenance) {
+        if (provenance == null) {
+            return;
         }
-        RepositoryEnrichmentState pending = pendingStage1Provenance.get(repo);
-        if (pending == null) {
-            return Optional.empty();
+        recordStage1PublishedSafely(
+                repositoryId,
+                provenance.sparseGenerationId(),
+                provenance.sourceType(),
+                provenance.location(),
+                provenance.branch(),
+                provenance.commitSha(),
+                provenance.workspaceFingerprint());
+    }
+
+    /**
+     * Marks a repository fail-closed as {@code PROVENANCE_MISSING} for {@code activeSparseGenerationId}
+     * without copying any source origin fields from any older generation row.
+     */
+    public void markProvenanceMissing(String repositoryId, String activeSparseGenerationId, String errorMessage) {
+        if (jdbcTemplate == null) {
+            return;
         }
-        if (!liveGen.equals(pending.sparseGenerationId())) {
-            pendingStage1Provenance.remove(repo, pending);
-            return Optional.empty();
+        String repo = requireNonBlank(repositoryId, "repositoryId");
+        String sparseGen = requireNonBlank(activeSparseGenerationId, "activeSparseGenerationId");
+        String safeErr = trimToNull(errorMessage);
+        if (safeErr == null) {
+            safeErr = "Missing durable Stage 1 provenance manifest for sparse generation '" + sparseGen
+                    + "'; re-index Stage 1 to restore provenance.";
         }
-        recordStage1Published(
-                repo,
-                pending.sparseGenerationId(),
-                pending.sourceType(),
-                pending.sourceLocation(),
-                pending.gitBranch(),
-                pending.commitSha());
-        pendingStage1Provenance.remove(repo, pending);
-        return findByRepositoryId(repo);
+        final String errFinal = safeErr;
+        ensureSchema();
+        inTransactionVoid(() -> {
+            int updated = jdbcTemplate.update(
+                    """
+                    UPDATE repository_enrichment_state
+                    SET sparse_generation_id = ?,
+                        source_type = NULL,
+                        source_location = NULL,
+                        git_branch = NULL,
+                        commit_sha = NULL,
+                        workspace_fingerprint = NULL,
+                        enrichment_status = 'PROVENANCE_MISSING',
+                        call_sites_generation_id = NULL,
+                        graph_generation_id = NULL,
+                        last_error = ?,
+                        attempt_status = 'IDLE',
+                        attempt_error = NULL,
+                        started_at = NULL,
+                        updated_at = NOW()
+                    WHERE repository_id = ?
+                    """,
+                    sparseGen, errFinal, repo
+            );
+            if (updated == 0) {
+                jdbcTemplate.update(
+                        """
+                        INSERT INTO repository_enrichment_state (
+                            repository_id, sparse_generation_id, source_type, source_location,
+                            git_branch, commit_sha, workspace_fingerprint, enrichment_status,
+                            call_sites_generation_id, graph_generation_id, last_error,
+                            attempt_status, attempt_error, started_at, updated_at
+                        ) VALUES (?, ?, NULL, NULL, NULL, NULL, NULL, 'PROVENANCE_MISSING', NULL, NULL, ?, 'IDLE', NULL, NULL, NOW())
+                        ON CONFLICT (repository_id) DO UPDATE SET
+                            sparse_generation_id = EXCLUDED.sparse_generation_id,
+                            source_type = NULL,
+                            source_location = NULL,
+                            git_branch = NULL,
+                            commit_sha = NULL,
+                            workspace_fingerprint = NULL,
+                            enrichment_status = 'PROVENANCE_MISSING',
+                            call_sites_generation_id = NULL,
+                            graph_generation_id = NULL,
+                            last_error = EXCLUDED.last_error,
+                            attempt_status = 'IDLE',
+                            attempt_error = NULL,
+                            started_at = NULL,
+                            updated_at = NOW()
+                        """,
+                        repo, sparseGen, errFinal
+                );
+            }
+        });
+    }
+
+    /**
+     * Best-effort {@code PROVENANCE_MISSING} transition for recovery paths.
+     */
+    public void markProvenanceMissingSafely(String repositoryId, String activeSparseGenerationId, String errorMessage) {
+        try {
+            markProvenanceMissing(repositoryId, activeSparseGenerationId, errorMessage);
+        } catch (Exception e) {
+            log.warn("Best-effort PROVENANCE_MISSING transition failed for '{}' ({}): {}",
+                    repositoryId, activeSparseGenerationId, e.getMessage());
+        }
     }
 
     /**

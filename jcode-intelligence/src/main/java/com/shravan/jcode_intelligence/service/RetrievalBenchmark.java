@@ -407,7 +407,8 @@ public class RetrievalBenchmark {
         EnrichmentStatus status = repositoryEnrichmentStateStore.getEffectiveStatus(resolvedRepo, liveSparseGen);
         if (status == EnrichmentStatus.ABSENT
                 || status == EnrichmentStatus.FAILED
-                || status == EnrichmentStatus.BUILDING) {
+                || status == EnrichmentStatus.BUILDING
+                || status == EnrichmentStatus.PROVENANCE_MISSING) {
             throw new IllegalStateException(
                     "Stage 2 structural enrichment has not been built for repository '" + resolvedRepo
                             + "' (status=" + status + "). Run structural enrichment first or benchmark with --no-graph.");

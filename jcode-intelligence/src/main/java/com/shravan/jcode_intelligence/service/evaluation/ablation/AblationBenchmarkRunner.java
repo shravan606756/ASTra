@@ -203,7 +203,8 @@ public class AblationBenchmarkRunner {
             EnrichmentStatus status = repositoryEnrichmentStateStore.getEffectiveStatus(repoId, liveSparseGen);
             if (status == EnrichmentStatus.ABSENT
                     || status == EnrichmentStatus.FAILED
-                    || status == EnrichmentStatus.BUILDING) {
+                    || status == EnrichmentStatus.BUILDING
+                    || status == EnrichmentStatus.PROVENANCE_MISSING) {
                 throw new GenerationInvariantException(
                         "Stage 2 structural enrichment has not been built for repository '" + repoId
                                 + "' (status=" + status + "). Run structural enrichment before evaluating arms requiring call-sites or code-graph (A6-A10).");

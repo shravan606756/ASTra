@@ -9,5 +9,6 @@ public enum EnrichmentStatus {
     BUILDING,
     READY,
     DEGRADED,
-    FAILED
+    FAILED,
+    PROVENANCE_MISSING
 }

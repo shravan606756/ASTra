@@ -7,6 +7,7 @@ import com.shravan.jcode_intelligence.converter.DocumentConverter;
 import com.shravan.jcode_intelligence.dto.response.EnrichResponse;
 import com.shravan.jcode_intelligence.graph.CodeGraphService;
 import com.shravan.jcode_intelligence.graph.CodeGraphStore;
+import com.shravan.jcode_intelligence.model.enrichment.EnrichmentAttemptStatus;
 import com.shravan.jcode_intelligence.model.enrichment.EnrichmentSourceType;
 import com.shravan.jcode_intelligence.model.enrichment.EnrichmentStatus;
 import com.shravan.jcode_intelligence.model.enrichment.RepositoryEnrichmentState;
@@ -137,12 +138,55 @@ class RepositoryEnrichmentStateStoreTest {
         // 5. Stage 1 advancing to sparse-2 automatically makes effective status ABSENT for sparse-2
         assertEquals(EnrichmentStatus.ABSENT, store.getEffectiveStatus("repo-a", "sparse-2"));
 
-        // 6. markFailed fenced by sparseGenerationId
+        // 6. markFailed fenced by sparseGenerationId and preserves READY status while recording attempt failure
         assertFalse(store.markFailed("repo-a", "sparse-other", "boom"));
         assertEquals(EnrichmentStatus.READY, store.findByRepositoryId("repo-a").orElseThrow().enrichmentStatus());
         assertTrue(store.markFailed("repo-a", "sparse-1", "disk full"));
-        assertEquals(EnrichmentStatus.FAILED, store.findByRepositoryId("repo-a").orElseThrow().enrichmentStatus());
-        assertEquals("disk full", store.findByRepositoryId("repo-a").orElseThrow().lastError());
+        RepositoryEnrichmentState failedRetry = store.findByRepositoryId("repo-a").orElseThrow();
+        assertEquals(EnrichmentStatus.READY, failedRetry.enrichmentStatus(),
+                "markFailed on already-READY row must preserve reader-facing READY status");
+        assertEquals("cs-2", failedRetry.callSitesGenerationId());
+        assertEquals("g-2", failedRetry.graphGenerationId());
+        assertEquals(EnrichmentAttemptStatus.FAILED, failedRetry.attemptStatus());
+        assertEquals("disk full", failedRetry.attemptError());
+        assertNull(failedRetry.lastError());
+
+        // 6b. Retry tryMarkBuilding on READY preserves READY, enforces BUILDING exclusion, and recovers retry crash without demoting READY
+        assertTrue(store.tryMarkBuilding("repo-a", "sparse-1"));
+        assertFalse(store.tryMarkBuilding("repo-a", "sparse-1"),
+                "Concurrent retry must be rejected while attempt_status is BUILDING");
+        RepositoryEnrichmentState retryingReady = store.findByRepositoryId("repo-a").orElseThrow();
+        assertEquals(EnrichmentStatus.READY, retryingReady.enrichmentStatus());
+        assertEquals("cs-2", retryingReady.callSitesGenerationId());
+        assertEquals("g-2", retryingReady.graphGenerationId());
+        assertEquals(EnrichmentAttemptStatus.BUILDING, retryingReady.attemptStatus());
+        assertNull(retryingReady.attemptError());
+
+        assertEquals(1, store.recoverAbandonedBuildingStates());
+        RepositoryEnrichmentState recoveredReady = store.findByRepositoryId("repo-a").orElseThrow();
+        assertEquals(EnrichmentStatus.READY, recoveredReady.enrichmentStatus(),
+                "Restart recovery on retry must preserve READY");
+        assertEquals(EnrichmentAttemptStatus.FAILED, recoveredReady.attemptStatus());
+        assertTrue(recoveredReady.attemptError().contains("Aborted due to server restart"));
+
+        assertTrue(store.tryMarkBuilding("repo-a", "sparse-1"));
+        assertTrue(store.markCompleted("repo-a", "sparse-1", EnrichmentStatus.READY, "cs-3", "g-3", null));
+        RepositoryEnrichmentState completedRetry = store.findByRepositoryId("repo-a").orElseThrow();
+        assertEquals(EnrichmentStatus.READY, completedRetry.enrichmentStatus());
+        assertEquals("cs-3", completedRetry.callSitesGenerationId());
+        assertEquals("g-3", completedRetry.graphGenerationId());
+        assertEquals(EnrichmentAttemptStatus.SUCCEEDED, completedRetry.attemptStatus());
+        assertNull(completedRetry.attemptError());
+
+        // Fresh unenriched repo marks enrichment_status FAILED on markFailed
+        store.recordStage1Published("repo-unready", "sparse-u1", EnrichmentSourceType.LOCAL, "/tmp/u", null, null);
+        assertTrue(store.markFailed("repo-unready", "sparse-u1", "first build failed"));
+        RepositoryEnrichmentState failedFirst = store.findByRepositoryId("repo-unready").orElseThrow();
+        assertEquals(EnrichmentStatus.FAILED, failedFirst.enrichmentStatus());
+        assertEquals("first build failed", failedFirst.lastError());
+        assertEquals(EnrichmentAttemptStatus.FAILED, failedFirst.attemptStatus());
+        assertEquals("first build failed", failedFirst.attemptError());
+        assertEquals(1, store.deleteByRepositoryId("repo-unready"));
 
         // 7. Fresh Stage 1 publish resets status to ABSENT and clears old Stage 2 IDs/errors
         store.recordStage1Published("repo-a", "sparse-2", EnrichmentSourceType.LOCAL, "/tmp/repo-a", null, null);
@@ -161,6 +205,21 @@ class RepositoryEnrichmentStateStoreTest {
         assertEquals(EnrichmentStatus.FAILED, recoveredA.enrichmentStatus());
         assertTrue(recoveredA.lastError().contains("Aborted due to server restart"));
         assertEquals(EnrichmentStatus.ABSENT, store.findByRepositoryId("repo-b").orElseThrow().enrichmentStatus());
+
+        // 8b. Non-legacy GIT without commitSha rejected; workspaceFingerprint & PROVENANCE_MISSING persist cleanly
+        assertThrows(IllegalArgumentException.class, () ->
+                store.recordStage1Published("repo-git-bad", "sparse-g1", EnrichmentSourceType.GIT,
+                        "https://github.com/org/bad.git", "main", " "));
+        store.recordStage1Published("repo-fp", "sparse-fp1", EnrichmentSourceType.LOCAL,
+                "/tmp/repo-fp", null, null, "fp-sha256-abc");
+        assertEquals("fp-sha256-abc", store.findByRepositoryId("repo-fp").orElseThrow().workspaceFingerprint());
+        store.markProvenanceMissing("repo-fp", "sparse-fp2", "missing manifest");
+        RepositoryEnrichmentState missingState = store.findByRepositoryId("repo-fp").orElseThrow();
+        assertEquals(EnrichmentStatus.PROVENANCE_MISSING, missingState.enrichmentStatus());
+        assertEquals("sparse-fp2", missingState.sparseGenerationId());
+        assertNull(missingState.sourceLocation());
+        assertNull(missingState.commitSha());
+        assertEquals(EnrichmentStatus.PROVENANCE_MISSING, store.getEffectiveStatus("repo-fp", "sparse-fp2"));
 
         // 9. deleteByRepositoryId deletes only target row
         assertEquals(1, store.deleteByRepositoryId("repo-a"));
@@ -427,6 +486,43 @@ class RepositoryEnrichmentStateStoreTest {
             if (sql.contains("DELETE FROM vector_store")) {
                 return 0;
             }
+            if (sql.contains("enrichment_status = 'PROVENANCE_MISSING'")) {
+                if (sql.contains("UPDATE repository_enrichment_state")) {
+                    String sparseGen = (String) args[0];
+                    String err = (String) args[1];
+                    String repo = (String) args[2];
+                    MutableRow row = table.get(repo);
+                    if (row == null) {
+                        return 0;
+                    }
+                    row.sparseGenerationId = sparseGen;
+                    row.sourceType = null;
+                    row.sourceLocation = null;
+                    row.gitBranch = null;
+                    row.commitSha = null;
+                    row.workspaceFingerprint = null;
+                    row.enrichmentStatus = "PROVENANCE_MISSING";
+                    row.callSitesGenerationId = null;
+                    row.graphGenerationId = null;
+                    row.lastError = err;
+                    row.attemptStatus = "IDLE";
+                    row.attemptError = null;
+                    row.startedAt = null;
+                    row.updatedAt = Instant.now();
+                    return 1;
+                }
+                String repo = (String) args[0];
+                MutableRow row = new MutableRow();
+                row.repositoryId = repo;
+                row.sparseGenerationId = (String) args[1];
+                row.enrichmentStatus = "PROVENANCE_MISSING";
+                row.lastError = (String) args[2];
+                row.attemptStatus = "IDLE";
+                row.attemptError = null;
+                row.updatedAt = Instant.now();
+                table.put(repo, row);
+                return 1;
+            }
             if (sql.contains("INSERT INTO repository_enrichment_state")) {
                 String repo = (String) args[0];
                 MutableRow row = new MutableRow();
@@ -436,24 +532,35 @@ class RepositoryEnrichmentStateStoreTest {
                 row.sourceLocation = (String) args[3];
                 row.gitBranch = (String) args[4];
                 row.commitSha = (String) args[5];
+                row.workspaceFingerprint = args.length > 6 ? (String) args[6] : null;
                 row.enrichmentStatus = "ABSENT";
                 row.callSitesGenerationId = null;
                 row.graphGenerationId = null;
                 row.lastError = null;
+                row.attemptStatus = "IDLE";
+                row.attemptError = null;
                 row.startedAt = null;
                 row.updatedAt = Instant.now();
                 table.put(repo, row);
                 return 1;
             }
-            if (sql.contains("SET enrichment_status = 'BUILDING'")) {
+            if (sql.contains("attempt_status = 'BUILDING'") && sql.contains("WHERE repository_id = ?")) {
                 String repo = (String) args[0];
                 String expected = (String) args[1];
                 MutableRow row = table.get(repo);
-                if (row != null && expected.equals(row.sparseGenerationId) && !"BUILDING".equals(row.enrichmentStatus)) {
-                    row.enrichmentStatus = "BUILDING";
+                String curAttempt = row != null && row.attemptStatus != null ? row.attemptStatus : "IDLE";
+                if (row != null && expected.equals(row.sparseGenerationId)
+                        && !"BUILDING".equals(row.enrichmentStatus)
+                        && !"BUILDING".equals(curAttempt)) {
+                    boolean alreadyPublished = "READY".equals(row.enrichmentStatus) || "DEGRADED".equals(row.enrichmentStatus);
+                    if (!alreadyPublished) {
+                        row.enrichmentStatus = "BUILDING";
+                        row.lastError = null;
+                    }
+                    row.attemptStatus = "BUILDING";
+                    row.attemptError = null;
                     row.startedAt = Instant.now();
                     row.updatedAt = Instant.now();
-                    row.lastError = null;
                     return 1;
                 }
                 return 0;
@@ -463,38 +570,51 @@ class RepositoryEnrichmentStateStoreTest {
                 String csGen = (String) args[1];
                 String gGen = (String) args[2];
                 String note = (String) args[3];
-                String repo = (String) args[4];
-                String expected = (String) args[5];
+                String attemptErr = (String) args[4];
+                String repo = (String) args[5];
+                String expected = (String) args[6];
                 MutableRow row = table.get(repo);
                 if (row != null && expected.equals(row.sparseGenerationId)) {
                     row.enrichmentStatus = finalStatus;
                     row.callSitesGenerationId = csGen;
                     row.graphGenerationId = gGen;
                     row.lastError = note;
+                    row.attemptStatus = "SUCCEEDED";
+                    row.attemptError = attemptErr;
                     row.updatedAt = Instant.now();
                     return 1;
                 }
                 return 0;
             }
-            if (sql.contains("SET enrichment_status = 'FAILED'") && sql.contains("WHERE repository_id = ?")) {
+            if (sql.contains("attempt_status = 'FAILED'") && sql.contains("WHERE repository_id = ?")) {
                 String err = (String) args[0];
-                String repo = (String) args[1];
-                String expected = (String) args[2];
+                String attemptErr = (String) args[1];
+                String repo = (String) args[2];
+                String expected = (String) args[3];
                 MutableRow row = table.get(repo);
                 if (row != null && expected.equals(row.sparseGenerationId)) {
-                    row.enrichmentStatus = "FAILED";
-                    row.lastError = err;
+                    boolean alreadyPublished = "READY".equals(row.enrichmentStatus) || "DEGRADED".equals(row.enrichmentStatus);
+                    if (!alreadyPublished) {
+                        row.enrichmentStatus = "FAILED";
+                        row.lastError = err;
+                    }
+                    row.attemptStatus = "FAILED";
+                    row.attemptError = attemptErr;
                     row.updatedAt = Instant.now();
                     return 1;
                 }
                 return 0;
             }
-            if (sql.contains("SET enrichment_status = 'FAILED'") && sql.contains("WHERE enrichment_status = 'BUILDING'")) {
+            if (sql.contains("attempt_status = 'FAILED'") && sql.contains("OR attempt_status = 'BUILDING'")) {
                 int count = 0;
                 for (MutableRow row : table.values()) {
-                    if ("BUILDING".equals(row.enrichmentStatus)) {
-                        row.enrichmentStatus = "FAILED";
-                        row.lastError = "Aborted due to server restart while enrichment was in progress";
+                    if ("BUILDING".equals(row.enrichmentStatus) || "BUILDING".equals(row.attemptStatus)) {
+                        if ("BUILDING".equals(row.enrichmentStatus)) {
+                            row.enrichmentStatus = "FAILED";
+                            row.lastError = "Aborted due to server restart while enrichment was in progress";
+                        }
+                        row.attemptStatus = "FAILED";
+                        row.attemptError = "Aborted due to server restart while enrichment was in progress";
                         row.updatedAt = Instant.now();
                         count++;
                     }
@@ -524,10 +644,13 @@ class RepositoryEnrichmentStateStoreTest {
                     when(rs.getString("source_location")).thenReturn(row.sourceLocation);
                     when(rs.getString("git_branch")).thenReturn(row.gitBranch);
                     when(rs.getString("commit_sha")).thenReturn(row.commitSha);
+                    when(rs.getString("workspace_fingerprint")).thenReturn(row.workspaceFingerprint);
                     when(rs.getString("enrichment_status")).thenReturn(row.enrichmentStatus);
                     when(rs.getString("call_sites_generation_id")).thenReturn(row.callSitesGenerationId);
                     when(rs.getString("graph_generation_id")).thenReturn(row.graphGenerationId);
                     when(rs.getString("last_error")).thenReturn(row.lastError);
+                    when(rs.getString("attempt_status")).thenReturn(row.attemptStatus);
+                    when(rs.getString("attempt_error")).thenReturn(row.attemptError);
                     when(rs.getTimestamp("started_at")).thenReturn(row.startedAt != null ? Timestamp.from(row.startedAt) : null);
                     when(rs.getTimestamp("updated_at")).thenReturn(row.updatedAt != null ? Timestamp.from(row.updatedAt) : null);
                     return List.of(rowMapper.mapRow(rs, 0));
@@ -545,10 +668,13 @@ class RepositoryEnrichmentStateStoreTest {
             String sourceLocation;
             String gitBranch;
             String commitSha;
+            String workspaceFingerprint;
             String enrichmentStatus;
             String callSitesGenerationId;
             String graphGenerationId;
             String lastError;
+            String attemptStatus;
+            String attemptError;
             Instant startedAt;
             Instant updatedAt;
         }

@@ -2362,7 +2362,8 @@ public class RetrievalStrategySelector {
                 return false;
             }
             String liveSparseGen = resolveLiveSparseGeneration(cleanRepo);
-            return repositoryEnrichmentStateStore.getEffectiveStatus(cleanRepo, liveSparseGen) == EnrichmentStatus.ABSENT;
+            EnrichmentStatus eff = repositoryEnrichmentStateStore.getEffectiveStatus(cleanRepo, liveSparseGen);
+            return eff == EnrichmentStatus.ABSENT || eff == EnrichmentStatus.PROVENANCE_MISSING;
         } catch (Exception e) {
             return false;
         }
@@ -2379,7 +2380,8 @@ public class RetrievalStrategySelector {
         }
         try {
             String live = resolveLiveSparseGeneration(repositoryId.trim());
-            return repositoryEnrichmentStateStore.getEffectiveStatus(repositoryId.trim(), live) == EnrichmentStatus.ABSENT;
+            EnrichmentStatus eff = repositoryEnrichmentStateStore.getEffectiveStatus(repositoryId.trim(), live);
+            return eff == EnrichmentStatus.ABSENT || eff == EnrichmentStatus.PROVENANCE_MISSING;
         } catch (Exception e) {
             return false;
         }

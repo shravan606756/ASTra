@@ -120,9 +120,17 @@ class Stage1IsolationRegressionTest {
             String sGen = inv.getArgument(1);
             recordedStates.put(rId, new RepositoryEnrichmentState(
                     rId, sGen, inv.getArgument(2), inv.getArgument(3), inv.getArgument(4), inv.getArgument(5),
-                    EnrichmentStatus.ABSENT, null, null, null, null, java.time.Instant.now()));
+                    null, EnrichmentStatus.ABSENT, null, null, null, null, java.time.Instant.now()));
             return null;
         }).when(enrichmentStateStore).recordStage1PublishedSafely(any(), any(), any(), any(), any(), any());
+        doAnswer(inv -> {
+            String rId = inv.getArgument(0);
+            String sGen = inv.getArgument(1);
+            recordedStates.put(rId, new RepositoryEnrichmentState(
+                    rId, sGen, inv.getArgument(2), inv.getArgument(3), inv.getArgument(4), inv.getArgument(5),
+                    inv.getArgument(6), EnrichmentStatus.ABSENT, null, null, null, null, java.time.Instant.now()));
+            return null;
+        }).when(enrichmentStateStore).recordStage1PublishedSafely(any(), any(), any(), any(), any(), any(), any());
 
         ChunkingConfig cc = new ChunkingConfig();
         MetadataExtractor me = new MetadataExtractor();

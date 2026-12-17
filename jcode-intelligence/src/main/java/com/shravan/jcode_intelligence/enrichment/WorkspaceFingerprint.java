@@ -21,9 +21,11 @@ import java.util.Objects;
 /**
  * Deterministic, streaming SHA-256 tree fingerprint over indexable Java source files.
  *
- * <p>Each indexable file is hashed as {@code normalizedRelativePath + '\0' + byteLength + '\0' + sha256(fileBytes)}
+ * <p>Each indexable file is hashed as {@code normalizedRelativePath + '\0' + byteLength + '\0' + sha256(canonicalBytes)}
  * in ascending {@code normalizedRelativePath} order using fixed 8 KB stream buffers ($O(1)$ memory per file),
- * producing a canonical {@code sha256:<hex>} workspace digest.
+ * normalizing CRLF ({@code \r\n}) line endings to LF ({@code \n}) so identical Git checkouts across
+ * Windows ({@code core.autocrlf=true}) and POSIX filesystems produce a canonical {@code sha256:<hex>}
+ * workspace digest.
  */
 public final class WorkspaceFingerprint {
 
@@ -102,9 +104,9 @@ public final class WorkspaceFingerprint {
         Objects.requireNonNull(fileBytes, "fileBytes must not be null");
 
         String relPath = normalizeRelativePath(workspaceRoot.toAbsolutePath().normalize(), file);
-        MessageDigest fileMd = newSha256();
-        fileMd.update(fileBytes);
-        return new FileEntry(relPath, fileBytes.length, toHex(fileMd.digest()));
+        CanonicalHasher hasher = new CanonicalHasher();
+        hasher.update(fileBytes, 0, fileBytes.length);
+        return hasher.finish(relPath);
     }
 
     /**
@@ -151,18 +153,65 @@ public final class WorkspaceFingerprint {
     }
 
     private static FileEntry digestStreaming(String relPath, Path file, byte[] buffer) throws IOException {
-        MessageDigest fileMd = newSha256();
-        long byteLength = 0L;
+        CanonicalHasher hasher = new CanonicalHasher();
         try (InputStream in = Files.newInputStream(file)) {
             int read;
             while ((read = in.read(buffer)) != -1) {
                 if (read > 0) {
-                    fileMd.update(buffer, 0, read);
-                    byteLength += read;
+                    hasher.update(buffer, 0, read);
                 }
             }
         }
-        return new FileEntry(relPath, byteLength, toHex(fileMd.digest()));
+        return hasher.finish(relPath);
+    }
+
+    private static final class CanonicalHasher {
+        private static final byte[] CR_BYTES = new byte[]{'\r'};
+        private final MessageDigest md = newSha256();
+        private long canonicalLength = 0L;
+        private boolean pendingCr = false;
+
+        void update(byte[] data, int off, int len) {
+            int spanStart = off;
+            int end = off + len;
+            for (int i = off; i < end; i++) {
+                byte b = data[i];
+                if (pendingCr) {
+                    if (b == '\n') {
+                        pendingCr = false;
+                        spanStart = i;
+                        continue;
+                    }
+                    md.update(CR_BYTES, 0, 1);
+                    canonicalLength++;
+                    pendingCr = false;
+                    spanStart = i;
+                }
+                if (b == '\r') {
+                    if (i > spanStart) {
+                        int spanLen = i - spanStart;
+                        md.update(data, spanStart, spanLen);
+                        canonicalLength += spanLen;
+                    }
+                    pendingCr = true;
+                    spanStart = i + 1;
+                }
+            }
+            if (!pendingCr && end > spanStart) {
+                int spanLen = end - spanStart;
+                md.update(data, spanStart, spanLen);
+                canonicalLength += spanLen;
+            }
+        }
+
+        FileEntry finish(String relPath) {
+            if (pendingCr) {
+                md.update(CR_BYTES, 0, 1);
+                canonicalLength++;
+                pendingCr = false;
+            }
+            return new FileEntry(relPath, canonicalLength, toHex(md.digest()));
+        }
     }
 
     private static MessageDigest newSha256() {

@@ -111,6 +111,34 @@ class WorkspaceFingerprintTest {
         assertEquals(streaming.fileCount(), fromBytes.fileCount());
     }
 
+    @Test
+    @DisplayName("CRLF and LF line endings (including CRLF straddling the 8 KB stream buffer) produce identical fingerprints")
+    void testCrlfAndLfLineEndingNormalizationAcrossStreamBoundary() throws Exception {
+        Path lfTree = tempDir.resolve("lf-tree");
+        Path crlfTree = tempDir.resolve("crlf-tree");
+        Path lfPkg = lfTree.resolve("src/main/java/com/acme");
+        Path crlfPkg = crlfTree.resolve("src/main/java/com/acme");
+        Files.createDirectories(lfPkg);
+        Files.createDirectories(crlfPkg);
+
+        String padding = "a".repeat(8191 - "package com.acme;\n// ".length());
+        String lfContent = "package com.acme;\n// " + padding + "\npublic class Boundary { void run() {} }\n";
+        String crlfContent = lfContent.replace("\n", "\r\n");
+
+        Path lfFile = lfPkg.resolve("Boundary.java");
+        Path crlfFile = crlfPkg.resolve("Boundary.java");
+        Files.writeString(lfFile, lfContent, StandardCharsets.UTF_8);
+        Files.writeString(crlfFile, crlfContent, StandardCharsets.UTF_8);
+
+        WorkspaceFingerprint.Result lfRes = WorkspaceFingerprint.compute(lfTree);
+        WorkspaceFingerprint.Result crlfRes = WorkspaceFingerprint.compute(crlfTree);
+        assertEquals(lfRes.fingerprint(), crlfRes.fingerprint());
+
+        WorkspaceFingerprint.Result inMemCrlf = WorkspaceFingerprint.computeFromEntries(
+                List.of(WorkspaceFingerprint.digestBytes(crlfTree, crlfFile, Files.readAllBytes(crlfFile))));
+        assertEquals(lfRes.fingerprint(), inMemCrlf.fingerprint());
+    }
+
     private static void writeTree(Path root) throws Exception {
         Path pkg = root.resolve("src/main/java/com/acme");
         Files.createDirectories(pkg);

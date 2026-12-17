@@ -1882,7 +1882,6 @@ public class CodeGraphStore {
 
         Set<String> loadedAdjacencyNodes = new HashSet<>();
         Map<String, List<IncidentEdge>> incidentEdges = new HashMap<>();
-        Set<String> seenIncidentKeys = new HashSet<>();
         Map<String, Integer> nodeDegrees = new HashMap<>();
         Map<String, Boolean> testPathByNode = new HashMap<>();
         loadNodeTestPathsBatch(repo, gen, resolvedSeeds, testPathByNode);
@@ -1929,7 +1928,7 @@ public class CodeGraphStore {
                         batch.add(queued.nodeId());
                     }
                 }
-                loadAdjacencyBatch(repo, gen, options, batch, loadedAdjacencyNodes, seenIncidentKeys, incidentEdges, nodeDegrees, testPathByNode);
+                loadAdjacencyBatch(repo, gen, options, resolvedSeeds, batch, loadedAdjacencyNodes, incidentEdges, nodeDegrees, testPathByNode);
             }
 
             TraversalState current = pq.poll();
@@ -2021,17 +2020,66 @@ public class CodeGraphStore {
     private void loadAdjacencyBatch(String repo,
                                     String gen,
                                     GraphTraversalOptions options,
+                                    Set<String> resolvedSeeds,
                                     Set<String> batch,
                                     Set<String> loadedAdjacencyNodes,
-                                    Set<String> seenIncidentKeys,
                                     Map<String, List<IncidentEdge>> incidentEdges,
                                     Map<String, Integer> nodeDegrees,
                                     Map<String, Boolean> testPathByNode) {
         if (batch.isEmpty()) {
             return;
         }
+        List<String> batchMissingDegrees = new ArrayList<>();
+        for (String nid : batch) {
+            if (!nodeDegrees.containsKey(nid)) {
+                batchMissingDegrees.add(nid);
+            }
+        }
+        if (!batchMissingDegrees.isEmpty()) {
+            loadNodeDegreesBatch(repo, gen, options.maxTier(), batchMissingDegrees, nodeDegrees);
+        }
+
+        EdgeTraversalProfile profile = (options != null && options.profile() != null)
+                ? options.profile()
+                : EdgeTraversalProfile.BALANCED;
+        Comparator<IncidentEdge> perNeighborOrder = Comparator
+                .comparingDouble((IncidentEdge ie) -> preHubEffectiveWeight(ie, profile)).reversed()
+                .thenComparingInt(ie -> ie.edge().edgeTier())
+                .thenComparing(ie -> ie.edge().edgeKind().name())
+                .thenComparing(IncidentEdge::neighborNodeId)
+                .thenComparing(ie -> ie.edge().edgeId())
+                .thenComparing(ie -> ie.direction() != null ? ie.direction().ordinal() : 0);
+
+        int maxRetainedNeighborsPerNode = Math.max(options.maxFanoutPerNode() * 64, 512);
+        Map<String, Map<String, IncidentEdge>> bestByNodeAndNeighbor = new HashMap<>(batch.size() * 2);
+        Map<String, TreeSet<IncidentEdge>> overflowTrees = new HashMap<>();
+
+        java.util.function.Consumer<GraphEdgeRecord> edgeConsumer = edge -> {
+            if (edge == null || edge.sourceNodeId() == null || edge.targetNodeId() == null) {
+                return;
+            }
+            if (edge.sourceNodeId().equals(edge.targetNodeId())) {
+                return;
+            }
+            if (edge.edgeTier() > options.maxTier() || edge.edgeWeight() <= 0.0) {
+                return;
+            }
+            if (batch.contains(edge.sourceNodeId())) {
+                acceptIncidentCandidate(
+                        edge.sourceNodeId(), edge.targetNodeId(), edge, EdgeDirection.OUTGOING,
+                        resolvedSeeds, profile, perNeighborOrder, maxRetainedNeighborsPerNode,
+                        bestByNodeAndNeighbor, overflowTrees);
+            }
+            if (batch.contains(edge.targetNodeId())) {
+                acceptIncidentCandidate(
+                        edge.targetNodeId(), edge.sourceNodeId(), edge, EdgeDirection.INCOMING,
+                        resolvedSeeds, profile, perNeighborOrder, maxRetainedNeighborsPerNode,
+                        bestByNodeAndNeighbor, overflowTrees);
+            }
+        };
+
         String[] batchArr = batch.toArray(new String[0]);
-        List<GraphEdgeRecord> hopEdges = jdbcTemplate.query(
+        List<GraphEdgeRecord> unmappedFallbackRows = jdbcTemplate.query(
                 """
                 SELECT * FROM code_graph_edges
                 WHERE repository_id = ?
@@ -2048,41 +2096,44 @@ public class CodeGraphStore {
                     ps.setArray(4, arr);
                     ps.setArray(5, arr);
                 },
-                this::mapEdgeRow
+                (rs, rowNum) -> {
+                    edgeConsumer.accept(mapEdgeRow(rs, rowNum));
+                    return null;
+                }
         );
+        // Handle test JdbcTemplate doubles that return GraphEdgeRecord directly without invoking RowMapper
+        if (unmappedFallbackRows != null) {
+            for (GraphEdgeRecord edge : unmappedFallbackRows) {
+                if (edge != null) {
+                    edgeConsumer.accept(edge);
+                }
+            }
+        }
 
         Set<String> candidateNeighbors = new LinkedHashSet<>();
-        for (GraphEdgeRecord edge : hopEdges) {
-            if (edge == null || edge.sourceNodeId() == null || edge.targetNodeId() == null) {
-                continue;
-            }
-            if (edge.sourceNodeId().equals(edge.targetNodeId())) {
-                continue;
-            }
-            boolean contributesToDegree = edge.edgeTier() <= options.maxTier() && edge.edgeWeight() > 0.0;
-            if (batch.contains(edge.sourceNodeId())) {
-                if (seenIncidentKeys.add(edge.sourceNodeId() + "|" + edge.edgeId() + "|" + edge.targetNodeId() + "|OUT")) {
-                    incidentEdges.computeIfAbsent(edge.sourceNodeId(), k -> new ArrayList<>())
-                            .add(new IncidentEdge(edge.targetNodeId(), edge, EdgeDirection.OUTGOING));
-                }
-                if (contributesToDegree) {
-                    candidateNeighbors.add(edge.targetNodeId());
+        for (String loadedNode : batch) {
+            TreeSet<IncidentEdge> ordered = overflowTrees.get(loadedNode);
+            List<IncidentEdge> retained;
+            if (ordered != null) {
+                retained = List.copyOf(ordered);
+            } else {
+                Map<String, IncidentEdge> map = bestByNodeAndNeighbor.get(loadedNode);
+                if (map == null || map.isEmpty()) {
+                    retained = List.of();
+                } else {
+                    List<IncidentEdge> sorted = new ArrayList<>(map.values());
+                    sorted.sort(perNeighborOrder);
+                    retained = List.copyOf(sorted);
                 }
             }
-            if (batch.contains(edge.targetNodeId())) {
-                if (seenIncidentKeys.add(edge.targetNodeId() + "|" + edge.edgeId() + "|" + edge.sourceNodeId() + "|IN")) {
-                    incidentEdges.computeIfAbsent(edge.targetNodeId(), k -> new ArrayList<>())
-                            .add(new IncidentEdge(edge.sourceNodeId(), edge, EdgeDirection.INCOMING));
-                }
-                if (contributesToDegree) {
-                    candidateNeighbors.add(edge.sourceNodeId());
+            if (!retained.isEmpty()) {
+                incidentEdges.put(loadedNode, retained);
+                for (IncidentEdge ie : retained) {
+                    candidateNeighbors.add(ie.neighborNodeId());
                 }
             }
         }
         loadedAdjacencyNodes.addAll(batch);
-        for (String loadedNode : batch) {
-            nodeDegrees.put(loadedNode, countTierFilteredDistinctNeighbors(incidentEdges.get(loadedNode), options));
-        }
 
         List<String> missingDegreeNodes = new ArrayList<>();
         for (String nid : candidateNeighbors) {
@@ -2094,6 +2145,71 @@ public class CodeGraphStore {
             loadNodeDegreesBatch(repo, gen, options.maxTier(), missingDegreeNodes, nodeDegrees);
         }
         loadNodeTestPathsBatch(repo, gen, candidateNeighbors, testPathByNode);
+    }
+
+    private static void acceptIncidentCandidate(String loadedNodeId,
+                                                String neighborNodeId,
+                                                GraphEdgeRecord edge,
+                                                EdgeDirection direction,
+                                                Set<String> resolvedSeeds,
+                                                EdgeTraversalProfile profile,
+                                                Comparator<IncidentEdge> perNeighborOrder,
+                                                int maxRetainedNeighborsPerNode,
+                                                Map<String, Map<String, IncidentEdge>> bestByNodeAndNeighbor,
+                                                Map<String, TreeSet<IncidentEdge>> overflowTrees) {
+        if (neighborNodeId == null || (resolvedSeeds != null && resolvedSeeds.contains(neighborNodeId))) {
+            return;
+        }
+        if (profile.directionalMultiplier(edge.edgeKind(), direction == EdgeDirection.INCOMING) <= 0.0) {
+            return;
+        }
+        IncidentEdge candidate = new IncidentEdge(neighborNodeId, edge, direction);
+        Map<String, IncidentEdge> byNeighbor =
+                bestByNodeAndNeighbor.computeIfAbsent(loadedNodeId, k -> new HashMap<>());
+        IncidentEdge existing = byNeighbor.get(neighborNodeId);
+        if (existing != null) {
+            if (perNeighborOrder.compare(candidate, existing) >= 0) {
+                return;
+            }
+            byNeighbor.put(neighborNodeId, candidate);
+            TreeSet<IncidentEdge> tree = overflowTrees.get(loadedNodeId);
+            if (tree != null) {
+                tree.remove(existing);
+                tree.add(candidate);
+            }
+            return;
+        }
+        if (byNeighbor.size() < maxRetainedNeighborsPerNode) {
+            byNeighbor.put(neighborNodeId, candidate);
+            return;
+        }
+        TreeSet<IncidentEdge> tree = overflowTrees.computeIfAbsent(loadedNodeId, k -> {
+            TreeSet<IncidentEdge> ts = new TreeSet<>(perNeighborOrder);
+            ts.addAll(byNeighbor.values());
+            return ts;
+        });
+        IncidentEdge worst = tree.last();
+        if (perNeighborOrder.compare(candidate, worst) < 0) {
+            tree.pollLast();
+            byNeighbor.remove(worst.neighborNodeId());
+            byNeighbor.put(neighborNodeId, candidate);
+            tree.add(candidate);
+        }
+    }
+
+    private static double preHubEffectiveWeight(IncidentEdge incident, EdgeTraversalProfile profile) {
+        if (incident == null || incident.edge() == null) {
+            return 0.0;
+        }
+        double base = clampWeight(incident.edge().edgeWeight());
+        if (base <= 0.0) {
+            return 0.0;
+        }
+        EdgeTraversalProfile effectiveProfile = (profile != null) ? profile : EdgeTraversalProfile.BALANCED;
+        double dirMultiplier = effectiveProfile.directionalMultiplier(
+                incident.edge().edgeKind(),
+                incident.direction() == EdgeDirection.INCOMING);
+        return clampWeight(base * dirMultiplier);
     }
 
     private void loadNodeTestPathsBatch(String repo,

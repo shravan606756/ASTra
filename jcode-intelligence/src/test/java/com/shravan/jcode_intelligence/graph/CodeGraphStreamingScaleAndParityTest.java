@@ -649,6 +649,188 @@ class CodeGraphStreamingScaleAndParityTest {
         store.shutdownSnapshotWarmer();
     }
 
+    @Test
+    @DisplayName("Stage 2 override memory budget degrades graph incoherently independently of hierarchy and invocation budgets")
+    void testStage2OverrideBudgetDegradesBeforeEdgeResolution() {
+        InMemoryGraphJdbc jdbc = new InMemoryGraphJdbc();
+        CodeGraphStore store = new CodeGraphStore(jdbc, noopTxManager());
+        CodeGraphService service = new CodeGraphService(new CodeGraphExtractor(), store);
+        service.setStage2InMemoryInvocationLimit(100_000);
+        service.setStage2HierarchyMemoryBudgetBytes(10_000_000L);
+        service.setStage2OverrideMemoryBudgetBytes(300L);
+
+        String repo = "repo-ov-budget";
+        String gen = "gen-ov-budget";
+        CodeGraphService.Stage2GraphSession session = service.startStage2Session(repo, gen, "job-ob", "sp-ob", "rev-ob");
+
+        for (int i = 0; i < 10 && session.isCoherentSoFar(); i++) {
+            String path = "src/main/java/com/acme/Sub" + i + ".java";
+            service.recordStage2FileObservations(session, new CodeGraphExtractor.FileObservations(
+                    path,
+                    List.of(),
+                    List.of(),
+                    List.of(),
+                    List.of(new CodeGraphExtractor.OverrideRelationObservation(
+                            "com.acme.Sub" + i + "::METHOD::m()",
+                            "com.acme.Sub" + i,
+                            "com.acme.Base",
+                            "m()",
+                            path))));
+        }
+
+        assertFalse(session.isCoherentSoFar(),
+                "Exceeding independent override budget must mark Stage 2 graph incoherent before edge staging");
+        assertNotNull(session.getIncoherenceReason());
+        assertTrue(session.getIncoherenceReason().contains("override retention budget"));
+        service.flushAndStageStage2Edges(session);
+        service.completeStage2Publication(session);
+        assertFalse(session.isPublished());
+        store.shutdownSnapshotWarmer();
+    }
+
+    @Test
+    @DisplayName("Stage 2 retains bridge ancestry across excluded intermediate type so Root.step() dispatches to Leaf.step() without indexing Mid")
+    void testStage2RetainsAncestryAcrossExcludedIntermediateType() throws Exception {
+        Path allSrc = tempDir.resolve("bridge-all");
+        writeJava(allSrc, "src/main/java/com/acme/Root.java", """
+                package com.acme;
+                public class Root {
+                    public void step() {}
+                }
+                """);
+        writeJava(allSrc, "src/main/java/com/acme/Mid.java", """
+                package com.acme;
+                public class Mid extends Root {
+                }
+                """);
+        writeJava(allSrc, "src/main/java/com/acme/Leaf.java", """
+                package com.acme;
+                public class Leaf extends Mid {
+                    @Override
+                    public void step() {}
+                }
+                """);
+        writeJava(allSrc, "src/main/java/com/acme/Caller.java", """
+                package com.acme;
+                public class Caller {
+                    public void drive(Root root) {
+                        root.step();
+                    }
+                }
+                """);
+
+        // Index only Root, Leaf, and Caller (excluding Mid as if filtered out), while TypeSolver resolves full source root
+        List<Path> indexedFiles = List.of(
+                allSrc.resolve("src/main/java/com/acme/Root.java"),
+                allSrc.resolve("src/main/java/com/acme/Leaf.java"),
+                allSrc.resolve("src/main/java/com/acme/Caller.java"));
+
+        MetadataExtractor me = new MetadataExtractor();
+        ChunkingConfig cc = new ChunkingConfig();
+        CharBasedBudgetEstimator be = new CharBasedBudgetEstimator(cc);
+        JavaProjectParser jpp = new JavaProjectParser(
+                new JavaParserConfig().javaParser(),
+                new AstVisitor(new ChunkGenerator(me, new ClassSummaryBuilder(be), new MethodFragmenter(me, be), be)));
+
+        String repo = "repo-bridge";
+        String gen = "gen-bridge";
+        List<CodeChunk> chunks = new ArrayList<>(jpp.parse(allSrc, indexedFiles));
+        chunks.forEach(c -> c.setRepositoryId(repo));
+        List<Document> docs = new DocumentConverter().convert(chunks);
+
+        CodeGraphExtractor extractor = new CodeGraphExtractor(me);
+        var solver = TypeSolverSupport.createTypeSolver(TypeSolverSupport.inferSourceRoots(allSrc, List.of(
+                allSrc.resolve("src/main/java/com/acme/Root.java"),
+                allSrc.resolve("src/main/java/com/acme/Mid.java"),
+                allSrc.resolve("src/main/java/com/acme/Leaf.java"),
+                allSrc.resolve("src/main/java/com/acme/Caller.java"))));
+        var parser = TypeSolverSupport.createJavaParser(solver);
+        var ctx = extractor.createContextWithParser(allSrc, solver, parser, repo, gen);
+
+        List<CodeGraphExtractor.FileObservations> obs = new ArrayList<>();
+        for (Path f : indexedFiles) {
+            var parsed = parser.parse(f);
+            assertTrue(parsed.isSuccessful());
+            obs.add(extractor.extractFromCompilationUnit(ctx, f, parsed.getResult().orElseThrow()));
+        }
+
+        InMemoryGraphJdbc jdbc = new InMemoryGraphJdbc();
+        CodeGraphStore store = new CodeGraphStore(jdbc, noopTxManager());
+        CodeGraphService service = new CodeGraphService(extractor, store);
+        CodeGraphService.Stage2GraphSession session = service.startStage2Session(repo, gen, "job-br", "sp-br", "rev-br");
+
+        List<GraphNodeRecord> nodes = extractor.toGraphNodes(repo, gen, docs);
+        service.ingestStage2NodesBatch(session, nodes);
+        obs.forEach(fo -> service.recordStage2FileObservations(session, fo));
+        service.flushAndStageStage2Edges(session);
+        service.completeStage2Publication(session);
+
+        assertTrue(session.isPublished(), "Session must publish coherently");
+        List<GraphNodeRecord> activeNodes = jdbc.getActiveNodes(repo, gen);
+        List<GraphEdgeRecord> activeEdges = jdbc.getActiveEdges(repo, gen);
+
+        assertTrue(activeNodes.stream().noneMatch(n -> "Mid".equals(n.className())),
+                "Excluded intermediate type Mid must not have a graph node");
+        assertTrue(activeEdges.stream().anyMatch(e ->
+                        e.edgeKind() == GraphEdgeKind.OVERRIDES
+                                && "Leaf.step()".equals(e.sourceNodeId() != null ? activeNodes.stream()
+                                        .filter(n -> n.nodeId().equals(e.sourceNodeId()))
+                                        .map(n -> n.className() + "." + n.identityKey())
+                                        .findFirst().orElse("") : "")),
+                "Leaf.step() must emit OVERRIDES edge across excluded Mid to Root.step()");
+        assertTrue(activeEdges.stream().anyMatch(e ->
+                        e.edgeKind() == GraphEdgeKind.CALLS
+                                && "OVERRIDE_FAN_OUT".equals(e.resolutionMode())
+                                && activeNodes.stream().anyMatch(n ->
+                                        n.nodeId().equals(e.targetNodeId())
+                                                && "Leaf".equals(n.className())
+                                                && "step".equals(n.elementName()))),
+                "Caller.drive(Root) must dispatch across excluded Mid to Leaf.step()");
+        store.shutdownSnapshotWarmer();
+    }
+
+    @Test
+    @DisplayName("Uncached SQL fallback keeps best edge per eligible neighbor without parallel-edge starvation and preserves tie order")
+    void testUncachedSqlFallbackCollapsesParallelEdgesAndPreservesBestPerNeighbor() {
+        InMemoryGraphJdbc jdbc = new InMemoryGraphJdbc();
+        CodeGraphStore store = new CodeGraphStore(jdbc, noopTxManager());
+        String repo = "repo-parallel-sql";
+        String gen = "gen-parallel-sql";
+        GraphStagingSession st = store.beginStaging(repo, gen, "job-ps", "sp-ps", "rev-ps");
+
+        List<GraphNodeRecord> nodes = List.of(
+                new GraphNodeRecord(repo, gen, "S", "com.acme.S::METHOD::go()", "com.acme.S::METHOD::go()",
+                        null, "METHOD", "com.acme", "S", "go", "void go()", "go()", "src/S.java", 1, 10, null, List.of(), List.of()),
+                new GraphNodeRecord(repo, gen, "A", "com.acme.A::METHOD::hot()", "com.acme.A::METHOD::hot()",
+                        null, "METHOD", "com.acme", "A", "hot", "void hot()", "hot()", "src/A.java", 1, 10, null, List.of(), List.of()),
+                new GraphNodeRecord(repo, gen, "B", "com.acme.B::METHOD::other()", "com.acme.B::METHOD::other()",
+                        null, "METHOD", "com.acme", "B", "other", "void other()", "other()", "src/B.java", 1, 10, null, List.of(), List.of())
+        );
+        List<GraphEdgeRecord> edges = new ArrayList<>();
+        // 800 parallel lower-weight CALLS edges from S -> A plus 1 strongest tie-breaker edge "e-best-a"
+        for (int i = 0; i < 800; i++) {
+            edges.add(new GraphEdgeRecord(repo, gen, String.format("e-a-%04d", i), "S", "A",
+                    GraphEdgeKind.CALLS, "EXACT", "S", "A", "src/S.java", 10 + i, 1, "A", "hot()", "a.hot()", 1, 0.90));
+        }
+        edges.add(new GraphEdgeRecord(repo, gen, "e-a-best-tie", "S", "A",
+                GraphEdgeKind.CALLS, "EXACT", "S", "A", "src/S.java", 5, 1, "A", "hot()", "a.hot()", 1, 0.95));
+        edges.add(new GraphEdgeRecord(repo, gen, "e-b-1", "S", "B",
+                GraphEdgeKind.CALLS, "EXACT", "S", "B", "src/S.java", 999, 1, "B", "other()", "b.other()", 1, 0.85));
+
+        store.upsertStagedNodes(st, nodes);
+        store.upsertStagedEdges(st, edges);
+        store.publishGeneration(st);
+
+        GraphTraversalOptions opts = new GraphTraversalOptions(
+                1, 0.85, 0.1, 1, 2, 10, 10, EdgeTraversalProfile.BALANCED);
+        List<GraphTraversalHit> uncached = store.traverseGeneration(repo, gen, Set.of("S"), List.of(), opts, false);
+        assertEquals(List.of("A", "B"), uncached.stream().map(GraphTraversalHit::nodeId).toList(),
+                "800 parallel edges to A must not starve B from 2-slot fanout");
+        assertEquals(0.95 * 0.85, uncached.get(0).score(), 1e-6,
+                "Best parallel edge to A must win");
+        store.shutdownSnapshotWarmer();
+    }
+
     private static String buildOversizedBody(int lines) {
         StringBuilder sb = new StringBuilder();
         for (int i = 0; i < lines; i++) {

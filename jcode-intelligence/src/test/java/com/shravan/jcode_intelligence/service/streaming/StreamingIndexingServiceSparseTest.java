@@ -663,6 +663,73 @@ class StreamingIndexingServiceSparseTest {
     }
 
     @Test
+    @DisplayName("Staged dense writes isolate G2 rows from live G1 payloads on sparse publish failure and promote/prune on success")
+    void testStagedDenseWritesIsolateG1OnFailureAndPromoteOnSuccess() throws Exception {
+        String repoId = "staged-g2-repo";
+        Path fileKeep = tempDir.resolve("Keep.java");
+        java.nio.file.Files.writeString(fileKeep, "public class Keep {}", java.nio.charset.StandardCharsets.UTF_8);
+
+        CodeChunk cKeep = new CodeChunk();
+        cKeep.setId("c-keep");
+        cKeep.setRepositoryId(repoId);
+        cKeep.setContent("public class Keep {}");
+        when(parser.parse(List.of(fileKeep))).thenReturn(List.of(cKeep));
+
+        String keepId = DocumentIdGenerator.generateDeterministicId(cKeep);
+        String obsoleteId = "22222222-2222-2222-2222-222222222222";
+        when(repoMgmtService.getRepositoryVectorIds(eq(repoId))).thenReturn(Set.of(keepId, obsoleteId));
+        when(repoMgmtService.supportsStagedVectorPromotion()).thenReturn(true);
+
+        // 1. Failure during publishGeneration -> staged writes carry staging metadata/IDs, discardStagedVectors runs, G1 untouched!
+        LuceneGenerationStore failingStore = mock(LuceneGenerationStore.class);
+        LuceneGenerationStore.StagingSession failSession = mock(LuceneGenerationStore.StagingSession.class);
+        when(failSession.getGenerationName()).thenReturn("gen_fail_2");
+        when(failingStore.stageGeneration(eq(repoId))).thenReturn(failSession);
+        doThrow(new IOException("publish fail")).when(failingStore).publishGeneration(failSession);
+
+        List<Document> capturedBatches = new java.util.ArrayList<>();
+        doAnswer(inv -> {
+            List<Document> docs = inv.getArgument(2);
+            capturedBatches.addAll(docs);
+            return null;
+        }).when(helper).embedAndStage(eq(repoId), anyString(), anyList());
+
+        StreamingIndexingService failingSvc = new StreamingIndexingService(
+                parser, converter, budgetValidator, summaryGenerator,
+                largeRepoConfig, chunkingConfig, embeddingQueue, modelProvider,
+                repoMgmtService, helper, null, failingStore);
+        assertThrows(RuntimeException.class, () -> failingSvc.index(repoId, List.of(fileKeep)));
+
+        assertEquals(1, capturedBatches.size());
+        Document stagedDoc = capturedBatches.get(0);
+        assertNotEquals(keepId, stagedDoc.getId(), "Staged G2 write must not overwrite live G1 vector ID before commit");
+        assertNull(stagedDoc.getMetadata().get("repositoryId"), "Staged row must omit live repositoryId until promotion");
+        assertEquals(repoId, stagedDoc.getMetadata().get("_stagedRepoId"));
+        assertEquals("gen_fail_2", stagedDoc.getMetadata().get("_stagedGenerationId"));
+        assertEquals(keepId, stagedDoc.getMetadata().get("_stagedTargetId"));
+
+        verify(repoMgmtService, never()).promoteStagedVectors(anyString(), anyString());
+        verify(repoMgmtService).discardStagedVectors(repoId, "gen_fail_2");
+        verify(repoMgmtService, never()).deleteVectorsByIds(any());
+
+        // 2. Success -> promoteStagedVectors runs after publishGeneration and removes only obsolete G1 rows
+        clearInvocations(repoMgmtService);
+        when(repoMgmtService.getRepositoryVectorIds(eq(repoId))).thenReturn(Set.of(keepId, obsoleteId));
+        when(repoMgmtService.supportsStagedVectorPromotion()).thenReturn(true);
+
+        StreamingIndexingService okSvc = new StreamingIndexingService(
+                parser, converter, budgetValidator, summaryGenerator,
+                largeRepoConfig, chunkingConfig, embeddingQueue, modelProvider,
+                repoMgmtService, helper, null, store);
+        int submitted = okSvc.index(repoId, List.of(fileKeep));
+        assertEquals(1, submitted);
+
+        verify(repoMgmtService).promoteStagedVectors(eq(repoId), anyString());
+        verify(repoMgmtService).deleteVectorsByIds(eq(Set.of(obsoleteId)));
+        verify(repoMgmtService, never()).deleteVectorsByIds(argThat(s -> s.contains(keepId)));
+    }
+
+    @Test
     @DisplayName("Closed-admission registerJob failure discards staged graph and sparse sessions cleanly")
     void testClosedAdmissionRegisterJobFailureDiscardsGraphAndSparseSessions() throws Exception {
         String repoId = "closed-admission-repo";

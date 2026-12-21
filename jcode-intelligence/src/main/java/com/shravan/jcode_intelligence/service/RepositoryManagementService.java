@@ -86,4 +86,28 @@ public interface RepositoryManagementService {
     default int retagVectorGeneration(Collection<String> vectorIds, String generationId) {
         return 0;
     }
+
+    /**
+     * Indicates whether this implementation supports staging new dense rows under temporary generation keys
+     * and atomically promoting them after sparse publication commits.
+     */
+    default boolean supportsStagedVectorPromotion() {
+        return false;
+    }
+
+    /**
+     * Promotes staged dense vector rows for {@code (repositoryId, stagedGenerationId)} into their target
+     * deterministic IDs after sparse publication succeeds.
+     */
+    default int promoteStagedVectors(String repositoryId, String stagedGenerationId) {
+        return 0;
+    }
+
+    /**
+     * Discards uncommitted staged dense vector rows for {@code (repositoryId, stagedGenerationId)}
+     * without disturbing live rows of previous generations.
+     */
+    default int discardStagedVectors(String repositoryId, String stagedGenerationId) {
+        return 0;
+    }
 }

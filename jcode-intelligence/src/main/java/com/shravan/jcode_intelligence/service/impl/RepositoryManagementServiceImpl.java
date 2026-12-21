@@ -456,4 +456,53 @@ public class RepositoryManagementServiceImpl implements RepositoryManagementServ
             return 0;
         }
     }
+
+    @Override
+    public boolean supportsStagedVectorPromotion() {
+        return jdbcTemplate != null;
+    }
+
+    @Override
+    public int promoteStagedVectors(String repositoryId, String stagedGenerationId) {
+        if (jdbcTemplate == null || repositoryId == null || repositoryId.isBlank()
+                || stagedGenerationId == null || stagedGenerationId.isBlank()) {
+            return 0;
+        }
+        String safeRepoId = repositoryId.trim();
+        String safeGenId = stagedGenerationId.trim();
+        String promoteSql = String.format("""
+                INSERT INTO %s (id, content, metadata, embedding)
+                SELECT (metadata->>'_stagedTargetId')::uuid,
+                       content,
+                       ((metadata::jsonb - '_stagedTargetId' - '_stagedGenerationId' - '_stagedRepoId')
+                           || jsonb_build_object('repositoryId', ?::text))::jsonb,
+                       embedding
+                FROM %s
+                WHERE metadata->>'_stagedRepoId' = ?
+                  AND metadata->>'_stagedGenerationId' = ?
+                ON CONFLICT (id) DO UPDATE SET
+                    content = EXCLUDED.content,
+                    metadata = EXCLUDED.metadata,
+                    embedding = EXCLUDED.embedding
+                """, targetTableName, targetTableName);
+        int promoted = jdbcTemplate.update(promoteSql, safeRepoId, safeRepoId, safeGenId);
+        discardStagedVectors(safeRepoId, safeGenId);
+        return promoted;
+    }
+
+    @Override
+    public int discardStagedVectors(String repositoryId, String stagedGenerationId) {
+        if (jdbcTemplate == null || repositoryId == null || repositoryId.isBlank()
+                || stagedGenerationId == null || stagedGenerationId.isBlank()) {
+            return 0;
+        }
+        String safeRepoId = repositoryId.trim();
+        String safeGenId = stagedGenerationId.trim();
+        String deleteSql = String.format("""
+                DELETE FROM %s
+                WHERE metadata->>'_stagedRepoId' = ?
+                  AND metadata->>'_stagedGenerationId' = ?
+                """, targetTableName);
+        return jdbcTemplate.update(deleteSql, safeRepoId, safeGenId);
+    }
 }

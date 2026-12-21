@@ -360,6 +360,33 @@ class RepositoryManagementServiceTransactionTest {
     }
 
     @Test
+    @DisplayName("promoteStagedVectors and discardStagedVectors target staged metadata without touching live rows before commit")
+    void testPromoteAndDiscardStagedVectors() {
+        JdbcTemplate jdbcTemplate = mock(JdbcTemplate.class);
+        LuceneGenerationStore store = mock(LuceneGenerationStore.class);
+        RepositoryConcurrencyManager concurrencyManager = mock(RepositoryConcurrencyManager.class);
+        com.shravan.jcode_intelligence.config.EmbeddingQueueConfig config =
+                new com.shravan.jcode_intelligence.config.EmbeddingQueueConfig();
+        config.setSchemaName("public");
+        config.setTableName("vector_store");
+
+        RepositoryManagementServiceImpl service =
+                new RepositoryManagementServiceImpl(jdbcTemplate, concurrencyManager, store, config);
+        assertTrue(service.supportsStagedVectorPromotion());
+
+        when(jdbcTemplate.update(contains("ON CONFLICT (id) DO UPDATE"), eq("repo-s"), eq("repo-s"), eq("gen-2")))
+                .thenReturn(3);
+        when(jdbcTemplate.update(contains("DELETE FROM public.vector_store"), eq("repo-s"), eq("gen-2")))
+                .thenReturn(3);
+
+        assertEquals(3, service.promoteStagedVectors("repo-s", "gen-2"));
+        verify(jdbcTemplate).update(contains("_stagedTargetId"), eq("repo-s"), eq("repo-s"), eq("gen-2"));
+        verify(jdbcTemplate).update(contains("DELETE FROM public.vector_store"), eq("repo-s"), eq("gen-2"));
+
+        assertEquals(3, service.discardStagedVectors("repo-s", "gen-2"));
+    }
+
+    @Test
     @DisplayName("hasUsableIndex rejects inconsistent statistics rows, accepts dense or sparse-only indexes, and rejects missing indexes")
     void testHasUsableIndexSemantics() {
         JdbcTemplate jdbcTemplate = mock(JdbcTemplate.class);

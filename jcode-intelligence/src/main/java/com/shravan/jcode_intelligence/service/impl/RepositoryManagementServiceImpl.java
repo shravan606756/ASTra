@@ -118,6 +118,13 @@ public class RepositoryManagementServiceImpl implements RepositoryManagementServ
                     )
                 """;
         jdbcTemplate.execute(createTableSql);
+        jdbcTemplate.execute("""
+                CREATE TABLE IF NOT EXISTS repository_dense_promotion_pending (
+                    repository_id VARCHAR NOT NULL,
+                    generation_id VARCHAR NOT NULL,
+                    PRIMARY KEY (repository_id, generation_id)
+                )
+                """);
         try {
             jdbcTemplate.execute("ALTER TABLE repository_statistics ADD COLUMN IF NOT EXISTS status VARCHAR DEFAULT 'CONSISTENT'");
         } catch (Exception ignored) {
@@ -463,6 +470,15 @@ public class RepositoryManagementServiceImpl implements RepositoryManagementServ
     }
 
     @Override
+    public void markStagedVectorPromotionPending(String repositoryId, String stagedGenerationId) {
+        jdbcTemplate.update("""
+                INSERT INTO repository_dense_promotion_pending (repository_id, generation_id)
+                VALUES (?, ?) ON CONFLICT DO NOTHING
+                """, repositoryId.trim(), stagedGenerationId.trim());
+    }
+
+    @Override
+    @org.springframework.transaction.annotation.Transactional
     public int promoteStagedVectors(String repositoryId, String stagedGenerationId) {
         if (jdbcTemplate == null || repositoryId == null || repositoryId.isBlank()
                 || stagedGenerationId == null || stagedGenerationId.isBlank()) {
@@ -486,11 +502,23 @@ public class RepositoryManagementServiceImpl implements RepositoryManagementServ
                     embedding = EXCLUDED.embedding
                 """, targetTableName, targetTableName);
         int promoted = jdbcTemplate.update(promoteSql, safeRepoId, safeRepoId, safeGenId);
-        discardStagedVectors(safeRepoId, safeGenId);
+        // A pending marker covers even an empty generation. Existing staged rows also
+        // identify interrupted promotions created before the marker was introduced.
+        boolean pending = promoted > 0 || Boolean.TRUE.equals(jdbcTemplate.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM repository_dense_promotion_pending
+                    WHERE repository_id = ? AND generation_id = ?)
+                """, Boolean.class, safeRepoId, safeGenId));
+        if (pending) {
+            jdbcTemplate.update("DELETE FROM " + targetTableName
+                    + " WHERE metadata->>'repositoryId' = ? AND metadata->>'generationId' IS DISTINCT FROM ?",
+                    safeRepoId, safeGenId);
+            discardStagedVectors(safeRepoId, safeGenId);
+        }
         return promoted;
     }
 
     @Override
+    @org.springframework.transaction.annotation.Transactional
     public int discardStagedVectors(String repositoryId, String stagedGenerationId) {
         if (jdbcTemplate == null || repositoryId == null || repositoryId.isBlank()
                 || stagedGenerationId == null || stagedGenerationId.isBlank()) {
@@ -503,6 +531,11 @@ public class RepositoryManagementServiceImpl implements RepositoryManagementServ
                 WHERE metadata->>'_stagedRepoId' = ?
                   AND metadata->>'_stagedGenerationId' = ?
                 """, targetTableName);
-        return jdbcTemplate.update(deleteSql, safeRepoId, safeGenId);
+        int discarded = jdbcTemplate.update(deleteSql, safeRepoId, safeGenId);
+        jdbcTemplate.update("""
+                DELETE FROM repository_dense_promotion_pending
+                WHERE repository_id = ? AND generation_id = ?
+                """, safeRepoId, safeGenId);
+        return discarded;
     }
 }

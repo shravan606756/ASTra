@@ -882,11 +882,45 @@ class CodeGraphTraversalTest {
         assertEquals(List.of("PROD_SEED"), testOnlyHits.stream().map(GraphTraversalHit::nodeId).toList());
     }
 
-    @SuppressWarnings("unchecked")
+    @Test
+    void retentionUsesNeighborDegreeBeforeTruncating() {
+        List<GraphNodeRecord> nodes = new ArrayList<>();
+        List<GraphEdgeRecord> edges = new ArrayList<>();
+        Map<String, Integer> degrees = new HashMap<>();
+        nodes.add(node("SEED", "Seed", "entry"));
+        nodes.add(node("TARGET", "Target", "step"));
+        for (int i = 0; i < 512; i++) {
+            String hub = "HUB_" + i;
+            nodes.add(node(hub, "Hub" + i, "step"));
+            edges.add(edge("e-hub-" + i, "SEED", hub, GraphEdgeKind.CALLS, "EXACT", 1, 1.0));
+            // Model the degrees from the DB without materializing millions of unrelated edges.
+            degrees.put(hub, 10_000);
+        }
+        edges.add(edge("e-target", "SEED", "TARGET", GraphEdgeKind.CALLS, "EXACT", 1, 0.98));
+        Map<String, GraphNodeRecord> nodeById = new HashMap<>();
+        nodes.forEach(n -> nodeById.put(n.nodeId(), n));
+        CodeGraphStore store = new CodeGraphStore(mockParityJdbcTemplate(nodes, edges, nodeById, degrees));
+        GraphTraversalOptions opts = new GraphTraversalOptions(
+                1, 0.85, 0.05, 1, 1, 20, 20, EdgeTraversalProfile.BALANCED);
+
+        List<GraphTraversalHit> hits = store.traverseGeneration(
+                REPO, GEN, Set.of("SEED"), List.of(), opts, false);
+        assertEquals(List.of("TARGET"), hits.stream().map(GraphTraversalHit::nodeId).toList());
+    }
+
     private static org.springframework.jdbc.core.JdbcTemplate mockParityJdbcTemplate(
             List<GraphNodeRecord> allNodes,
             List<GraphEdgeRecord> allEdges,
             Map<String, GraphNodeRecord> nodeById) {
+        return mockParityJdbcTemplate(allNodes, allEdges, nodeById, Map.of());
+    }
+
+    @SuppressWarnings("unchecked")
+    private static org.springframework.jdbc.core.JdbcTemplate mockParityJdbcTemplate(
+            List<GraphNodeRecord> allNodes,
+            List<GraphEdgeRecord> allEdges,
+            Map<String, GraphNodeRecord> nodeById,
+            Map<String, Integer> degreeOverrides) {
         return new org.springframework.jdbc.core.JdbcTemplate() {
             @Override
             public void execute(String sql) {}
@@ -958,7 +992,7 @@ class CodeGraphTraversalTest {
                         }
                         List<Map.Entry<String, Integer>> rows = new ArrayList<>();
                         for (Map.Entry<String, Set<String>> e : neighborsByNode.entrySet()) {
-                            rows.add(Map.entry(e.getKey(), e.getValue().size()));
+                            rows.add(Map.entry(e.getKey(), degreeOverrides.getOrDefault(e.getKey(), e.getValue().size())));
                         }
                         return (List<T>) rows;
                     }
@@ -975,6 +1009,11 @@ class CodeGraphTraversalTest {
                                         .thenComparing(e -> e.edgeKind().name())
                                         .thenComparing(GraphEdgeRecord::edgeId))
                                 .toList();
+                        if (sql.contains("AND edge_id > ?")) {
+                            String cursor = (String) params.get(5);
+                            matched = matched.stream().filter(e -> e.edgeId().compareTo(cursor) > 0)
+                                    .sorted(Comparator.comparing(GraphEdgeRecord::edgeId)).limit(512).toList();
+                        }
                         return (List<T>) matched;
                     }
                     if (sql != null && sql.contains("node_id = ANY (?)")) {

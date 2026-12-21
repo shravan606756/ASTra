@@ -2030,21 +2030,11 @@ public class CodeGraphStore {
         if (batch.isEmpty()) {
             return;
         }
-        List<String> batchMissingDegrees = new ArrayList<>();
-        for (String nid : batch) {
-            if (!nodeDegrees.containsKey(nid)) {
-                batchMissingDegrees.add(nid);
-            }
-        }
-        if (!batchMissingDegrees.isEmpty()) {
-            loadNodeDegreesBatch(repo, gen, options.maxTier(), batchMissingDegrees, nodeDegrees);
-        }
-
         EdgeTraversalProfile profile = (options != null && options.profile() != null)
                 ? options.profile()
                 : EdgeTraversalProfile.BALANCED;
         Comparator<IncidentEdge> perNeighborOrder = Comparator
-                .comparingDouble((IncidentEdge ie) -> preHubEffectiveWeight(ie, profile)).reversed()
+                .comparingDouble(IncidentEdge::retentionWeight).reversed()
                 .thenComparingInt(ie -> ie.edge().edgeTier())
                 .thenComparing(ie -> ie.edge().edgeKind().name())
                 .thenComparing(IncidentEdge::neighborNodeId)
@@ -2052,139 +2042,145 @@ public class CodeGraphStore {
                 .thenComparing(ie -> ie.direction() != null ? ie.direction().ordinal() : 0);
 
         int maxRetainedNeighborsPerNode = Math.max(options.maxFanoutPerNode() * 64, 512);
-        // When production seeds filter out test neighbors, avoid capping before test-path filtering
-        // so high-weight test hubs cannot crowd out eligible production neighbors.
-        int scanRetainedLimit = filterTestNeighbors ? Integer.MAX_VALUE : maxRetainedNeighborsPerNode;
         Map<String, Map<String, IncidentEdge>> bestByNodeAndNeighbor = new HashMap<>(batch.size() * 2);
         Map<String, TreeSet<IncidentEdge>> overflowTrees = new HashMap<>();
 
-        java.util.function.Consumer<GraphEdgeRecord> edgeConsumer = edge -> {
-            if (edge == null || edge.sourceNodeId() == null || edge.targetNodeId() == null) {
-                return;
+        String[] batchArr = batch.toArray(new String[0]);
+        String afterEdgeId = "";
+        while (true) {
+            String cursor = afterEdgeId;
+            Map<String, Integer> blockDegrees = new HashMap<>();
+            Map<String, Boolean> blockTestPaths = new HashMap<>();
+            List<GraphEdgeRecord> edges = jdbcTemplate.query(
+                    """
+                    WITH edge_page AS (
+                        SELECT * FROM code_graph_edges
+                        WHERE repository_id = ?
+                          AND generation_id = ?
+                          AND edge_tier <= ?
+                          AND (source_node_id = ANY (?) OR target_node_id = ANY (?))
+                          AND edge_id > ?
+                        ORDER BY edge_id ASC
+                        LIMIT 512
+                    ), endpoints AS (
+                        SELECT repository_id, generation_id, source_node_id AS node_id FROM edge_page
+                        UNION
+                        SELECT repository_id, generation_id, target_node_id AS node_id FROM edge_page
+                    ), degrees AS (
+                        SELECT n.node_id, COUNT(DISTINCT CASE
+                            WHEN e.source_node_id = n.node_id THEN e.target_node_id
+                            ELSE e.source_node_id END) AS endpoint_degree
+                        FROM endpoints n
+                        JOIN code_graph_edges e ON e.repository_id = n.repository_id
+                            AND e.generation_id = n.generation_id
+                            AND (e.source_node_id = n.node_id OR e.target_node_id = n.node_id)
+                        WHERE e.edge_tier <= ? AND e.edge_weight > 0
+                          AND e.source_node_id <> e.target_node_id
+                        GROUP BY n.node_id
+                    )
+                    SELECT p.*, COALESCE(sd.endpoint_degree, 0) AS source_degree,
+                        COALESCE(td.endpoint_degree, 0) AS target_degree,
+                        sn.file_path AS source_file_path, tn.file_path AS target_file_path
+                    FROM edge_page p
+                    LEFT JOIN degrees sd ON sd.node_id = p.source_node_id
+                    LEFT JOIN degrees td ON td.node_id = p.target_node_id
+                    LEFT JOIN code_graph_nodes sn ON sn.repository_id = p.repository_id
+                        AND sn.generation_id = p.generation_id AND sn.node_id = p.source_node_id
+                    LEFT JOIN code_graph_nodes tn ON tn.repository_id = p.repository_id
+                        AND tn.generation_id = p.generation_id AND tn.node_id = p.target_node_id
+                    ORDER BY p.edge_id ASC
+                    """,
+                    ps -> {
+                        var arr = ps.getConnection().createArrayOf("text", batchArr);
+                        ps.setString(1, repo);
+                        ps.setString(2, gen);
+                        ps.setInt(3, options.maxTier());
+                        ps.setArray(4, arr);
+                        ps.setArray(5, arr);
+                        ps.setString(6, cursor);
+                        ps.setInt(7, options.maxTier());
+                    },
+                    (rs, rowNum) -> {
+                        GraphEdgeRecord edge = mapEdgeRow(rs, rowNum);
+                        blockDegrees.put(edge.sourceNodeId(), rs.getInt("source_degree"));
+                        blockDegrees.put(edge.targetNodeId(), rs.getInt("target_degree"));
+                        blockTestPaths.put(edge.sourceNodeId(), isTestFilePath(rs.getString("source_file_path")));
+                        blockTestPaths.put(edge.targetNodeId(), isTestFilePath(rs.getString("target_file_path")));
+                        return edge;
+                    }
+            );
+            if (edges == null || edges.isEmpty()) {
+                break;
             }
-            if (edge.sourceNodeId().equals(edge.targetNodeId())) {
-                return;
+            List<GraphEdgeRecord> eligibleEdges = edges.stream()
+                    .filter(edge -> edge != null && edge.sourceNodeId() != null && edge.targetNodeId() != null
+                            && !edge.sourceNodeId().equals(edge.targetNodeId())
+                            && edge.edgeTier() <= options.maxTier() && edge.edgeWeight() > 0.0)
+                    .toList();
+            // Test JDBC doubles may return edge records directly without invoking the joined row mapper.
+            if (blockDegrees.isEmpty()) {
+                Set<String> endpoints = new HashSet<>();
+                for (GraphEdgeRecord edge : eligibleEdges) {
+                    endpoints.add(edge.sourceNodeId());
+                    endpoints.add(edge.targetNodeId());
+                }
+                loadNodeDegreesBatch(repo, gen, options.maxTier(), new ArrayList<>(endpoints), blockDegrees);
+                loadNodeTestPathsBatch(repo, gen, endpoints, blockTestPaths);
             }
-            if (edge.edgeTier() > options.maxTier() || edge.edgeWeight() <= 0.0) {
-                return;
+            for (String loadedNode : batch) {
+                if (blockDegrees.containsKey(loadedNode)) {
+                    nodeDegrees.put(loadedNode, blockDegrees.get(loadedNode));
+                }
             }
-            if (batch.contains(edge.sourceNodeId())) {
-                if (!filterTestNeighbors || !Boolean.TRUE.equals(testPathByNode.get(edge.targetNodeId()))) {
+            for (GraphEdgeRecord edge : eligibleEdges) {
+                if (batch.contains(edge.sourceNodeId())
+                        && (!filterTestNeighbors || !Boolean.TRUE.equals(blockTestPaths.get(edge.targetNodeId())))) {
                     acceptIncidentCandidate(
                             edge.sourceNodeId(), edge.targetNodeId(), edge, EdgeDirection.OUTGOING,
-                            resolvedSeeds, profile, perNeighborOrder, scanRetainedLimit,
+                            resolvedSeeds, profile, blockDegrees, blockTestPaths, perNeighborOrder, maxRetainedNeighborsPerNode,
                             bestByNodeAndNeighbor, overflowTrees);
                 }
-            }
-            if (batch.contains(edge.targetNodeId())) {
-                if (!filterTestNeighbors || !Boolean.TRUE.equals(testPathByNode.get(edge.sourceNodeId()))) {
+                if (batch.contains(edge.targetNodeId())
+                        && (!filterTestNeighbors || !Boolean.TRUE.equals(blockTestPaths.get(edge.sourceNodeId())))) {
                     acceptIncidentCandidate(
                             edge.targetNodeId(), edge.sourceNodeId(), edge, EdgeDirection.INCOMING,
-                            resolvedSeeds, profile, perNeighborOrder, scanRetainedLimit,
+                            resolvedSeeds, profile, blockDegrees, blockTestPaths, perNeighborOrder, maxRetainedNeighborsPerNode,
                             bestByNodeAndNeighbor, overflowTrees);
                 }
             }
-        };
-
-        String[] batchArr = batch.toArray(new String[0]);
-        List<GraphEdgeRecord> unmappedFallbackRows = jdbcTemplate.query(
-                """
-                SELECT * FROM code_graph_edges
-                WHERE repository_id = ?
-                  AND generation_id = ?
-                  AND edge_tier <= ?
-                  AND (source_node_id = ANY (?) OR target_node_id = ANY (?))
-                ORDER BY edge_weight DESC, edge_tier ASC, edge_kind ASC, edge_id ASC
-                """,
-                ps -> {
-                    var arr = ps.getConnection().createArrayOf("text", batchArr);
-                    ps.setString(1, repo);
-                    ps.setString(2, gen);
-                    ps.setInt(3, options.maxTier());
-                    ps.setArray(4, arr);
-                    ps.setArray(5, arr);
-                },
-                (rs, rowNum) -> {
-                    edgeConsumer.accept(mapEdgeRow(rs, rowNum));
-                    return null;
-                }
-        );
-        // Handle test JdbcTemplate doubles that return GraphEdgeRecord directly without invoking RowMapper
-        if (unmappedFallbackRows != null) {
-            for (GraphEdgeRecord edge : unmappedFallbackRows) {
-                if (edge != null) {
-                    edgeConsumer.accept(edge);
-                }
+            if (edges.size() < 512) {
+                break;
             }
+            afterEdgeId = edges.get(edges.size() - 1).edgeId();
         }
 
-        if (filterTestNeighbors) {
-            Set<String> allCandidateNeighbors = new LinkedHashSet<>();
-            for (String loadedNode : batch) {
-                Map<String, IncidentEdge> map = bestByNodeAndNeighbor.get(loadedNode);
-                if (map != null) {
-                    allCandidateNeighbors.addAll(map.keySet());
-                }
-            }
-            loadNodeTestPathsBatch(repo, gen, allCandidateNeighbors, testPathByNode);
-        }
-
-        Set<String> candidateNeighbors = new LinkedHashSet<>();
         for (String loadedNode : batch) {
             List<IncidentEdge> retained;
-            if (filterTestNeighbors) {
+            TreeSet<IncidentEdge> ordered = overflowTrees.get(loadedNode);
+            if (ordered != null) {
+                retained = List.copyOf(ordered);
+            } else {
                 Map<String, IncidentEdge> map = bestByNodeAndNeighbor.get(loadedNode);
                 if (map == null || map.isEmpty()) {
                     retained = List.of();
                 } else {
-                    List<IncidentEdge> eligible = new ArrayList<>(map.size());
-                    for (IncidentEdge ie : map.values()) {
-                        if (!isNodeTestPath(ie.neighborNodeId(), null, testPathByNode)) {
-                            eligible.add(ie);
-                        }
-                    }
-                    eligible.sort(perNeighborOrder);
-                    if (eligible.size() > maxRetainedNeighborsPerNode) {
-                        retained = List.copyOf(eligible.subList(0, maxRetainedNeighborsPerNode));
-                    } else {
-                        retained = List.copyOf(eligible);
-                    }
-                }
-            } else {
-                TreeSet<IncidentEdge> ordered = overflowTrees.get(loadedNode);
-                if (ordered != null) {
-                    retained = List.copyOf(ordered);
-                } else {
-                    Map<String, IncidentEdge> map = bestByNodeAndNeighbor.get(loadedNode);
-                    if (map == null || map.isEmpty()) {
-                        retained = List.of();
-                    } else {
-                        List<IncidentEdge> sorted = new ArrayList<>(map.values());
-                        sorted.sort(perNeighborOrder);
-                        retained = List.copyOf(sorted);
-                    }
+                    List<IncidentEdge> sorted = new ArrayList<>(map.values());
+                    sorted.sort(perNeighborOrder);
+                    retained = List.copyOf(sorted);
                 }
             }
             if (!retained.isEmpty()) {
                 incidentEdges.put(loadedNode, retained);
                 for (IncidentEdge ie : retained) {
-                    candidateNeighbors.add(ie.neighborNodeId());
+                    nodeDegrees.put(ie.neighborNodeId(), ie.neighborDegree());
+                    testPathByNode.put(ie.neighborNodeId(), ie.neighborTestPath());
                 }
             }
         }
         loadedAdjacencyNodes.addAll(batch);
 
-        List<String> missingDegreeNodes = new ArrayList<>();
-        for (String nid : candidateNeighbors) {
-            if (!nodeDegrees.containsKey(nid)) {
-                missingDegreeNodes.add(nid);
-            }
-        }
-        if (!missingDegreeNodes.isEmpty()) {
-            loadNodeDegreesBatch(repo, gen, options.maxTier(), missingDegreeNodes, nodeDegrees);
-        }
-        if (!filterTestNeighbors) {
-            loadNodeTestPathsBatch(repo, gen, candidateNeighbors, testPathByNode);
+        for (String loadedNode : batch) {
+            nodeDegrees.putIfAbsent(loadedNode, 0);
         }
     }
 
@@ -2194,6 +2190,8 @@ public class CodeGraphStore {
                                                 EdgeDirection direction,
                                                 Set<String> resolvedSeeds,
                                                 EdgeTraversalProfile profile,
+                                                Map<String, Integer> degrees,
+                                                Map<String, Boolean> testPaths,
                                                 Comparator<IncidentEdge> perNeighborOrder,
                                                 int maxRetainedNeighborsPerNode,
                                                 Map<String, Map<String, IncidentEdge>> bestByNodeAndNeighbor,
@@ -2204,7 +2202,12 @@ public class CodeGraphStore {
         if (profile.directionalMultiplier(edge.edgeKind(), direction == EdgeDirection.INCOMING) <= 0.0) {
             return;
         }
-        IncidentEdge candidate = new IncidentEdge(neighborNodeId, edge, direction);
+        IncidentEdge incident = new IncidentEdge(neighborNodeId, edge, direction);
+        int neighborDegree = degrees.getOrDefault(neighborNodeId, 0);
+        double weight = computeEffectiveEdgeWeight(incident, degrees.getOrDefault(loadedNodeId, 0),
+                neighborDegree, profile);
+        IncidentEdge candidate = new IncidentEdge(neighborNodeId, edge, direction, weight,
+                neighborDegree, Boolean.TRUE.equals(testPaths.get(neighborNodeId)));
         Map<String, IncidentEdge> byNeighbor =
                 bestByNodeAndNeighbor.computeIfAbsent(loadedNodeId, k -> new HashMap<>());
         IncidentEdge existing = byNeighbor.get(neighborNodeId);
@@ -2236,21 +2239,6 @@ public class CodeGraphStore {
             byNeighbor.put(neighborNodeId, candidate);
             tree.add(candidate);
         }
-    }
-
-    private static double preHubEffectiveWeight(IncidentEdge incident, EdgeTraversalProfile profile) {
-        if (incident == null || incident.edge() == null) {
-            return 0.0;
-        }
-        double base = clampWeight(incident.edge().edgeWeight());
-        if (base <= 0.0) {
-            return 0.0;
-        }
-        EdgeTraversalProfile effectiveProfile = (profile != null) ? profile : EdgeTraversalProfile.BALANCED;
-        double dirMultiplier = effectiveProfile.directionalMultiplier(
-                incident.edge().edgeKind(),
-                incident.direction() == EdgeDirection.INCOMING);
-        return clampWeight(base * dirMultiplier);
     }
 
     private void loadNodeTestPathsBatch(String repo,
@@ -3127,7 +3115,12 @@ public class CodeGraphStore {
         INCOMING
     }
 
-    record IncidentEdge(String neighborNodeId, GraphEdgeRecord edge, EdgeDirection direction) {
+    record IncidentEdge(String neighborNodeId, GraphEdgeRecord edge, EdgeDirection direction,
+                        double retentionWeight, int neighborDegree, boolean neighborTestPath) {
+        IncidentEdge(String neighborNodeId, GraphEdgeRecord edge, EdgeDirection direction) {
+            this(neighborNodeId, edge, direction, 0.0, 0, false);
+        }
+
         IncidentEdge(String neighborNodeId, GraphEdgeRecord edge) {
             this(neighborNodeId, edge, deriveDirection(neighborNodeId, edge));
         }

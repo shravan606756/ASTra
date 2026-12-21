@@ -42,4 +42,12 @@ class CommandParserTest {
         assertEquals("enrich", unquotedEq.command());
         assertEquals(List.of("--path=/opt/repos/app", "my-repo"), unquotedEq.args());
     }
+    @Test
+    void preservesApostrophesInUnquotedPathsAndRepositoryIds() {
+        assertEquals(List.of("--path=/opt/O'Brien", "my-repo"),
+                parser.parse("enrich --path=/opt/O'Brien my-repo").args());
+        assertEquals(List.of("--path", "/opt/O'Brien", "owner's-repo"),
+                parser.parse("enrich --path /opt/O'Brien owner's-repo").args());
+    }
+
 }

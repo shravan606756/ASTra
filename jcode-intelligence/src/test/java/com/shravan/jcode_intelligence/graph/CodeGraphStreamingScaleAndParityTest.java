@@ -1091,6 +1091,11 @@ class CodeGraphStreamingScaleAndParityTest {
                                     .thenComparing(e -> e.edgeKind().name())
                                     .thenComparing(GraphEdgeRecord::edgeId))
                             .toList();
+                    if (sql.contains("AND edge_id > ?")) {
+                        String cursor = (String) params.get(5);
+                        matched = matched.stream().filter(e -> e.edgeId().compareTo(cursor) > 0)
+                                .sorted(Comparator.comparing(GraphEdgeRecord::edgeId)).limit(512).toList();
+                    }
                     return (List<T>) matched;
                 }
                 if (sql.contains("node_id = ANY (?)")) {

@@ -381,9 +381,25 @@ class RepositoryManagementServiceTransactionTest {
 
         assertEquals(3, service.promoteStagedVectors("repo-s", "gen-2"));
         verify(jdbcTemplate).update(contains("_stagedTargetId"), eq("repo-s"), eq("repo-s"), eq("gen-2"));
-        verify(jdbcTemplate).update(contains("DELETE FROM public.vector_store"), eq("repo-s"), eq("gen-2"));
+        verify(jdbcTemplate).update(contains("metadata->>'_stagedRepoId' = ?"), eq("repo-s"), eq("gen-2"));
+        verify(jdbcTemplate).update(contains("metadata->>'generationId' IS DISTINCT FROM ?"), eq("repo-s"), eq("gen-2"));
 
         assertEquals(3, service.discardStagedVectors("repo-s", "gen-2"));
+    }
+
+    @Test
+    void pendingEmptyGenerationPrunesOldDenseRowsAndClearsMarker() {
+        JdbcTemplate jdbcTemplate = mock(JdbcTemplate.class);
+        RepositoryManagementServiceImpl service = new RepositoryManagementServiceImpl(jdbcTemplate);
+        service.markStagedVectorPromotionPending("repo-s", "gen-2");
+        verify(jdbcTemplate).update(contains("INSERT INTO repository_dense_promotion_pending"),
+                eq("repo-s"), eq("gen-2"));
+        when(jdbcTemplate.queryForObject(contains("SELECT EXISTS(SELECT 1 FROM repository_dense_promotion_pending"),
+                eq(Boolean.class), eq("repo-s"), eq("gen-2"))).thenReturn(true);
+
+        assertEquals(0, service.promoteStagedVectors("repo-s", "gen-2"));
+        verify(jdbcTemplate).update(contains("metadata->>'generationId' IS DISTINCT FROM ?"), eq("repo-s"), eq("gen-2"));
+        verify(jdbcTemplate).update(contains("DELETE FROM repository_dense_promotion_pending"), eq("repo-s"), eq("gen-2"));
     }
 
     @Test

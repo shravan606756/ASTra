@@ -60,7 +60,8 @@ public class CommandParser {
                     current.setLength(0);
                     inToken = false;
                 }
-            } else if (c == '"' || c == '\'') {
+            } else if ((c == '"' || c == '\'')
+                    && (!inToken || current.toString().matches("--[\\w-]+="))) {
                 activeQuote = c;
                 inToken = true;
             } else {

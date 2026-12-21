@@ -68,6 +68,16 @@ class RetrievalStrategySelectorTest {
     }
 
     @Test
+    void unscopedVectorSearchRequiresLiveRepositoryMetadataBeforeTopK() {
+        selector.performVectorSearch("query", 2, null);
+        SearchRequest request = testVectorStore.lastSearchRequest;
+        assertEquals(2, request.getTopK());
+        String sql = new org.springframework.ai.vectorstore.pgvector.PgVectorFilterExpressionConverter()
+                .convertExpression(request.getFilterExpression());
+        assertEquals("metadata::jsonb @@ '$.\"repositoryId\" != \"\"'::jsonpath", sql);
+    }
+
+    @Test
     @DisplayName("enrichWithParentContext executes 0 database queries when no parent chunks exist")
     void testEnrichWithParentContext_zeroQueriesWhenNoParents() throws Exception {
         Map<String, Object> meta1 = new HashMap<>();

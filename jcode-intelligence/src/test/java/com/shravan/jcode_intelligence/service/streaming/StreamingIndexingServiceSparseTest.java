@@ -698,7 +698,14 @@ class StreamingIndexingServiceSparseTest {
                 parser, converter, budgetValidator, summaryGenerator,
                 largeRepoConfig, chunkingConfig, embeddingQueue, modelProvider,
                 repoMgmtService, helper, null, failingStore);
-        assertThrows(RuntimeException.class, () -> failingSvc.index(repoId, List.of(fileKeep)));
+        RuntimeException discardFailure = new RuntimeException("discard failed");
+        doThrow(discardFailure).when(repoMgmtService).discardStagedVectors(repoId, "gen_fail_2");
+        RuntimeException failure = assertThrows(RuntimeException.class,
+                () -> failingSvc.index(repoId, List.of(fileKeep)));
+        assertTrue(failure.getMessage().contains("publish fail"));
+        assertTrue(java.util.Arrays.asList(failure.getSuppressed()).contains(discardFailure));
+        verify(repoMgmtService).markRepositoryInconsistent(eq(repoId), anyString());
+        verify(embeddingQueue).cleanupJob(anyString());
 
         assertEquals(1, capturedBatches.size());
         Document stagedDoc = capturedBatches.get(0);
@@ -724,7 +731,9 @@ class StreamingIndexingServiceSparseTest {
         int submitted = okSvc.index(repoId, List.of(fileKeep));
         assertEquals(1, submitted);
 
-        verify(repoMgmtService).promoteStagedVectors(eq(repoId), anyString());
+        InOrder promotionOrder = inOrder(repoMgmtService);
+        promotionOrder.verify(repoMgmtService).markStagedVectorPromotionPending(eq(repoId), anyString());
+        promotionOrder.verify(repoMgmtService).promoteStagedVectors(eq(repoId), anyString());
         verify(repoMgmtService).deleteVectorsByIds(eq(Set.of(obsoleteId)));
         verify(repoMgmtService, never()).deleteVectorsByIds(argThat(s -> s.contains(keepId)));
     }

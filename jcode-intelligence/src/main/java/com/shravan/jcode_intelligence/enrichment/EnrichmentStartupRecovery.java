@@ -2,6 +2,7 @@ package com.shravan.jcode_intelligence.enrichment;
 
 import com.shravan.jcode_intelligence.graph.CodeGraphStore;
 import com.shravan.jcode_intelligence.service.RepositoryConcurrencyManager;
+import com.shravan.jcode_intelligence.service.RepositoryManagementService;
 import com.shravan.jcode_intelligence.sparse.store.CallSiteIndexStore;
 import com.shravan.jcode_intelligence.sparse.store.LuceneGenerationStore;
 import org.slf4j.Logger;
@@ -45,6 +46,7 @@ public class EnrichmentStartupRecovery {
     private final CallSiteIndexStore callSiteIndexStore;
     private final LuceneGenerationStore luceneGenerationStore;
     private final RepositoryConcurrencyManager repositoryConcurrencyManager;
+    private final RepositoryManagementService repositoryManagementService;
 
     public EnrichmentStartupRecovery(
             RepositoryEnrichmentStateStore repositoryEnrichmentStateStore,
@@ -61,18 +63,30 @@ public class EnrichmentStartupRecovery {
         this(repositoryEnrichmentStateStore, codeGraphStore, callSiteIndexStore, luceneGenerationStore, null);
     }
 
+    public EnrichmentStartupRecovery(
+            RepositoryEnrichmentStateStore repositoryEnrichmentStateStore,
+            CodeGraphStore codeGraphStore,
+            CallSiteIndexStore callSiteIndexStore,
+            LuceneGenerationStore luceneGenerationStore,
+            RepositoryConcurrencyManager repositoryConcurrencyManager) {
+        this(repositoryEnrichmentStateStore, codeGraphStore, callSiteIndexStore, luceneGenerationStore,
+                repositoryConcurrencyManager, null);
+    }
+
     @Autowired
     public EnrichmentStartupRecovery(
             @Autowired(required = false) RepositoryEnrichmentStateStore repositoryEnrichmentStateStore,
             @Autowired(required = false) CodeGraphStore codeGraphStore,
             @Autowired(required = false) CallSiteIndexStore callSiteIndexStore,
             @Autowired(required = false) LuceneGenerationStore luceneGenerationStore,
-            @Autowired(required = false) RepositoryConcurrencyManager repositoryConcurrencyManager) {
+            @Autowired(required = false) RepositoryConcurrencyManager repositoryConcurrencyManager,
+            @Autowired(required = false) RepositoryManagementService repositoryManagementService) {
         this.repositoryEnrichmentStateStore = repositoryEnrichmentStateStore;
         this.codeGraphStore = codeGraphStore;
         this.callSiteIndexStore = callSiteIndexStore;
         this.luceneGenerationStore = luceneGenerationStore;
         this.repositoryConcurrencyManager = repositoryConcurrencyManager;
+        this.repositoryManagementService = repositoryManagementService;
     }
 
     /**
@@ -117,6 +131,8 @@ public class EnrichmentStartupRecovery {
             }
         }
 
+        recoverPendingDensePromotions();
+
         int reconciledProvenance = 0;
         if (repositoryEnrichmentStateStore != null && luceneGenerationStore != null) {
             try {
@@ -134,5 +150,34 @@ public class EnrichmentStartupRecovery {
                     recoveredStates, reconciledProvenance, cleanedGraph, sweptCallSites);
         }
         return new RecoverySummary(recoveredStates, cleanedGraph, sweptCallSites, reconciledProvenance);
+    }
+
+    private void recoverPendingDensePromotions() {
+        if (repositoryManagementService == null || luceneGenerationStore == null
+                || !repositoryManagementService.supportsStagedVectorPromotion()
+                || !luceneGenerationStore.isSparseEnabled()) {
+            return;
+        }
+        for (String repoId : luceneGenerationStore.listRepositories()) {
+            boolean locked = false;
+            try {
+                if (repositoryConcurrencyManager != null) {
+                    locked = repositoryConcurrencyManager.tryAcquire(repoId);
+                    if (!locked) {
+                        continue;
+                    }
+                }
+                // CURRENT proves sparse publication only. Promotion clears its durable
+                // pending marker and staged rows on successful transaction commit.
+                luceneGenerationStore.getCurrentGeneration(repoId).ifPresent(generation ->
+                        repositoryManagementService.promoteStagedVectors(repoId, generation));
+            } catch (Exception e) {
+                log.warn("Failed to recover pending dense promotion for repository '{}': {}", repoId, e.getMessage());
+            } finally {
+                if (locked) {
+                    repositoryConcurrencyManager.release(repoId);
+                }
+            }
+        }
     }
 }

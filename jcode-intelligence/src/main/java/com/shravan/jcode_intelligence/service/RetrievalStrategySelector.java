@@ -1615,6 +1615,9 @@ public class RetrievalStrategySelector {
 
             if (repositoryId != null && !repositoryId.isBlank()) {
                 builder.filterExpression("repositoryId == '" + repositoryId + "'");
+            } else {
+                // Staged vectors have no repositoryId; require a live repository key before topK.
+                builder.filterExpression("repositoryId != ''");
             }
 
             List<Document> raw = vectorStore.similaritySearch(builder.build());

@@ -299,7 +299,8 @@ public final class TypeSolverSupport {
                 return cached;
             }
             if (!Files.exists(absFile) || !Files.isRegularFile(absFile)) {
-                return Optional.empty();
+                // An outer-empty cache result would allow the type solver to reopen the file.
+                return Optional.of(Optional.empty());
             }
             try {
                 byte[] rawBytes = Files.readAllBytes(absFile);
@@ -323,7 +324,7 @@ public final class TypeSolverSupport {
                 return Optional.of(parsed);
             } catch (IOException e) {
                 log.debug("Failed captured-bytes parse in JavaParserTypeSolver for {}: {}", absFile, e.getMessage());
-                return Optional.empty();
+                return Optional.of(Optional.empty());
             }
         }
 

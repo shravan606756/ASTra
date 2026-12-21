@@ -468,6 +468,8 @@ public class StreamingIndexingService {
         Set<String> preExistingVectorIds = Collections.emptySet();
         boolean repositoryPreviouslyIndexed = false;
         boolean useStagedVectorWrites = false;
+        Throwable indexingFailure = null;
+        boolean interrupted = false;
         boolean lookupSucceeded = false;
         Set<String> newTargetVectorIds = ConcurrentHashMap.newKeySet();
 
@@ -587,6 +589,11 @@ public class StreamingIndexingService {
                 persistedRecordIds = Collections.emptySet();
             }
 
+            // Record pending promotion before publishing CURRENT, including empty generations.
+            if (useStagedVectorWrites) {
+                repositoryManagementService.markStagedVectorPromotionPending(repoId, stagedSparseGenId);
+            }
+
             // Publish sparse generation after dense persistence
             if (sparseSession != null && luceneGenerationStore != null) {
                 if (stagedSparseGenId != null) {
@@ -672,9 +679,6 @@ public class StreamingIndexingService {
                 }
             }
 
-            // Clean up queue tracking state after post-success processing
-            embeddingQueue.cleanupJob(jobId);
-
             long duration = System.currentTimeMillis() - startTime;
             IndexingStatistics stats = statsAccumulator.build(duration);
             log.info("\n{}", stats);
@@ -691,133 +695,147 @@ public class StreamingIndexingService {
                     totalSubmittedDocs.get(),
                     sparsePublished ? stagedSparseGenId : null);
         } catch (Throwable t) {
+            indexingFailure = t;
+            interrupted = Thread.interrupted() || t instanceof InterruptedException;
             log.error("[INDEX INCONSISTENCY] Large repository streaming failed for '{}'; stores may diverge: {}", repoId, t.getMessage());
 
-            // 1. Stop new submissions and cancel in-flight producers
-            firstFailureRef.compareAndSet(null, t);
-            for (CompletableFuture<Void> f : inFlightFutures) {
-                f.cancel(true);
-            }
-            shutdownAndAwaitTermination(executor);
-
-            // 2. Mark job as failed in queue and await persistence settlement only if job registration succeeded
-            boolean settled = false;
-            if (jobRegistered) {
-                embeddingQueue.failJob(jobId, firstFailureRef.get());
-                try {
-                    embeddingQueue.awaitJobSettled(jobId, Duration.ofSeconds(30));
-                    settled = true;
-                } catch (Exception settleEx) {
-                    log.warn("Timed out or interrupted waiting for in-flight persistence to settle for job '{}': {}",
-                            jobId, settleEx.getMessage());
+            try {
+                // 1. Stop new submissions and cancel in-flight producers
+                firstFailureRef.compareAndSet(null, t);
+                for (CompletableFuture<Void> f : inFlightFutures) {
+                    f.cancel(true);
                 }
-            }
+                shutdownAndAwaitTermination(executor);
+                interrupted |= Thread.interrupted();
 
-            // 4. Reconcile sparse session based on whether the new generation became live
-            SparseLiveState sparseState = assessStreamingSparseLiveState(
-                    repoId, stagedSparseGenId, sparsePublished, stagedSparseSession);
-            boolean newGenerationLive = (sparseState == SparseLiveState.LIVE);
-
-            if (sparseState == SparseLiveState.UNKNOWN) {
-                log.error("[INDEX INCONSISTENCY] Streaming run failed for '{}' with unknown sparse publication status; skipping destructive rollback: {}",
-                        repoId, t.getMessage());
-                if (repositoryManagementService != null && lookupSucceeded) {
+                // 2. Mark job as failed in queue and await persistence settlement only if job registration succeeded
+                boolean settled = false;
+                if (jobRegistered) {
+                    embeddingQueue.failJob(jobId, firstFailureRef.get());
                     try {
-                        repositoryManagementService.markRepositoryInconsistent(repoId,
-                                "Streaming sparse publication status unknown after indexing failure: " + t.getMessage());
-                    } catch (Exception markEx) {
-                        log.error("Failed to mark repository '{}' inconsistent: {}", repoId, markEx.getMessage());
+                        embeddingQueue.awaitJobSettled(jobId, Duration.ofSeconds(30));
+                        settled = true;
+                    } catch (Exception settleEx) {
+                        log.warn("Timed out or interrupted waiting for in-flight persistence to settle for job '{}': {}",
+                                jobId, settleEx.getMessage());
+                        interrupted |= settleEx instanceof InterruptedException;
+                        interrupted |= Thread.interrupted();
                     }
                 }
-            } else if (!newGenerationLive) {
-                if (sparseSession != null && luceneGenerationStore != null) {
-                    try {
-                        luceneGenerationStore.discardGeneration(sparseSession);
-                    } catch (Exception discardEx) {
-                        log.debug("Error discarding sparse session on failure for {}: {}", repoId, discardEx.getMessage());
-                    }
-                    sparseSession = null;
-                }
 
-                // 5. Job-specific rollback: delete only newly inserted dense vectors actually persisted by this job
-                if (repositoryManagementService != null) {
-                    if (!settled) {
-                        log.error("Skipping dense vector rollback for job '{}' in repository '{}' because in-flight persistence did not settle; writes must be fenced before deletion",
-                                jobId, repoId);
-                    } else if (!lookupSucceeded) {
-                        log.warn("Existing vector lookup failed before submitting writes for job '{}'; skipping dense rollback",
-                                jobId);
-                    } else if (!repositoryPreviouslyIndexed) {
-                        // Brand-new repository: rollback only records that were actually persisted by this failed job
-                        Set<String> persistedIds = embeddingQueue.getPersistedRecordIds(jobId);
-                        if (!persistedIds.isEmpty()) {
-                            try {
-                                int deleted = repositoryManagementService.deleteVectorsByIds(persistedIds);
-                                log.info("Rolled back {} dense vector(s) for failed streaming job '{}' in repository '{}'",
-                                        deleted, jobId, repoId);
-                            } catch (Exception delEx) {
-                                log.error("Failed to clean up job dense vectors for '{}' on streaming failure: {}", repoId, delEx.getMessage());
-                            }
-                        }
-                    } else if (useStagedVectorWrites) {
-                        int discarded = repositoryManagementService.discardStagedVectors(repoId, stagedSparseGenId);
-                        log.info("Discarded {} staged dense vector(s) for failed streaming job '{}' in repository '{}'; live G1 payloads remain intact",
-                                discarded, jobId, repoId);
-                    } else {
-                        // Previously indexed repository without staged vector promotion: preserve all pre-existing vectors!
-                        // Delete only IDs that were persisted by this job AND did not exist before this job.
-                        Set<String> newlyPersistedIds = new HashSet<>(embeddingQueue.getPersistedRecordIds(jobId));
-                        newlyPersistedIds.removeAll(preExistingVectorIds);
-                        if (!newlyPersistedIds.isEmpty()) {
-                            try {
-                                int deleted = repositoryManagementService.deleteVectorsByIds(newlyPersistedIds);
-                                log.info("Rolled back {} newly-added dense vector(s) for failed streaming job '{}' in previously-indexed repository '{}'",
-                                        deleted, jobId, repoId);
-                            } catch (Exception delEx) {
-                                log.error("Failed to clean up newly added vectors for '{}': {}", repoId, delEx.getMessage());
-                            }
-                        } else {
-                            log.info("Preserving all pre-existing dense vectors for previously-indexed repository '{}' on streaming job failure",
-                                    repoId);
-                        }
+                // 4. Reconcile sparse session based on whether the new generation became live
+                SparseLiveState sparseState = assessStreamingSparseLiveState(
+                        repoId, stagedSparseGenId, sparsePublished, stagedSparseSession);
+                boolean newGenerationLive = (sparseState == SparseLiveState.LIVE);
 
-                        // Restore generationId for pre-existing vectors that were overwritten by this failed job
-                        Set<String> overwrittenPreExistingIds = new HashSet<>(embeddingQueue.getPersistedRecordIds(jobId));
-                        overwrittenPreExistingIds.retainAll(preExistingVectorIds);
-                        if (!overwrittenPreExistingIds.isEmpty()) {
-                            try {
-                                int retagged = repositoryManagementService.retagVectorGeneration(overwrittenPreExistingIds, previousActiveGen);
-                                log.info("Retagged {} overwritten pre-existing dense vector(s) back to active generation '{}' for failed streaming job '{}' in repository '{}'",
-                                        retagged, previousActiveGen, jobId, repoId);
-                            } catch (Exception retagEx) {
-                                log.warn("Failed to retag overwritten pre-existing vectors for '{}' on failure: {}", repoId, retagEx.getMessage());
-                            }
-                        }
-                    }
-                    if (lookupSucceeded) {
-                        String reason = "Streaming indexing failed: " + t.getMessage();
+                if (sparseState == SparseLiveState.UNKNOWN) {
+                    log.error("[INDEX INCONSISTENCY] Streaming run failed for '{}' with unknown sparse publication status; skipping destructive rollback: {}",
+                            repoId, t.getMessage());
+                    if (repositoryManagementService != null && lookupSucceeded) {
                         try {
-                            repositoryManagementService.markRepositoryInconsistent(repoId, reason);
+                            repositoryManagementService.markRepositoryInconsistent(repoId,
+                                    "Streaming sparse publication status unknown after indexing failure: " + t.getMessage());
                         } catch (Exception markEx) {
                             log.error("Failed to mark repository '{}' inconsistent: {}", repoId, markEx.getMessage());
                         }
                     }
-                }
-            } else {
-                log.warn("Post-publish step failed for streaming repository '{}' while generation is already live; retaining live dense and sparse stores: {}",
-                        repoId, t.getMessage());
-            }
+                } else if (!newGenerationLive) {
+                    if (sparseSession != null && luceneGenerationStore != null) {
+                        try {
+                            luceneGenerationStore.discardGeneration(sparseSession);
+                        } catch (Exception discardEx) {
+                            log.debug("Error discarding sparse session on failure for {}: {}", repoId, discardEx.getMessage());
+                        }
+                        sparseSession = null;
+                    }
 
-            // 6. Clean up queue tracking
-            embeddingQueue.cleanupJob(jobId);
+                    // 5. Job-specific rollback: delete only newly inserted dense vectors actually persisted by this job
+                    if (repositoryManagementService != null) {
+                        if (!settled) {
+                            log.error("Skipping dense vector rollback for job '{}' in repository '{}' because in-flight persistence did not settle; writes must be fenced before deletion",
+                                    jobId, repoId);
+                        } else if (!lookupSucceeded) {
+                            log.warn("Existing vector lookup failed before submitting writes for job '{}'; skipping dense rollback",
+                                    jobId);
+                        } else if (!repositoryPreviouslyIndexed) {
+                            // Brand-new repository: rollback only records that were actually persisted by this failed job
+                            Set<String> persistedIds = embeddingQueue.getPersistedRecordIds(jobId);
+                            if (!persistedIds.isEmpty()) {
+                                try {
+                                    int deleted = repositoryManagementService.deleteVectorsByIds(persistedIds);
+                                    log.info("Rolled back {} dense vector(s) for failed streaming job '{}' in repository '{}'",
+                                            deleted, jobId, repoId);
+                                } catch (Exception delEx) {
+                                    log.error("Failed to clean up job dense vectors for '{}' on streaming failure: {}", repoId, delEx.getMessage());
+                                }
+                            }
+                        } else if (useStagedVectorWrites) {
+                            try {
+                                int discarded = repositoryManagementService.discardStagedVectors(repoId, stagedSparseGenId);
+                                log.info("Discarded {} staged dense vector(s) for failed streaming job '{}' in repository '{}'",
+                                        discarded, jobId, repoId);
+                            } catch (Exception discardEx) {
+                                if (discardEx != t) {
+                                    t.addSuppressed(discardEx);
+                                }
+                                log.error("Failed to discard staged dense vectors for '{}': {}", repoId, discardEx.getMessage());
+                            }
+                        } else {
+                            // Previously indexed repository without staged vector promotion: preserve all pre-existing vectors!
+                            // Delete only IDs that were persisted by this job AND did not exist before this job.
+                            Set<String> newlyPersistedIds = new HashSet<>(embeddingQueue.getPersistedRecordIds(jobId));
+                            newlyPersistedIds.removeAll(preExistingVectorIds);
+                            if (!newlyPersistedIds.isEmpty()) {
+                                try {
+                                    int deleted = repositoryManagementService.deleteVectorsByIds(newlyPersistedIds);
+                                    log.info("Rolled back {} newly-added dense vector(s) for failed streaming job '{}' in previously-indexed repository '{}'",
+                                            deleted, jobId, repoId);
+                                } catch (Exception delEx) {
+                                    log.error("Failed to clean up newly added vectors for '{}': {}", repoId, delEx.getMessage());
+                                }
+                            } else {
+                                log.info("Preserving all pre-existing dense vectors for previously-indexed repository '{}' on streaming job failure",
+                                        repoId);
+                            }
+
+                            // Restore generationId for pre-existing vectors that were overwritten by this failed job
+                            Set<String> overwrittenPreExistingIds = new HashSet<>(embeddingQueue.getPersistedRecordIds(jobId));
+                            overwrittenPreExistingIds.retainAll(preExistingVectorIds);
+                            if (!overwrittenPreExistingIds.isEmpty()) {
+                                try {
+                                    int retagged = repositoryManagementService.retagVectorGeneration(overwrittenPreExistingIds, previousActiveGen);
+                                    log.info("Retagged {} overwritten pre-existing dense vector(s) back to active generation '{}' for failed streaming job '{}' in repository '{}'",
+                                            retagged, previousActiveGen, jobId, repoId);
+                                } catch (Exception retagEx) {
+                                    log.warn("Failed to retag overwritten pre-existing vectors for '{}' on failure: {}", repoId, retagEx.getMessage());
+                                }
+                            }
+                        }
+                        if (lookupSucceeded) {
+                            String reason = "Streaming indexing failed: " + t.getMessage();
+                            try {
+                                repositoryManagementService.markRepositoryInconsistent(repoId, reason);
+                            } catch (Exception markEx) {
+                                log.error("Failed to mark repository '{}' inconsistent: {}", repoId, markEx.getMessage());
+                            }
+                        }
+                    }
+                } else {
+                    log.warn("Post-publish step failed for streaming repository '{}'; retaining the published sparse generation and any pending dense promotion: {}",
+                            repoId, t.getMessage());
+                }
+
+            } catch (Exception rollbackEx) {
+                if (rollbackEx != t) {
+                    t.addSuppressed(rollbackEx);
+                }
+                log.error("Streaming rollback failed for '{}': {}", repoId, rollbackEx.getMessage());
+            }
 
             log.error(
                     "[STREAMING FAILURE] Large repository streaming failed for '{}' after {} batch(es) and {} document(s): {}",
                     repoId, totalBatchesDispatched.get(), totalSubmittedDocs.get(), t.getMessage());
 
-            if (t instanceof InterruptedException) {
-                Thread.currentThread().interrupt();
-            }
             if (t instanceof RuntimeException re) {
                 throw re;
             }
@@ -826,7 +844,26 @@ public class StreamingIndexingService {
             }
             throw new RuntimeException("Large repository streaming pipeline failed", t);
         } finally {
-            shutdownAndAwaitTermination(executor);
+            try {
+                shutdownAndAwaitTermination(executor);
+            } finally {
+                interrupted |= Thread.interrupted();
+                try {
+                    embeddingQueue.cleanupJob(jobId);
+                } catch (RuntimeException cleanupEx) {
+                    if (indexingFailure == null) {
+                        throw cleanupEx;
+                    }
+                    if (cleanupEx != indexingFailure) {
+                        indexingFailure.addSuppressed(cleanupEx);
+                    }
+                    log.error("Failed to clean up streaming job '{}': {}", jobId, cleanupEx.getMessage());
+                } finally {
+                    if (interrupted) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            }
         }
     }
 

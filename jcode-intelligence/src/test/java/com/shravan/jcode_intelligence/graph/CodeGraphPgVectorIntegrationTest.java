@@ -31,6 +31,7 @@ import org.springframework.ai.embedding.Embedding;
 import org.springframework.ai.embedding.EmbeddingModel;
 import org.springframework.ai.embedding.EmbeddingRequest;
 import org.springframework.ai.embedding.EmbeddingResponse;
+import org.springframework.ai.vectorstore.SearchRequest;
 import org.springframework.ai.vectorstore.VectorStore;
 import org.springframework.ai.vectorstore.pgvector.PgVectorStore;
 import org.springframework.beans.factory.ObjectProvider;
@@ -247,6 +248,59 @@ class CodeGraphPgVectorIntegrationTest {
         if (adminJdbcTemplate != null && testSchema != null) {
             adminJdbcTemplate.execute("DROP SCHEMA IF EXISTS " + testSchema + " CASCADE");
         }
+    }
+
+    @Test
+    void liveRepositoryMetadataFilterExcludesStagedRowsBeforeTopK() {
+        Document liveA = new Document(UUID.randomUUID().toString(), "same content", Map.of("repositoryId", "repo-a"));
+        Document liveB = new Document(UUID.randomUUID().toString(), "same content", Map.of("repositoryId", "repo-b"));
+        List<Document> documents = new ArrayList<>(List.of(liveA, liveB));
+        for (int i = 0; i < 5; i++) {
+            documents.add(new Document(UUID.randomUUID().toString(), "same content", Map.of("_stagedRepoId", "repo-a")));
+        }
+        vectorStore.add(documents);
+
+        List<Document> hits = vectorStore.similaritySearch(SearchRequest.builder()
+                .query("same content").topK(2).similarityThreshold(0.0)
+                .filterExpression("repositoryId != ''").build());
+        assertEquals(Set.of(liveA.getId(), liveB.getId()),
+                hits.stream().map(Document::getId).collect(java.util.stream.Collectors.toSet()));
+    }
+
+    @Test
+    void pendingPromotionSurvivesRollbackAndIsConsumedBySuccessfulRetry() {
+        String repo = "repo-promotion";
+        String liveId = UUID.randomUUID().toString();
+        String obsoleteId = UUID.randomUUID().toString();
+        String stagedId = UUID.randomUUID().toString();
+        vectorStore.add(List.of(
+                new Document(liveId, "G1 content", Map.of("repositoryId", repo, "generationId", "g1")),
+                new Document(obsoleteId, "G1 obsolete", Map.of("repositoryId", repo, "generationId", "g1")),
+                new Document(stagedId, "G2 content", Map.of("_stagedRepoId", repo,
+                        "_stagedGenerationId", "g2", "_stagedTargetId", liveId, "generationId", "g2"))));
+        repoMgmtService.markStagedVectorPromotionPending(repo, "g2");
+        var transaction = new org.springframework.transaction.support.TransactionTemplate(txManager);
+
+        transaction.executeWithoutResult(status -> {
+            assertEquals(1, repoMgmtService.promoteStagedVectors(repo, "g2"));
+            status.setRollbackOnly();
+        });
+        assertEquals("G1 content", jdbcTemplate.queryForObject(
+                "SELECT content FROM vector_store WHERE id = ?::uuid", String.class, liveId));
+        assertEquals(1, jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM repository_dense_promotion_pending WHERE repository_id = ? AND generation_id = ?",
+                Integer.class, repo, "g2"));
+        assertEquals(1, jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM vector_store WHERE id = ?::uuid", Integer.class, stagedId));
+
+        transaction.executeWithoutResult(status -> assertEquals(1, repoMgmtService.promoteStagedVectors(repo, "g2")));
+        assertEquals("G2 content", jdbcTemplate.queryForObject(
+                "SELECT content FROM vector_store WHERE id = ?::uuid", String.class, liveId));
+        assertEquals(1, jdbcTemplate.queryForObject("SELECT COUNT(*) FROM vector_store", Integer.class));
+        assertEquals(0, jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM repository_dense_promotion_pending WHERE repository_id = ? AND generation_id = ?",
+                Integer.class, repo, "g2"));
+        transaction.executeWithoutResult(status -> assertEquals(0, repoMgmtService.promoteStagedVectors(repo, "g2")));
     }
 
     @Test

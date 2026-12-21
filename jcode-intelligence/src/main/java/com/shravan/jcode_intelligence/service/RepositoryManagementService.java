@@ -96,6 +96,13 @@ public interface RepositoryManagementService {
     }
 
     /**
+     * Records durable pending promotion after dense persistence and before sparse publication.
+     * This also covers generations whose new dense document set is empty.
+     */
+    default void markStagedVectorPromotionPending(String repositoryId, String stagedGenerationId) {
+    }
+
+    /**
      * Promotes staged dense vector rows for {@code (repositoryId, stagedGenerationId)} into their target
      * deterministic IDs after sparse publication succeeds.
      */

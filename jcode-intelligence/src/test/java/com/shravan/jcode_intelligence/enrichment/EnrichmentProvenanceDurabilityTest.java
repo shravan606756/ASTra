@@ -100,6 +100,28 @@ class EnrichmentProvenanceDurabilityTest {
     Path tempDir;
 
     @Test
+    void startupRetriesPendingDensePromotionForCurrentGeneration() {
+        LuceneGenerationStore sparseStore = mock(LuceneGenerationStore.class);
+        RepositoryManagementService denseStore = mock(RepositoryManagementService.class);
+        when(sparseStore.isSparseEnabled()).thenReturn(true);
+        when(sparseStore.listRepositories()).thenReturn(List.of("repo"));
+        when(sparseStore.getCurrentGeneration("repo")).thenReturn(Optional.of("g2"));
+        when(denseStore.supportsStagedVectorPromotion()).thenReturn(true);
+        when(denseStore.promoteStagedVectors("repo", "g2"))
+                .thenThrow(new TransientDataAccessResourceException("database unavailable"))
+                .thenReturn(2);
+
+        EnrichmentStartupRecovery recovery = new EnrichmentStartupRecovery(
+                null, null, null, sparseStore, new RepositoryConcurrencyManager(), denseStore);
+        recovery.recoverOnStartup();
+        recovery.recoverOnStartup();
+
+        verify(denseStore, times(2)).promoteStagedVectors("repo", "g2");
+        verify(denseStore, never()).promoteStagedVectors("repo", "g1");
+        verify(denseStore, never()).discardStagedVectors(anyString(), anyString());
+    }
+
+    @Test
     @DisplayName("DB write failure on G2 + simulated JVM restart recovers G2 exact GIT origin/branch/commitSha from Lucene provenance.json")
     void testDbWriteFailurePlusSimulatedRestartRecoversExactOriginAndCommit() throws Exception {
         Path sparseDir = tempDir.resolve("sparse-restart");

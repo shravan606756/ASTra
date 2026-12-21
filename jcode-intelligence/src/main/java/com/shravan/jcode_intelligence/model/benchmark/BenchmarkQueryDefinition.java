@@ -17,6 +17,7 @@ public class BenchmarkQueryDefinition {
     private String referenceAnswer;
     private String sourceRevision;
     private List<String> expectedCitations = new ArrayList<>();
+    private List<ExpectedEdgeDefinition> expectedEdges = new ArrayList<>();
 
     public BenchmarkQueryDefinition() {
     }
@@ -104,6 +105,14 @@ public class BenchmarkQueryDefinition {
 
     public void setExpectedCitations(List<String> expectedCitations) {
         this.expectedCitations = expectedCitations;
+    }
+
+    public List<ExpectedEdgeDefinition> getExpectedEdges() {
+        return expectedEdges;
+    }
+
+    public void setExpectedEdges(List<ExpectedEdgeDefinition> expectedEdges) {
+        this.expectedEdges = (expectedEdges != null) ? expectedEdges : new ArrayList<>();
     }
 }
 

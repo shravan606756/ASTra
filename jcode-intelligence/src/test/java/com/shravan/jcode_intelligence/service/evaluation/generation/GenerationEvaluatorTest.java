@@ -48,7 +48,7 @@ class GenerationEvaluatorTest {
                 }
                 """;
 
-        when(mockLlmClient.generateWithUsage(any(), isNull()))
+        when(mockLlmClient.generateWithUsage(any(), any()))
                 .thenReturn(new LLMResponse(judgeJsonResponse, 120, 85, 45L, "judge-model"));
 
         Document doc = new Document(
@@ -62,6 +62,12 @@ class GenerationEvaluatorTest {
         GenerationEvaluationResult result = evaluator.evaluate(
                 "How does ServiceA execute?", prompt, answer, "ServiceA validates and logs", List.of(doc)
         );
+
+        org.mockito.ArgumentCaptor<org.springframework.ai.chat.prompt.ChatOptions> optsCaptor =
+                org.mockito.ArgumentCaptor.forClass(org.springframework.ai.chat.prompt.ChatOptions.class);
+        verify(mockLlmClient).generateWithUsage(any(), optsCaptor.capture());
+        assertNotNull(optsCaptor.getValue());
+        assertEquals(evaluator.getTemperature(), optsCaptor.getValue().getTemperature(), 1e-6);
 
         assertNotNull(result);
         assertEquals("SUCCESS", result.status());
@@ -101,7 +107,7 @@ class GenerationEvaluatorTest {
                 }
                 """;
 
-        when(mockLlmClient.generateWithUsage(any(), isNull()))
+        when(mockLlmClient.generateWithUsage(any(), any()))
                 .thenReturn(new LLMResponse(judgeJsonResponse, 80, 50, 30L, "judge-model"));
 
         // Document has filePath "Other.java", while citation cites "Missing.java"
@@ -140,7 +146,7 @@ class GenerationEvaluatorTest {
                 }
                 """;
 
-        when(mockLlmClient.generateWithUsage(any(), isNull()))
+        when(mockLlmClient.generateWithUsage(any(), any()))
                 .thenReturn(new LLMResponse(judgeJsonResponse, 90, 40, 25L, "judge-model"));
 
         Document doc = new Document("valid code", Map.of("filePath", "Valid.java", "startLine", 1, "endLine", 10));
@@ -170,7 +176,7 @@ class GenerationEvaluatorTest {
                 }
                 """;
 
-        when(mockLlmClient.generateWithUsage(any(), isNull()))
+        when(mockLlmClient.generateWithUsage(any(), any()))
                 .thenReturn(new LLMResponse(judgeJsonResponse, 50, 30, 20L, "judge-model"));
 
         GenerationEvaluationResult result = evaluator.evaluate(
@@ -185,7 +191,7 @@ class GenerationEvaluatorTest {
     @Test
     @DisplayName("LLM failure or JSON parsing failure returns FAILED with null metrics")
     void testLlmCallOrJsonFailure_returnsFailedWithNullMetrics() {
-        when(mockLlmClient.generateWithUsage(any(), isNull()))
+        when(mockLlmClient.generateWithUsage(any(), any()))
                 .thenReturn(new LLMResponse("{ corrupted invalid json :::", 10, 10, 15L, "judge-model"));
 
         GenerationEvaluationResult result = evaluator.evaluate(
@@ -215,7 +221,7 @@ class GenerationEvaluatorTest {
                 }
                 """;
 
-        when(mockLlmClient.generateWithUsage(any(), isNull()))
+        when(mockLlmClient.generateWithUsage(any(), any()))
                 .thenReturn(new LLMResponse(judgeJsonResponse, 60, 30, 18L, "judge-model"));
 
         GenerationEvaluationResult result = evaluator.evaluate(
@@ -231,7 +237,7 @@ class GenerationEvaluatorTest {
     @Test
     @DisplayName("Empty judge JSON {} is treated as failed evaluation rather than receiving perfect faithfulness")
     void testEmptyJudgeJson_treatedAsFailedEvaluation() {
-        when(mockLlmClient.generateWithUsage(any(), isNull()))
+        when(mockLlmClient.generateWithUsage(any(), any()))
                 .thenReturn(new LLMResponse("{}", 10, 10, 15L, "judge-model"));
 
         GenerationEvaluationResult result = evaluator.evaluate(
@@ -262,7 +268,7 @@ class GenerationEvaluatorTest {
                 }
                 """;
 
-        when(mockLlmClient.generateWithUsage(any(), isNull()))
+        when(mockLlmClient.generateWithUsage(any(), any()))
                 .thenReturn(new LLMResponse(judgeJsonResponse, 40, 20, 15L, "judge-model"));
 
         GenerationEvaluationResult result = evaluator.evaluate(
@@ -289,7 +295,7 @@ class GenerationEvaluatorTest {
                 }
                 """;
 
-        when(mockLlmClient.generateWithUsage(any(), isNull()))
+        when(mockLlmClient.generateWithUsage(any(), any()))
                 .thenReturn(new LLMResponse(judgeJsonResponse, 40, 20, 15L, "judge-model"));
 
         GenerationEvaluationResult result = evaluator.evaluate(
@@ -315,7 +321,7 @@ class GenerationEvaluatorTest {
                 }
                 """;
 
-        when(mockLlmClient.generateWithUsage(any(), isNull()))
+        when(mockLlmClient.generateWithUsage(any(), any()))
                 .thenReturn(new LLMResponse(judgeJsonResponse, 30, 20, 15L, "judge-model"));
 
         GenerationEvaluationResult result = evaluator.evaluate(

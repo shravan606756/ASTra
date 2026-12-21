@@ -31,8 +31,8 @@ import java.util.*;
  * </ul>
  *
  * <h3>Compatibility & Store Reindexing</h3>
- * <p>Transitioning from v1 to v2 changes chunk IDs and storage UUIDs for callables and nested types.
- * Dense stores require reindexing or a sweep of legacy documents lacking {@code identity_version="v2"};
+ * <p>Transitioning across identity versions (v1/v2 to v3) changes chunk IDs and storage UUIDs for callables and nested types.
+ * Dense stores require reindexing or a sweep of superseded documents lacking {@code identity_version="v3"};
  * sparse Lucene stores switch atomically on generation commit. See {@link com.shravan.jcode_intelligence.util.DocumentIdGenerator} for details.
  */
 @Component

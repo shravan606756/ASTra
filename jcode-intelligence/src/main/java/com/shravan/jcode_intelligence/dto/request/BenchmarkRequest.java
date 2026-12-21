@@ -67,6 +67,13 @@ public class BenchmarkRequest {
      */
     private String sourceRevision;
 
+    /**
+     * Optional override to enable ({@code true}) or disable ({@code false}) Code Graph expansion
+     * during HYBRID / AUTO benchmark runs without mutating global server configuration.
+     * When {@code null}, uses the server's configured {@code astra.retrieval.graph.enabled} value.
+     */
+    private Boolean graphEnabled;
+
     public BenchmarkRequest() {
     }
 
@@ -220,5 +227,13 @@ public class BenchmarkRequest {
 
     public void setSourceRevision(String sourceRevision) {
         this.sourceRevision = sourceRevision;
+    }
+
+    public Boolean getGraphEnabled() {
+        return graphEnabled;
+    }
+
+    public void setGraphEnabled(Boolean graphEnabled) {
+        this.graphEnabled = graphEnabled;
     }
 }

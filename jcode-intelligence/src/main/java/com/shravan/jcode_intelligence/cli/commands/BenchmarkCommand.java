@@ -19,7 +19,9 @@ import com.shravan.jcode_intelligence.dto.response.QueryGenerationResultDTO;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Scanner;
+import java.util.Set;
 
 /**
  * CLI command to execute deterministic retrieval benchmarks against an indexed
@@ -28,6 +30,10 @@ import java.util.Scanner;
  * custom questions.
  */
 public class BenchmarkCommand implements Command {
+
+    private static final int COLLAPSED_PREVIEW_LIMIT = 5;
+    private static final int MAX_PREVIEW_QUERY_CHARS = 42;
+    private static final String DETAILS_SUBCOMMAND = "details";
 
     private final ApiClient apiClient;
     private final ShellContext context;
@@ -57,11 +63,21 @@ public class BenchmarkCommand implements Command {
 
     @Override
     public CommandResult execute(List<String> args) {
+        if (!args.isEmpty() && DETAILS_SUBCOMMAND.equalsIgnoreCase(args.get(0))
+                && (args.size() == 1 || (args.size() == 2 && !isBenchmarkOption(args.get(1))))) {
+            String selector = args.size() > 1 ? args.get(1) : "all";
+            return handleDetailsSubcommand(selector);
+        }
+
         String repositoryName = null;
         List<String> customQuestions = new ArrayList<>();
         String suiteName = null;
         int topK = 5;
         String retrievalStrategy = "DENSE_ONLY";
+        boolean strategyFlagPassed = false;
+        Boolean graphEnabled = null;
+        boolean graphFlagPassed = false;
+        boolean showDetails = false;
         boolean evaluateGeneration = false;
         boolean generateFlagPassed = false;
         String sourceRoot = null;
@@ -80,6 +96,50 @@ public class BenchmarkCommand implements Command {
                     evaluateGeneration = true;
                     generateFlagPassed = true;
                     i++;
+                } else if ("--graph".equalsIgnoreCase(arg)) {
+                    graphEnabled = Boolean.TRUE;
+                    graphFlagPassed = true;
+                    i++;
+                } else if ("--no-graph".equalsIgnoreCase(arg)) {
+                    graphEnabled = Boolean.FALSE;
+                    graphFlagPassed = true;
+                    i++;
+                } else if ("--repo".equalsIgnoreCase(arg) || "--repository".equalsIgnoreCase(arg)) {
+                    if (i + 1 < args.size() && !args.get(i + 1).startsWith("--")) {
+                        repositoryName = args.get(i + 1).trim();
+                        i += 2;
+                    } else {
+                        i++;
+                    }
+                } else if ("--details".equalsIgnoreCase(arg)
+                        || "--expand".equalsIgnoreCase(arg)
+                        || "--show-questions".equalsIgnoreCase(arg)) {
+                    showDetails = true;
+                    i++;
+                } else if ("--strategy".equalsIgnoreCase(arg) || "--mode".equalsIgnoreCase(arg)) {
+                    if (i + 1 < args.size()) {
+                        retrievalStrategy = args.get(i + 1).trim();
+                        strategyFlagPassed = true;
+                        i += 2;
+                    } else {
+                        i++;
+                    }
+                } else if ("--top-k".equalsIgnoreCase(arg) || "--topk".equalsIgnoreCase(arg)) {
+                    if (i + 1 < args.size()) {
+                        try {
+                            int parsed = Integer.parseInt(args.get(i + 1).trim());
+                            if (parsed > 0) {
+                                topK = parsed;
+                            } else {
+                                consoleUI.printWarning("Invalid --top-k value '" + args.get(i + 1) + "', using default 5.");
+                            }
+                        } catch (NumberFormatException e) {
+                            consoleUI.printWarning("Invalid --top-k value '" + args.get(i + 1) + "', using default 5.");
+                        }
+                        i += 2;
+                    } else {
+                        i++;
+                    }
                 } else if ("--source-root".equalsIgnoreCase(arg)) {
                     if (i + 1 < args.size()) {
                         sourceRoot = args.get(i + 1);
@@ -109,8 +169,15 @@ public class BenchmarkCommand implements Command {
             }
         }
 
+        if (graphFlagPassed && !strategyFlagPassed) {
+            retrievalStrategy = "HYBRID_RRF";
+        }
+
+        boolean interactiveRun = (suiteName == null && customQuestions.isEmpty());
+
         // Interactive prompts for missing parameters
         if (repositoryName == null || repositoryName.isBlank()) {
+            interactiveRun = true;
             String activeRepo = context != null ? context.getCurrentRepository() : null;
             if (activeRepo != null && !activeRepo.isBlank()) {
                 repositoryName = prompt("Enter repository name [default: " + activeRepo + "]: ");
@@ -165,10 +232,21 @@ public class BenchmarkCommand implements Command {
                 }
             }
 
-            String strategyInput = prompt(
-                    "Enter retrieval strategy [DENSE_ONLY, SPARSE_ONLY, HYBRID_RRF] (default: DENSE_ONLY): ");
-            if (!strategyInput.isBlank()) {
-                retrievalStrategy = strategyInput.trim();
+            if (!strategyFlagPassed) {
+                String strategyInput = prompt(
+                        "Enter retrieval strategy [DENSE_ONLY, SPARSE_ONLY, HYBRID_RRF] (default: DENSE_ONLY): ");
+                if (!strategyInput.isBlank()) {
+                    retrievalStrategy = strategyInput.trim();
+                }
+            }
+
+            if (!graphFlagPassed && supportsGraphToggle(retrievalStrategy)) {
+                String graphChoice = prompt("Use Graph RAG (Code Graph expansion)? [y/n/Enter=server default]: ");
+                if ("y".equalsIgnoreCase(graphChoice) || "yes".equalsIgnoreCase(graphChoice)) {
+                    graphEnabled = Boolean.TRUE;
+                } else if ("n".equalsIgnoreCase(graphChoice) || "no".equalsIgnoreCase(graphChoice)) {
+                    graphEnabled = Boolean.FALSE;
+                }
             }
 
             if (!generateFlagPassed) {
@@ -195,6 +273,9 @@ public class BenchmarkCommand implements Command {
         }
         request.setTopK(topK);
         request.setRetrievalConfiguration(retrievalStrategy);
+        if (graphEnabled != null) {
+            request.setGraphEnabled(graphEnabled);
+        }
         request.setEvaluateGeneration(evaluateGeneration);
         if (sourceRoot != null && !sourceRoot.isBlank()) {
             request.setSourceRoot(sourceRoot.trim());
@@ -205,7 +286,10 @@ public class BenchmarkCommand implements Command {
         try {
             BenchmarkResponse response = apiClient.runBenchmark(request);
             consoleUI.stopProgressAnimation();
-            displayBenchmarkResults(response);
+            if (context != null) {
+                context.setLastBenchmarkResponse(response);
+            }
+            displayBenchmarkResults(response, showDetails, interactiveRun);
         } catch (ApiException e) {
             consoleUI.stopProgressAnimation();
             consoleUI.printError("Benchmark execution failed: " + e.getMessage());
@@ -226,18 +310,75 @@ public class BenchmarkCommand implements Command {
         return "";
     }
 
+    private static boolean isBenchmarkOption(String arg) {
+        if (arg == null) {
+            return false;
+        }
+        String norm = arg.trim().toLowerCase(Locale.ROOT);
+        return norm.startsWith("-")
+                || "--repo".equals(norm)
+                || "--repository".equals(norm)
+                || "--suite".equals(norm)
+                || "--strategy".equals(norm)
+                || "--mode".equals(norm)
+                || "--top-k".equals(norm)
+                || "--topk".equals(norm)
+                || "--graph".equals(norm)
+                || "--no-graph".equals(norm)
+                || "--details".equals(norm)
+                || "--expand".equals(norm)
+                || "--show-questions".equals(norm)
+                || "--generate".equals(norm)
+                || "--source-root".equals(norm);
+    }
+
     private void printUsage() {
         consoleUI.printInfo("Usage:");
         consoleUI.printInfo("  benchmark                                                    Interactive execution");
         consoleUI.printInfo("  benchmark <repository>                                       Interactive execution for repository");
         consoleUI.printInfo("  benchmark <repository> --suite [suiteName] [--generate]      Run predefined suite");
         consoleUI.printInfo("  benchmark <repository> \"<q1>\" [\"<q2>\" ...] [--generate]       Run custom questions");
+        consoleUI.printInfo("  benchmark details [all|<#>|<start-end>]                      Inspect Question Results from last run");
         consoleUI.printInfo("  Options:");
+        consoleUI.printInfo("    --repo, --repository <id>  Target repository name (disambiguates from subcommands)");
+        consoleUI.printInfo("    --strategy <mode>          DENSE_ONLY, SPARSE_ONLY, HYBRID_RRF, AUTO, or ChatMode");
+        consoleUI.printInfo("    --graph / --no-graph       Enable or disable Code Graph expansion (HYBRID_RRF/AUTO)");
+        consoleUI.printInfo("    --top-k <n>                Override retrieval topK (default: 5)");
+        consoleUI.printInfo("    --details                  Expand all Question Results tables immediately");
         consoleUI.printInfo("    --generate                 Opt-in generation and citation evaluation");
         consoleUI.printInfo("    --source-root <path>       Repository source root directory for citation validation");
     }
 
-    private void displayBenchmarkResults(BenchmarkResponse response) {
+    private CommandResult handleDetailsSubcommand(String selector) {
+        BenchmarkResponse last = (context != null) ? context.getLastBenchmarkResponse() : null;
+        if (last == null) {
+            consoleUI.printWarning("No benchmark results available in this session. Run 'benchmark' first.");
+            return CommandResult.SUCCESS;
+        }
+        List<QueryBenchmarkResultDTO> results = last.getResults();
+        if (results == null || results.isEmpty()) {
+            consoleUI.printInfo("Last benchmark run has no per-question results to display.");
+            return CommandResult.SUCCESS;
+        }
+        int[] range = parseQuestionRange(selector, results.size());
+        if (range == null) {
+            consoleUI.printWarning("Invalid question selector '" + selector
+                    + "'. Use 'all', a question number (e.g. '3'), or a range (e.g. '1-10').");
+            return CommandResult.SUCCESS;
+        }
+        printQuestionDetails(last, range[0], range[1]);
+        return CommandResult.SUCCESS;
+    }
+
+    private static boolean supportsGraphToggle(String retrievalStrategy) {
+        if (retrievalStrategy == null || retrievalStrategy.isBlank()) {
+            return false;
+        }
+        String norm = retrievalStrategy.trim().toUpperCase(Locale.ROOT);
+        return !"DENSE_ONLY".equals(norm) && !"SPARSE_ONLY".equals(norm);
+    }
+
+    private void displayBenchmarkResults(BenchmarkResponse response, boolean showDetails, boolean interactiveRun) {
         BenchmarkSummaryDTO summary = response.getSummary();
         boolean hasFailures = summary != null && summary.getFailedQueries() > 0;
 
@@ -268,18 +409,28 @@ public class BenchmarkCommand implements Command {
 
         // 1.5. Operational Performance Metrics Table
         if (summary != null) {
-            TableRenderer perfTable = new TableRenderer("Strategy", "Avg Latency", "p50 Latency", "p95 Latency",
-                    "Max Latency", "Timeouts");
+            TableRenderer perfTable = new TableRenderer("Strategy", "Graph RAG", "Avg Latency", "p50 Latency",
+                    "p95 Latency", "Max Latency", "Timeouts");
             String effStrategy = response.getEffectiveStrategy() != null ? response.getEffectiveStrategy()
                     : response.getRetrievalConfiguration();
+            String graphLabel = formatGraphLabel(effStrategy, response.getGraphEnabled(), response.getGraphStatus());
             perfTable.addRow(
                     effStrategy != null ? effStrategy : "-",
+                    graphLabel,
                     String.format("%.1f ms", summary.getAvgTotalLatencyMs()),
                     String.format("%.1f ms", summary.getP50LatencyMs()),
                     String.format("%.1f ms", summary.getP95LatencyMs()),
                     String.format("%.1f ms", summary.getMaxLatencyMs()),
                     String.valueOf(summary.getTimeoutCount()));
             consoleUI.printTable(perfTable);
+            if (response.getGraphFallbackReason() != null && !response.getGraphFallbackReason().isBlank()) {
+                consoleUI.printWarning("Graph RAG fallback (" + response.getGraphStatus() + "): "
+                        + response.getGraphFallbackReason());
+            } else if ("COHERENT_NO_HITS".equalsIgnoreCase(response.getGraphStatus())) {
+                consoleUI.printInfo("Graph RAG: Coherent graph traversed with 0 additional chunk hits.");
+            } else if ("NOT_RUN".equalsIgnoreCase(response.getGraphStatus())) {
+                consoleUI.printInfo("Graph RAG: Graph traversal did not execute for this run.");
+            }
             System.out.println();
         }
 
@@ -355,86 +506,237 @@ public class BenchmarkCommand implements Command {
             System.out.println();
         }
 
-        // 3. Per-Question Detailed Results
-        if (response.getResults() != null && !response.getResults().isEmpty()) {
-            consoleUI.printSection("Question Results (" + response.getResults().size() + ")");
-            for (int i = 0; i < response.getResults().size(); i++) {
-                QueryBenchmarkResultDTO qr = response.getResults().get(i);
-                String qStatus = qr.getStatus();
-                long latency = qr.getOperationalMetrics() != null ? qr.getOperationalMetrics().getTotalLatencyMs() : 0;
-                int chunkCount = qr.getRetrievedChunks() != null ? qr.getRetrievedChunks().size() : 0;
-
-                System.out.printf("[%d/%d] %s (%s, %d ms, %d chunks)%n",
-                        i + 1, response.getResults().size(), qr.getQuery(), qStatus, latency, chunkCount);
-
-                if ("FAILED".equalsIgnoreCase(qStatus)) {
-                    consoleUI.printError("   Error: " + qr.getErrorMessage());
-                } else if (qr.getRetrievedChunks() != null && !qr.getRetrievedChunks().isEmpty()) {
-                    List<RetrievedChunkDTO> displayChunks = qr.getRetrievedChunks();
-                    if (response.getTopK() > 0 && displayChunks.size() > response.getTopK()) {
-                        displayChunks = displayChunks.subList(0, Math.min(displayChunks.size(), response.getTopK()));
-                    }
-                    try {
-                        TableRenderer chunkTable = BenchmarkTableFormatter.formatChunksTable(displayChunks,
-                                qr.isHasGroundTruth());
-                        consoleUI.printTable(chunkTable);
-                    } catch (Exception e) {
-                        consoleUI.printWarning("   Could not render chunks table: " + e.getMessage());
-                    }
-
-                    for (RetrievedChunkDTO chunk : displayChunks) {
-                        if (chunk != null && Boolean.TRUE.equals(chunk.getRelevant()) && chunk.getMatchReason() != null) {
-                            System.out.printf("   [#%d] Matched: %s%n", chunk.getRank(), chunk.getMatchReason());
+        // 3. Per-Question Detailed Results (collapsed dropdown by default)
+        List<QueryBenchmarkResultDTO> results = response.getResults();
+        if (results != null && !results.isEmpty()) {
+            if (showDetails) {
+                printQuestionDetails(response, 0, results.size() - 1);
+            } else {
+                printCollapsedQuestionPreview(results);
+                if (interactiveRun && scanner != null && scanner.hasNextLine()) {
+                    String expandChoice = prompt(
+                            "Expand detailed Question Results? [y/N / # / start-end]: ");
+                    if (!expandChoice.isBlank()
+                            && !"n".equalsIgnoreCase(expandChoice)
+                            && !"no".equalsIgnoreCase(expandChoice)) {
+                        int[] range = parseQuestionRange(expandChoice, results.size());
+                        if (range != null) {
+                            printQuestionDetails(response, range[0], range[1]);
+                        } else {
+                            consoleUI.printWarning("Invalid selection '" + expandChoice
+                                    + "'. Run 'benchmark details [all|<#>|<start-end>]' to view Question Results.");
                         }
-                    }
-
-                    if (qr.getUnmatchedGroundTruths() != null && !qr.getUnmatchedGroundTruths().isEmpty()) {
-                        System.out.println("   Unmatched Ground Truths (" + qr.getUnmatchedGroundTruths().size() + "):");
-                        for (var ugt : qr.getUnmatchedGroundTruths()) {
-                            System.out.printf("     - %s (%s) [Grade %d]%s%n",
-                                    ugt.getFilePath() != null ? ugt.getFilePath() : "-",
-                                    ugt.getSymbol() != null ? ugt.getSymbol() : "-",
-                                    ugt.getRelevance(),
-                                    (ugt.getStartLine() != null && ugt.getEndLine() != null)
-                                            ? String.format(" [Lines %d-%d]", ugt.getStartLine(), ugt.getEndLine())
-                                            : "");
-                        }
-                    }
-                }
-
-                if (qr.getGenerationResult() != null) {
-                    QueryGenerationResultDTO gen = qr.getGenerationResult();
-                    System.out.println("   Generation Status: " + gen.getStatus()
-                            + (qr.getGenerationLatencyMs() != null ? ", Gen Latency: " + qr.getGenerationLatencyMs() + " ms" : "")
-                            + (qr.getJudgeLatencyMs() != null ? ", Judge Latency: " + qr.getJudgeLatencyMs() + " ms" : "")
-                            + (qr.getTotalTokens() != null ? ", Tokens: " + qr.getTotalTokens() : ""));
-                    if (gen.getGeneratedAnswer() != null && !gen.getGeneratedAnswer().isBlank()) {
-                        System.out.println("   Answer: " + gen.getGeneratedAnswer().trim());
-                    }
-                    if ("FAILED".equalsIgnoreCase(gen.getStatus())) {
-                        consoleUI.printWarning("   Generation Error: " + gen.getFailureReason());
                     } else {
-                        System.out.printf("   Faithfulness: %s | Relevancy: %s | Correctness: %s | Citation Precision: %s%n",
-                                formatPct(gen.getFaithfulness()),
-                                formatPct(gen.getRelevancy()),
-                                formatPct(gen.getCorrectness()),
-                                formatPct(gen.getCitationPrecision()));
+                        consoleUI.printInfo(
+                                "Tip: Run 'benchmark details' (or 'benchmark details <#|start-end>') anytime to inspect full Question Results.");
                     }
+                } else {
+                    consoleUI.printInfo(
+                            "Tip: Run 'benchmark details' (or 'benchmark details <#|start-end>') to expand full Question Results.");
                 }
-
-                if (qr.getCitationValidation() != null) {
-                    CitationValidationDTO cite = qr.getCitationValidation();
-                    System.out.printf("   Citations: %d attempted, %d valid syntax, %d structurally valid (Correctness: %s, Expected Recall: %s, Revision: %s)%n",
-                            cite.getTotalCitations(),
-                            cite.getValidSyntaxCitations(),
-                            cite.getStructurallyValidCitations(),
-                            formatPct(cite.getCitationCorrectness()),
-                            formatPct(cite.getExpectedSourceRecall()),
-                            cite.getRevisionStatus() != null ? cite.getRevisionStatus() : "N/A");
-                }
-                System.out.println();
             }
         }
+    }
+
+    private void printCollapsedQuestionPreview(List<QueryBenchmarkResultDTO> results) {
+        int total = results.size();
+        int shown = Math.min(total, COLLAPSED_PREVIEW_LIMIT);
+        consoleUI.printSection("[>] Question Results (" + total + " total, collapsed preview: first " + shown + ")");
+
+        TableRenderer previewTable = new TableRenderer("#", "Query", "Status", "Latency", "Chunks", "Hits");
+        for (int i = 0; i < shown; i++) {
+            QueryBenchmarkResultDTO qr = results.get(i);
+            long latency = qr.getOperationalMetrics() != null ? qr.getOperationalMetrics().getTotalLatencyMs() : 0L;
+            int chunkCount = qr.getRetrievedChunks() != null ? qr.getRetrievedChunks().size() : 0;
+            String hits = formatHitSummary(qr);
+            previewTable.addRow(
+                    String.valueOf(i + 1),
+                    truncateQuery(qr.getQuery()),
+                    qr.getStatus() != null ? qr.getStatus() : "-",
+                    latency + " ms",
+                    String.valueOf(chunkCount),
+                    hits);
+        }
+        consoleUI.printTable(previewTable);
+        if (total > shown) {
+            consoleUI.printInfo("   ... " + (total - shown) + " more question(s) hidden.");
+        }
+        System.out.println();
+    }
+
+    private void printQuestionDetails(BenchmarkResponse response, int startIdx, int endIdx) {
+        List<QueryBenchmarkResultDTO> results = response.getResults();
+        int total = results.size();
+        consoleUI.printSection("[v] Question Results (" + (startIdx + 1) + "-" + (endIdx + 1) + " of " + total + ")");
+        for (int i = startIdx; i <= endIdx; i++) {
+            QueryBenchmarkResultDTO qr = results.get(i);
+            String qStatus = qr.getStatus();
+            long latency = qr.getOperationalMetrics() != null ? qr.getOperationalMetrics().getTotalLatencyMs() : 0;
+            int chunkCount = qr.getRetrievedChunks() != null ? qr.getRetrievedChunks().size() : 0;
+
+            System.out.printf("[%d/%d] %s (%s, %d ms, %d chunks)%n",
+                    i + 1, total, qr.getQuery(), qStatus, latency, chunkCount);
+
+            if (qr.getGraphStatus() != null && !qr.getGraphStatus().isBlank()) {
+                StringBuilder graphLine = new StringBuilder("   Graph: ").append(qr.getGraphStatus());
+                if ("COHERENT".equalsIgnoreCase(qr.getGraphStatus()) && qr.getGraphCandidateCount() != null) {
+                    graphLine.append(" (").append(qr.getGraphCandidateCount()).append(" hit(s))");
+                }
+                if (qr.getGraphFallbackReason() != null && !qr.getGraphFallbackReason().isBlank()) {
+                    graphLine.append(" - ").append(qr.getGraphFallbackReason());
+                }
+                System.out.println(graphLine);
+            }
+
+            if ("FAILED".equalsIgnoreCase(qStatus)) {
+                consoleUI.printError("   Error: " + qr.getErrorMessage());
+            } else if (qr.getRetrievedChunks() != null && !qr.getRetrievedChunks().isEmpty()) {
+                List<RetrievedChunkDTO> displayChunks = qr.getRetrievedChunks();
+                if (response.getTopK() > 0 && displayChunks.size() > response.getTopK()) {
+                    displayChunks = displayChunks.subList(0, Math.min(displayChunks.size(), response.getTopK()));
+                }
+                try {
+                    TableRenderer chunkTable = BenchmarkTableFormatter.formatChunksTable(displayChunks,
+                            qr.isHasGroundTruth());
+                    consoleUI.printTable(chunkTable);
+                } catch (Exception e) {
+                    consoleUI.printWarning("   Could not render chunks table: " + e.getMessage());
+                }
+
+                for (RetrievedChunkDTO chunk : displayChunks) {
+                    if (chunk != null && Boolean.TRUE.equals(chunk.getRelevant()) && chunk.getMatchReason() != null) {
+                        System.out.printf("   [#%d] Matched: %s%n", chunk.getRank(), chunk.getMatchReason());
+                    }
+                }
+
+                if (qr.getUnmatchedGroundTruths() != null && !qr.getUnmatchedGroundTruths().isEmpty()) {
+                    System.out.println("   Unmatched Ground Truths (" + qr.getUnmatchedGroundTruths().size() + "):");
+                    for (var ugt : qr.getUnmatchedGroundTruths()) {
+                        System.out.printf("     - %s (%s) [Grade %d]%s%n",
+                                ugt.getFilePath() != null ? ugt.getFilePath() : "-",
+                                ugt.getSymbol() != null ? ugt.getSymbol() : "-",
+                                ugt.getRelevance(),
+                                (ugt.getStartLine() != null && ugt.getEndLine() != null)
+                                        ? String.format(" [Lines %d-%d]", ugt.getStartLine(), ugt.getEndLine())
+                                        : "");
+                    }
+                }
+            }
+
+            if (qr.getGenerationResult() != null) {
+                QueryGenerationResultDTO gen = qr.getGenerationResult();
+                System.out.println("   Generation Status: " + gen.getStatus()
+                        + (qr.getGenerationLatencyMs() != null ? ", Gen Latency: " + qr.getGenerationLatencyMs() + " ms" : "")
+                        + (qr.getJudgeLatencyMs() != null ? ", Judge Latency: " + qr.getJudgeLatencyMs() + " ms" : "")
+                        + (qr.getTotalTokens() != null ? ", Tokens: " + qr.getTotalTokens() : ""));
+                if (gen.getGeneratedAnswer() != null && !gen.getGeneratedAnswer().isBlank()) {
+                    System.out.println("   Answer: " + gen.getGeneratedAnswer().trim());
+                }
+                if ("FAILED".equalsIgnoreCase(gen.getStatus())) {
+                    consoleUI.printWarning("   Generation Error: " + gen.getFailureReason());
+                } else {
+                    System.out.printf("   Faithfulness: %s | Relevancy: %s | Correctness: %s | Citation Precision: %s%n",
+                            formatPct(gen.getFaithfulness()),
+                            formatPct(gen.getRelevancy()),
+                            formatPct(gen.getCorrectness()),
+                            formatPct(gen.getCitationPrecision()));
+                }
+            }
+
+            if (qr.getCitationValidation() != null) {
+                CitationValidationDTO cite = qr.getCitationValidation();
+                System.out.printf("   Citations: %d attempted, %d valid syntax, %d structurally valid (Correctness: %s, Expected Recall: %s, Revision: %s)%n",
+                        cite.getTotalCitations(),
+                        cite.getValidSyntaxCitations(),
+                        cite.getStructurallyValidCitations(),
+                        formatPct(cite.getCitationCorrectness()),
+                        formatPct(cite.getExpectedSourceRecall()),
+                        cite.getRevisionStatus() != null ? cite.getRevisionStatus() : "N/A");
+            }
+            System.out.println();
+        }
+    }
+
+    static int[] parseQuestionRange(String selector, int total) {
+        if (total <= 0) {
+            return null;
+        }
+        String raw = selector != null ? selector.trim().toLowerCase(Locale.ROOT) : "";
+        if (raw.isEmpty() || "all".equals(raw) || "y".equals(raw) || "yes".equals(raw)) {
+            return new int[] { 0, total - 1 };
+        }
+        int dashIdx = raw.indexOf('-');
+        if (dashIdx > 0 && dashIdx < raw.length() - 1) {
+            try {
+                int start = Integer.parseInt(raw.substring(0, dashIdx).trim());
+                int end = Integer.parseInt(raw.substring(dashIdx + 1).trim());
+                if (start > end) {
+                    int tmp = start;
+                    start = end;
+                    end = tmp;
+                }
+                int clampedStart = Math.max(1, Math.min(total, start));
+                int clampedEnd = Math.max(1, Math.min(total, end));
+                return new int[] { clampedStart - 1, clampedEnd - 1 };
+            } catch (NumberFormatException e) {
+                return null;
+            }
+        }
+        try {
+            int single = Integer.parseInt(raw);
+            if (single < 1 || single > total) {
+                return null;
+            }
+            return new int[] { single - 1, single - 1 };
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
+    private static String truncateQuery(String query) {
+        if (query == null) {
+            return "-";
+        }
+        String singleLine = query.replaceAll("\\s+", " ").trim();
+        if (singleLine.length() <= MAX_PREVIEW_QUERY_CHARS) {
+            return singleLine;
+        }
+        return singleLine.substring(0, MAX_PREVIEW_QUERY_CHARS - 3) + "...";
+    }
+
+    private static String formatHitSummary(QueryBenchmarkResultDTO qr) {
+        if (qr == null) {
+            return "-";
+        }
+        if ("FAILED".equalsIgnoreCase(qr.getStatus())) {
+            return "FAILED";
+        }
+        if (!qr.isHasGroundTruth() || qr.getRetrievedChunks() == null) {
+            return "-";
+        }
+        long matches = qr.getRetrievedChunks().stream()
+                .filter(c -> c != null && Boolean.TRUE.equals(c.getRelevant()))
+                .count();
+        return matches + " match(es)";
+    }
+
+    private static String formatGraphLabel(String strategy, Boolean graphEnabled, String graphStatus) {
+        if ("DENSE".equalsIgnoreCase(strategy) || "SPARSE".equalsIgnoreCase(strategy)
+                || "DENSE_ONLY".equalsIgnoreCase(strategy) || "SPARSE_ONLY".equalsIgnoreCase(strategy)) {
+            return "N/A (" + strategy + ")";
+        }
+        String base = graphEnabled == null ? "Default" : (graphEnabled ? "Enabled" : "Disabled");
+        if (graphStatus == null || graphStatus.isBlank()) {
+            return base;
+        }
+        String norm = graphStatus.trim().toUpperCase(Locale.ROOT);
+        if ("DISABLED".equals(norm)) {
+            return "Disabled";
+        }
+        if ("COHERENT_NO_HITS".equals(norm)) {
+            return base + " (COHERENT, 0 hits)";
+        }
+        return base + " (" + norm + ")";
     }
 
     private String formatPct(Double val) {

@@ -1533,6 +1533,60 @@ class CallsFeatureIntegrationTest {
         return root;
     }
 
+    @Test
+    @DisplayName("CallSiteExtractor records scope static receiverType for non-cheap scopes on resolved inherited calls")
+    void testNonCheapScopeRecordsStaticReceiverTypeOnInheritedMethodCall() throws Exception {
+        Path project = tempDir.resolve("repo-noncheap-receiver");
+        writeJava(project, "com/example/Base.java", """
+                package com.example;
+                public class Base {
+                    public void inheritedWork() {}
+                }
+                """);
+        writeJava(project, "com/example/Sub.java", """
+                package com.example;
+                public class Sub extends Base {}
+                """);
+        writeJava(project, "com/example/Caller.java", """
+                package com.example;
+                public class Caller {
+                    private Sub getSub() { return new Sub(); }
+                    public void invoke(Sub cheap) {
+                        cheap.inheritedWork();
+                        getSub().inheritedWork();
+                    }
+                }
+                """);
+
+        Path callerFile = project.resolve("com/example/Caller.java");
+        var roots = com.shravan.jcode_intelligence.parser.TypeSolverSupport.inferSourceRoots(
+                project, List.of(
+                        project.resolve("com/example/Base.java"),
+                        project.resolve("com/example/Sub.java"),
+                        callerFile));
+        JavaParser parser = new JavaParser(new com.github.javaparser.ParserConfiguration()
+                .setLanguageLevel(com.github.javaparser.ParserConfiguration.LanguageLevel.JAVA_21)
+                .setSymbolResolver(new com.github.javaparser.symbolsolver.JavaSymbolSolver(
+                        com.shravan.jcode_intelligence.parser.TypeSolverSupport.createTypeSolver(roots))));
+
+        var ctor = CallSiteExtractor.ExtractionContext.class.getDeclaredConstructors()[0];
+        ctor.setAccessible(true);
+        CallSiteExtractor.ExtractionContext ctx = (CallSiteExtractor.ExtractionContext) ctor.newInstance(
+                project, parser, null, "repo-noncheap-receiver", "g1", null);
+
+        var records = callSiteExtractor.extractFromFile(ctx, callerFile);
+        var inheritedCalls = records.stream()
+                .filter(r -> "inheritedWork".equals(r.calleeName()))
+                .toList();
+        assertEquals(2, inheritedCalls.size());
+        for (var rec : inheritedCalls) {
+            assertEquals("com.example.Base", rec.calleeOwnerFqn());
+            assertEquals("com.example.Sub", rec.receiverTypeFqn(),
+                    "Both cheap and non-cheap scopes must record static scope type in receiverTypeFqn");
+            assertEquals("Sub", rec.receiverTypeSimple());
+        }
+    }
+
     private void writeJava(Path root, String relativePath, String content) throws IOException {
         Path file = root.resolve(relativePath);
         Files.createDirectories(file.getParent());

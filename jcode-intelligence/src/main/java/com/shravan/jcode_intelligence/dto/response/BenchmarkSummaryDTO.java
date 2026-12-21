@@ -34,6 +34,16 @@ public class BenchmarkSummaryDTO {
 
     private Double contextPrecision;
     private Double contextRecall;
+    private Double hitRateAt10;
+    private Double hitRateAt20;
+    private Double recallAt10;
+    private Double recallAt20;
+    private Double ndcgAt10;
+    private Double allEvidenceHitRate;
+    private Double suppliedSpanFraction;
+    private Double suppliedAllEvidenceHitRate;
+    private Double edgePrecision;
+    private Double edgeRecall;
 
     private int totalQueries;
     private int successfulQueries;
@@ -52,6 +62,10 @@ public class BenchmarkSummaryDTO {
     private long totalDurationMs;
     private int failureCount;
     private int timeoutCount;
+    private Integer degradedDenseFallbackCount;
+    private Integer degradedSparseFallbackCount;
+    private Integer graphFallbackCount;
+    private Integer rerankerFallbackCount;
     private String rerankingStrategy;
     private BenchmarkGenerationSummaryDTO generationSummary;
 
@@ -315,4 +329,33 @@ public class BenchmarkSummaryDTO {
     public void setGenerationSummary(BenchmarkGenerationSummaryDTO generationSummary) {
         this.generationSummary = generationSummary;
     }
+
+    public Double getHitRateAt10() { return hitRateAt10; }
+    public void setHitRateAt10(Double hitRateAt10) { this.hitRateAt10 = hitRateAt10; }
+    public Double getHitRateAt20() { return hitRateAt20; }
+    public void setHitRateAt20(Double hitRateAt20) { this.hitRateAt20 = hitRateAt20; }
+    public Double getRecallAt10() { return recallAt10; }
+    public void setRecallAt10(Double recallAt10) { this.recallAt10 = recallAt10; }
+    public Double getRecallAt20() { return recallAt20; }
+    public void setRecallAt20(Double recallAt20) { this.recallAt20 = recallAt20; }
+    public Double getNdcgAt10() { return ndcgAt10; }
+    public void setNdcgAt10(Double ndcgAt10) { this.ndcgAt10 = ndcgAt10; }
+    public Double getAllEvidenceHitRate() { return allEvidenceHitRate; }
+    public void setAllEvidenceHitRate(Double allEvidenceHitRate) { this.allEvidenceHitRate = allEvidenceHitRate; }
+    public Double getSuppliedSpanFraction() { return suppliedSpanFraction; }
+    public void setSuppliedSpanFraction(Double suppliedSpanFraction) { this.suppliedSpanFraction = suppliedSpanFraction; }
+    public Double getSuppliedAllEvidenceHitRate() { return suppliedAllEvidenceHitRate; }
+    public void setSuppliedAllEvidenceHitRate(Double suppliedAllEvidenceHitRate) { this.suppliedAllEvidenceHitRate = suppliedAllEvidenceHitRate; }
+    public Double getEdgePrecision() { return edgePrecision; }
+    public void setEdgePrecision(Double edgePrecision) { this.edgePrecision = edgePrecision; }
+    public Double getEdgeRecall() { return edgeRecall; }
+    public void setEdgeRecall(Double edgeRecall) { this.edgeRecall = edgeRecall; }
+    public Integer getDegradedDenseFallbackCount() { return degradedDenseFallbackCount; }
+    public void setDegradedDenseFallbackCount(Integer degradedDenseFallbackCount) { this.degradedDenseFallbackCount = degradedDenseFallbackCount; }
+    public Integer getDegradedSparseFallbackCount() { return degradedSparseFallbackCount; }
+    public void setDegradedSparseFallbackCount(Integer degradedSparseFallbackCount) { this.degradedSparseFallbackCount = degradedSparseFallbackCount; }
+    public Integer getGraphFallbackCount() { return graphFallbackCount; }
+    public void setGraphFallbackCount(Integer graphFallbackCount) { this.graphFallbackCount = graphFallbackCount; }
+    public Integer getRerankerFallbackCount() { return rerankerFallbackCount; }
+    public void setRerankerFallbackCount(Integer rerankerFallbackCount) { this.rerankerFallbackCount = rerankerFallbackCount; }
 }

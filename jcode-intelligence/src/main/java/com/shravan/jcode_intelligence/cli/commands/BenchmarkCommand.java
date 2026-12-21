@@ -249,11 +249,22 @@ public class BenchmarkCommand implements Command {
             if (!graphFlagPassed && supportsGraphToggle(retrievalStrategy)) {
                 String unenrichedStatus = resolveUnenrichedStatusBestEffort(repositoryName);
                 if (unenrichedStatus != null) {
-                    consoleUI.printInfo("Note: Stage 2 enrichment is " + unenrichedStatus
-                            + " for '" + repositoryName + "'; Graph RAG requires enrichment.");
+                    if ("PROVENANCE_MISSING".equals(unenrichedStatus)) {
+                        consoleUI.printInfo("Note: Stage 1 source provenance is missing (PROVENANCE_MISSING) for '"
+                                + repositoryName + "'; inline 'enrich' cannot repair this until Stage 1 is re-indexed.");
+                    } else {
+                        consoleUI.printInfo("Note: Stage 2 enrichment is " + unenrichedStatus
+                                + " for '" + repositoryName + "'; Graph RAG requires enrichment.");
+                    }
                     String graphChoice = prompt(
                             "Use Graph RAG (Code Graph expansion)? [y/N (default N for unenriched)]: ");
                     if ("y".equalsIgnoreCase(graphChoice) || "yes".equalsIgnoreCase(graphChoice)) {
+                        if ("PROVENANCE_MISSING".equals(unenrichedStatus)) {
+                            consoleUI.printInfo("Stage 1 provenance is missing for '" + repositoryName
+                                    + "'. Re-index Stage 1 with 'index <path_or_url> " + repositoryName
+                                    + "' to restore provenance, or re-run with '--no-graph'.");
+                            return CommandResult.SUCCESS;
+                        }
                         String enrichNow = prompt(
                                 "Run 'enrich " + repositoryName + "' now before benchmarking? [Y/n]: ");
                         if ("n".equalsIgnoreCase(enrichNow) || "no".equalsIgnoreCase(enrichNow)) {

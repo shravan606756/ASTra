@@ -942,4 +942,66 @@ class BenchmarkCommandTest {
         assertEquals("HYBRID_RRF", captured.get().getRetrievalConfiguration());
         assertEquals(Boolean.TRUE, captured.get().getGraphEnabled());
     }
+
+    @Test
+    @DisplayName("PROVENANCE_MISSING shows Stage 1 re-index guidance instead of inline enrich while keeping no-graph available")
+    void testProvenanceMissingShowsReindexGuidanceAndAllowsNoGraph() {
+        AtomicReference<BenchmarkRequest> captured = new AtomicReference<>();
+        AtomicReference<String> enrichedRepo = new AtomicReference<>();
+
+        ApiClient mockClient = new ApiClient("http://localhost:8080") {
+            @Override
+            public RepositoryStatsDTO getRepositoryStats(String repositoryId) {
+                RepositoryStatsDTO dto = new RepositoryStatsDTO();
+                dto.setTotalChunks(50);
+                dto.setEnrichmentStatus("PROVENANCE_MISSING");
+                return dto;
+            }
+
+            @Override
+            public EnrichResponse enrichRepository(String repositoryId, EnrichRequest request) {
+                enrichedRepo.set(repositoryId);
+                return new EnrichResponse(repositoryId, "READY", "s1", "cs1", "g1", 10, 20, 30, 100L, "OK");
+            }
+
+            @Override
+            public BenchmarkResponse runBenchmark(BenchmarkRequest request) {
+                captured.set(request);
+                BenchmarkSummaryDTO summary = new BenchmarkSummaryDTO();
+                summary.setTotalQueries(1);
+                summary.setSuccessfulQueries(1);
+                return new BenchmarkResponse(request.getRepositoryName(), "default", "HYBRID_RRF", 5, summary, List.of());
+            }
+        };
+
+        PrintStream origOut = System.out;
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        try {
+            System.setOut(new PrintStream(baos, true, StandardCharsets.UTF_8));
+
+            // Case 1: User types 'y' to Graph RAG on PROVENANCE_MISSING -> must show Stage 1 re-index guidance and NOT call enrich
+            String inputYes = String.join("\n", "repo-pm", "1", "5", "HYBRID_RRF", "y") + "\n";
+            BenchmarkCommand cmdYes = new BenchmarkCommand(mockClient, context, consoleUI,
+                    new Scanner(new ByteArrayInputStream(inputYes.getBytes(StandardCharsets.UTF_8))));
+            assertEquals(CommandResult.SUCCESS, cmdYes.execute(List.of()));
+            assertNull(enrichedRepo.get(), "PROVENANCE_MISSING must not trigger inline enrich");
+            assertNull(captured.get(), "Benchmark should not proceed with Graph RAG when provenance is missing");
+            String outYes = baos.toString(StandardCharsets.UTF_8);
+            assertTrue(outYes.contains("Re-index Stage 1 with 'index <path_or_url> repo-pm'"));
+            assertTrue(outYes.contains("--no-graph"));
+            assertFalse(outYes.contains("Run 'enrich repo-pm' now before benchmarking?"));
+
+            // Case 2: User accepts default 'N' -> proceeds cleanly with graphEnabled=false (no-graph)
+            baos.reset();
+            String inputNoGraph = String.join("\n", "repo-pm", "1", "5", "HYBRID_RRF", "", "") + "\n";
+            BenchmarkCommand cmdNoGraph = new BenchmarkCommand(mockClient, context, consoleUI,
+                    new Scanner(new ByteArrayInputStream(inputNoGraph.getBytes(StandardCharsets.UTF_8))));
+            assertEquals(CommandResult.SUCCESS, cmdNoGraph.execute(List.of()));
+            assertNotNull(captured.get());
+            assertEquals(Boolean.FALSE, captured.get().getGraphEnabled());
+            assertNull(enrichedRepo.get());
+        } finally {
+            System.setOut(origOut);
+        }
+    }
 }

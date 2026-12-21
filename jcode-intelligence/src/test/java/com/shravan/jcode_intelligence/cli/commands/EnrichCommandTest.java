@@ -2,7 +2,9 @@ package com.shravan.jcode_intelligence.cli.commands;
 
 import com.shravan.jcode_intelligence.cli.client.ApiClient;
 import com.shravan.jcode_intelligence.cli.client.ApiException;
+import com.shravan.jcode_intelligence.cli.shell.CommandParser;
 import com.shravan.jcode_intelligence.cli.shell.CommandResult;
+import com.shravan.jcode_intelligence.cli.shell.ParsedCommand;
 import com.shravan.jcode_intelligence.cli.shell.ShellContext;
 import com.shravan.jcode_intelligence.cli.ui.ConsoleUI;
 import com.shravan.jcode_intelligence.dto.request.EnrichRequest;
@@ -152,5 +154,42 @@ class EnrichCommandTest {
         EnrichCommand cmd = new EnrichCommand(new ApiClient("http://localhost:8080"), consoleUI, context);
         assertEquals(CommandResult.SUCCESS, cmd.execute(List.of()));
         assertTrue(outContent.toString().contains("Usage: enrich [repositoryId] [--path <projectPath>]"));
+    }
+
+    @Test
+    @DisplayName("Raw shell input with quoted --path and --path= values passes path with spaces as a single argument")
+    void testRawShellInputQuotedPathsWithSpaces() {
+        AtomicReference<String> seenRepo = new AtomicReference<>();
+        AtomicReference<EnrichRequest> seenReq = new AtomicReference<>();
+
+        ApiClient client = new ApiClient("http://localhost:8080") {
+            @Override
+            public EnrichResponse enrichRepository(String repositoryId, EnrichRequest request) {
+                seenRepo.set(repositoryId);
+                seenReq.set(request);
+                return new EnrichResponse(repositoryId, "READY", "s-1", "cs-1", "g-1", 10, 20, 30, 100L, "OK");
+            }
+        };
+
+        CommandParser parser = new CommandParser();
+        EnrichCommand cmd = new EnrichCommand(client, consoleUI, context);
+
+        ParsedCommand parsedSeparate = parser.parse("enrich my-app --path \"/opt/my repos/app one\"");
+        assertEquals("enrich", parsedSeparate.command());
+        assertEquals(CommandResult.SUCCESS, cmd.execute(parsedSeparate.args()));
+        assertEquals("my-app", seenRepo.get());
+        assertEquals("/opt/my repos/app one", seenReq.get().getProjectPath());
+
+        ParsedCommand parsedInline = parser.parse("enrich my-app --path=\"/opt/my repos/app two\"");
+        assertEquals("enrich", parsedInline.command());
+        assertEquals(CommandResult.SUCCESS, cmd.execute(parsedInline.args()));
+        assertEquals("my-app", seenRepo.get());
+        assertEquals("/opt/my repos/app two", seenReq.get().getProjectPath());
+
+        ParsedCommand parsedUnquoted = parser.parse("enrich my-app --path=/opt/repos/plain");
+        assertEquals("enrich", parsedUnquoted.command());
+        assertEquals(CommandResult.SUCCESS, cmd.execute(parsedUnquoted.args()));
+        assertEquals("my-app", seenRepo.get());
+        assertEquals("/opt/repos/plain", seenReq.get().getProjectPath());
     }
 }

@@ -59,6 +59,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Predicate;
 
 /**
@@ -180,44 +181,60 @@ public class CallSiteIndexStore implements AutoCloseable {
         ensureOpen();
         String safeRepo = LuceneGenerationStore.validateRepositoryId(repositoryId);
         Path repoDir = baseDir.resolve(safeRepo);
-        Files.createDirectories(repoDir);
-
         String resolvedGenId = (generationId == null || generationId.isBlank())
                 ? UUID.randomUUID().toString()
                 : generationId.trim();
-        sweepOrphanStagingDirs(repoDir);
 
-        Path stagingDir = repoDir.resolve("stage-" + resolvedGenId);
-        if (Files.exists(stagingDir)) {
-            deleteDirectoryRecursively(stagingDir);
+        synchronized (lockForRepo(safeRepo)) {
+            Files.createDirectories(repoDir);
+            sweepOrphanStagingDirs(repoDir);
+
+            Path stagingDir = repoDir.resolve("stage-" + resolvedGenId);
+            if (Files.exists(stagingDir)) {
+                deleteDirectoryRecursively(stagingDir);
+            }
+            Files.createDirectories(stagingDir);
+
+            Directory dir = FSDirectory.open(stagingDir);
+            IndexWriter writer = null;
+            try {
+                IndexWriterConfig writerConfig = new IndexWriterConfig(new KeywordAnalyzer());
+                writerConfig.setOpenMode(IndexWriterConfig.OpenMode.CREATE);
+                writer = new IndexWriter(dir, writerConfig);
+            } catch (Throwable t) {
+                try {
+                    dir.close();
+                } catch (IOException ignored) {
+                }
+                throw t;
+            }
+
+            StagingSession session = new StagingSession(
+                    safeRepo, resolvedGenId, sparseGenerationId, revision, repoDir, stagingDir, dir, writer);
+            activeStagingSessions.add(session);
+            return session;
         }
-        Files.createDirectories(stagingDir);
-
-        Directory dir = FSDirectory.open(stagingDir);
-        IndexWriterConfig writerConfig = new IndexWriterConfig(new KeywordAnalyzer());
-        writerConfig.setOpenMode(IndexWriterConfig.OpenMode.CREATE);
-        IndexWriter writer = new IndexWriter(dir, writerConfig);
-
-        StagingSession session = new StagingSession(
-                safeRepo, resolvedGenId, sparseGenerationId, revision, repoDir, stagingDir, dir, writer);
-        activeStagingSessions.add(session);
-        return session;
     }
 
     public void addRecords(StagingSession session, List<CallSiteRecord> records) throws IOException {
         if (session == null || records == null || records.isEmpty()) {
             return;
         }
-        ensureOpen();
-        if (session.closed.get()) {
-            throw new IllegalStateException("Call-site staging session already closed for " + session.repositoryId);
-        }
-        for (CallSiteRecord record : records) {
-            if (record == null) {
-                continue;
+        session.sessionLock.readLock().lock();
+        try {
+            ensureOpen();
+            if (session.closed.get()) {
+                throw new IllegalStateException("Call-site staging session already closed for " + session.repositoryId);
             }
-            session.writer.addDocument(toDocument(record));
-            session.recordCount.incrementAndGet();
+            for (CallSiteRecord record : records) {
+                if (record == null) {
+                    continue;
+                }
+                session.writer.addDocument(toDocument(record));
+                session.recordCount.incrementAndGet();
+            }
+        } finally {
+            session.sessionLock.readLock().unlock();
         }
     }
 
@@ -225,43 +242,50 @@ public class CallSiteIndexStore implements AutoCloseable {
         if (session == null) {
             return;
         }
-        ensureOpen();
-        if (!session.closed.compareAndSet(false, true)) {
-            return;
-        }
+        long publishStart = System.currentTimeMillis();
+        session.sessionLock.writeLock().lock();
         try {
-            Object lock = lockForRepo(session.repositoryId);
-            synchronized (lock) {
-                session.writer.commit();
-                session.writer.close();
-                session.directory.close();
+            ensureOpen();
+            if (!session.closed.compareAndSet(false, true)) {
+                return;
+            }
+            try {
+                Object lock = lockForRepo(session.repositoryId);
+                synchronized (lock) {
+                    session.writer.commit();
+                    session.writer.close();
+                    session.directory.close();
 
-                String previousGenDirName = readCurrentDirNameLocked(session.repoDir);
-                String targetGenDirName = "gen-" + session.generationId;
-                Path targetGenDir = session.repoDir.resolve(targetGenDirName);
-                if (Files.exists(targetGenDir)) {
-                    deleteDirectoryRecursively(targetGenDir);
+                    String previousGenDirName = readCurrentDirNameLocked(session.repoDir);
+                    String targetGenDirName = "gen-" + session.generationId;
+                    Path targetGenDir = session.repoDir.resolve(targetGenDirName);
+                    if (Files.exists(targetGenDir)) {
+                        deleteDirectoryRecursively(targetGenDir);
+                    }
+
+                    writeManifest(session.stagingDir, session);
+                    moveDirectory(session.stagingDir, targetGenDir);
+                    writeCurrentPointer(session.repoDir, targetGenDirName);
+                    invalidateSearcher(session.repositoryId);
+
+                    List<String> history = publishedHistory.computeIfAbsent(session.repositoryId, k -> new ArrayList<>());
+                    if (previousGenDirName != null && !previousGenDirName.equals(targetGenDirName)) {
+                        history.remove(previousGenDirName);
+                        history.add(previousGenDirName);
+                    }
+                    history.remove(targetGenDirName);
+                    history.add(targetGenDirName);
+                    cleanupOldGenerations(session.repoDir, targetGenDirName, previousGenDirName, history);
+
+                    long publishMs = System.currentTimeMillis() - publishStart;
+                    log.info("[STAGE-2 CALL-SITES PUBLISH] repo='{}' generation='{}' records={} schema={} publishMs={}",
+                            session.repositoryId, session.generationId, session.recordCount.get(), SCHEMA_VERSION, publishMs);
                 }
-
-                writeManifest(session.stagingDir, session);
-                moveDirectory(session.stagingDir, targetGenDir);
-                writeCurrentPointer(session.repoDir, targetGenDirName);
-                invalidateSearcher(session.repositoryId);
-
-                List<String> history = publishedHistory.computeIfAbsent(session.repositoryId, k -> new ArrayList<>());
-                if (previousGenDirName != null && !previousGenDirName.equals(targetGenDirName)) {
-                    history.remove(previousGenDirName);
-                    history.add(previousGenDirName);
-                }
-                history.remove(targetGenDirName);
-                history.add(targetGenDirName);
-                cleanupOldGenerations(session.repoDir, targetGenDirName, previousGenDirName, history);
-
-                log.info("Published call-site generation {} for repo='{}' (records={}, schema={})",
-                        session.generationId, session.repositoryId, session.recordCount.get(), SCHEMA_VERSION);
+            } finally {
+                activeStagingSessions.remove(session);
             }
         } finally {
-            activeStagingSessions.remove(session);
+            session.sessionLock.writeLock().unlock();
         }
     }
 
@@ -269,20 +293,25 @@ public class CallSiteIndexStore implements AutoCloseable {
         if (session == null) {
             return;
         }
-        activeStagingSessions.remove(session);
-        session.closed.set(true);
+        session.sessionLock.writeLock().lock();
         try {
-            session.writer.close();
-        } catch (Exception ignored) {
-        }
-        try {
-            session.directory.close();
-        } catch (Exception ignored) {
-        }
-        try {
-            deleteDirectoryRecursively(session.stagingDir);
-        } catch (IOException e) {
-            log.warn("Failed to delete call-site staging dir {}: {}", session.stagingDir, e.getMessage());
+            activeStagingSessions.remove(session);
+            session.closed.set(true);
+            try {
+                session.writer.close();
+            } catch (Exception ignored) {
+            }
+            try {
+                session.directory.close();
+            } catch (Exception ignored) {
+            }
+            try {
+                deleteDirectoryRecursively(session.stagingDir);
+            } catch (IOException e) {
+                log.warn("Failed to delete call-site staging dir {}: {}", session.stagingDir, e.getMessage());
+            }
+        } finally {
+            session.sessionLock.writeLock().unlock();
         }
     }
 
@@ -438,7 +467,19 @@ public class CallSiteIndexStore implements AutoCloseable {
                     }
                 }
                 if (currentGenDirName == null) {
-                    IndexInspection absent = legacyHint
+                    if (sparseExists || (liveSparseGen != null && !liveSparseGen.isBlank())) {
+                        return new InspectedSearcher(new IndexInspection(
+                                IndexStatus.ENRICHMENT_REQUIRED,
+                                safeRepo,
+                                null,
+                                liveSparseGen,
+                                0,
+                                null,
+                                0,
+                                "Call-site index has not been built for repository '" + safeRepo
+                                        + "'. Run structural enrichment first."), null);
+                    }
+                    IndexInspection absent = Boolean.TRUE.equals(knownInVectorStore)
                             ? new IndexInspection(
                             IndexStatus.LEGACY_INDEX,
                             safeRepo,
@@ -460,7 +501,19 @@ public class CallSiteIndexStore implements AutoCloseable {
                     return new InspectedSearcher(absent, null);
                 }
                 if (currentGenDirName.isEmpty()) {
-                    IndexInspection emptyPtr = legacyHint
+                    if (sparseExists || (liveSparseGen != null && !liveSparseGen.isBlank())) {
+                        return new InspectedSearcher(new IndexInspection(
+                                IndexStatus.ENRICHMENT_REQUIRED,
+                                safeRepo,
+                                null,
+                                liveSparseGen,
+                                0,
+                                null,
+                                0,
+                                "Call-site index has not been built for repository '" + safeRepo
+                                        + "'. Run structural enrichment first."), null);
+                    }
+                    IndexInspection emptyPtr = Boolean.TRUE.equals(knownInVectorStore)
                             ? new IndexInspection(IndexStatus.LEGACY_INDEX, safeRepo, null, liveSparseGen, 0, null, 0,
                             "Call-site index pointer is empty for '" + safeRepo + "'. Reindex the repository.")
                             : new IndexInspection(IndexStatus.NOT_INDEXED, safeRepo, null, liveSparseGen, 0, null, 0,
@@ -506,19 +559,27 @@ public class CallSiteIndexStore implements AutoCloseable {
                     ), null);
                 }
 
-                if (luceneGenerationStore != null
-                        && !manifestSparseGen.isBlank()
-                        && (liveSparseGen == null || !liveSparseGen.equals(manifestSparseGen))) {
+                String expectedSparseGen = (liveSparseGen != null) ? liveSparseGen.trim() : "";
+                boolean legacyPgVectorManifest = !sparseExists
+                        && expectedSparseGen.isEmpty()
+                        && (manifestSparseGen.startsWith(com.shravan.jcode_intelligence.enrichment.Stage1ChunkHydrator.LEGACY_PGVECTOR_GEN_PREFIX)
+                                || (!manifestSparseGen.isBlank() && Boolean.TRUE.equals(knownInVectorStore)));
+                boolean mismatchedSparseGen = luceneGenerationStore != null
+                        && !legacyPgVectorManifest
+                        && ((!expectedSparseGen.isEmpty() && manifestSparseGen.isBlank())
+                            || (!manifestSparseGen.isBlank() && (expectedSparseGen.isEmpty() || !expectedSparseGen.equals(manifestSparseGen))));
+                if (mismatchedSparseGen) {
                     return new InspectedSearcher(new IndexInspection(
                             IndexStatus.GENERATION_MISMATCH,
                             safeRepo,
                             generationId,
-                            manifestSparseGen,
+                            manifestSparseGen.isBlank() ? null : manifestSparseGen,
                             schemaVersion,
                             revision,
                             recordCount,
-                            "Call-site index generation (" + manifestSparseGen + ") is out of sync with sparse index generation ("
-                                    + (liveSparseGen != null ? liveSparseGen : "missing") + ") for '" + safeRepo + "'. Reindex the repository."
+                            "Call-site index generation (" + (manifestSparseGen.isBlank() ? "missing" : manifestSparseGen)
+                                    + ") is out of sync with sparse index generation ("
+                                    + (!expectedSparseGen.isEmpty() ? expectedSparseGen : "missing") + ") for '" + safeRepo + "'. Reindex the repository."
                     ), null);
                 }
 
@@ -1277,28 +1338,7 @@ public class CallSiteIndexStore implements AutoCloseable {
     }
 
     private void atomicMoveWithRetry(Path source, Path target) throws IOException {
-        IOException lastEx = null;
-        for (int i = 0; i < 15; i++) {
-            try {
-                try {
-                    Files.move(source, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-                } catch (AtomicMoveNotSupportedException e) {
-                    Files.move(source, target, StandardCopyOption.REPLACE_EXISTING);
-                }
-                return;
-            } catch (IOException e) {
-                lastEx = e;
-                try {
-                    Thread.sleep(15);
-                } catch (InterruptedException ie) {
-                    Thread.currentThread().interrupt();
-                    throw new IOException("Interrupted while moving file to " + target, ie);
-                }
-            }
-        }
-        if (lastEx != null) {
-            throw lastEx;
-        }
+        moveWithRetry(source, target, true);
     }
 
     private String readCurrentPointerWithRetry(Path currentFile) throws IOException {
@@ -1326,10 +1366,38 @@ public class CallSiteIndexStore implements AutoCloseable {
     }
 
     private void moveDirectory(Path source, Path target) throws IOException {
-        try {
-            Files.move(source, target, StandardCopyOption.ATOMIC_MOVE);
-        } catch (AtomicMoveNotSupportedException e) {
-            Files.move(source, target, StandardCopyOption.REPLACE_EXISTING);
+        moveWithRetry(source, target, false);
+    }
+
+    private void moveWithRetry(Path source, Path target, boolean replaceOnAtomicMove) throws IOException {
+        IOException lastEx = null;
+        for (int i = 0; i < 15; i++) {
+            try {
+                try {
+                    if (replaceOnAtomicMove) {
+                        Files.move(source, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+                    } else {
+                        Files.move(source, target, StandardCopyOption.ATOMIC_MOVE);
+                    }
+                } catch (AtomicMoveNotSupportedException e) {
+                    Files.move(source, target, StandardCopyOption.REPLACE_EXISTING);
+                }
+                return;
+            } catch (IOException e) {
+                lastEx = e;
+                if (i == 14) {
+                    break;
+                }
+                try {
+                    Thread.sleep(15);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Interrupted while moving " + source + " to " + target, ie);
+                }
+            }
+        }
+        if (lastEx != null) {
+            throw lastEx;
         }
     }
 
@@ -1373,23 +1441,60 @@ public class CallSiteIndexStore implements AutoCloseable {
 
     private void sweepOrphanStagingDirs(Path repoDir) {
         long cutoff = System.currentTimeMillis() - CRASH_REMNANT_SWEEP_THRESHOLD_MS;
+        sweepStagingDirsInRepo(repoDir, cutoff);
+    }
+
+    /**
+     * Sweeps any abandoned {@code stage-*} directories left behind across repository folders
+     * without touching live {@code gen-*} directories or {@code CURRENT} pointers.
+     * Safe for startup crash recovery; transient file locks are ignored gracefully.
+     */
+    public int sweepOrphanedStagingDirs() {
+        if (closed.get() || baseDir == null || !Files.isDirectory(baseDir)) {
+            return 0;
+        }
+        int deleted = 0;
+        try (DirectoryStream<Path> repoStream = Files.newDirectoryStream(baseDir)) {
+            for (Path repoDir : repoStream) {
+                if (!Files.isDirectory(repoDir) || closed.get()) {
+                    continue;
+                }
+                String repoId = repoDir.getFileName().toString();
+                synchronized (lockForRepo(repoId)) {
+                    deleted += sweepStagingDirsInRepo(repoDir, Long.MAX_VALUE);
+                }
+            }
+        } catch (IOException e) {
+            log.debug("Failed to sweep orphaned call-site staging directories under '{}': {}", baseDir, e.getMessage());
+        }
+        return deleted;
+    }
+
+    private int sweepStagingDirsInRepo(Path repoDir, long modifiedBeforeMs) {
         Set<Path> activePaths = new HashSet<>();
         for (StagingSession s : activeStagingSessions) {
             activePaths.add(s.stagingDir.toAbsolutePath().normalize());
         }
+        int deleted = 0;
         try (DirectoryStream<Path> stream = Files.newDirectoryStream(repoDir, "stage-*")) {
             for (Path candidate : stream) {
                 Path normalized = candidate.toAbsolutePath().normalize();
                 if (activePaths.contains(normalized)) {
                     continue;
                 }
-                long modified = Files.getLastModifiedTime(candidate).toMillis();
-                if (modified < cutoff) {
-                    deleteDirectoryRecursively(candidate);
+                try {
+                    long modified = Files.getLastModifiedTime(candidate).toMillis();
+                    if (modified < modifiedBeforeMs) {
+                        deleteDirectoryRecursively(candidate);
+                        deleted++;
+                    }
+                } catch (IOException e) {
+                    log.debug("Skipping locked/inaccessible call-site staging dir '{}': {}", candidate, e.getMessage());
                 }
             }
         } catch (IOException ignored) {
         }
+        return deleted;
     }
 
     private SearcherHolder acquireSearcherForGeneration(String repoId, String expectedGenDirName, Path genDir)
@@ -1612,6 +1717,7 @@ public class CallSiteIndexStore implements AutoCloseable {
 
     public enum IndexStatus {
         READY,
+        ENRICHMENT_REQUIRED,
         LEGACY_INDEX,
         GENERATION_MISMATCH,
         NOT_INDEXED,
@@ -1668,6 +1774,7 @@ public class CallSiteIndexStore implements AutoCloseable {
         private final IndexWriter writer;
         private final AtomicInteger recordCount = new AtomicInteger(0);
         private final AtomicBoolean closed = new AtomicBoolean(false);
+        private final ReentrantReadWriteLock sessionLock = new ReentrantReadWriteLock();
 
         private StagingSession(String repositoryId,
                                String generationId,

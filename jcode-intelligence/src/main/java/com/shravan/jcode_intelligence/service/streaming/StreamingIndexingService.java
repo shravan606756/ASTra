@@ -1,8 +1,13 @@
 package com.shravan.jcode_intelligence.service.streaming;
 
+import com.shravan.jcode_intelligence.enrichment.RepositoryEnrichmentStateStore;
+import com.shravan.jcode_intelligence.enrichment.WorkspaceFingerprint;
 import com.shravan.jcode_intelligence.graph.CodeGraphService;
-import com.shravan.jcode_intelligence.model.calls.CallSiteRecord;
+import com.shravan.jcode_intelligence.model.enrichment.EnrichmentSourceType;
+import com.shravan.jcode_intelligence.model.enrichment.Stage1Provenance;
 import com.shravan.jcode_intelligence.parser.CallSiteExtractor;
+import com.shravan.jcode_intelligence.service.GitService;
+import com.shravan.jcode_intelligence.service.impl.GitServiceImpl;
 import com.shravan.jcode_intelligence.sparse.store.CallSiteIndexStore;
 import com.shravan.jcode_intelligence.config.ChunkingConfig;
 import com.shravan.jcode_intelligence.config.LargeRepoIndexingConfig;
@@ -28,15 +33,16 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.*;
@@ -127,9 +133,15 @@ public class StreamingIndexingService {
     private final BatchEmbeddingHelper batchEmbeddingHelper;
     private final MemoryClassificationConfig memoryClassificationConfig;
     private final LuceneGenerationStore luceneGenerationStore;
-    private final CallSiteExtractor callSiteExtractor;
-    private final CallSiteIndexStore callSiteIndexStore;
-    private final CodeGraphService codeGraphService;
+    private final RepositoryEnrichmentStateStore repositoryEnrichmentStateStore;
+    private final ThreadLocal<PendingOrigin> pendingOrigin = new ThreadLocal<>();
+
+    private record PendingOrigin(
+            EnrichmentSourceType sourceType,
+            String sourceLocation,
+            String gitBranch,
+            String commitSha) {
+    }
 
     @Autowired
     public StreamingIndexingService(
@@ -147,7 +159,8 @@ public class StreamingIndexingService {
             @Autowired(required = false) LuceneGenerationStore luceneGenerationStore,
             @Autowired(required = false) CallSiteExtractor callSiteExtractor,
             @Autowired(required = false) CallSiteIndexStore callSiteIndexStore,
-            @Autowired(required = false) CodeGraphService codeGraphService) {
+            @Autowired(required = false) CodeGraphService codeGraphService,
+            @Autowired(required = false) RepositoryEnrichmentStateStore repositoryEnrichmentStateStore) {
         this.parser = Objects.requireNonNull(parser, "parser must not be null");
         this.converter = Objects.requireNonNull(converter, "converter must not be null");
         this.budgetValidator = Objects.requireNonNull(budgetValidator, "budgetValidator must not be null");
@@ -161,9 +174,29 @@ public class StreamingIndexingService {
         this.batchEmbeddingHelper = batchEmbeddingHelper;
         this.memoryClassificationConfig = memoryClassificationConfig;
         this.luceneGenerationStore = luceneGenerationStore;
-        this.callSiteExtractor = callSiteExtractor;
-        this.callSiteIndexStore = callSiteIndexStore;
-        this.codeGraphService = codeGraphService;
+        this.repositoryEnrichmentStateStore = repositoryEnrichmentStateStore;
+    }
+
+    public StreamingIndexingService(
+            JavaProjectParser parser,
+            DocumentConverter converter,
+            EmbeddingBudgetValidator budgetValidator,
+            PackageSummaryGenerator packageSummaryGenerator,
+            LargeRepoIndexingConfig largeRepoConfig,
+            ChunkingConfig chunkingConfig,
+            EmbeddingQueue embeddingQueue,
+            ObjectProvider<EmbeddingModel> embeddingModelProvider,
+            RepositoryManagementService repositoryManagementService,
+            BatchEmbeddingHelper batchEmbeddingHelper,
+            MemoryClassificationConfig memoryClassificationConfig,
+            LuceneGenerationStore luceneGenerationStore,
+            CallSiteExtractor callSiteExtractor,
+            CallSiteIndexStore callSiteIndexStore,
+            CodeGraphService codeGraphService) {
+        this(parser, converter, budgetValidator, packageSummaryGenerator,
+                largeRepoConfig, chunkingConfig, embeddingQueue, embeddingModelProvider,
+                repositoryManagementService, batchEmbeddingHelper, memoryClassificationConfig,
+                luceneGenerationStore, callSiteExtractor, callSiteIndexStore, codeGraphService, null);
     }
 
     public StreamingIndexingService(
@@ -287,9 +320,91 @@ public class StreamingIndexingService {
      * @return total count of submitted documents
      * @throws IOException if source parsing or streaming fails
      */
+    public void setPendingOrigin(EnrichmentSourceType sourceType,
+                                 String sourceLocation,
+                                 String gitBranch,
+                                 String commitSha) {
+        pendingOrigin.set(new PendingOrigin(sourceType, sourceLocation, gitBranch, commitSha));
+    }
+
+    public void clearPendingOrigin() {
+        pendingOrigin.remove();
+    }
+
+    public record StreamingIndexResult(int indexedChunksCount, String sparseGenerationId) {
+    }
+
+    public int indexStage1Only(String safeRepoId, Path projectRoot, List<Path> eligibleFiles) throws IOException {
+        return index(safeRepoId, projectRoot, eligibleFiles, (String) null);
+    }
+
+    public StreamingIndexResult indexWithOutcome(String safeRepoId, Path projectRoot, List<Path> eligibleFiles)
+            throws IOException {
+        PendingOrigin origin = pendingOrigin.get();
+        pendingOrigin.remove();
+        String effectiveRevision = (origin != null ? origin.commitSha() : null);
+        return indexWithOutcome(
+                safeRepoId,
+                projectRoot,
+                eligibleFiles,
+                effectiveRevision,
+                origin != null ? origin.sourceType() : null,
+                origin != null ? origin.sourceLocation() : null,
+                origin != null ? origin.gitBranch() : null);
+    }
+
     public int index(String safeRepoId, Path projectRoot, List<Path> eligibleFiles, String revision) throws IOException {
+        PendingOrigin origin = pendingOrigin.get();
+        pendingOrigin.remove();
+        String effectiveRevision = (revision != null && !revision.isBlank())
+                ? revision
+                : (origin != null ? origin.commitSha() : null);
+        return index(
+                safeRepoId,
+                projectRoot,
+                eligibleFiles,
+                effectiveRevision,
+                origin != null ? origin.sourceType() : null,
+                origin != null ? origin.sourceLocation() : null,
+                origin != null ? origin.gitBranch() : null);
+    }
+
+    public int index(String safeRepoId,
+                     Path projectRoot,
+                     List<Path> eligibleFiles,
+                     String revision,
+                     EnrichmentSourceType sourceType,
+                     String sourceLocation,
+                     String gitBranch) throws IOException {
+        return indexWithOutcome(
+                safeRepoId, projectRoot, eligibleFiles, revision, sourceType, sourceLocation, gitBranch)
+                .indexedChunksCount();
+    }
+
+    public StreamingIndexResult indexWithOutcome(String safeRepoId,
+                                                 Path projectRoot,
+                                                 List<Path> eligibleFiles,
+                                                 String revision,
+                                                 EnrichmentSourceType sourceType,
+                                                 String sourceLocation,
+                                                 String gitBranch) throws IOException {
         long startTime = System.currentTimeMillis();
         String repoId = (safeRepoId != null && !safeRepoId.isBlank()) ? safeRepoId : "default";
+
+        EnrichmentSourceType resolvedSourceType = sourceType != null ? sourceType : EnrichmentSourceType.LOCAL;
+        String resolvedSourceLocation = (sourceLocation != null && !sourceLocation.isBlank())
+                ? sourceLocation.trim()
+                : (projectRoot != null ? projectRoot.toAbsolutePath().normalize().toString() : null);
+        GitService.GitOriginMetadata inspectedOrigin = (projectRoot != null
+                && (revision == null || revision.isBlank() || gitBranch == null || gitBranch.isBlank()))
+                ? GitServiceImpl.inspectGitOrigin(projectRoot)
+                : GitService.GitOriginMetadata.empty();
+        String resolvedRevision = (revision != null && !revision.isBlank())
+                ? revision.trim()
+                : (inspectedOrigin != null ? inspectedOrigin.commitSha() : null);
+        String resolvedBranch = (gitBranch != null && !gitBranch.isBlank())
+                ? gitBranch.trim()
+                : (inspectedOrigin != null ? inspectedOrigin.gitBranch() : null);
 
         EmbeddingModel embeddingModel = (embeddingModelProvider != null) ? embeddingModelProvider.getIfAvailable()
                 : null;
@@ -313,11 +428,19 @@ public class StreamingIndexingService {
                 ? luceneGenerationStore.getCurrentGeneration(repoId).orElse(null)
                 : null;
 
+        if (resolvedSourceType == EnrichmentSourceType.GIT) {
+            Stage1Provenance.rejectEmbeddedCredentials(resolvedSourceLocation);
+            if (resolvedRevision == null || resolvedRevision.isBlank()) {
+                throw new IllegalStateException(
+                        "Non-legacy GIT Stage 1 streaming indexing requires a non-blank commitSha for repository '" + repoId + "'");
+            }
+        }
+
         LuceneGenerationStore.StagingSession sparseSession = null;
         if (luceneGenerationStore != null) {
             try {
-                sparseSession = (revision != null)
-                        ? luceneGenerationStore.stageGeneration(repoId, revision)
+                sparseSession = (resolvedRevision != null)
+                        ? luceneGenerationStore.stageGeneration(repoId, resolvedRevision)
                         : luceneGenerationStore.stageGeneration(repoId);
                 log.info("[LARGE REPO - STREAMING] Initiated sparse index staging session '{}' for repository '{}'",
                         sparseSession.getGenerationName(), repoId);
@@ -328,42 +451,12 @@ public class StreamingIndexingService {
             }
         }
 
-        CallSiteIndexStore.StagingSession callSiteSession = null;
-        CallSiteExtractor resolvedCallSiteExtractor = null;
-        CallSiteExtractor.ExtractionContext callSiteCtx = null;
-        String priorCallSiteGenDir = null;
-        String newCallSiteGenId = null;
-        if (callSiteIndexStore != null) {
-            try {
-                priorCallSiteGenDir = callSiteIndexStore.readPriorGenerationOrThrow(repoId).orElse(null);
-                String sparseGenId = (sparseSession != null) ? sparseSession.getGenerationName() : null;
-                callSiteSession = callSiteIndexStore.stageGeneration(repoId, sparseGenId, sparseGenId, revision);
-                newCallSiteGenId = callSiteSession.getGenerationId();
-                resolvedCallSiteExtractor = (callSiteExtractor != null) ? callSiteExtractor : new CallSiteExtractor();
-                callSiteCtx = resolvedCallSiteExtractor.createContext(
-                        projectRoot, eligibleFiles, repoId, callSiteSession.getGenerationId(), revision);
-            } catch (Exception | LinkageError e) {
-                log.error("[STREAMING CALL-SITE STAGING ERROR] Failed to stage call-site generation for '{}': {}",
-                        repoId, e.getMessage(), e);
-                if (callSiteSession != null) {
-                    callSiteIndexStore.discardGeneration(callSiteSession);
-                }
-                if (sparseSession != null && luceneGenerationStore != null) {
-                    luceneGenerationStore.discardGeneration(sparseSession);
-                }
-                throw new RuntimeException("Failed to stage call-site index generation for repository " + repoId, e);
-            }
-        }
-
         final LuceneGenerationStore.StagingSession stagedSparseSession = sparseSession;
         String stagedSparseGenId = (sparseSession != null) ? sparseSession.getGenerationName() : null;
-        String graphGenId = (stagedSparseGenId != null)
-                ? stagedSparseGenId
-                : ((callSiteSession != null) ? callSiteSession.getGenerationId() : java.util.UUID.randomUUID().toString());
-        CodeGraphService.StreamingGraphSession graphSession = null;
         boolean jobRegistered = false;
-        boolean callSitePublished = false;
         boolean sparsePublished = false;
+        boolean stateRecorded = false;
+        Stage1Provenance stage1Provenance = null;
 
         Semaphore semaphore = new Semaphore(configuredWorkers);
         AtomicReference<Throwable> firstFailureRef = new AtomicReference<>();
@@ -374,7 +467,11 @@ public class StreamingIndexingService {
 
         Set<String> preExistingVectorIds = Collections.emptySet();
         boolean repositoryPreviouslyIndexed = false;
+        boolean useStagedVectorWrites = false;
+        Throwable indexingFailure = null;
+        boolean interrupted = false;
         boolean lookupSucceeded = false;
+        Set<String> newTargetVectorIds = ConcurrentHashMap.newKeySet();
 
         PackageSummaryGenerator.Accumulator packageAccumulator = packageSummaryGenerator.createAccumulator();
         IndexingStatisticsAccumulator statsAccumulator = new IndexingStatisticsAccumulator();
@@ -389,10 +486,6 @@ public class StreamingIndexingService {
             log.info(
                     "[LARGE REPO - STREAMING STEP 1] Registered streaming job '{}' for repository '{}' (workers: {}, subBatchSize: {}, pass threshold: {})",
                     jobId, repoId, configuredWorkers, maxSubBatchSize, threshold);
-            if (codeGraphService != null) {
-                graphSession = codeGraphService.startStreamingSession(
-                        repoId, graphGenId, jobId, stagedSparseGenId, revision, projectRoot, eligibleFiles);
-            }
             if (repositoryManagementService != null) {
                 preExistingVectorIds = repositoryManagementService.getRepositoryVectorIds(repoId);
                 if (preExistingVectorIds == null) {
@@ -401,47 +494,53 @@ public class StreamingIndexingService {
             }
             lookupSucceeded = true;
             repositoryPreviouslyIndexed = !preExistingVectorIds.isEmpty();
+            useStagedVectorWrites = repositoryPreviouslyIndexed
+                    && stagedSparseGenId != null
+                    && repositoryManagementService != null
+                    && repositoryManagementService.supportsStagedVectorPromotion();
             if (repositoryPreviouslyIndexed) {
-                log.info("Repository '{}' was previously indexed (found {} existing vector(s)); preserving existing vectors on failure",
-                        repoId, preExistingVectorIds.size());
+                log.info("Repository '{}' was previously indexed (found {} existing vector(s)); {} existing vectors on failure",
+                        repoId, preExistingVectorIds.size(),
+                        useStagedVectorWrites ? "staging G2 writes separately to preserve" : "preserving");
             }
-            if (eligibleFiles != null) {
-                for (Path file : eligibleFiles) {
-                    checkFailure(firstFailureRef);
-
-                    List<CodeChunk> fileChunks = (projectRoot != null)
-                            ? parser.parse(projectRoot, List.of(file))
-                            : parser.parse(List.of(file));
-                    if (callSiteSession != null && callSiteCtx != null) {
-                        List<CallSiteRecord> fileCallSites = resolvedCallSiteExtractor.extractFromFile(callSiteCtx, file);
-                        callSiteIndexStore.addRecords(callSiteSession, fileCallSites);
-                    }
-                    if (graphSession != null) {
-                        codeGraphService.recordStreamingFileAst(graphSession, file);
-                    }
-                    processedFiles++;
-                    if (fileChunks != null && !fileChunks.isEmpty()) {
-                        packageAccumulator.accumulate(fileChunks);
-                        statsAccumulator.accumulate(fileChunks);
-                        chunkBuffer.addAll(fileChunks);
-                    }
-
-                    // Drain threshold-sized slices while buffer reaches dynamic threshold or memory pressure occurs
-                    while (chunkBuffer.size() >= threshold || shouldFlushOnMemoryPressure(chunkBuffer, largeRepoConfig.getBatchSize())) {
+            WorkspaceFingerprint.Result parsedFpResult = null;
+            try (JavaProjectParser.DigestCaptureScope digestCapture = JavaProjectParser.captureFileDigests()) {
+                if (eligibleFiles != null) {
+                    for (Path file : eligibleFiles) {
                         checkFailure(firstFailureRef);
-                        passCounter++;
-                        int sliceSize = Math.min(chunkBuffer.size(), threshold);
-                        List<CodeChunk> slice = new ArrayList<>(chunkBuffer.subList(0, sliceSize));
-                        chunkBuffer.subList(0, sliceSize).clear();
-                        double percent = totalFiles > 0 ? (processedFiles * 100.0 / totalFiles) : 100.0;
-                        log.info(
-                                "[STREAMING PASS {}] Accumulated {} chunk(s) (files parsed: {}/{} [{}], buffer remaining: {}). Flushing pass {} to workers...",
-                                passCounter, slice.size(), processedFiles, totalFiles, String.format("%.1f%%", percent), chunkBuffer.size(),
-                                passCounter);
-                        flushChunkSlice(slice, repoId, jobId, maxSubBatchSize, semaphore, executor,
-                                inFlightFutures, firstFailureRef, helper, totalSubmittedDocs, totalBatchesDispatched,
-                                passCounter, sparseSession, graphSession);
+
+                        List<CodeChunk> fileChunks = (projectRoot != null)
+                                ? parser.parse(projectRoot, List.of(file))
+                                : parser.parse(List.of(file));
+                        processedFiles++;
+                        if (fileChunks != null && !fileChunks.isEmpty()) {
+                            packageAccumulator.accumulate(fileChunks);
+                            statsAccumulator.accumulate(fileChunks);
+                            chunkBuffer.addAll(fileChunks);
+                        }
+
+                        // Drain threshold-sized slices while buffer reaches dynamic threshold or memory pressure occurs
+                        while (chunkBuffer.size() >= threshold || shouldFlushOnMemoryPressure(chunkBuffer, largeRepoConfig.getBatchSize())) {
+                            checkFailure(firstFailureRef);
+                            passCounter++;
+                            int sliceSize = Math.min(chunkBuffer.size(), threshold);
+                            List<CodeChunk> slice = new ArrayList<>(chunkBuffer.subList(0, sliceSize));
+                            chunkBuffer.subList(0, sliceSize).clear();
+                            double percent = totalFiles > 0 ? (processedFiles * 100.0 / totalFiles) : 100.0;
+                            log.info(
+                                    "[STREAMING PASS {}] Accumulated {} chunk(s) (files parsed: {}/{} [{}], buffer remaining: {}). Flushing pass {} to workers...",
+                                    passCounter, slice.size(), processedFiles, totalFiles, String.format("%.1f%%", percent), chunkBuffer.size(),
+                                    passCounter);
+                            flushChunkSlice(slice, repoId, jobId, maxSubBatchSize, semaphore, executor,
+                                    inFlightFutures, firstFailureRef, helper, totalSubmittedDocs, totalBatchesDispatched,
+                                    passCounter, sparseSession, useStagedVectorWrites, newTargetVectorIds);
+                        }
                     }
+                }
+                if (digestCapture.wasInvoked() && projectRoot != null) {
+                    parsedFpResult = WorkspaceFingerprint.computeFromEntries(digestCapture.entries());
+                } else if (projectRoot != null && eligibleFiles != null) {
+                    parsedFpResult = computeStreamingFingerprintBestEffort(projectRoot, eligibleFiles);
                 }
             }
 
@@ -466,7 +565,7 @@ public class StreamingIndexingService {
                         chunkBuffer.size());
                 flushChunkSlice(slice, repoId, jobId, maxSubBatchSize, semaphore, executor,
                         inFlightFutures, firstFailureRef, helper, totalSubmittedDocs, totalBatchesDispatched,
-                        passCounter, sparseSession, graphSession);
+                        passCounter, sparseSession, useStagedVectorWrites, newTargetVectorIds);
             }
 
             // Reclaim all permits to ensure all in-flight worker tasks have finished execution
@@ -490,50 +589,48 @@ public class StreamingIndexingService {
                 persistedRecordIds = Collections.emptySet();
             }
 
-            // Stage cross-file code-graph edges before call-site/sparse publication
-            if (graphSession != null && codeGraphService != null) {
-                codeGraphService.stageStreamingEdgesBeforePublication(graphSession);
+            // Record pending promotion before publishing CURRENT, including empty generations.
+            if (useStagedVectorWrites) {
+                repositoryManagementService.markStagedVectorPromotionPending(repoId, stagedSparseGenId);
             }
 
-            // Publish call-site generation BEFORE sparse generation so any sparse publish failure
-            // can cleanly roll back call-site state alongside the untouched prior sparse generation.
-            if (callSiteSession != null && callSiteIndexStore != null) {
-                try {
-                    callSiteIndexStore.publishGeneration(callSiteSession);
-                    callSitePublished = true;
-                    callSiteSession = null;
-                } catch (Exception e) {
-                    log.error("[STREAMING CALL-SITE PUBLISH ERROR] Failed to publish call-site generation for '{}': {}",
-                            repoId, e.getMessage(), e);
-                    callSiteIndexStore.discardGeneration(callSiteSession);
-                    callSiteSession = null;
-                    if (sparseSession != null && luceneGenerationStore != null) {
-                        luceneGenerationStore.discardGeneration(sparseSession);
-                        sparseSession = null;
-                    }
-                    if (graphSession != null && codeGraphService != null) {
-                        codeGraphService.discardStreamingSession(graphSession,
-                                "Call-site publish failed before sparse publication: " + e.getMessage());
-                        graphSession = null;
-                    }
-                    throw new RuntimeException("Call-site publish failed after streaming persistence: " + e.getMessage(), e);
-                }
-            }
-
-            // Publish sparse generation after dense persistence and call-site publication
+            // Publish sparse generation after dense persistence
             if (sparseSession != null && luceneGenerationStore != null) {
+                if (stagedSparseGenId != null) {
+                    String workspaceFingerprint = parsedFpResult != null ? parsedFpResult.fingerprint() : null;
+                    int indexedFileCount = parsedFpResult != null ? parsedFpResult.fileCount() : processedFiles;
+                    stage1Provenance = new Stage1Provenance(
+                            stagedSparseGenId,
+                            resolvedSourceType,
+                            resolvedSourceLocation,
+                            resolvedBranch,
+                            resolvedRevision,
+                            workspaceFingerprint,
+                            indexedFileCount,
+                            Instant.now());
+                    stage1Provenance.validateForPublication(stagedSparseGenId);
+                    sparseSession.setProvenance(stage1Provenance);
+                }
                 try {
                     luceneGenerationStore.publishGeneration(sparseSession);
                     sparsePublished = true;
                     log.info("[STREAMING SPARSE PUBLISH COMPLETE] Published sparse generation '{}' for repository '{}'",
                             sparseSession.getGenerationName(), repoId);
                     sparseSession = null;
+                    if (stage1Provenance != null) {
+                        recordStage1PublishedSafely(repoId, stage1Provenance);
+                        stateRecorded = true;
+                    }
                 } catch (Exception e) {
                     SparseLiveState sparseState = assessStreamingSparseLiveState(
                             repoId, stagedSparseGenId, sparsePublished, stagedSparseSession);
                     if (sparseState == SparseLiveState.LIVE) {
                         sparsePublished = true;
                         sparseSession = null;
+                        if (!stateRecorded && stage1Provenance != null) {
+                            recordStage1PublishedSafely(repoId, stage1Provenance);
+                            stateRecorded = true;
+                        }
                         log.warn("[STREAMING SPARSE POST-PUBLISH WARNING] Failure after sparse generation '{}' became live for '{}'; retaining live stores: {}",
                                 stagedSparseGenId, repoId, e.getMessage(), e);
                         throw new RuntimeException(
@@ -551,28 +648,25 @@ public class StreamingIndexingService {
                         luceneGenerationStore.discardGeneration(sparseSession);
                         sparseSession = null;
                     }
-                    if (callSitePublished && callSiteIndexStore != null) {
-                        rollbackStreamingCallSiteGeneration(repoId, priorCallSiteGenDir, newCallSiteGenId);
-                        callSitePublished = false;
-                    }
-                    if (graphSession != null && codeGraphService != null) {
-                        codeGraphService.discardStreamingSession(graphSession,
-                                "Sparse publish failed before going live: " + e.getMessage());
-                        graphSession = null;
-                    }
                     throw new RuntimeException("Sparse publish failed after streaming persistence: " + e.getMessage(), e);
                 }
             }
 
-            if (graphSession != null && codeGraphService != null) {
-                codeGraphService.completeStreamingPublication(graphSession);
-                graphSession = null;
+            if (sparsePublished && !stateRecorded && stage1Provenance != null) {
+                recordStage1PublishedSafely(repoId, stage1Provenance);
+                stateRecorded = true;
+            }
+
+            if (useStagedVectorWrites) {
+                int promoted = repositoryManagementService.promoteStagedVectors(repoId, stagedSparseGenId);
+                log.info("[STREAMING VECTOR PROMOTE] Promoted {} staged dense vector(s) for repository '{}' generation '{}'",
+                        promoted, repoId, stagedSparseGenId);
             }
 
             // Post-success cleanup for re-indexing: remove obsolete dense rows from previous runs
             if (repositoryPreviouslyIndexed && repositoryManagementService != null) {
                 Set<String> obsoleteVectorIds = new HashSet<>(preExistingVectorIds);
-                obsoleteVectorIds.removeAll(persistedRecordIds);
+                obsoleteVectorIds.removeAll(useStagedVectorWrites ? newTargetVectorIds : persistedRecordIds);
                 if (!obsoleteVectorIds.isEmpty()) {
                     try {
                         int cleaned = repositoryManagementService.deleteVectorsByIds(obsoleteVectorIds);
@@ -584,9 +678,6 @@ public class StreamingIndexingService {
                     }
                 }
             }
-
-            // Clean up queue tracking state after post-success processing
-            embeddingQueue.cleanupJob(jobId);
 
             long duration = System.currentTimeMillis() - startTime;
             IndexingStatistics stats = statsAccumulator.build(duration);
@@ -600,157 +691,151 @@ public class StreamingIndexingService {
                     "[LARGE REPO - STREAMING SUCCESS] Successfully indexed repository '{}' via STREAMING pipeline: {} document(s) in {} batch(es) (duration: {} ms)",
                     repoId, totalSubmittedDocs.get(), totalBatchesDispatched.get(), duration);
 
-            return totalSubmittedDocs.get();
+            return new StreamingIndexResult(
+                    totalSubmittedDocs.get(),
+                    sparsePublished ? stagedSparseGenId : null);
         } catch (Throwable t) {
+            indexingFailure = t;
+            interrupted = Thread.interrupted() || t instanceof InterruptedException;
             log.error("[INDEX INCONSISTENCY] Large repository streaming failed for '{}'; stores may diverge: {}", repoId, t.getMessage());
 
-            // 1. Stop new submissions and cancel in-flight producers
-            firstFailureRef.compareAndSet(null, t);
-            for (CompletableFuture<Void> f : inFlightFutures) {
-                f.cancel(true);
-            }
-            shutdownAndAwaitTermination(executor);
-
-            // 2. Mark job as failed in queue and await persistence settlement only if job registration succeeded
-            boolean settled = false;
-            if (jobRegistered) {
-                embeddingQueue.failJob(jobId, firstFailureRef.get());
-                try {
-                    embeddingQueue.awaitJobSettled(jobId, Duration.ofSeconds(30));
-                    settled = true;
-                } catch (Exception settleEx) {
-                    log.warn("Timed out or interrupted waiting for in-flight persistence to settle for job '{}': {}",
-                            jobId, settleEx.getMessage());
+            try {
+                // 1. Stop new submissions and cancel in-flight producers
+                firstFailureRef.compareAndSet(null, t);
+                for (CompletableFuture<Void> f : inFlightFutures) {
+                    f.cancel(true);
                 }
-            }
+                shutdownAndAwaitTermination(executor);
+                interrupted |= Thread.interrupted();
 
-            // 4. Reconcile sparse, call-site, and code-graph sessions based on whether the new generation became live
-            SparseLiveState sparseState = assessStreamingSparseLiveState(
-                    repoId, stagedSparseGenId, sparsePublished, stagedSparseSession);
-            boolean newGenerationLive = (sparseState == SparseLiveState.LIVE)
-                    || (luceneGenerationStore == null && callSitePublished);
-
-            if (graphSession != null && codeGraphService != null) {
-                if (!newGenerationLive) {
-                    codeGraphService.discardStreamingSession(graphSession,
-                            "Streaming indexing failed before generation became live: " + t.getMessage());
-                } else {
-                    codeGraphService.completeStreamingPublication(graphSession);
-                }
-                graphSession = null;
-            }
-
-            boolean callSiteRollbackFailed = false;
-            if (sparseState == SparseLiveState.UNKNOWN) {
-                log.error("[INDEX INCONSISTENCY] Streaming run failed for '{}' with unknown sparse publication status; skipping destructive rollback: {}",
-                        repoId, t.getMessage());
-                if (repositoryManagementService != null && lookupSucceeded) {
+                // 2. Mark job as failed in queue and await persistence settlement only if job registration succeeded
+                boolean settled = false;
+                if (jobRegistered) {
+                    embeddingQueue.failJob(jobId, firstFailureRef.get());
                     try {
-                        repositoryManagementService.markRepositoryInconsistent(repoId,
-                                "Streaming sparse publication status unknown after indexing failure: " + t.getMessage());
-                    } catch (Exception markEx) {
-                        log.error("Failed to mark repository '{}' inconsistent: {}", repoId, markEx.getMessage());
+                        embeddingQueue.awaitJobSettled(jobId, Duration.ofSeconds(30));
+                        settled = true;
+                    } catch (Exception settleEx) {
+                        log.warn("Timed out or interrupted waiting for in-flight persistence to settle for job '{}': {}",
+                                jobId, settleEx.getMessage());
+                        interrupted |= settleEx instanceof InterruptedException;
+                        interrupted |= Thread.interrupted();
                     }
-                }
-            } else if (!newGenerationLive) {
-                if (callSiteSession != null && callSiteIndexStore != null) {
-                    try {
-                        callSiteIndexStore.discardGeneration(callSiteSession);
-                    } catch (Exception discardEx) {
-                        log.debug("Error discarding call-site session on failure for {}: {}", repoId, discardEx.getMessage());
-                    }
-                    callSiteSession = null;
-                }
-                if (callSitePublished && callSiteIndexStore != null) {
-                    callSiteRollbackFailed = !rollbackStreamingCallSiteGeneration(
-                            repoId, priorCallSiteGenDir, newCallSiteGenId);
-                    callSitePublished = false;
-                }
-                if (sparseSession != null && luceneGenerationStore != null) {
-                    try {
-                        luceneGenerationStore.discardGeneration(sparseSession);
-                    } catch (Exception discardEx) {
-                        log.debug("Error discarding sparse session on failure for {}: {}", repoId, discardEx.getMessage());
-                    }
-                    sparseSession = null;
                 }
 
-                // 5. Job-specific rollback: delete only newly inserted dense vectors actually persisted by this job
-                if (repositoryManagementService != null) {
-                    if (!settled) {
-                        log.error("Skipping dense vector rollback for job '{}' in repository '{}' because in-flight persistence did not settle; writes must be fenced before deletion",
-                                jobId, repoId);
-                    } else if (!lookupSucceeded) {
-                        log.warn("Existing vector lookup failed before submitting writes for job '{}'; skipping dense rollback",
-                                jobId);
-                    } else if (!repositoryPreviouslyIndexed) {
-                        // Brand-new repository: rollback only records that were actually persisted by this failed job
-                        Set<String> persistedIds = embeddingQueue.getPersistedRecordIds(jobId);
-                        if (!persistedIds.isEmpty()) {
-                            try {
-                                int deleted = repositoryManagementService.deleteVectorsByIds(persistedIds);
-                                log.info("Rolled back {} dense vector(s) for failed streaming job '{}' in repository '{}'",
-                                        deleted, jobId, repoId);
-                            } catch (Exception delEx) {
-                                log.error("Failed to clean up job dense vectors for '{}' on streaming failure: {}", repoId, delEx.getMessage());
-                            }
-                        }
-                    } else {
-                        // Previously indexed repository: preserve all pre-existing vectors!
-                        // Delete only IDs that were persisted by this job AND did not exist before this job.
-                        Set<String> newlyPersistedIds = new HashSet<>(embeddingQueue.getPersistedRecordIds(jobId));
-                        newlyPersistedIds.removeAll(preExistingVectorIds);
-                        if (!newlyPersistedIds.isEmpty()) {
-                            try {
-                                int deleted = repositoryManagementService.deleteVectorsByIds(newlyPersistedIds);
-                                log.info("Rolled back {} newly-added dense vector(s) for failed streaming job '{}' in previously-indexed repository '{}'",
-                                        deleted, jobId, repoId);
-                            } catch (Exception delEx) {
-                                log.error("Failed to clean up newly added vectors for '{}': {}", repoId, delEx.getMessage());
-                            }
-                        } else {
-                            log.info("Preserving all pre-existing dense vectors for previously-indexed repository '{}' on streaming job failure",
-                                    repoId);
-                        }
+                // 4. Reconcile sparse session based on whether the new generation became live
+                SparseLiveState sparseState = assessStreamingSparseLiveState(
+                        repoId, stagedSparseGenId, sparsePublished, stagedSparseSession);
+                boolean newGenerationLive = (sparseState == SparseLiveState.LIVE);
 
-                        // Restore generationId for pre-existing vectors that were overwritten by this failed job
-                        Set<String> overwrittenPreExistingIds = new HashSet<>(embeddingQueue.getPersistedRecordIds(jobId));
-                        overwrittenPreExistingIds.retainAll(preExistingVectorIds);
-                        if (!overwrittenPreExistingIds.isEmpty()) {
-                            try {
-                                int retagged = repositoryManagementService.retagVectorGeneration(overwrittenPreExistingIds, previousActiveGen);
-                                log.info("Retagged {} overwritten pre-existing dense vector(s) back to active generation '{}' for failed streaming job '{}' in repository '{}'",
-                                        retagged, previousActiveGen, jobId, repoId);
-                            } catch (Exception retagEx) {
-                                log.warn("Failed to retag overwritten pre-existing vectors for '{}' on failure: {}", repoId, retagEx.getMessage());
-                            }
-                        }
-                    }
-                    if (lookupSucceeded) {
-                        String reason = "Streaming indexing failed: " + t.getMessage()
-                                + (callSiteRollbackFailed ? " (call-site rollback failed)" : "");
+                if (sparseState == SparseLiveState.UNKNOWN) {
+                    log.error("[INDEX INCONSISTENCY] Streaming run failed for '{}' with unknown sparse publication status; skipping destructive rollback: {}",
+                            repoId, t.getMessage());
+                    if (repositoryManagementService != null && lookupSucceeded) {
                         try {
-                            repositoryManagementService.markRepositoryInconsistent(repoId, reason);
+                            repositoryManagementService.markRepositoryInconsistent(repoId,
+                                    "Streaming sparse publication status unknown after indexing failure: " + t.getMessage());
                         } catch (Exception markEx) {
                             log.error("Failed to mark repository '{}' inconsistent: {}", repoId, markEx.getMessage());
                         }
                     }
-                }
-            } else {
-                log.warn("Post-publish step failed for streaming repository '{}' while generation is already live; retaining live dense and sparse stores: {}",
-                        repoId, t.getMessage());
-            }
+                } else if (!newGenerationLive) {
+                    if (sparseSession != null && luceneGenerationStore != null) {
+                        try {
+                            luceneGenerationStore.discardGeneration(sparseSession);
+                        } catch (Exception discardEx) {
+                            log.debug("Error discarding sparse session on failure for {}: {}", repoId, discardEx.getMessage());
+                        }
+                        sparseSession = null;
+                    }
 
-            // 6. Clean up queue tracking
-            embeddingQueue.cleanupJob(jobId);
+                    // 5. Job-specific rollback: delete only newly inserted dense vectors actually persisted by this job
+                    if (repositoryManagementService != null) {
+                        if (!settled) {
+                            log.error("Skipping dense vector rollback for job '{}' in repository '{}' because in-flight persistence did not settle; writes must be fenced before deletion",
+                                    jobId, repoId);
+                        } else if (!lookupSucceeded) {
+                            log.warn("Existing vector lookup failed before submitting writes for job '{}'; skipping dense rollback",
+                                    jobId);
+                        } else if (!repositoryPreviouslyIndexed) {
+                            // Brand-new repository: rollback only records that were actually persisted by this failed job
+                            Set<String> persistedIds = embeddingQueue.getPersistedRecordIds(jobId);
+                            if (!persistedIds.isEmpty()) {
+                                try {
+                                    int deleted = repositoryManagementService.deleteVectorsByIds(persistedIds);
+                                    log.info("Rolled back {} dense vector(s) for failed streaming job '{}' in repository '{}'",
+                                            deleted, jobId, repoId);
+                                } catch (Exception delEx) {
+                                    log.error("Failed to clean up job dense vectors for '{}' on streaming failure: {}", repoId, delEx.getMessage());
+                                }
+                            }
+                        } else if (useStagedVectorWrites) {
+                            try {
+                                int discarded = repositoryManagementService.discardStagedVectors(repoId, stagedSparseGenId);
+                                log.info("Discarded {} staged dense vector(s) for failed streaming job '{}' in repository '{}'",
+                                        discarded, jobId, repoId);
+                            } catch (Exception discardEx) {
+                                if (discardEx != t) {
+                                    t.addSuppressed(discardEx);
+                                }
+                                log.error("Failed to discard staged dense vectors for '{}': {}", repoId, discardEx.getMessage());
+                            }
+                        } else {
+                            // Previously indexed repository without staged vector promotion: preserve all pre-existing vectors!
+                            // Delete only IDs that were persisted by this job AND did not exist before this job.
+                            Set<String> newlyPersistedIds = new HashSet<>(embeddingQueue.getPersistedRecordIds(jobId));
+                            newlyPersistedIds.removeAll(preExistingVectorIds);
+                            if (!newlyPersistedIds.isEmpty()) {
+                                try {
+                                    int deleted = repositoryManagementService.deleteVectorsByIds(newlyPersistedIds);
+                                    log.info("Rolled back {} newly-added dense vector(s) for failed streaming job '{}' in previously-indexed repository '{}'",
+                                            deleted, jobId, repoId);
+                                } catch (Exception delEx) {
+                                    log.error("Failed to clean up newly added vectors for '{}': {}", repoId, delEx.getMessage());
+                                }
+                            } else {
+                                log.info("Preserving all pre-existing dense vectors for previously-indexed repository '{}' on streaming job failure",
+                                        repoId);
+                            }
+
+                            // Restore generationId for pre-existing vectors that were overwritten by this failed job
+                            Set<String> overwrittenPreExistingIds = new HashSet<>(embeddingQueue.getPersistedRecordIds(jobId));
+                            overwrittenPreExistingIds.retainAll(preExistingVectorIds);
+                            if (!overwrittenPreExistingIds.isEmpty()) {
+                                try {
+                                    int retagged = repositoryManagementService.retagVectorGeneration(overwrittenPreExistingIds, previousActiveGen);
+                                    log.info("Retagged {} overwritten pre-existing dense vector(s) back to active generation '{}' for failed streaming job '{}' in repository '{}'",
+                                            retagged, previousActiveGen, jobId, repoId);
+                                } catch (Exception retagEx) {
+                                    log.warn("Failed to retag overwritten pre-existing vectors for '{}' on failure: {}", repoId, retagEx.getMessage());
+                                }
+                            }
+                        }
+                        if (lookupSucceeded) {
+                            String reason = "Streaming indexing failed: " + t.getMessage();
+                            try {
+                                repositoryManagementService.markRepositoryInconsistent(repoId, reason);
+                            } catch (Exception markEx) {
+                                log.error("Failed to mark repository '{}' inconsistent: {}", repoId, markEx.getMessage());
+                            }
+                        }
+                    }
+                } else {
+                    log.warn("Post-publish step failed for streaming repository '{}'; retaining the published sparse generation and any pending dense promotion: {}",
+                            repoId, t.getMessage());
+                }
+
+            } catch (Exception rollbackEx) {
+                if (rollbackEx != t) {
+                    t.addSuppressed(rollbackEx);
+                }
+                log.error("Streaming rollback failed for '{}': {}", repoId, rollbackEx.getMessage());
+            }
 
             log.error(
                     "[STREAMING FAILURE] Large repository streaming failed for '{}' after {} batch(es) and {} document(s): {}",
                     repoId, totalBatchesDispatched.get(), totalSubmittedDocs.get(), t.getMessage());
 
-            if (t instanceof InterruptedException) {
-                Thread.currentThread().interrupt();
-            }
             if (t instanceof RuntimeException re) {
                 throw re;
             }
@@ -759,7 +844,26 @@ public class StreamingIndexingService {
             }
             throw new RuntimeException("Large repository streaming pipeline failed", t);
         } finally {
-            shutdownAndAwaitTermination(executor);
+            try {
+                shutdownAndAwaitTermination(executor);
+            } finally {
+                interrupted |= Thread.interrupted();
+                try {
+                    embeddingQueue.cleanupJob(jobId);
+                } catch (RuntimeException cleanupEx) {
+                    if (indexingFailure == null) {
+                        throw cleanupEx;
+                    }
+                    if (cleanupEx != indexingFailure) {
+                        indexingFailure.addSuppressed(cleanupEx);
+                    }
+                    log.error("Failed to clean up streaming job '{}': {}", jobId, cleanupEx.getMessage());
+                } finally {
+                    if (interrupted) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            }
         }
     }
 
@@ -796,7 +900,8 @@ public class StreamingIndexingService {
             AtomicInteger totalBatchesDispatched,
             int passNumber,
             LuceneGenerationStore.StagingSession sparseSession,
-            CodeGraphService.StreamingGraphSession graphSession
+            boolean useStagedVectorWrites,
+            Set<String> targetVectorIds
     ) {
         if (slice == null || slice.isEmpty()) {
             return;
@@ -836,11 +941,35 @@ public class StreamingIndexingService {
                 throw new RuntimeException("Failed to stage sparse documents for pass " + passNumber, e);
             }
         }
-        if (graphSession != null && codeGraphService != null) {
-            codeGraphService.stageStreamingDocumentsSlice(graphSession, docs);
+
+        List<Document> denseDocs = docs;
+        if (useStagedVectorWrites && genId != null && !genId.isBlank()) {
+            List<Document> stagedDenseDocs = new ArrayList<>(docs.size());
+            for (Document d : docs) {
+                String chunkId = d.getMetadata() != null ? (String) d.getMetadata().get("chunkId") : null;
+                String targetId = (d.getId() != null && !d.getId().isBlank())
+                        ? d.getId()
+                        : com.shravan.jcode_intelligence.model.EmbeddedRecord.generateDeterministicId(
+                                repoId, chunkId, d.getText());
+                targetVectorIds.add(targetId);
+                String stagedId = java.util.UUID.nameUUIDFromBytes(
+                        ("stage:" + genId + ":" + targetId).getBytes(java.nio.charset.StandardCharsets.UTF_8))
+                        .toString();
+                Map<String, Object> stagedMeta = new LinkedHashMap<>(d.getMetadata() != null ? d.getMetadata() : Map.of());
+                stagedMeta.remove("repositoryId");
+                stagedMeta.put("_stagedRepoId", repoId);
+                stagedMeta.put("_stagedGenerationId", genId);
+                stagedMeta.put("_stagedTargetId", targetId);
+                stagedDenseDocs.add(Document.builder()
+                        .id(stagedId)
+                        .text(d.getText())
+                        .metadata(stagedMeta)
+                        .build());
+            }
+            denseDocs = stagedDenseDocs;
         }
 
-        int docCount = docs.size();
+        int docCount = denseDocs.size();
         int subBatchesInPass = (docCount + maxSubBatchSize - 1) / maxSubBatchSize;
         log.info("[STREAMING PASS {} - DISPATCH] Converted {} chunks into {} documents. Dispatching {} sub-batches (capped at {}) across virtual thread workers...",
                 passNumber, slice.size(), docCount, subBatchesInPass, maxSubBatchSize);
@@ -850,7 +979,7 @@ public class StreamingIndexingService {
             checkFailure(firstFailureRef);
 
             int end = Math.min(i + maxSubBatchSize, docCount);
-            List<Document> copiedSubBatch = new ArrayList<>(docs.subList(i, end));
+            List<Document> copiedSubBatch = new ArrayList<>(denseDocs.subList(i, end));
 
             try {
                 semaphore.acquire();
@@ -1036,23 +1165,42 @@ public class StreamingIndexingService {
         }
     }
 
-    private boolean rollbackStreamingCallSiteGeneration(String repoId,
-                                                        String priorCallSiteGenDir,
-                                                        String newCallSiteGenId) {
-        if (callSiteIndexStore == null) {
-            return true;
+    private WorkspaceFingerprint.Result computeStreamingFingerprintBestEffort(Path projectRoot,
+                                                                              List<Path> processedFiles) {
+        if (projectRoot == null || !Files.isDirectory(projectRoot)) {
+            return null;
         }
         try {
-            boolean rolledBack = callSiteIndexStore.rollbackToGeneration(repoId, priorCallSiteGenDir, newCallSiteGenId);
-            if (!rolledBack) {
-                log.error("[INDEX INCONSISTENCY] Failed to roll back streaming call-site generation '{}' to '{}' for repository '{}'",
-                        newCallSiteGenId, priorCallSiteGenDir, repoId);
-            }
-            return rolledBack;
-        } catch (Exception rollbackEx) {
-            log.error("[INDEX INCONSISTENCY] Streaming call-site rollback failed for '{}' (failedGen='{}', priorGen='{}'): {}",
-                    repoId, newCallSiteGenId, priorCallSiteGenDir, rollbackEx.getMessage(), rollbackEx);
-            return false;
+            return (processedFiles != null)
+                    ? WorkspaceFingerprint.compute(projectRoot, processedFiles)
+                    : WorkspaceFingerprint.compute(projectRoot);
+        } catch (Exception e) {
+            log.debug("Skipping streaming workspace fingerprint for '{}': {}", projectRoot, e.getMessage());
+            return null;
+        }
+    }
+
+    private void recordStage1PublishedSafely(String repoId, Stage1Provenance provenance) {
+        if (repositoryEnrichmentStateStore == null || provenance == null) {
+            return;
+        }
+        if (provenance.workspaceFingerprint() != null) {
+            repositoryEnrichmentStateStore.recordStage1PublishedSafely(
+                    repoId,
+                    provenance.sparseGenerationId(),
+                    provenance.sourceType(),
+                    provenance.location(),
+                    provenance.branch(),
+                    provenance.commitSha(),
+                    provenance.workspaceFingerprint());
+        } else {
+            repositoryEnrichmentStateStore.recordStage1PublishedSafely(
+                    repoId,
+                    provenance.sparseGenerationId(),
+                    provenance.sourceType(),
+                    provenance.location(),
+                    provenance.branch(),
+                    provenance.commitSha());
         }
     }
 }

@@ -6,13 +6,16 @@ import com.shravan.jcode_intelligence.cli.shell.CommandResult;
 import com.shravan.jcode_intelligence.cli.shell.ShellContext;
 import com.shravan.jcode_intelligence.cli.ui.ConsoleUI;
 import com.shravan.jcode_intelligence.dto.request.BenchmarkRequest;
+import com.shravan.jcode_intelligence.dto.request.EnrichRequest;
 import com.shravan.jcode_intelligence.dto.response.BenchmarkGenerationSummaryDTO;
 import com.shravan.jcode_intelligence.dto.response.BenchmarkResponse;
 import com.shravan.jcode_intelligence.dto.response.BenchmarkSummaryDTO;
 import com.shravan.jcode_intelligence.dto.response.CitationValidationDTO;
+import com.shravan.jcode_intelligence.dto.response.EnrichResponse;
 import com.shravan.jcode_intelligence.dto.response.QueryBenchmarkResultDTO;
 import com.shravan.jcode_intelligence.dto.response.QueryBenchmarkResultDTO.RetrievedChunkDTO;
 import com.shravan.jcode_intelligence.dto.response.QueryGenerationResultDTO;
+import com.shravan.jcode_intelligence.dto.response.RepositoryStatsDTO;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -124,14 +127,14 @@ class BenchmarkCommandTest {
 
         // Inputs:
         // 1. Repo name: "javaparser"
-        // 2. Mode: "2" (custom)
+        // 2. Mode: "3" (custom)
         // 3. Question 1: "Where is NodeList?"
         // 4. Blank line to terminate question input
         // 5. topK: "10"
         // 6. strategy: "" (default DENSE_ONLY)
         String simulatedInput = String.join("\n",
                 "javaparser",
-                "2",
+                "3",
                 "Where is NodeList?",
                 "",
                 "10",
@@ -731,5 +734,274 @@ class BenchmarkCommandTest {
         assertArrayEquals(new int[] { 0, 4 }, BenchmarkCommand.parseQuestionRange("5-1", 10));
         assertArrayEquals(new int[] { 0, 0 }, BenchmarkCommand.parseQuestionRange("1-" + Integer.MIN_VALUE, 5));
         assertArrayEquals(new int[] { 1, 4 }, BenchmarkCommand.parseQuestionRange("2-999", 5));
+    }
+
+    @Test
+    @DisplayName("Interactive pre-flight warns on unenriched repo, defaults Graph RAG to N, and supports inline enrich")
+    void testInteractiveUnenrichedPreFlightAndInlineEnrich() {
+        AtomicReference<BenchmarkRequest> captured = new AtomicReference<>();
+        AtomicReference<String> enrichedRepo = new AtomicReference<>();
+
+        ApiClient mockClient = new ApiClient("http://localhost:8080") {
+            @Override
+            public RepositoryStatsDTO getRepositoryStats(String repositoryId) {
+                RepositoryStatsDTO dto = new RepositoryStatsDTO();
+                dto.setTotalChunks(50);
+                dto.setEnrichmentStatus("ABSENT");
+                return dto;
+            }
+
+            @Override
+            public EnrichResponse enrichRepository(String repositoryId, EnrichRequest request) {
+                enrichedRepo.set(repositoryId);
+                return new EnrichResponse(repositoryId, "READY", "s1", "cs1", "g1", 10, 20, 30, 100L, "OK");
+            }
+
+            @Override
+            public BenchmarkResponse runBenchmark(BenchmarkRequest request) {
+                captured.set(request);
+                BenchmarkSummaryDTO summary = new BenchmarkSummaryDTO();
+                summary.setTotalQueries(1);
+                summary.setSuccessfulQueries(1);
+                return new BenchmarkResponse(request.getRepositoryName(), "default", "HYBRID_RRF", 5, summary, List.of());
+            }
+        };
+
+        // Case 1: Enter on Graph RAG prompt defaults safely to Boolean.FALSE on ABSENT repo
+        String inputDefaultNoGraph = String.join("\n", "repo-s1", "1", "5", "HYBRID_RRF", "", "") + "\n";
+        BenchmarkCommand cmdNoGraph = new BenchmarkCommand(mockClient, context, consoleUI,
+                new Scanner(new ByteArrayInputStream(inputDefaultNoGraph.getBytes(StandardCharsets.UTF_8))));
+        assertEquals(CommandResult.SUCCESS, cmdNoGraph.execute(List.of()));
+        assertEquals(Boolean.FALSE, captured.get().getGraphEnabled());
+        assertNull(enrichedRepo.get());
+
+        // Case 2: Typing 'y' + 'y' triggers inline enrichRepository before running with graphEnabled=true
+        String inputRunEnrich = String.join("\n", "repo-s1", "1", "5", "HYBRID_RRF", "y", "y", "") + "\n";
+        BenchmarkCommand cmdEnrich = new BenchmarkCommand(mockClient, context, consoleUI,
+                new Scanner(new ByteArrayInputStream(inputRunEnrich.getBytes(StandardCharsets.UTF_8))));
+        assertEquals(CommandResult.SUCCESS, cmdEnrich.execute(List.of()));
+        assertEquals("repo-s1", enrichedRepo.get());
+        assertEquals(Boolean.TRUE, captured.get().getGraphEnabled());
+    }
+
+    @Test
+    @DisplayName("HTTP 400 guardrail error from benchmark endpoint shows actionable enrich / --no-graph tip")
+    void testBadRequestGuardrailErrorTip() {
+        ApiClient client = new ApiClient("http://localhost:8080") {
+            @Override
+            public BenchmarkResponse runBenchmark(BenchmarkRequest request) {
+                throw new ApiException("Stage 2 structural enrichment has not been built for repository 'repo-s1'", 400);
+            }
+        };
+
+        PrintStream origOut = System.out;
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        try {
+            System.setOut(new PrintStream(baos, true, StandardCharsets.UTF_8));
+            BenchmarkCommand cmd = new BenchmarkCommand(client, context, consoleUI,
+                    new Scanner(new ByteArrayInputStream(new byte[0])));
+            assertEquals(CommandResult.SUCCESS, cmd.execute(List.of("repo-s1", "--suite", "default", "--graph")));
+        } finally {
+            System.setOut(origOut);
+        }
+
+        String out = baos.toString(StandardCharsets.UTF_8);
+        assertTrue(out.contains("Stage 2 structural enrichment has not been built"));
+        assertTrue(out.contains("\n") && out.contains("Tip: Run 'enrich repo-s1' first, or re-run with '--no-graph'."));
+        assertTrue(out.indexOf("\n") <= out.indexOf("Tip: Run 'enrich repo-s1'"));
+
+        // Non-enrichment 400 OR --no-graph must NOT print the enrich tip
+        ApiClient nonEnrichClient = new ApiClient("http://localhost:8080") {
+            @Override
+            public BenchmarkResponse runBenchmark(BenchmarkRequest request) {
+                throw new ApiException("Unknown benchmark suite 'missing'", 400);
+            }
+        };
+        baos.reset();
+        try {
+            System.setOut(new PrintStream(baos, true, StandardCharsets.UTF_8));
+            BenchmarkCommand cmd = new BenchmarkCommand(nonEnrichClient, context, consoleUI,
+                    new Scanner(new ByteArrayInputStream(new byte[0])));
+            cmd.execute(List.of("repo-s1", "--suite", "default", "--graph"));
+            cmd.execute(List.of("repo-s1", "--suite", "default", "--no-graph"));
+        } finally {
+            System.setOut(origOut);
+        }
+        assertFalse(baos.toString(StandardCharsets.UTF_8).contains("Tip: Run 'enrich repo-s1'"));
+    }
+
+    @Test
+    @DisplayName("Enrich tip prints on new line only when useGraph=true and response is skipped/unenriched (not Enabled (COHERENT))")
+    void testEnrichTipShownOnlyWhenGraphRequestedAndUnenriched() {
+        BenchmarkSummaryDTO summary = new BenchmarkSummaryDTO();
+        summary.setTotalQueries(1);
+        summary.setSuccessfulQueries(1);
+        summary.setHasGroundTruth(false);
+
+        AtomicReference<BenchmarkResponse> responseRef = new AtomicReference<>();
+        ApiClient client = new ApiClient("http://localhost:8080") {
+            @Override
+            public BenchmarkResponse runBenchmark(BenchmarkRequest request) {
+                return responseRef.get();
+            }
+        };
+
+        PrintStream origOut = System.out;
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        try {
+            System.setOut(new PrintStream(baos, true, StandardCharsets.UTF_8));
+            BenchmarkCommand cmd = new BenchmarkCommand(client, context, consoleUI,
+                    new Scanner(new ByteArrayInputStream(new byte[0])));
+
+            // 1. useGraph=true and SKIPPED_UNENRICHED -> prints tip on a new line
+            BenchmarkResponse skippedResp = new BenchmarkResponse("repo-s1", "structural", "HYBRID_RRF", 20, summary, List.of());
+            skippedResp.setEffectiveStrategy("HYBRID");
+            skippedResp.setGraphEnabled(true);
+            skippedResp.setGraphStatus("SKIPPED_UNENRICHED");
+            skippedResp.setGraphFallbackReason("Stage 2 enrichment absent");
+            responseRef.set(skippedResp);
+            cmd.execute(List.of("repo-s1", "--suite", "structural", "--graph"));
+            String skippedOut = baos.toString(StandardCharsets.UTF_8);
+            assertTrue(skippedOut.contains("Tip: Run 'enrich repo-s1' first, or re-run with '--no-graph'."));
+            int tipIdx = skippedOut.indexOf("Tip: Run 'enrich repo-s1'");
+            assertTrue(tipIdx > 0);
+            String beforeTip = skippedOut.substring(0, tipIdx);
+            assertTrue(beforeTip.endsWith("\n") || beforeTip.matches("(?s).*\\n\\x1b\\[[0-9;]*m$"),
+                    "Enrich tip must start on a new line");
+
+            // 2. useGraph=true and Enabled (COHERENT) -> does NOT print tip
+            baos.reset();
+            BenchmarkResponse coherentResp = new BenchmarkResponse("repo-s1", "structural", "HYBRID_RRF", 20, summary, List.of());
+            coherentResp.setEffectiveStrategy("HYBRID");
+            coherentResp.setGraphEnabled(true);
+            coherentResp.setGraphStatus("COHERENT");
+            responseRef.set(coherentResp);
+            cmd.execute(List.of("repo-s1", "--suite", "structural", "--graph"));
+            String coherentOut = baos.toString(StandardCharsets.UTF_8);
+            assertTrue(coherentOut.contains("Enabled (COHERENT)"));
+            assertFalse(coherentOut.contains("Tip: Run 'enrich repo-s1'"));
+
+            // 3. --no-graph (useGraph=false) even with SKIPPED_UNENRICHED -> does NOT print tip
+            baos.reset();
+            responseRef.set(skippedResp);
+            cmd.execute(List.of("repo-s1", "--suite", "structural", "--no-graph"));
+            assertFalse(baos.toString(StandardCharsets.UTF_8).contains("Tip: Run 'enrich repo-s1'"));
+        } finally {
+            System.setOut(origOut);
+        }
+    }
+
+    @Test
+    @DisplayName("Supports structural suite selection via --suite, --dataset, and interactive mode option [2]")
+    void testStructuralSuiteCliAndInteractiveSelection() {
+        AtomicReference<BenchmarkRequest> captured = new AtomicReference<>();
+        ApiClient mockClient = new ApiClient("http://localhost:8080") {
+            @Override
+            public BenchmarkResponse runBenchmark(BenchmarkRequest request) {
+                captured.set(request);
+                BenchmarkSummaryDTO summary = new BenchmarkSummaryDTO();
+                summary.setTotalQueries(30);
+                summary.setSuccessfulQueries(30);
+                return new BenchmarkResponse(request.getRepositoryName(), request.getSuiteName(),
+                        request.getRetrievalConfiguration(), request.getTopK(), summary, List.of());
+            }
+        };
+
+        // 1. CLI --suite structural
+        BenchmarkCommand cliSuiteCmd = new BenchmarkCommand(mockClient, context, consoleUI,
+                new Scanner(new ByteArrayInputStream(new byte[0])));
+        assertEquals(CommandResult.SUCCESS,
+                cliSuiteCmd.execute(List.of("jpAftGraphImpl", "--suite", "structural", "--top-k", "20", "--graph")));
+        assertEquals("jpAftGraphImpl", captured.get().getRepositoryName());
+        assertEquals("structural", captured.get().getSuiteName());
+        assertEquals(20, captured.get().getTopK());
+        assertEquals(Boolean.TRUE, captured.get().getGraphEnabled());
+
+        // 2. CLI --dataset structural
+        BenchmarkCommand cliDatasetCmd = new BenchmarkCommand(mockClient, context, consoleUI,
+                new Scanner(new ByteArrayInputStream(new byte[0])));
+        assertEquals(CommandResult.SUCCESS,
+                cliDatasetCmd.execute(List.of("jpAftGraphImpl", "--dataset", "structural", "--no-graph")));
+        assertEquals("structural", captured.get().getSuiteName());
+        assertEquals(Boolean.FALSE, captured.get().getGraphEnabled());
+
+        // 3. Interactive mode [2] Structural multi-hop suite
+        String interactiveInput = String.join("\n",
+                "jpAftGraphImpl",
+                "2",
+                "20",
+                "HYBRID_RRF",
+                "y",
+                "") + "\n";
+        BenchmarkCommand interactiveCmd = new BenchmarkCommand(mockClient, context, consoleUI,
+                new Scanner(new ByteArrayInputStream(interactiveInput.getBytes(StandardCharsets.UTF_8))));
+        assertEquals(CommandResult.SUCCESS, interactiveCmd.execute(List.of()));
+        assertEquals("jpAftGraphImpl", captured.get().getRepositoryName());
+        assertEquals("structural", captured.get().getSuiteName());
+        assertEquals(20, captured.get().getTopK());
+        assertEquals("HYBRID_RRF", captured.get().getRetrievalConfiguration());
+        assertEquals(Boolean.TRUE, captured.get().getGraphEnabled());
+    }
+
+    @Test
+    @DisplayName("PROVENANCE_MISSING shows Stage 1 re-index guidance instead of inline enrich while keeping no-graph available")
+    void testProvenanceMissingShowsReindexGuidanceAndAllowsNoGraph() {
+        AtomicReference<BenchmarkRequest> captured = new AtomicReference<>();
+        AtomicReference<String> enrichedRepo = new AtomicReference<>();
+
+        ApiClient mockClient = new ApiClient("http://localhost:8080") {
+            @Override
+            public RepositoryStatsDTO getRepositoryStats(String repositoryId) {
+                RepositoryStatsDTO dto = new RepositoryStatsDTO();
+                dto.setTotalChunks(50);
+                dto.setEnrichmentStatus("PROVENANCE_MISSING");
+                return dto;
+            }
+
+            @Override
+            public EnrichResponse enrichRepository(String repositoryId, EnrichRequest request) {
+                enrichedRepo.set(repositoryId);
+                return new EnrichResponse(repositoryId, "READY", "s1", "cs1", "g1", 10, 20, 30, 100L, "OK");
+            }
+
+            @Override
+            public BenchmarkResponse runBenchmark(BenchmarkRequest request) {
+                captured.set(request);
+                BenchmarkSummaryDTO summary = new BenchmarkSummaryDTO();
+                summary.setTotalQueries(1);
+                summary.setSuccessfulQueries(1);
+                return new BenchmarkResponse(request.getRepositoryName(), "default", "HYBRID_RRF", 5, summary, List.of());
+            }
+        };
+
+        PrintStream origOut = System.out;
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        try {
+            System.setOut(new PrintStream(baos, true, StandardCharsets.UTF_8));
+
+            // Case 1: User types 'y' to Graph RAG on PROVENANCE_MISSING -> must show Stage 1 re-index guidance and NOT call enrich
+            String inputYes = String.join("\n", "repo-pm", "1", "5", "HYBRID_RRF", "y") + "\n";
+            BenchmarkCommand cmdYes = new BenchmarkCommand(mockClient, context, consoleUI,
+                    new Scanner(new ByteArrayInputStream(inputYes.getBytes(StandardCharsets.UTF_8))));
+            assertEquals(CommandResult.SUCCESS, cmdYes.execute(List.of()));
+            assertNull(enrichedRepo.get(), "PROVENANCE_MISSING must not trigger inline enrich");
+            assertNull(captured.get(), "Benchmark should not proceed with Graph RAG when provenance is missing");
+            String outYes = baos.toString(StandardCharsets.UTF_8);
+            assertTrue(outYes.contains("Re-index Stage 1 with 'index <path_or_url> repo-pm'"));
+            assertTrue(outYes.contains("--no-graph"));
+            assertFalse(outYes.contains("Run 'enrich repo-pm' now before benchmarking?"));
+
+            // Case 2: User accepts default 'N' -> proceeds cleanly with graphEnabled=false (no-graph)
+            baos.reset();
+            String inputNoGraph = String.join("\n", "repo-pm", "1", "5", "HYBRID_RRF", "", "") + "\n";
+            BenchmarkCommand cmdNoGraph = new BenchmarkCommand(mockClient, context, consoleUI,
+                    new Scanner(new ByteArrayInputStream(inputNoGraph.getBytes(StandardCharsets.UTF_8))));
+            assertEquals(CommandResult.SUCCESS, cmdNoGraph.execute(List.of()));
+            assertNotNull(captured.get());
+            assertEquals(Boolean.FALSE, captured.get().getGraphEnabled());
+            assertNull(enrichedRepo.get());
+        } finally {
+            System.setOut(origOut);
+        }
     }
 }

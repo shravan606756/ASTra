@@ -9,6 +9,7 @@ import com.shravan.jcode_intelligence.cli.commands.ClassCommand;
 import com.shravan.jcode_intelligence.cli.commands.ClearCommand;
 import com.shravan.jcode_intelligence.cli.commands.DependenciesCommand;
 import com.shravan.jcode_intelligence.cli.commands.DoctorCommand;
+import com.shravan.jcode_intelligence.cli.commands.EnrichCommand;
 import com.shravan.jcode_intelligence.cli.commands.ExitCommand;
 import com.shravan.jcode_intelligence.cli.commands.HelpCommand;
 import com.shravan.jcode_intelligence.cli.commands.IndexCommand;
@@ -53,10 +54,11 @@ public class AstraCli {
         // -- API-backed commands --------------------------------------------
         UseCommand useCmd = new UseCommand(apiClient, context, consoleUI);
         DoctorCommand doctorCmd = new DoctorCommand(apiClient, consoleUI);
-        ReposCommand reposCmd = new ReposCommand(apiClient, consoleUI);
+        ReposCommand reposCmd = new ReposCommand(apiClient, consoleUI, context);
         RemoveCommand removeCmd = new RemoveCommand(apiClient, context, consoleUI);
-        StatsCommand statsCmd = new StatsCommand(apiClient, consoleUI);
+        StatsCommand statsCmd = new StatsCommand(apiClient, consoleUI, context);
         IndexCommand indexCmd = new IndexCommand(apiClient, consoleUI);
+        EnrichCommand enrichCmd = new EnrichCommand(apiClient, consoleUI, context);
         BenchmarkCommand benchmarkCmd = new BenchmarkCommand(apiClient, context, consoleUI);
         AskCommand askCmd = new AskCommand(apiClient, context, consoleUI);
         ClassCommand classCmd = new ClassCommand(apiClient, context, consoleUI);
@@ -72,7 +74,7 @@ public class AstraCli {
         // -- Command infrastructure -----------------------------------------
         CommandParser parser = new CommandParser();
         CommandDispatcher dispatcher = new CommandDispatcher(
-                List.of(exitCmd, clearCmd, useCmd, doctorCmd, reposCmd, removeCmd, statsCmd, indexCmd, benchmarkCmd, askCmd,
+                List.of(exitCmd, clearCmd, useCmd, doctorCmd, reposCmd, removeCmd, statsCmd, indexCmd, enrichCmd, benchmarkCmd, askCmd,
                         classCmd, methodCmd, archCmd, workflowCmd, depCmd, callsCmd, searchCmd, summaryCmd, designCmd),
                 consoleUI
         );

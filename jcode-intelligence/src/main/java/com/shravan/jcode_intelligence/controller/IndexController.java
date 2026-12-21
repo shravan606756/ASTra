@@ -48,6 +48,18 @@ public class IndexController {
             LuceneGenerationStore.validateRepositoryId(request.getRepositoryId());
         }
 
+        if (request.isIncludeGraph()) {
+            IndexingService.IndexExecutionResult res = indexingService.indexProject(
+                    request.getProjectPath(), request.getRepositoryId(), true);
+            return ResponseEntity.ok(new IndexResponse(
+                    "SUCCESS",
+                    "Successfully indexed local project.",
+                    res.indexedChunksCount(),
+                    request.getRepositoryId(),
+                    res.enrichmentStatus(),
+                    res.enrichmentMessage()
+            ));
+        }
         int count = indexingService.indexProject(request.getProjectPath(), request.getRepositoryId());
         return ResponseEntity.ok(new IndexResponse(
                 "SUCCESS",
@@ -80,6 +92,18 @@ public class IndexController {
             LuceneGenerationStore.validateRepositoryId(request.getRepositoryId());
         }
 
+        if (request.isIncludeGraph()) {
+            IndexingService.IndexExecutionResult res = indexingService.indexGitRepository(
+                    request.getGitUrl(), request.getRepositoryId(), request.getBranch(), true);
+            return ResponseEntity.ok(new IndexResponse(
+                    "SUCCESS",
+                    "Successfully indexed Git repository.",
+                    res.indexedChunksCount(),
+                    request.getRepositoryId(),
+                    res.enrichmentStatus(),
+                    res.enrichmentMessage()
+            ));
+        }
         int count = indexingService.indexGitRepository(request.getGitUrl(), request.getRepositoryId(), request.getBranch());
         return ResponseEntity.ok(new IndexResponse(
                 "SUCCESS",

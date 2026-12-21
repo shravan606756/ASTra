@@ -233,16 +233,7 @@ public class RetrievalReranker implements RerankingStrategy {
                 ? maxGraphEvidenceSlots
                 : (singleEntitySelective && finalTopK > 6 ? 2 : 0);
 
-        boolean hasGraphCandidates = false;
-        if (diversity && maxGraphEvidenceSlots > 0) {
-            for (ScoredDocument sd : scored) {
-                if (hasGraphRouteOrScore(sd.document)) {
-                    hasGraphCandidates = true;
-                    break;
-                }
-            }
-        }
-        boolean applyClassHelperCap = multiHopGraphIntent && hasGraphCandidates && maxGraphEvidenceSlots > 0;
+        boolean applyClassHelperCap = multiHopGraphIntent && maxGraphEvidenceSlots > 0;
 
         int parentCount = 0;
         List<ScoredDocument> deferredParents = new ArrayList<>();
@@ -363,6 +354,24 @@ public class RetrievalReranker implements RerankingStrategy {
                 nonTargetPrimary = nonTargetPrimary.subList(minFallback, nonTargetPrimary.size());
             }
 
+            // Protect top nonTargetPrimary consensus hits and top-5 primary floor before selective graph slots
+            List<ScoredDocument> tailNonTargetPrimary = new ArrayList<>();
+            int topNonTargetConsensusCap = Math.max(cfgAnchorFloor, 5);
+            int nonTargetConsensusAdmitted = 0;
+            for (ScoredDocument np : nonTargetPrimary) {
+                boolean inTopFloor = result.size() < Math.min(finalTopK, Math.max(cfgAnchorFloor, 5));
+                boolean isConsensus = hasDualBranchConsensus(np.document);
+                if (result.size() < finalTopK
+                        && (inTopFloor || (isConsensus && nonTargetConsensusAdmitted < topNonTargetConsensusCap))) {
+                    result.add(np.document);
+                    if (isConsensus) {
+                        nonTargetConsensusAdmitted++;
+                    }
+                } else {
+                    tailNonTargetPrimary.add(np);
+                }
+            }
+
             if (effectiveGraphBudget > 0 && !distinctStrongGraph.isEmpty()) {
                 for (ScoredDocument gs : distinctStrongGraph) {
                     String siblingKey = buildSiblingKey(gs.document);
@@ -380,7 +389,7 @@ public class RetrievalReranker implements RerankingStrategy {
             } else {
                 remainingDistinctGraph.addAll(distinctStrongGraph);
             }
-            for (ScoredDocument np : nonTargetPrimary) {
+            for (ScoredDocument np : tailNonTargetPrimary) {
                 if (result.size() < finalTopK) {
                     result.add(np.document);
                 } else {
@@ -403,7 +412,7 @@ public class RetrievalReranker implements RerankingStrategy {
                 // competitively ahead of single-branch overflow.
                 int remainingSlots = finalTopK - result.size();
                 int anchorFloor = Math.min(primaryPool.size(),
-                        Math.min(cfgAnchorFloor, Math.max(2, (remainingSlots - 1) / 2)));
+                        Math.min(Math.max(cfgAnchorFloor, 5), Math.max(0, remainingSlots)));
                 int maxConsensusBeforeGraph = (finalTopK <= 12) ? finalTopK : Math.min(finalTopK, 10);
                 int pIdx = 0;
                 while (pIdx < primaryPool.size() && result.size() < finalTopK) {
@@ -566,15 +575,8 @@ public class RetrievalReranker implements RerankingStrategy {
         }
         Map<String, Object> meta = doc.getMetadata();
         Integer hop = firstInteger(meta, RetrievalConstants.METADATA_GRAPH_HOP, "graph_hop");
-        if (hop == null || hop != 1) {
-            return false;
-        }
-        Integer edgeTier = firstInteger(meta, "edge_tier", "edgeTier");
         Double graphScore = firstFiniteDouble(meta, RetrievalConstants.METADATA_GRAPH_SCORE, "graphScore");
-        Integer graphRank = firstInteger(meta, RetrievalConstants.METADATA_GRAPH_RANK, "graphRank");
-        return (edgeTier != null && edgeTier == 1)
-                || (graphScore != null && graphScore >= 0.30)
-                || (graphRank != null && graphRank > 0 && graphRank <= 3);
+        return hop != null && hop == 1 && graphScore != null && graphScore >= 0.50;
     }
 
     private boolean matchesAnyTargetSymbol(Document doc, List<String> targetSymbols) {
@@ -604,43 +606,17 @@ public class RetrievalReranker implements RerankingStrategy {
             return false;
         }
 
-        Integer edgeTier = firstInteger(meta, "edge_tier", "edgeTier");
-        if (edgeTier != null && edgeTier == 1) {
-            return true;
-        }
-
-        Integer rrfRank = firstInteger(meta, RetrievalConstants.METADATA_RRF_RANK, "rrfRank");
-        Double rrfScore = firstFiniteDouble(meta, RetrievalConstants.METADATA_RRF_SCORE, "rrf_score");
-        Integer graphRank = firstInteger(meta, RetrievalConstants.METADATA_GRAPH_RANK, "graphRank");
-        int strongRrfCutoff = Math.max(25, finalTopK);
-        if (rrfRank != null && rrfRank > 0 && rrfRank <= strongRrfCutoff) {
-            return true;
-        }
-        if (rrfScore != null && rrfScore > 0.0 && graphRank != null && graphRank > 0 && graphRank <= 10) {
-            return true;
-        }
-
         double minStrongScore = (config != null)
                 ? config.getStrongGraphMinScore()
                 : IntentRetrievalConfig.BASELINE_STRONG_GRAPH_MIN_SCORE;
-        if (graphScore != null && graphScore >= minStrongScore) {
-            return true;
-        }
-
-        Integer hop = firstInteger(meta, RetrievalConstants.METADATA_GRAPH_HOP, "graph_hop");
-        return hop != null && hop == 1 && graphScore != null && graphScore >= 0.25;
-    }
-
-    private boolean hasGraphRouteOrScore(Document doc) {
-        if (doc == null || doc.getMetadata() == null) {
+        if (graphScore == null || graphScore < minStrongScore) {
             return false;
         }
-        Map<String, Object> meta = doc.getMetadata();
-        Set<String> routes = extractRouteSet(meta);
-        if (routes.contains(RetrievalConstants.ROUTE_GRAPH)) {
-            return true;
-        }
-        return firstFiniteDouble(meta, RetrievalConstants.METADATA_GRAPH_SCORE, "graphScore") != null;
+
+        Integer edgeTier = firstInteger(meta, "edge_tier", "edgeTier");
+        Integer graphRank = firstInteger(meta, RetrievalConstants.METADATA_GRAPH_RANK, "graphRank");
+        return (edgeTier != null && edgeTier == 1)
+                || (graphRank != null && graphRank > 0 && graphRank <= 5);
     }
 
     private static boolean isTypeDeclaration(Document doc) {

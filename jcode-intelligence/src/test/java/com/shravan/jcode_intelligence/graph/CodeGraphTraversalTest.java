@@ -177,11 +177,12 @@ class CodeGraphTraversalTest {
         // maxFanoutPerNode = 5 restricts HUB to top 5 distinct neighbors (N00..N04)
         assertEquals(List.of("N00", "N01", "N02", "N03", "N04"),
                 hits.stream().map(GraphTraversalHit::nodeId).toList());
-        // Parallel best weight (1.0) wins over 0.30 duplicate; N00 has neighborDegree=1 (<= pivot), so no target-hub dampening
-        double expectedTopScore = 0.85;
+        // Parallel best weight (1.0) wins over 0.30 duplicate; HUB sourceDegree=40 (> pivot 8) applies hubMultiplier
+        double hubMult = 1.0 / (1.0 + 0.15 * Math.log1p(40 - 8));
+        double expectedTopScore = 1.0 * hubMult * 0.85;
         assertEquals(expectedTopScore, hits.get(0).score(), 1e-6,
-                "Parallel best weight (1.0) must win over 0.30 duplicate with target-hub dampening");
-        assertTrue(hits.get(0).score() > 0.30 * 0.85);
+                "Parallel best weight (1.0) must win over 0.30 duplicate with source-hub dampening");
+        assertTrue(hits.get(0).score() > 0.30 * hubMult * 0.85);
 
         // Now raise maxFanoutPerNode=40, bind maxVisitedNodes=3
         GraphTraversalOptions visitedBounded = new GraphTraversalOptions(1, 0.85, 0.1, 2, 40, 3, 20);
@@ -802,11 +803,124 @@ class CodeGraphTraversalTest {
                 "Shorter-hop S -> X -> Y -> Goal must survive higher-scoring S -> P1 -> X at hops=2: " + cached);
     }
 
-    @SuppressWarnings("unchecked")
+    @Test
+    @DisplayName("Default maxFanoutPerNode=16 and source-degree hub damping attenuates pervasive AST hub fanout")
+    void testDefaultFanoutCap16AndSourceDegreeHubDampening() {
+        GraphTraversalOptions defaults = GraphTraversalOptions.defaults();
+        assertEquals(16, defaults.maxFanoutPerNode(), "Default maxFanoutPerNode must be tightened to 16");
+
+        Map<String, GraphNodeRecord> nodes = new HashMap<>();
+        nodes.put("HUB_NODE", node("HUB_NODE", "Node", "accept"));
+        nodes.put("LEAF_CALLER", node("LEAF_CALLER", "MyParser", "parse"));
+        nodes.put("FOCUSED_CALLEE", node("FOCUSED_CALLEE", "TokenStream", "next"));
+        List<GraphEdgeRecord> edges = new ArrayList<>();
+        edges.add(edge("e-leaf", "LEAF_CALLER", "FOCUSED_CALLEE", GraphEdgeKind.CALLS, "EXACT", 1, 1.0));
+        for (int i = 0; i < 30; i++) {
+            String nid = String.format("HUB_NEIGHBOR_%02d", i);
+            nodes.put(nid, node(nid, "AstSub" + i, "visit"));
+            edges.add(edge("e-hub-" + i, "HUB_NODE", nid, GraphEdgeKind.CALLS, "EXACT", 1, 1.0));
+        }
+
+        List<GraphTraversalHit> hits = traverse(nodes, edges, Set.of("HUB_NODE", "LEAF_CALLER"), defaults);
+        long hubNeighborCount = hits.stream().filter(h -> h.nodeId().startsWith("HUB_NEIGHBOR_")).count();
+        assertTrue(hubNeighborCount <= 16, "HUB_NODE fanout must be bounded by default maxFanoutPerNode=16");
+        assertEquals("FOCUSED_CALLEE", hits.get(0).nodeId(),
+                "Low-degree seed LEAF_CALLER -> FOCUSED_CALLEE must outrank source-degree dampened HUB_NODE neighbors");
+        double hubNeighborScore = hits.stream()
+                .filter(h -> h.nodeId().startsWith("HUB_NEIGHBOR_"))
+                .mapToDouble(GraphTraversalHit::score)
+                .findFirst().orElse(0.0);
+        assertTrue(hubNeighborScore < 0.85 && hubNeighborScore >= 0.25,
+                "Source-degree hub damping must attenuate HUB_NODE edge strictly below 0.85 while keeping >= 0.25: " + hubNeighborScore);
+    }
+
+    @Test
+    @DisplayName("Production seeds exclude >512 high-weight test neighbors before retention cap while test-only seeds keep test traversal")
+    void testProductionSeedExcludesTestNeighborsBeforeRetentionCap() {
+        List<GraphNodeRecord> allNodes = new ArrayList<>();
+        allNodes.add(node("PROD_SEED", "ProdService", "entry"));
+        allNodes.add(node("PROD_TARGET_A", "ProdWorkerA", "stepA"));
+        allNodes.add(node("PROD_TARGET_B", "ProdWorkerB", "stepB"));
+
+        List<GraphEdgeRecord> allEdges = new ArrayList<>();
+        allEdges.add(edge("e-prod-a", "PROD_SEED", "PROD_TARGET_A", GraphEdgeKind.CALLS, "EXACT", 1, 0.50));
+        allEdges.add(edge("e-prod-b", "PROD_SEED", "PROD_TARGET_B", GraphEdgeKind.CALLS, "EXACT", 1, 0.45));
+
+        for (int i = 0; i < 600; i++) {
+            String tid = String.format("TEST_NEIGHBOR_%03d", i);
+            allNodes.add(new GraphNodeRecord(
+                    REPO, GEN, tid, tid + "::CHUNK", tid + "::LOGICAL", null,
+                    "METHOD", "com.acme", "ProdServiceTest" + i, "testCase" + i, "testCase" + i + "()",
+                    "testCase" + i + "()",
+                    "src/test/java/com/acme/ProdServiceTest" + i + ".java",
+                    1, 10, null, List.of(), List.of("public")));
+            allEdges.add(edge("e-test-" + i, tid, "PROD_SEED", GraphEdgeKind.CALLS, "EXACT", 1, 1.0));
+        }
+
+        Map<String, GraphNodeRecord> nodeById = new HashMap<>();
+        allNodes.forEach(n -> nodeById.put(n.nodeId(), n));
+
+        CodeGraphStore store = new CodeGraphStore(mockParityJdbcTemplate(allNodes, allEdges, nodeById));
+        GraphTraversalOptions opts = new GraphTraversalOptions(
+                1, 0.85, 0.05, 1, 16, 20, 20, EdgeTraversalProfile.BALANCED);
+
+        store.clearCache();
+        List<GraphTraversalHit> uncachedProd = store.traverseGeneration(
+                REPO, GEN, Set.of("PROD_SEED"), List.of(), opts, false);
+        List<GraphTraversalHit> cachedProd = store.traverseGeneration(
+                REPO, GEN, Set.of("PROD_SEED"), List.of(), opts, true);
+
+        Set<String> uncachedIds = uncachedProd.stream().map(GraphTraversalHit::nodeId).collect(java.util.stream.Collectors.toSet());
+        Set<String> cachedIds = cachedProd.stream().map(GraphTraversalHit::nodeId).collect(java.util.stream.Collectors.toSet());
+        assertEquals(Set.of("PROD_TARGET_A", "PROD_TARGET_B"), uncachedIds,
+                "Production neighbors must not be crowded out by >512 high-weight test neighbors");
+        assertEquals(cachedIds, uncachedIds);
+
+        // When only test seeds exist, test exclusion stays inactive and traverses normally
+        List<GraphTraversalHit> testOnlyHits = store.traverseGeneration(
+                REPO, GEN, Set.of("TEST_NEIGHBOR_000"), List.of(), opts, false);
+        assertEquals(List.of("PROD_SEED"), testOnlyHits.stream().map(GraphTraversalHit::nodeId).toList());
+    }
+
+    @Test
+    void retentionUsesNeighborDegreeBeforeTruncating() {
+        List<GraphNodeRecord> nodes = new ArrayList<>();
+        List<GraphEdgeRecord> edges = new ArrayList<>();
+        Map<String, Integer> degrees = new HashMap<>();
+        nodes.add(node("SEED", "Seed", "entry"));
+        nodes.add(node("TARGET", "Target", "step"));
+        for (int i = 0; i < 512; i++) {
+            String hub = "HUB_" + i;
+            nodes.add(node(hub, "Hub" + i, "step"));
+            edges.add(edge("e-hub-" + i, "SEED", hub, GraphEdgeKind.CALLS, "EXACT", 1, 1.0));
+            // Model the degrees from the DB without materializing millions of unrelated edges.
+            degrees.put(hub, 10_000);
+        }
+        edges.add(edge("e-target", "SEED", "TARGET", GraphEdgeKind.CALLS, "EXACT", 1, 0.98));
+        Map<String, GraphNodeRecord> nodeById = new HashMap<>();
+        nodes.forEach(n -> nodeById.put(n.nodeId(), n));
+        CodeGraphStore store = new CodeGraphStore(mockParityJdbcTemplate(nodes, edges, nodeById, degrees));
+        GraphTraversalOptions opts = new GraphTraversalOptions(
+                1, 0.85, 0.05, 1, 1, 20, 20, EdgeTraversalProfile.BALANCED);
+
+        List<GraphTraversalHit> hits = store.traverseGeneration(
+                REPO, GEN, Set.of("SEED"), List.of(), opts, false);
+        assertEquals(List.of("TARGET"), hits.stream().map(GraphTraversalHit::nodeId).toList());
+    }
+
     private static org.springframework.jdbc.core.JdbcTemplate mockParityJdbcTemplate(
             List<GraphNodeRecord> allNodes,
             List<GraphEdgeRecord> allEdges,
             Map<String, GraphNodeRecord> nodeById) {
+        return mockParityJdbcTemplate(allNodes, allEdges, nodeById, Map.of());
+    }
+
+    @SuppressWarnings("unchecked")
+    private static org.springframework.jdbc.core.JdbcTemplate mockParityJdbcTemplate(
+            List<GraphNodeRecord> allNodes,
+            List<GraphEdgeRecord> allEdges,
+            Map<String, GraphNodeRecord> nodeById,
+            Map<String, Integer> degreeOverrides) {
         return new org.springframework.jdbc.core.JdbcTemplate() {
             @Override
             public void execute(String sql) {}
@@ -878,7 +992,7 @@ class CodeGraphTraversalTest {
                         }
                         List<Map.Entry<String, Integer>> rows = new ArrayList<>();
                         for (Map.Entry<String, Set<String>> e : neighborsByNode.entrySet()) {
-                            rows.add(Map.entry(e.getKey(), e.getValue().size()));
+                            rows.add(Map.entry(e.getKey(), degreeOverrides.getOrDefault(e.getKey(), e.getValue().size())));
                         }
                         return (List<T>) rows;
                     }
@@ -895,6 +1009,11 @@ class CodeGraphTraversalTest {
                                         .thenComparing(e -> e.edgeKind().name())
                                         .thenComparing(GraphEdgeRecord::edgeId))
                                 .toList();
+                        if (sql.contains("AND edge_id > ?")) {
+                            String cursor = (String) params.get(5);
+                            matched = matched.stream().filter(e -> e.edgeId().compareTo(cursor) > 0)
+                                    .sorted(Comparator.comparing(GraphEdgeRecord::edgeId)).limit(512).toList();
+                        }
                         return (List<T>) matched;
                     }
                     if (sql != null && sql.contains("node_id = ANY (?)")) {

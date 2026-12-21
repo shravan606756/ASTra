@@ -359,8 +359,13 @@ public class ConsoleUI {
             printError(lookup.getStatusMessage());
             return;
         }
-        if ("LEGACY_INDEX".equals(status) || "GENERATION_MISMATCH".equals(status) || "NOT_INDEXED".equals(status)) {
+        if ("ENRICHMENT_REQUIRED".equals(status) || "LEGACY_INDEX".equals(status)
+                || "GENERATION_MISMATCH".equals(status) || "NOT_INDEXED".equals(status)) {
             printWarning(lookup.getStatusMessage());
+            if ("ENRICHMENT_REQUIRED".equals(status)
+                    && lookup.getRepositoryId() != null && !lookup.getRepositoryId().isBlank()) {
+                printInfo("Tip: Run 'enrich " + lookup.getRepositoryId() + "' to enable call-site lookup.");
+            }
             return;
         }
 
@@ -462,12 +467,27 @@ public class ConsoleUI {
         membersTable.addRow("Fragments", String.valueOf(stats.getFragments()));
         printTable(membersTable);
 
+        String indexStatus = (stats.getStatus() != null && !stats.getStatus().isBlank())
+                ? stats.getStatus()
+                : "UNKNOWN";
+        String enrichmentStatus = (stats.getEnrichmentStatus() != null && !stats.getEnrichmentStatus().isBlank())
+                ? stats.getEnrichmentStatus()
+                : "ABSENT";
+
         TableRenderer summaryTable = new TableRenderer("Summary", "Value");
         summaryTable.addRow("Total Chunks", String.valueOf(stats.getTotalChunks()));
         summaryTable.addRow("Largest Class", stats.getLargestClass() != null ? stats.getLargestClass() : "N/A");
         summaryTable.addRow("Largest Method", stats.getLargestMethod() != null ? stats.getLargestMethod() : "N/A");
         summaryTable.addRow("Indexing Time", String.format("%.1f s", stats.getIndexingTimeMs() / 1000.0));
+        summaryTable.addRow("Index Status", indexStatus);
+        summaryTable.addRow("Stage 2 Enrichment", enrichmentStatus);
         printTable(summaryTable);
+
+        if ("PROVENANCE_MISSING".equalsIgnoreCase(enrichmentStatus)) {
+            printWarning("Stage 1 source provenance is missing; re-index '" + repositoryId + "' before running 'enrich'.");
+        } else if ("ABSENT".equalsIgnoreCase(enrichmentStatus) || "FAILED".equalsIgnoreCase(enrichmentStatus)) {
+            printInfo("Tip: Run 'enrich " + repositoryId + "' to build call-site and code-graph indexes.");
+        }
     }
 
     private int getStartupBlockHeight() {

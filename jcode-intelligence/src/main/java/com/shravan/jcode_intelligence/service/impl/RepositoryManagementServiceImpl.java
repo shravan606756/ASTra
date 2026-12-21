@@ -1,8 +1,9 @@
 package com.shravan.jcode_intelligence.service.impl;
 
+import com.shravan.jcode_intelligence.config.EmbeddingQueueConfig;
+import com.shravan.jcode_intelligence.enrichment.RepositoryEnrichmentStateStore;
 import com.shravan.jcode_intelligence.graph.CodeGraphService;
 import com.shravan.jcode_intelligence.sparse.store.CallSiteIndexStore;
-import com.shravan.jcode_intelligence.config.EmbeddingQueueConfig;
 import com.shravan.jcode_intelligence.service.RepositoryConcurrencyManager;
 import com.shravan.jcode_intelligence.service.RepositoryManagementService;
 import com.shravan.jcode_intelligence.sparse.store.LuceneGenerationStore;
@@ -34,6 +35,7 @@ public class RepositoryManagementServiceImpl implements RepositoryManagementServ
     private final LuceneGenerationStore luceneGenerationStore;
     private final CallSiteIndexStore callSiteIndexStore;
     private final CodeGraphService codeGraphService;
+    private final RepositoryEnrichmentStateStore repositoryEnrichmentStateStore;
     private final EmbeddingQueueConfig config;
     private final String targetTableName;
 
@@ -67,18 +69,29 @@ public class RepositoryManagementServiceImpl implements RepositoryManagementServ
         this(jdbcTemplate, concurrencyManager, luceneGenerationStore, config, callSiteIndexStore, null);
     }
 
+    public RepositoryManagementServiceImpl(JdbcTemplate jdbcTemplate,
+            RepositoryConcurrencyManager concurrencyManager,
+            LuceneGenerationStore luceneGenerationStore,
+            EmbeddingQueueConfig config,
+            CallSiteIndexStore callSiteIndexStore,
+            CodeGraphService codeGraphService) {
+        this(jdbcTemplate, concurrencyManager, luceneGenerationStore, config, callSiteIndexStore, codeGraphService, null);
+    }
+
     @Autowired
     public RepositoryManagementServiceImpl(JdbcTemplate jdbcTemplate,
             @Autowired(required = false) RepositoryConcurrencyManager concurrencyManager,
             @Autowired(required = false) LuceneGenerationStore luceneGenerationStore,
             @Autowired(required = false) EmbeddingQueueConfig config,
             @Autowired(required = false) CallSiteIndexStore callSiteIndexStore,
-            @Autowired(required = false) CodeGraphService codeGraphService) {
+            @Autowired(required = false) CodeGraphService codeGraphService,
+            @Autowired(required = false) RepositoryEnrichmentStateStore repositoryEnrichmentStateStore) {
         this.jdbcTemplate = jdbcTemplate;
         this.concurrencyManager = concurrencyManager != null ? concurrencyManager : new RepositoryConcurrencyManager();
         this.luceneGenerationStore = luceneGenerationStore;
         this.callSiteIndexStore = callSiteIndexStore;
         this.codeGraphService = codeGraphService;
+        this.repositoryEnrichmentStateStore = repositoryEnrichmentStateStore;
         this.config = config != null ? config : new EmbeddingQueueConfig();
         this.targetTableName = this.config.getQualifiedTableName();
     }
@@ -105,6 +118,13 @@ public class RepositoryManagementServiceImpl implements RepositoryManagementServ
                     )
                 """;
         jdbcTemplate.execute(createTableSql);
+        jdbcTemplate.execute("""
+                CREATE TABLE IF NOT EXISTS repository_dense_promotion_pending (
+                    repository_id VARCHAR NOT NULL,
+                    generation_id VARCHAR NOT NULL,
+                    PRIMARY KEY (repository_id, generation_id)
+                )
+                """);
         try {
             jdbcTemplate.execute("ALTER TABLE repository_statistics ADD COLUMN IF NOT EXISTS status VARCHAR DEFAULT 'CONSISTENT'");
         } catch (Exception ignored) {
@@ -178,7 +198,12 @@ public class RepositoryManagementServiceImpl implements RepositoryManagementServ
 
             int deletedGraphRows = (codeGraphService != null) ? codeGraphService.deleteRepositoryGraph(safeRepoId) : 0;
 
-            boolean removed = deletedVectors > 0 || deletedStats > 0 || deletedGraphRows > 0 || sparseExisted || callSiteExisted;
+            int deletedEnrichmentRows = (repositoryEnrichmentStateStore != null)
+                    ? repositoryEnrichmentStateStore.deleteByRepositoryId(safeRepoId)
+                    : 0;
+
+            boolean removed = deletedVectors > 0 || deletedStats > 0 || deletedGraphRows > 0
+                    || deletedEnrichmentRows > 0 || sparseExisted || callSiteExisted;
 
             boolean needsPostCommitCleanup = removed && isSafeSparseId && (luceneGenerationStore != null || callSiteIndexStore != null);
             if (TransactionSynchronizationManager.isActualTransactionActive()
@@ -278,7 +303,7 @@ public class RepositoryManagementServiceImpl implements RepositoryManagementServ
         String safeRepoId = repositoryId.trim();
         String sql = "SELECT * FROM repository_statistics WHERE repository_id = ?";
 
-        return jdbcTemplate.query(sql, rs -> {
+        com.shravan.jcode_intelligence.dto.response.RepositoryStatsDTO dto = jdbcTemplate.query(sql, rs -> {
             if (rs.next()) {
                 String status = "CONSISTENT";
                 try {
@@ -306,6 +331,21 @@ public class RepositoryManagementServiceImpl implements RepositoryManagementServ
             }
             return new com.shravan.jcode_intelligence.dto.response.RepositoryStatsDTO();
         }, safeRepoId);
+        if (dto != null && repositoryEnrichmentStateStore != null) {
+            try {
+                String liveSparseGen = (luceneGenerationStore != null && LuceneGenerationStore.isValidRepositoryId(safeRepoId))
+                        ? luceneGenerationStore.getCurrentGeneration(safeRepoId).orElse(null)
+                        : null;
+                var stateOpt = repositoryEnrichmentStateStore.findByRepositoryId(safeRepoId);
+                if (stateOpt.isPresent() || liveSparseGen != null) {
+                    var eff = repositoryEnrichmentStateStore.getEffectiveStatus(safeRepoId, liveSparseGen);
+                    dto.setEnrichmentStatus(eff.name());
+                }
+            } catch (Exception e) {
+                log.debug("Unable to resolve enrichment status for repository '{}' stats: {}", safeRepoId, e.getMessage());
+            }
+        }
+        return dto;
     }
 
     @Override
@@ -422,5 +462,80 @@ public class RepositoryManagementServiceImpl implements RepositoryManagementServ
             log.warn("Failed to retag vector generation metadata: {}", e.getMessage());
             return 0;
         }
+    }
+
+    @Override
+    public boolean supportsStagedVectorPromotion() {
+        return jdbcTemplate != null;
+    }
+
+    @Override
+    public void markStagedVectorPromotionPending(String repositoryId, String stagedGenerationId) {
+        jdbcTemplate.update("""
+                INSERT INTO repository_dense_promotion_pending (repository_id, generation_id)
+                VALUES (?, ?) ON CONFLICT DO NOTHING
+                """, repositoryId.trim(), stagedGenerationId.trim());
+    }
+
+    @Override
+    @org.springframework.transaction.annotation.Transactional
+    public int promoteStagedVectors(String repositoryId, String stagedGenerationId) {
+        if (jdbcTemplate == null || repositoryId == null || repositoryId.isBlank()
+                || stagedGenerationId == null || stagedGenerationId.isBlank()) {
+            return 0;
+        }
+        String safeRepoId = repositoryId.trim();
+        String safeGenId = stagedGenerationId.trim();
+        String promoteSql = String.format("""
+                INSERT INTO %s (id, content, metadata, embedding)
+                SELECT (metadata->>'_stagedTargetId')::uuid,
+                       content,
+                       ((metadata::jsonb - '_stagedTargetId' - '_stagedGenerationId' - '_stagedRepoId')
+                           || jsonb_build_object('repositoryId', ?::text))::jsonb,
+                       embedding
+                FROM %s
+                WHERE metadata->>'_stagedRepoId' = ?
+                  AND metadata->>'_stagedGenerationId' = ?
+                ON CONFLICT (id) DO UPDATE SET
+                    content = EXCLUDED.content,
+                    metadata = EXCLUDED.metadata,
+                    embedding = EXCLUDED.embedding
+                """, targetTableName, targetTableName);
+        int promoted = jdbcTemplate.update(promoteSql, safeRepoId, safeRepoId, safeGenId);
+        // A pending marker covers even an empty generation. Existing staged rows also
+        // identify interrupted promotions created before the marker was introduced.
+        boolean pending = promoted > 0 || Boolean.TRUE.equals(jdbcTemplate.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM repository_dense_promotion_pending
+                    WHERE repository_id = ? AND generation_id = ?)
+                """, Boolean.class, safeRepoId, safeGenId));
+        if (pending) {
+            jdbcTemplate.update("DELETE FROM " + targetTableName
+                    + " WHERE metadata->>'repositoryId' = ? AND metadata->>'generationId' IS DISTINCT FROM ?",
+                    safeRepoId, safeGenId);
+            discardStagedVectors(safeRepoId, safeGenId);
+        }
+        return promoted;
+    }
+
+    @Override
+    @org.springframework.transaction.annotation.Transactional
+    public int discardStagedVectors(String repositoryId, String stagedGenerationId) {
+        if (jdbcTemplate == null || repositoryId == null || repositoryId.isBlank()
+                || stagedGenerationId == null || stagedGenerationId.isBlank()) {
+            return 0;
+        }
+        String safeRepoId = repositoryId.trim();
+        String safeGenId = stagedGenerationId.trim();
+        String deleteSql = String.format("""
+                DELETE FROM %s
+                WHERE metadata->>'_stagedRepoId' = ?
+                  AND metadata->>'_stagedGenerationId' = ?
+                """, targetTableName);
+        int discarded = jdbcTemplate.update(deleteSql, safeRepoId, safeGenId);
+        jdbcTemplate.update("""
+                DELETE FROM repository_dense_promotion_pending
+                WHERE repository_id = ? AND generation_id = ?
+                """, safeRepoId, safeGenId);
+        return discarded;
     }
 }

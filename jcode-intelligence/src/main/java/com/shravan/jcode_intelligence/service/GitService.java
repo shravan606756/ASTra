@@ -12,6 +12,42 @@ import java.nio.file.Path;
 public interface GitService {
 
     /**
+     * Lightweight source-origin metadata extracted from a Git checkout.
+     */
+    record GitOriginMetadata(String gitBranch, String commitSha) {
+        public static GitOriginMetadata empty() {
+            return new GitOriginMetadata(null, null);
+        }
+    }
+
+    /**
+     * Worktree metadata including resolved branch, HEAD commit SHA, and cleanliness flag.
+     */
+    record GitWorktreeStatus(String gitBranch, String commitSha, boolean dirty) {
+        public static GitWorktreeStatus unknown() {
+            return new GitWorktreeStatus(null, null, false);
+        }
+    }
+
+    /**
+     * Best-effort inspection of checked-out branch and HEAD commit SHA for a repository directory.
+     */
+    default GitOriginMetadata resolveRepositoryOrigin(Path directory) {
+        return GitOriginMetadata.empty();
+    }
+
+    /**
+     * Best-effort inspection of checked-out branch, HEAD commit SHA, and dirty worktree status.
+     */
+    default GitWorktreeStatus resolveWorktreeStatus(Path directory) {
+        GitOriginMetadata origin = resolveRepositoryOrigin(directory);
+        return new GitWorktreeStatus(
+                origin != null ? origin.gitBranch() : null,
+                origin != null ? origin.commitSha() : null,
+                false);
+    }
+
+    /**
      * Performs a shallow clone of the remote repository's default branch (depth 1).
      *
      * @param gitUrl the remote Git repository URL (HTTPS or file URI)
@@ -41,5 +77,16 @@ public interface GitService {
      * @param directory the path to the repository directory to clean up
      */
     void cleanupRepository(Path directory);
+
+    /**
+     * Recursively removes the specified repository directory, optionally suppressing the
+     * multi-line banner log when callers emit their own single-line cleanup telemetry.
+     *
+     * @param directory the path to the repository directory to clean up
+     * @param quiet     if {@code true}, suppresses the multi-line cleanup banner log
+     */
+    default void cleanupRepository(Path directory, boolean quiet) {
+        cleanupRepository(directory);
+    }
 }
 

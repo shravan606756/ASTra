@@ -9,13 +9,16 @@ import com.shravan.jcode_intelligence.cli.ui.BunnyState;
 import com.shravan.jcode_intelligence.cli.ui.ConsoleUI;
 import com.shravan.jcode_intelligence.cli.ui.TableRenderer;
 import com.shravan.jcode_intelligence.dto.request.BenchmarkRequest;
+import com.shravan.jcode_intelligence.dto.request.EnrichRequest;
 import com.shravan.jcode_intelligence.dto.response.BenchmarkGenerationSummaryDTO;
 import com.shravan.jcode_intelligence.dto.response.BenchmarkResponse;
 import com.shravan.jcode_intelligence.dto.response.BenchmarkSummaryDTO;
 import com.shravan.jcode_intelligence.dto.response.CitationValidationDTO;
+import com.shravan.jcode_intelligence.dto.response.EnrichResponse;
 import com.shravan.jcode_intelligence.dto.response.QueryBenchmarkResultDTO;
 import com.shravan.jcode_intelligence.dto.response.QueryBenchmarkResultDTO.RetrievedChunkDTO;
 import com.shravan.jcode_intelligence.dto.response.QueryGenerationResultDTO;
+import com.shravan.jcode_intelligence.dto.response.RepositoryStatsDTO;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -147,9 +150,9 @@ public class BenchmarkCommand implements Command {
                     } else {
                         i++;
                     }
-                } else if ("--suite".equalsIgnoreCase(arg)) {
+                } else if ("--suite".equalsIgnoreCase(arg) || "--dataset".equalsIgnoreCase(arg)) {
                     if (i + 1 < args.size() && !args.get(i + 1).startsWith("--")) {
-                        suiteName = args.get(i + 1);
+                        suiteName = args.get(i + 1).trim();
                         i += 2;
                     } else {
                         suiteName = "default";
@@ -198,11 +201,12 @@ public class BenchmarkCommand implements Command {
         // mode
         if (suiteName == null && customQuestions.isEmpty()) {
             consoleUI.printInfo("Select benchmark mode:");
-            consoleUI.printInfo("  [1] Predefined benchmark suite (default-benchmark.json - 50 questions)");
-            consoleUI.printInfo("  [2] Custom questions");
-            String modeChoice = prompt("Selection [1/2] (default: 1): ");
+            consoleUI.printInfo("  [1] Default suite (default-benchmark.json - 50 questions)");
+            consoleUI.printInfo("  [2] Structural multi-hop suite (structural-benchmark.json - 30 questions)");
+            consoleUI.printInfo("  [3] Custom questions");
+            String modeChoice = prompt("Selection [1/2/3] (default: 1): ");
 
-            if ("2".equals(modeChoice)) {
+            if ("3".equals(modeChoice)) {
                 consoleUI.printInfo("Enter custom questions (one per line, press Enter on an empty line to finish):");
                 while (true) {
                     String q = prompt("? ");
@@ -216,6 +220,8 @@ public class BenchmarkCommand implements Command {
                     consoleUI.printError("No questions entered. Aborting benchmark.");
                     return CommandResult.SUCCESS;
                 }
+            } else if ("2".equals(modeChoice)) {
+                suiteName = "structural";
             } else {
                 suiteName = "default";
             }
@@ -241,11 +247,45 @@ public class BenchmarkCommand implements Command {
             }
 
             if (!graphFlagPassed && supportsGraphToggle(retrievalStrategy)) {
-                String graphChoice = prompt("Use Graph RAG (Code Graph expansion)? [y/n/Enter=server default]: ");
-                if ("y".equalsIgnoreCase(graphChoice) || "yes".equalsIgnoreCase(graphChoice)) {
-                    graphEnabled = Boolean.TRUE;
-                } else if ("n".equalsIgnoreCase(graphChoice) || "no".equalsIgnoreCase(graphChoice)) {
-                    graphEnabled = Boolean.FALSE;
+                String unenrichedStatus = resolveUnenrichedStatusBestEffort(repositoryName);
+                if (unenrichedStatus != null) {
+                    if ("PROVENANCE_MISSING".equals(unenrichedStatus)) {
+                        consoleUI.printInfo("Note: Stage 1 source provenance is missing (PROVENANCE_MISSING) for '"
+                                + repositoryName + "'; inline 'enrich' cannot repair this until Stage 1 is re-indexed.");
+                    } else {
+                        consoleUI.printInfo("Note: Stage 2 enrichment is " + unenrichedStatus
+                                + " for '" + repositoryName + "'; Graph RAG requires enrichment.");
+                    }
+                    String graphChoice = prompt(
+                            "Use Graph RAG (Code Graph expansion)? [y/N (default N for unenriched)]: ");
+                    if ("y".equalsIgnoreCase(graphChoice) || "yes".equalsIgnoreCase(graphChoice)) {
+                        if ("PROVENANCE_MISSING".equals(unenrichedStatus)) {
+                            consoleUI.printInfo("Stage 1 provenance is missing for '" + repositoryName
+                                    + "'. Re-index Stage 1 with 'index <path_or_url> " + repositoryName
+                                    + "' to restore provenance, or re-run with '--no-graph'.");
+                            return CommandResult.SUCCESS;
+                        }
+                        String enrichNow = prompt(
+                                "Run 'enrich " + repositoryName + "' now before benchmarking? [Y/n]: ");
+                        if ("n".equalsIgnoreCase(enrichNow) || "no".equalsIgnoreCase(enrichNow)) {
+                            consoleUI.printInfo("Run 'enrich " + repositoryName
+                                    + "' anytime to enable Graph RAG, or re-run with '--no-graph'.");
+                            return CommandResult.SUCCESS;
+                        }
+                        if (!runInlineEnrichForBenchmark(repositoryName)) {
+                            return CommandResult.SUCCESS;
+                        }
+                        graphEnabled = Boolean.TRUE;
+                    } else {
+                        graphEnabled = Boolean.FALSE;
+                    }
+                } else {
+                    String graphChoice = prompt("Use Graph RAG (Code Graph expansion)? [y/n/Enter=server default]: ");
+                    if ("y".equalsIgnoreCase(graphChoice) || "yes".equalsIgnoreCase(graphChoice)) {
+                        graphEnabled = Boolean.TRUE;
+                    } else if ("n".equalsIgnoreCase(graphChoice) || "no".equalsIgnoreCase(graphChoice)) {
+                        graphEnabled = Boolean.FALSE;
+                    }
                 }
             }
 
@@ -289,16 +329,68 @@ public class BenchmarkCommand implements Command {
             if (context != null) {
                 context.setLastBenchmarkResponse(response);
             }
-            displayBenchmarkResults(response, showDetails, interactiveRun);
+            displayBenchmarkResults(response, showDetails, interactiveRun, Boolean.TRUE.equals(graphEnabled));
         } catch (ApiException e) {
             consoleUI.stopProgressAnimation();
             consoleUI.printError("Benchmark execution failed: " + e.getMessage());
+            boolean useGraph = Boolean.TRUE.equals(graphEnabled) && supportsGraphToggle(retrievalStrategy);
+            if (e.getStatusCode() == 400 && useGraph && isEnrichmentSkippedMessage(e.getMessage())) {
+                System.out.println();
+                consoleUI.printInfo("Tip: Run 'enrich " + repositoryName + "' first, or re-run with '--no-graph'.");
+            }
         } catch (Exception e) {
             consoleUI.stopProgressAnimation();
             consoleUI.printError("Unexpected error during benchmark execution: " + e.getMessage());
         }
 
         return CommandResult.SUCCESS;
+    }
+
+    private String resolveUnenrichedStatusBestEffort(String repositoryName) {
+        if (apiClient == null || repositoryName == null || repositoryName.isBlank()) {
+            return null;
+        }
+        try {
+            RepositoryStatsDTO stats = apiClient.getRepositoryStats(repositoryName);
+            if (stats == null || stats.getEnrichmentStatus() == null || stats.getEnrichmentStatus().isBlank()) {
+                return null;
+            }
+            String status = stats.getEnrichmentStatus().trim().toUpperCase(Locale.ROOT);
+            if ("ABSENT".equals(status) || "FAILED".equals(status)
+                    || "BUILDING".equals(status) || "PROVENANCE_MISSING".equals(status)) {
+                return status;
+            }
+        } catch (Exception ignored) {
+            // Best-effort pre-flight check
+        }
+        return null;
+    }
+
+    private boolean runInlineEnrichForBenchmark(String repositoryName) {
+        consoleUI.startProgressAnimation(BunnyState.DIGGING,
+                new String[] { "Running Stage 2 structural enrichment for '" + repositoryName + "'..." });
+        try {
+            EnrichResponse response = apiClient.enrichRepository(repositoryName, new EnrichRequest());
+            consoleUI.stopProgressAnimation();
+            String status = response != null && response.getStatus() != null
+                    ? response.getStatus().trim().toUpperCase(Locale.ROOT)
+                    : "UNKNOWN";
+            if ("READY".equals(status) || "DEGRADED".equals(status)) {
+                consoleUI.printInfo("Stage 2 enrichment finished with status " + status + ".");
+                return true;
+            }
+            String reason = response != null && response.getMessage() != null && !response.getMessage().isBlank()
+                    ? response.getMessage()
+                    : "status=" + status;
+            consoleUI.printError("Stage 2 enrichment did not reach READY: " + reason);
+            return false;
+        } catch (ApiException e) {
+            consoleUI.stopProgressAnimation();
+            consoleUI.printError("Enrichment failed before benchmark: " + e.getMessage());
+            return false;
+        } finally {
+            consoleUI.stopProgressAnimation();
+        }
     }
 
     private String prompt(String message) {
@@ -319,6 +411,7 @@ public class BenchmarkCommand implements Command {
                 || "--repo".equals(norm)
                 || "--repository".equals(norm)
                 || "--suite".equals(norm)
+                || "--dataset".equals(norm)
                 || "--strategy".equals(norm)
                 || "--mode".equals(norm)
                 || "--top-k".equals(norm)
@@ -336,11 +429,12 @@ public class BenchmarkCommand implements Command {
         consoleUI.printInfo("Usage:");
         consoleUI.printInfo("  benchmark                                                    Interactive execution");
         consoleUI.printInfo("  benchmark <repository>                                       Interactive execution for repository");
-        consoleUI.printInfo("  benchmark <repository> --suite [suiteName] [--generate]      Run predefined suite");
-        consoleUI.printInfo("  benchmark <repository> \"<q1>\" [\"<q2>\" ...] [--generate]       Run custom questions");
-        consoleUI.printInfo("  benchmark details [all|<#>|<start-end>]                      Inspect Question Results from last run");
+        consoleUI.printInfo("  benchmark <repository> --suite [default|structural] [--generate]  Run predefined suite");
+        consoleUI.printInfo("  benchmark <repository> \"<q1>\" [\"<q2>\" ...] [--generate]           Run custom questions");
+        consoleUI.printInfo("  benchmark details [all|<#>|<start-end>]                          Inspect Question Results from last run");
         consoleUI.printInfo("  Options:");
         consoleUI.printInfo("    --repo, --repository <id>  Target repository name (disambiguates from subcommands)");
+        consoleUI.printInfo("    --suite, --dataset <name>  Suite name: default (50) or structural (30) (default: default)");
         consoleUI.printInfo("    --strategy <mode>          DENSE_ONLY, SPARSE_ONLY, HYBRID_RRF, AUTO, or ChatMode");
         consoleUI.printInfo("    --graph / --no-graph       Enable or disable Code Graph expansion (HYBRID_RRF/AUTO)");
         consoleUI.printInfo("    --top-k <n>                Override retrieval topK (default: 5)");
@@ -370,6 +464,47 @@ public class BenchmarkCommand implements Command {
         return CommandResult.SUCCESS;
     }
 
+    private static boolean shouldPrintEnrichmentTip(boolean useGraph,
+                                                      String effStrategy,
+                                                      String graphLabel,
+                                                      BenchmarkResponse response) {
+        if (!useGraph || !supportsGraphToggle(effStrategy) || response == null) {
+            return false;
+        }
+        if ("Enabled (COHERENT)".equalsIgnoreCase(graphLabel)) {
+            return false;
+        }
+        String status = response.getGraphStatus() != null
+                ? response.getGraphStatus().trim().toUpperCase(Locale.ROOT)
+                : "";
+        if ("COHERENT".equals(status)
+                || "COHERENT_NO_HITS".equals(status)
+                || "SKIPPED_BY_INTENT".equals(status)
+                || "DISABLED".equals(status)) {
+            return false;
+        }
+        if ("SKIPPED_UNENRICHED".equals(status)
+                || "NOT_INDEXED".equals(status)
+                || "ABSENT".equals(status)
+                || "UNENRICHED".equals(status)
+                || "UNAVAILABLE".equals(status)) {
+            return true;
+        }
+        return isEnrichmentSkippedMessage(response.getGraphFallbackReason());
+    }
+
+    private static boolean isEnrichmentSkippedMessage(String message) {
+        if (message == null || message.isBlank()) {
+            return false;
+        }
+        String lower = message.toLowerCase(Locale.ROOT);
+        return lower.contains("enrich")
+                || lower.contains("not indexed")
+                || lower.contains("no active graph")
+                || lower.contains("skipped_unenriched")
+                || lower.contains("status=absent");
+    }
+
     private static boolean supportsGraphToggle(String retrievalStrategy) {
         if (retrievalStrategy == null || retrievalStrategy.isBlank()) {
             return false;
@@ -378,7 +513,8 @@ public class BenchmarkCommand implements Command {
         return !"DENSE_ONLY".equals(norm) && !"SPARSE_ONLY".equals(norm);
     }
 
-    private void displayBenchmarkResults(BenchmarkResponse response, boolean showDetails, boolean interactiveRun) {
+    private void displayBenchmarkResults(BenchmarkResponse response, boolean showDetails, boolean interactiveRun,
+            boolean useGraph) {
         BenchmarkSummaryDTO summary = response.getSummary();
         boolean hasFailures = summary != null && summary.getFailedQueries() > 0;
 
@@ -430,6 +566,15 @@ public class BenchmarkCommand implements Command {
                 consoleUI.printInfo("Graph RAG: Coherent graph traversed with 0 additional chunk hits.");
             } else if ("NOT_RUN".equalsIgnoreCase(response.getGraphStatus())) {
                 consoleUI.printInfo("Graph RAG: Graph traversal did not execute for this run.");
+            }
+            if (shouldPrintEnrichmentTip(useGraph, effStrategy, graphLabel, response)) {
+                String targetRepo = response.getRepositoryName() != null
+                        ? response.getRepositoryName()
+                        : (response.getRepositoryId() != null ? response.getRepositoryId() : "");
+                if (!targetRepo.isBlank()) {
+                    System.out.println();
+                    consoleUI.printInfo("Tip: Run 'enrich " + targetRepo + "' first, or re-run with '--no-graph'.");
+                }
             }
             System.out.println();
         }

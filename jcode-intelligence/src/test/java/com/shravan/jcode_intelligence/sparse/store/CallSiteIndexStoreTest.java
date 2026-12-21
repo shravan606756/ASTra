@@ -473,4 +473,156 @@ class CallSiteIndexStoreTest {
                 List.of()
         );
     }
+
+    @Test
+    @DisplayName("Blank manifestSparseGen with non-blank live sparse generation returns GENERATION_MISMATCH")
+    void testBlankManifestSparseGenWithLiveSparseReturnsGenerationMismatch() throws Exception {
+        LuceneGenerationStore mockSparse = org.mockito.Mockito.mock(LuceneGenerationStore.class);
+        CallSiteIndexStore linkedStore = new CallSiteIndexStore(tempDir.resolve("blank-manifest-cs"), mockSparse);
+        try {
+            org.mockito.Mockito.when(mockSparse.getCurrentGeneration("repo-live-sparse"))
+                    .thenReturn(java.util.Optional.of("sparse-live-1"));
+            org.mockito.Mockito.when(mockSparse.hasIndex("repo-live-sparse")).thenReturn(true);
+            org.mockito.Mockito.when(mockSparse.isGenerationReady("repo-live-1")).thenReturn(false);
+
+            var unlinkedSession = linkedStore.stageGeneration("repo-live-sparse", "cs-unlinked", null, "rev1");
+            linkedStore.publishGeneration(unlinkedSession);
+
+            CallSiteIndexStore.IndexInspection inspection = linkedStore.inspectRepository("repo-live-sparse");
+            assertEquals(CallSiteIndexStore.IndexStatus.GENERATION_MISMATCH, inspection.status(),
+                    "Blank manifestSparseGen must be rejected as GENERATION_MISMATCH when live sparse generation is non-blank");
+        } finally {
+            linkedStore.close();
+        }
+    }
+
+    @Test
+    @DisplayName("sweepOrphanedStagingDirs deletes abandoned stage-* dirs across repos without touching gen-* or CURRENT")
+    void testSweepOrphanedStagingDirsPreservesLiveGenerationsAndCurrent() throws Exception {
+        Path csRoot = tempDir.resolve("sweep-cs");
+        CallSiteIndexStore csStore = new CallSiteIndexStore(csRoot);
+        try {
+            var session = csStore.stageGeneration("repo-sweep-1", "g1", "sparse-1", "rev1");
+            csStore.addRecords(session, List.of(callRecord(
+                    CallKind.METHOD_CALL, "repo-sweep-1", "src/A.java", 10, "A", "run",
+                    "b.ping()", "ping", "com.example.B", "B", List.of(), List.of(), false, true)));
+            csStore.publishGeneration(session);
+
+            Path staleStage1 = csRoot.resolve("repo-sweep-1").resolve("stage-crashed-1");
+            Path staleStage2 = csRoot.resolve("repo-sweep-2").resolve("stage-crashed-2");
+            java.nio.file.Files.createDirectories(staleStage1);
+            java.nio.file.Files.writeString(staleStage1.resolve("segments_1"), "partial");
+            java.nio.file.Files.createDirectories(staleStage2);
+            java.nio.file.Files.writeString(staleStage2.resolve("write.lock"), "");
+
+            int swept = csStore.sweepOrphanedStagingDirs();
+            assertEquals(2, swept);
+            assertFalse(java.nio.file.Files.exists(staleStage1));
+            assertFalse(java.nio.file.Files.exists(staleStage2));
+            assertTrue(java.nio.file.Files.isDirectory(csRoot.resolve("repo-sweep-1").resolve("gen-g1")));
+            assertTrue(java.nio.file.Files.exists(csRoot.resolve("repo-sweep-1").resolve("CURRENT")));
+            assertEquals(CallSiteIndexStore.IndexStatus.READY, csStore.inspectRepository("repo-sweep-1").status());
+        } finally {
+            csStore.close();
+        }
+    }
+
+    @Test
+    @DisplayName("Concurrent addRecords vs discardGeneration and publishGeneration never triggers Lucene AlreadyClosedException")
+    void testConcurrentAddRecordsVsDiscardAndPublishNeverThrowsAlreadyClosed() throws Exception {
+        for (boolean testPublish : new boolean[]{false, true}) {
+            String repoId = testPublish ? "repo-rw-publish" : "repo-rw-discard";
+            var session = store.stageGeneration(repoId, "g-rw", "sparse-rw", "rev1");
+            List<CallSiteRecord> batch = List.of(callRecord(
+                    CallKind.METHOD_CALL, repoId, "src/A.java", 10, "A", "run",
+                    "b.ping()", "ping", "com.example.B", "B", List.of(), List.of(), false, true));
+
+            java.util.concurrent.CountDownLatch writingStarted = new java.util.concurrent.CountDownLatch(1);
+            java.util.concurrent.atomic.AtomicReference<Throwable> unexpectedError = new java.util.concurrent.atomic.AtomicReference<>();
+
+            Thread writer = new Thread(() -> {
+                try {
+                    for (int i = 0; i < 400 && !Thread.currentThread().isInterrupted(); i++) {
+                        store.addRecords(session, batch);
+                        writingStarted.countDown();
+                    }
+                } catch (org.apache.lucene.store.AlreadyClosedException ace) {
+                    unexpectedError.set(ace);
+                } catch (IllegalStateException expectedClosed) {
+                    // Clean post-close fence rejection
+                } catch (Throwable t) {
+                    unexpectedError.set(t);
+                }
+            }, "callsite-writer-" + repoId);
+            try {
+                writer.start();
+                assertTrue(writingStarted.await(5, java.util.concurrent.TimeUnit.SECONDS),
+                        "Writer thread did not start adding records in time");
+                java.util.concurrent.CompletableFuture<Void> closeFuture =
+                        java.util.concurrent.CompletableFuture.runAsync(() -> {
+                            try {
+                                if (testPublish) {
+                                    store.publishGeneration(session);
+                                } else {
+                                    store.discardGeneration(session);
+                                }
+                            } catch (Exception e) {
+                                throw new java.util.concurrent.CompletionException(e);
+                            }
+                        });
+                closeFuture.get(5, java.util.concurrent.TimeUnit.SECONDS);
+                writer.join(5000);
+                assertFalse(writer.isAlive(),
+                        "Writer thread did not terminate within 5s after session close");
+                assertNull(unexpectedError.get(),
+                        "Concurrent addRecords must never throw AlreadyClosedException: " + unexpectedError.get());
+            } finally {
+                if (writer.isAlive()) {
+                    writer.interrupt();
+                    writer.join(1000);
+                }
+                store.discardGeneration(session);
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("stageGeneration acquires repo lock before creating stage-* dir so concurrent sweepOrphanedStagingDirs never deletes active staging")
+    void testConcurrentStageGenerationVsSweepNeverDeletesActiveStagingDir() throws Exception {
+        String repoId = "repo-stage-sweep-race";
+        java.util.concurrent.CountDownLatch startGate = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicReference<Throwable> failure = new java.util.concurrent.atomic.AtomicReference<>();
+
+        Thread sweeper = new Thread(() -> {
+            try {
+                assertTrue(startGate.await(5, java.util.concurrent.TimeUnit.SECONDS));
+                for (int i = 0; i < 30; i++) {
+                    store.sweepOrphanedStagingDirs();
+                }
+            } catch (Throwable t) {
+                failure.set(t);
+            }
+        }, "callsite-sweeper-race");
+
+        sweeper.start();
+        startGate.countDown();
+        try {
+            for (int i = 0; i < 15; i++) {
+                var session = store.stageGeneration(repoId, "g-race-" + i, "sparse-" + i, "rev1");
+                store.addRecords(session, List.of(callRecord(
+                        CallKind.METHOD_CALL, repoId, "src/A.java", 10 + i, "A", "run",
+                        "b.ping()", "ping", "com.example.B", "B", List.of(), List.of(), false, true)));
+                store.publishGeneration(session);
+            }
+            sweeper.join(5000);
+            assertFalse(sweeper.isAlive(), "Sweeper thread must finish within 5s");
+            assertNull(failure.get());
+            assertEquals(CallSiteIndexStore.IndexStatus.READY, store.inspectRepository(repoId).status());
+        } finally {
+            if (sweeper.isAlive()) {
+                sweeper.interrupt();
+                sweeper.join(1000);
+            }
+        }
+    }
 }

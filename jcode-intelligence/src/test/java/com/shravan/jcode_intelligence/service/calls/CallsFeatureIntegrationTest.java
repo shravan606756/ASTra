@@ -8,6 +8,7 @@ import com.shravan.jcode_intelligence.cli.shell.CommandResult;
 import com.shravan.jcode_intelligence.cli.shell.ShellContext;
 import com.shravan.jcode_intelligence.cli.ui.ConsoleUI;
 import com.shravan.jcode_intelligence.config.ChunkingConfig;
+import com.shravan.jcode_intelligence.config.EmbeddingQueueConfig;
 import com.shravan.jcode_intelligence.config.IntentRetrievalConfig;
 import com.shravan.jcode_intelligence.config.JavaParserConfig;
 import com.shravan.jcode_intelligence.config.LargeRepoIndexingConfig;
@@ -32,8 +33,11 @@ import com.shravan.jcode_intelligence.parser.CharBasedBudgetEstimator;
 import com.shravan.jcode_intelligence.parser.ChunkGenerator;
 import com.shravan.jcode_intelligence.parser.ClassSummaryBuilder;
 import com.shravan.jcode_intelligence.parser.EmbeddingBudgetValidator;
+import com.shravan.jcode_intelligence.enrichment.RepositoryEnrichmentStateStore;
+import com.shravan.jcode_intelligence.enrichment.Stage1ChunkHydrator;
 import com.shravan.jcode_intelligence.parser.IndexingStatisticsCalculator;
 import com.shravan.jcode_intelligence.parser.JavaProjectParser;
+import com.shravan.jcode_intelligence.parser.JavaSourceDiscovery;
 import com.shravan.jcode_intelligence.parser.MetadataExtractor;
 import com.shravan.jcode_intelligence.parser.MethodFragmenter;
 import com.shravan.jcode_intelligence.parser.PackageSummaryGenerator;
@@ -46,6 +50,7 @@ import com.shravan.jcode_intelligence.service.RepositoryManagementService;
 import com.shravan.jcode_intelligence.service.RetrievalReranker;
 import com.shravan.jcode_intelligence.service.RetrievalStrategySelector;
 import com.shravan.jcode_intelligence.service.SymbolExtractor;
+import com.shravan.jcode_intelligence.service.enrichment.StructuralEnrichmentService;
 import com.shravan.jcode_intelligence.service.impl.ChatServiceImpl;
 import com.shravan.jcode_intelligence.service.impl.IndexingServiceImpl;
 import com.shravan.jcode_intelligence.service.impl.RepositoryManagementServiceImpl;
@@ -105,6 +110,8 @@ class CallsFeatureIntegrationTest {
     private EmbeddingBudgetValidator budgetValidator;
     private JdbcTemplate jdbcTemplate;
     private VectorStore vectorStore;
+    private RetrievalConfig retrievalConfig;
+    private StructuralEnrichmentService structuralEnrichmentService;
     private IndexingServiceImpl indexingService;
 
     @BeforeEach
@@ -122,11 +129,12 @@ class CallsFeatureIntegrationTest {
         statisticsCalculator = new IndexingStatisticsCalculator();
         budgetValidator = mock(EmbeddingBudgetValidator.class);
 
-        RetrievalConfig retrievalConfig = new RetrievalConfig();
+        retrievalConfig = new RetrievalConfig();
         retrievalConfig.setIndexDir(tempDir.resolve("sparse-index").toString());
         retrievalConfig.setSparseEnabled(true);
+        LuceneDocumentMapper sparseMapper = new LuceneDocumentMapper();
         sparseStore = new LuceneGenerationStore(
-                retrievalConfig, new LuceneDocumentMapper(), new LuceneQueryBuilder(retrievalConfig));
+                retrievalConfig, sparseMapper, new LuceneQueryBuilder(retrievalConfig));
 
         callSiteStore = new CallSiteIndexStore(tempDir.resolve("call-sites"), sparseStore);
         callSiteExtractor = new CallSiteExtractor();
@@ -135,6 +143,26 @@ class CallsFeatureIntegrationTest {
         when(jdbcTemplate.queryForObject(anyString(), eq(Boolean.class), anyString())).thenReturn(Boolean.FALSE);
         vectorStore = mock(VectorStore.class);
         when(vectorStore.similaritySearch(any(SearchRequest.class))).thenReturn(List.of());
+
+        RepositoryConcurrencyManager concurrencyManager = new RepositoryConcurrencyManager();
+        RepositoryEnrichmentStateStore mockEnrichmentStateStore = mock(RepositoryEnrichmentStateStore.class);
+        when(mockEnrichmentStateStore.tryMarkBuilding(anyString(), anyString())).thenReturn(true);
+        when(mockEnrichmentStateStore.markCompleted(anyString(), anyString(), any(), any(), any(), any()))
+                .thenReturn(true);
+        Stage1ChunkHydrator hydrator = new Stage1ChunkHydrator(
+                sparseStore, null, new EmbeddingQueueConfig(), sparseMapper, retrievalConfig);
+        structuralEnrichmentService = new StructuralEnrichmentService(
+                concurrencyManager,
+                mockEnrichmentStateStore,
+                sparseStore,
+                hydrator,
+                callSiteExtractor,
+                callSiteStore,
+                null,
+                null,
+                mock(GitService.class),
+                new JavaSourceDiscovery()
+        );
 
         indexingService = new IndexingServiceImpl(
                 parser,
@@ -147,7 +175,7 @@ class CallsFeatureIntegrationTest {
                 budgetValidator,
                 chunkingConfig,
                 mock(RepositoryManagementService.class),
-                new RepositoryConcurrencyManager(),
+                concurrencyManager,
                 null,
                 null,
                 null,
@@ -155,7 +183,10 @@ class CallsFeatureIntegrationTest {
                 null,
                 sparseStore,
                 callSiteExtractor,
-                callSiteStore
+                callSiteStore,
+                null,
+                null,
+                structuralEnrichmentService
         );
     }
 
@@ -174,7 +205,7 @@ class CallsFeatureIntegrationTest {
     void testResilientDbExecuteAndLambdaCallerWithZeroDenseAndGroundedPrompt() throws IOException {
         Path fixture = createResilientStyleFixture(tempDir.resolve("repo-resi-fixture"));
 
-        int indexedCount = indexingService.indexProject(fixture.toString(), "fixture-resi");
+        int indexedCount = indexingService.indexProject(fixture.toString(), "fixture-resi", true).indexedChunksCount();
         assertTrue(indexedCount > 0);
 
         AtomicReference<String> capturedPrompt = new AtomicReference<>();
@@ -247,7 +278,7 @@ class CallsFeatureIntegrationTest {
     @DisplayName("POST /api/v1/chat routes ChatMode.CALLS with structured callTarget and validates non-CALLS blank queries")
     void testChatControllerCallsRouteAndValidationCompatibility() throws Exception {
         Path fixture = createResilientStyleFixture(tempDir.resolve("repo-controller"));
-        indexingService.indexProject(fixture.toString(), "repo-controller");
+        indexingService.indexProject(fixture.toString(), "repo-controller", true);
 
         CallsService callsService = new CallsService(callSiteStore, sparseStore, null, null);
         ChatServiceImpl chatService = new ChatServiceImpl(
@@ -309,7 +340,7 @@ class CallsFeatureIntegrationTest {
     @DisplayName("LLM failure degrades cleanly without losing deterministic call-site results")
     void testLlmFailureGracefulDegradation() throws IOException {
         Path fixture = createResilientStyleFixture(tempDir.resolve("repo-llm-fail"));
-        indexingService.indexProject(fixture.toString(), "repo-llm-fail");
+        indexingService.indexProject(fixture.toString(), "repo-llm-fail", true);
 
         LLMClient failingLlm = mock(LLMClient.class);
         when(failingLlm.generate(anyString())).thenThrow(new RuntimeException("Simulated LLM outage"));
@@ -329,7 +360,7 @@ class CallsFeatureIntegrationTest {
     @DisplayName("Qualified names, explicit signatures, concrete vs interface dispatch, method refs, recursion, unresolved, and noise exclusions")
     void testDisambiguationAndEdgeCases() throws IOException {
         Path fixture = createResilientStyleFixture(tempDir.resolve("repo-disambig"));
-        indexingService.indexProject(fixture.toString(), "repo-disambig");
+        indexingService.indexProject(fixture.toString(), "repo-disambig", true);
 
         CallsService service = new CallsService(callSiteStore, sparseStore, null, null);
 
@@ -390,7 +421,7 @@ class CallsFeatureIntegrationTest {
     @DisplayName("getSupportedType returns explicit NO_CALLERS, never guessing or calling LLM")
     void testZeroCallersDoesNotInvokeLlm() throws IOException {
         Path fixture = createResilientStyleFixture(tempDir.resolve("repo-nocallers"));
-        indexingService.indexProject(fixture.toString(), "repo-nocallers");
+        indexingService.indexProject(fixture.toString(), "repo-nocallers", true);
 
         LLMClient failIfCalled = mock(LLMClient.class);
         CallsService service = new CallsService(callSiteStore, sparseStore, null, failIfCalled);
@@ -414,8 +445,8 @@ class CallsFeatureIntegrationTest {
                 }
                 """);
 
-        indexingService.indexProject(repoA.toString(), "repo-a");
-        indexingService.indexProject(repoB.toString(), "repo-b");
+        indexingService.indexProject(repoA.toString(), "repo-a", true);
+        indexingService.indexProject(repoB.toString(), "repo-b", true);
 
         CallsService service = new CallsService(callSiteStore, sparseStore, null, null);
         CallLookupResponse aResp = service.lookup(ChatRequest.forCalls("execute", "repo-a")).getCallLookup();
@@ -436,20 +467,28 @@ class CallsFeatureIntegrationTest {
     @DisplayName("Legacy sparse/vector index detection, generation mismatch, and corrupted store errors never report silent NO_CALLERS")
     void testLegacyMismatchAndLookupFailureStates() throws IOException {
         Path fixture = createResilientStyleFixture(tempDir.resolve("repo-legacy"));
-        IndexingServiceImpl legacyOnlyIndexer = new IndexingServiceImpl(
+        IndexingServiceImpl stage1OnlyIndexer = new IndexingServiceImpl(
                 parser, converter, vectorStore, mock(GitService.class), jdbcTemplate,
                 packageSummaryGenerator, statisticsCalculator, budgetValidator, chunkingConfig,
                 mock(RepositoryManagementService.class), new RepositoryConcurrencyManager(),
                 null, null, null, null, null, sparseStore, null, null
         );
-        legacyOnlyIndexer.indexProject(fixture.toString(), "repo-legacy");
+        stage1OnlyIndexer.indexProject(fixture.toString(), "repo-stage1-only");
 
         CallsService service = new CallsService(callSiteStore, sparseStore, jdbcTemplate, null);
-        CallLookupResponse legacyResp = service.lookup(ChatRequest.forCalls("execute", "repo-legacy")).getCallLookup();
+        CallLookupResponse unenrichedResp = service.lookup(ChatRequest.forCalls("execute", "repo-stage1-only")).getCallLookup();
+        assertEquals("ENRICHMENT_REQUIRED", unenrichedResp.getStatus());
+        assertTrue(unenrichedResp.getStatusMessage().toLowerCase().contains("enrichment"));
+
+        // Vector-only legacy repository (no Lucene sparse generation, rows in vector_store) still reports LEGACY_INDEX
+        JdbcTemplate legacyJdbc = mock(JdbcTemplate.class);
+        when(legacyJdbc.queryForObject(anyString(), eq(Boolean.class), eq("repo-legacy-vec"))).thenReturn(Boolean.TRUE);
+        CallsService legacyService = new CallsService(callSiteStore, sparseStore, legacyJdbc, null);
+        CallLookupResponse legacyResp = legacyService.lookup(ChatRequest.forCalls("execute", "repo-legacy-vec")).getCallLookup();
         assertEquals("LEGACY_INDEX", legacyResp.getStatus());
         assertTrue(legacyResp.getStatusMessage().toLowerCase().contains("reindex"));
 
-        indexingService.indexProject(fixture.toString(), "repo-mismatch");
+        indexingService.indexProject(fixture.toString(), "repo-mismatch", true);
         var extraSparse = sparseStore.stageGeneration("repo-mismatch");
         extraSparse.writeDocuments(List.of());
         sparseStore.publishGeneration(extraSparse);
@@ -467,7 +506,7 @@ class CallsFeatureIntegrationTest {
     @DisplayName("Spring targets distinguish @Bean factory, constructor DI, instance calls, and @Async(\"...\")")
     void testSpringTargetsAndReindexRefresh() throws IOException {
         Path fixture = createResilientStyleFixture(tempDir.resolve("repo-spring"));
-        indexingService.indexProject(fixture.toString(), "repo-spring");
+        indexingService.indexProject(fixture.toString(), "repo-spring", true);
 
         CallsService service = new CallsService(callSiteStore, sparseStore, null, null);
 
@@ -509,7 +548,7 @@ class CallsFeatureIntegrationTest {
                 """);
         Files.deleteIfExists(fixture.resolve("com/example/worker/ConcreteDirectCaller.java"));
 
-        indexingService.indexProject(fixture.toString(), "repo-spring");
+        indexingService.indexProject(fixture.toString(), "repo-spring", true);
         CallLookupResponse refreshed = service.lookup(ChatRequest.forCalls("BackupStrategy.execute", "repo-spring")).getCallLookup();
         assertEquals("FOUND", refreshed.getStatus());
         assertTrue(refreshed.getInterfaceDispatchCandidates().stream()
@@ -558,6 +597,7 @@ class CallsFeatureIntegrationTest {
         );
 
         streaming.index("repo-stream", fixture, files, "rev1");
+        structuralEnrichmentService.enrichWithWorkspace("repo-stream", fixture);
         CallsService service = new CallsService(callSiteStore, sparseStore, null, null);
         CallLookupResponse resp = service.lookup(ChatRequest.forCalls("execute", "repo-stream")).getCallLookup();
         assertEquals("FOUND", resp.getStatus());
@@ -569,7 +609,7 @@ class CallsFeatureIntegrationTest {
     @DisplayName("CLI CallsCommand rejects malformed targets before HTTP call, sends ChatMode.CALLS via /api/v1/chat, and Gson roundtrips ChatResponse")
     void testCliCommandAndGsonRoundTrip() throws IOException {
         Path fixture = createResilientStyleFixture(tempDir.resolve("repo-cli"));
-        indexingService.indexProject(fixture.toString(), "repo-cli");
+        indexingService.indexProject(fixture.toString(), "repo-cli", true);
         CallsService service = new CallsService(callSiteStore, sparseStore, null, null);
         ChatResponse realResp = service.lookup(ChatRequest.forCalls("execute", "repo-cli"));
 
@@ -637,19 +677,20 @@ class CallsFeatureIntegrationTest {
         String repoId = "repo-coord-rollback";
         Path fixture = createResilientStyleFixture(tempDir.resolve("repo-coord-proj"));
 
-        // Seed initial indexing generation cleanly
+        // Seed initial Stage 1 + Stage 2 generation cleanly
         LuceneGenerationStore spySparse = spy(sparseStore);
         IndexingServiceImpl initialIndexer = new IndexingServiceImpl(
                 parser, converter, vectorStore, mock(GitService.class), jdbcTemplate,
                 packageSummaryGenerator, statisticsCalculator, budgetValidator, chunkingConfig,
                 mock(RepositoryManagementService.class), new RepositoryConcurrencyManager(),
-                null, null, null, null, null, spySparse, callSiteExtractor, callSiteStore
+                null, null, null, null, null, spySparse, callSiteExtractor, callSiteStore,
+                null, null, structuralEnrichmentService
         );
-        initialIndexer.indexProject(fixture.toString(), repoId);
+        initialIndexer.indexProject(fixture.toString(), repoId, true);
         String gen1CallSiteDir = callSiteStore.getCurrentGeneration(repoId).orElseThrow();
         String gen1SparseDir = spySparse.getCurrentGeneration(repoId).orElseThrow();
 
-        // Simulate sparse publish failure AFTER callSite publish succeeds on reindex
+        // Simulate sparse publish failure on Stage 1 reindex -> prior Stage 1 + Stage 2 remain untouched
         doThrow(new RuntimeException("Disk full on sparse publish"))
                 .when(spySparse).publishGeneration(any(LuceneGenerationStore.StagingSession.class));
         JdbcTemplate trackingJdbc = mock(JdbcTemplate.class);
@@ -679,14 +720,15 @@ class CallsFeatureIntegrationTest {
         String repoId = "repo-coord-reopen";
         Path fixture = createResilientStyleFixture(tempDir.resolve("repo-coord-reopen-proj"));
 
-        // Seed initial indexing generation cleanly with the original store instance
+        // Seed initial Stage 1 + Stage 2 generation cleanly with the original store instance
         IndexingServiceImpl initialIndexer = new IndexingServiceImpl(
                 parser, converter, vectorStore, mock(GitService.class), jdbcTemplate,
                 packageSummaryGenerator, statisticsCalculator, budgetValidator, chunkingConfig,
                 mock(RepositoryManagementService.class), new RepositoryConcurrencyManager(),
-                null, null, null, null, null, sparseStore, callSiteExtractor, callSiteStore
+                null, null, null, null, null, sparseStore, callSiteExtractor, callSiteStore,
+                null, null, structuralEnrichmentService
         );
-        initialIndexer.indexProject(fixture.toString(), repoId);
+        initialIndexer.indexProject(fixture.toString(), repoId, true);
         String gen1CallSiteDir = callSiteStore.getCurrentGeneration(repoId).orElseThrow();
         String gen1SparseDir = sparseStore.getCurrentGeneration(repoId).orElseThrow();
 
@@ -731,16 +773,18 @@ class CallsFeatureIntegrationTest {
                 parser, converter, vectorStore, mock(GitService.class), jdbcTemplate,
                 packageSummaryGenerator, statisticsCalculator, budgetValidator, chunkingConfig,
                 mock(RepositoryManagementService.class), new RepositoryConcurrencyManager(),
-                null, null, null, null, null, sparseStore, callSiteExtractor, callSiteStore
+                null, null, null, null, null, sparseStore, callSiteExtractor, callSiteStore,
+                null, null, structuralEnrichmentService
         );
-        initialIndexer.indexProject(fixture.toString(), repoId);
+        initialIndexer.indexProject(fixture.toString(), repoId, true);
+        String gen1CallSiteDir = callSiteStore.getCurrentGeneration(repoId).orElseThrow();
+        String gen1SparseDir = sparseStore.getCurrentGeneration(repoId).orElseThrow();
 
         LuceneGenerationStore spySparse = spy(sparseStore);
         doThrow(new RuntimeException("Disk full on sparse publish"))
                 .when(spySparse).publishGeneration(any(LuceneGenerationStore.StagingSession.class));
 
         CallSiteIndexStore spyCallSite = spy(callSiteStore);
-        doReturn(false).when(spyCallSite).rollbackToGeneration(eq(repoId), any(), any());
 
         RepositoryManagementService mockRepoMgmt = mock(RepositoryManagementService.class);
         IndexingServiceImpl failingReindexer = new IndexingServiceImpl(
@@ -750,11 +794,12 @@ class CallsFeatureIntegrationTest {
                 null, null, null, null, null, spySparse, callSiteExtractor, spyCallSite
         );
 
-        RuntimeException ex = assertThrows(RuntimeException.class,
+        assertThrows(RuntimeException.class,
                 () -> failingReindexer.indexProject(fixture.toString(), repoId));
-        assertTrue(ex.getMessage().contains("roll back call-site generation"),
-                "Expected rollback failure to be surfaced in exception message, got: " + ex.getMessage());
-        verify(mockRepoMgmt).markRepositoryInconsistent(eq(repoId), contains("call-site rollback"));
+        assertEquals(gen1CallSiteDir, spyCallSite.getCurrentGeneration(repoId).orElse(null));
+        assertEquals(gen1SparseDir, spySparse.getCurrentGeneration(repoId).orElse(null));
+        verify(spyCallSite, never()).rollbackToGeneration(anyString(), any(), any());
+        verify(mockRepoMgmt).markRepositoryInconsistent(eq(repoId), anyString());
     }
 
     @Test
@@ -767,9 +812,10 @@ class CallsFeatureIntegrationTest {
                 parser, converter, vectorStore, mock(GitService.class), jdbcTemplate,
                 packageSummaryGenerator, statisticsCalculator, budgetValidator, chunkingConfig,
                 mock(RepositoryManagementService.class), new RepositoryConcurrencyManager(),
-                null, null, null, null, null, sparseStore, callSiteExtractor, callSiteStore
+                null, null, null, null, null, sparseStore, callSiteExtractor, callSiteStore,
+                null, null, structuralEnrichmentService
         );
-        initialIndexer.indexProject(fixture.toString(), repoId);
+        initialIndexer.indexProject(fixture.toString(), repoId, true);
         String gen1CallSiteDir = callSiteStore.getCurrentGeneration(repoId).orElseThrow();
         String gen1SparseDir = sparseStore.getCurrentGeneration(repoId).orElseThrow();
 
@@ -789,12 +835,14 @@ class CallsFeatureIntegrationTest {
         assertThrows(RuntimeException.class, () -> reindexer.indexProject(fixture.toString(), repoId));
 
         String gen2SparseDir = spySparse.getCurrentGeneration(repoId).orElse(null);
-        String gen2CallSiteDir = callSiteStore.getCurrentGeneration(repoId).orElse(null);
         assertNotEquals(gen1SparseDir, gen2SparseDir);
+        assertEquals(gen1CallSiteDir, callSiteStore.getCurrentGeneration(repoId).orElse(null));
+        assertEquals("READY", structuralEnrichmentService.enrichWithWorkspace(repoId, fixture).getStatus());
+        String gen2CallSiteDir = callSiteStore.getCurrentGeneration(repoId).orElse(null);
         assertNotEquals(gen1CallSiteDir, gen2CallSiteDir);
         assertEquals(gen2SparseDir,
                 callSiteStore.inspectRepository(repoId).sparseGenerationId(),
-                "Call-site and sparse generations must remain aligned on newly published generation");
+                "Call-site and sparse generations must align after Stage 2 enrichment on newly published generation");
         assertEquals(CallSiteIndexStore.IndexStatus.READY, callSiteStore.inspectRepository(repoId).status());
         // Only the pre-write delete should occur; live dense vectors must not be deleted post-publish
         verify(trackingJdbc, times(1)).update(contains("DELETE FROM vector_store"), eq(repoId));
@@ -811,9 +859,10 @@ class CallsFeatureIntegrationTest {
                 parser, converter, vectorStore, mock(GitService.class), jdbcTemplate,
                 packageSummaryGenerator, statisticsCalculator, budgetValidator, chunkingConfig,
                 mock(RepositoryManagementService.class), new RepositoryConcurrencyManager(),
-                null, null, null, null, null, sparseStore, callSiteExtractor, callSiteStore
+                null, null, null, null, null, sparseStore, callSiteExtractor, callSiteStore,
+                null, null, structuralEnrichmentService
         );
-        initialIndexer.indexProject(fixture.toString(), repoId);
+        initialIndexer.indexProject(fixture.toString(), repoId, true);
         String gen1CallSiteDir = callSiteStore.getCurrentGeneration(repoId).orElseThrow();
         String gen1SparseDir = sparseStore.getCurrentGeneration(repoId).orElseThrow();
 
@@ -835,8 +884,9 @@ class CallsFeatureIntegrationTest {
         assertThrows(RuntimeException.class, () -> reindexer.indexProject(fixture.toString(), repoId));
 
         String gen2SparseDir = spySparse.getCurrentGeneration(repoId).orElse(null);
-        String gen2CallSiteDir = callSiteStore.getCurrentGeneration(repoId).orElse(null);
         assertNotEquals(gen1SparseDir, gen2SparseDir);
+        assertEquals("READY", structuralEnrichmentService.enrichWithWorkspace(repoId, fixture).getStatus());
+        String gen2CallSiteDir = callSiteStore.getCurrentGeneration(repoId).orElse(null);
         assertNotEquals(gen1CallSiteDir, gen2CallSiteDir);
         assertEquals(CallSiteIndexStore.IndexStatus.READY, callSiteStore.inspectRepository(repoId).status());
         verify(spySparse, never()).discardGeneration(any());
@@ -862,7 +912,7 @@ class CallsFeatureIntegrationTest {
                 }
                 """);
 
-        indexingService.indexProject(project.toString(), "repo-overload-ref");
+        indexingService.indexProject(project.toString(), "repo-overload-ref", true);
         CallsService service = new CallsService(callSiteStore, sparseStore, null, null);
         CallLookupResponse resp = service.lookup(ChatRequest.forCalls("OverloadedFmt::format", "repo-overload-ref"))
                 .getCallLookup();
@@ -900,7 +950,7 @@ class CallsFeatureIntegrationTest {
                 }
                 """);
 
-        indexingService.indexProject(project.toString(), "repo-local-class");
+        indexingService.indexProject(project.toString(), "repo-local-class", true);
         CallsService service = new CallsService(callSiteStore, sparseStore, null, null);
         ChatResponse chatResp = service.lookup(ChatRequest.forCalls("OuterService.targetOp", "repo-local-class"));
         CallLookupResponse lookup = chatResp.getCallLookup();
@@ -959,9 +1009,10 @@ class CallsFeatureIntegrationTest {
                 fragmentingParser, converter, vectorStore, mock(GitService.class), jdbcTemplate,
                 packageSummaryGenerator, statisticsCalculator, budgetValidator, smallBudgetConfig,
                 mock(RepositoryManagementService.class), new RepositoryConcurrencyManager(),
-                null, null, null, null, null, sparseStore, callSiteExtractor, callSiteStore
+                null, null, null, null, null, sparseStore, callSiteExtractor, callSiteStore,
+                null, null, structuralEnrichmentService
         );
-        fragIndexer.indexProject(project.toString(), "repo-fragmented");
+        fragIndexer.indexProject(project.toString(), "repo-fragmented", true);
 
         CallsService service = new CallsService(callSiteStore, sparseStore, null, null);
         ChatResponse chatResp = service.lookup(ChatRequest.forCalls("fragmentedTarget", "repo-fragmented"));
@@ -1043,27 +1094,200 @@ class CallsFeatureIntegrationTest {
         assertTrue(directEx.getMessage().contains("1 record(s)"),
                 "Expected failure message after partial collection, got: " + directEx.getMessage());
 
-        // End-to-end through IndexingServiceImpl: staging generation must be discarded, not published as READY
-        CallSiteExtractor spyExtractor = spy(callSiteExtractor);
-        when(spyExtractor.extractAll(any(), anyList(), eq("repo-partial-soe"), any(), any()))
-                .thenThrow(directEx);
+        // End-to-end through Stage 1 + Stage 2 StructuralEnrichmentService:
+        // at least one healthy file reaches staging writer before StackOverflowError aborts extraction,
+        // cleanup removes stage-* data, FAILED state is settled (not BUILDING), and a retry succeeds.
+        writeJava(project, "com/example/HealthyCaller.java", """
+                package com.example;
+                public class HealthyCaller {
+                    private final PartialCaller target = new PartialCaller();
+                    public void invoke() {
+                        target.firstTarget();
+                    }
+                }
+                """);
 
+        java.util.concurrent.CountDownLatch writerReceivedHealthy = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicBoolean throwSoeOnPartial = new java.util.concurrent.atomic.AtomicBoolean(true);
+
+        CallSiteIndexStore callSiteStoreSpy = spy(callSiteStore);
+        doAnswer(inv -> {
+            Object res = inv.callRealMethod();
+            List<?> batch = inv.getArgument(1);
+            if (batch != null && !batch.isEmpty()) {
+                writerReceivedHealthy.countDown();
+            }
+            return res;
+        }).when(callSiteStoreSpy).addRecords(any(), anyList());
+
+        CallSiteExtractor spyExtractor = spy(callSiteExtractor);
+        doAnswer(inv -> {
+            Path p = inv.getArgument(1);
+            if (throwSoeOnPartial.get() && "PartialCaller.java".equals(p.getFileName().toString())) {
+                assertTrue(writerReceivedHealthy.await(5, java.util.concurrent.TimeUnit.SECONDS),
+                        "Healthy file must reach staging writer before StackOverflowError triggers");
+                throw new StackOverflowError("Overflow during compilation-unit extraction");
+            }
+            return inv.callRealMethod();
+        }).when(spyExtractor).extractFromCompilationUnit(any(), any(), any());
+
+        java.util.Map<String, Object[]> stateRowHolder = new java.util.concurrent.ConcurrentHashMap<>();
+        JdbcTemplate stateJdbc = new JdbcTemplate() {
+            @Override
+            public void execute(String sql) {}
+
+            @Override
+            public synchronized int update(String sql, Object... args) {
+                if (sql.contains("INSERT INTO repository_enrichment_state")) {
+                    stateRowHolder.put((String) args[0], new Object[]{
+                            args[0], args[1], args[2], args[3], args[4], args[5],
+                            "ABSENT", null, null, null, null, java.sql.Timestamp.from(java.time.Instant.now()), "IDLE", null,
+                            args.length > 6 ? args[6] : null});
+                    return 1;
+                }
+                if (sql.contains("attempt_status = 'BUILDING'") && sql.contains("WHERE repository_id = ?")) {
+                    Object[] r = stateRowHolder.get(args[0]);
+                    String curAttempt = r != null && r[12] != null ? (String) r[12] : "IDLE";
+                    if (r != null && args[1].equals(r[1]) && !"BUILDING".equals(r[6]) && !"BUILDING".equals(curAttempt)) {
+                        boolean alreadyPublished = "READY".equals(r[6]) || "DEGRADED".equals(r[6]);
+                        if (!alreadyPublished) {
+                            r[6] = "BUILDING";
+                            r[9] = null;
+                        }
+                        r[10] = java.sql.Timestamp.from(java.time.Instant.now());
+                        r[11] = java.sql.Timestamp.from(java.time.Instant.now());
+                        r[12] = "BUILDING";
+                        r[13] = null;
+                        return 1;
+                    }
+                    return 0;
+                }
+                if (sql.contains("SET enrichment_status = ?")) {
+                    Object[] r = stateRowHolder.get(args[5]);
+                    if (r != null && args[6].equals(r[1])) {
+                        r[6] = args[0];
+                        r[7] = args[1];
+                        r[8] = args[2];
+                        r[9] = args[3];
+                        r[11] = java.sql.Timestamp.from(java.time.Instant.now());
+                        r[12] = "SUCCEEDED";
+                        r[13] = args[4];
+                        return 1;
+                    }
+                    return 0;
+                }
+                if (sql.contains("attempt_status = 'FAILED'") && sql.contains("WHERE repository_id = ?")) {
+                    Object[] r = stateRowHolder.get(args[2]);
+                    if (r != null && args[3].equals(r[1])) {
+                        boolean alreadyPublished = "READY".equals(r[6]) || "DEGRADED".equals(r[6]);
+                        if (!alreadyPublished) {
+                            r[6] = "FAILED";
+                            r[9] = args[0];
+                        }
+                        r[11] = java.sql.Timestamp.from(java.time.Instant.now());
+                        r[12] = "FAILED";
+                        r[13] = args[1];
+                        return 1;
+                    }
+                }
+                return 0;
+            }
+
+            @Override
+            public synchronized <T> List<T> query(String sql, org.springframework.jdbc.core.RowMapper<T> rowMapper, Object... args) {
+                Object[] r = stateRowHolder.get(args[0]);
+                if (r == null) {
+                    return List.of();
+                }
+                try {
+                    java.sql.ResultSet rs = mock(java.sql.ResultSet.class);
+                    when(rs.getString("repository_id")).thenReturn((String) r[0]);
+                    when(rs.getString("sparse_generation_id")).thenReturn((String) r[1]);
+                    when(rs.getString("source_type")).thenReturn((String) r[2]);
+                    when(rs.getString("source_location")).thenReturn((String) r[3]);
+                    when(rs.getString("git_branch")).thenReturn((String) r[4]);
+                    when(rs.getString("commit_sha")).thenReturn((String) r[5]);
+                    when(rs.getString("workspace_fingerprint")).thenReturn((String) r[14]);
+                    when(rs.getString("enrichment_status")).thenReturn((String) r[6]);
+                    when(rs.getString("call_sites_generation_id")).thenReturn((String) r[7]);
+                    when(rs.getString("graph_generation_id")).thenReturn((String) r[8]);
+                    when(rs.getString("last_error")).thenReturn((String) r[9]);
+                    when(rs.getTimestamp("started_at")).thenReturn((java.sql.Timestamp) r[10]);
+                    when(rs.getTimestamp("updated_at")).thenReturn((java.sql.Timestamp) r[11]);
+                    when(rs.getString("attempt_status")).thenReturn((String) r[12]);
+                    when(rs.getString("attempt_error")).thenReturn((String) r[13]);
+                    return List.of(rowMapper.mapRow(rs, 0));
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+            }
+        };
+        RepositoryEnrichmentStateStore soeStateStore = new RepositoryEnrichmentStateStore(
+                stateJdbc,
+                new org.springframework.transaction.PlatformTransactionManager() {
+                    @Override public org.springframework.transaction.TransactionStatus getTransaction(org.springframework.transaction.TransactionDefinition def) {
+                        return new org.springframework.transaction.support.SimpleTransactionStatus();
+                    }
+                    @Override public void commit(org.springframework.transaction.TransactionStatus status) {}
+                    @Override public void rollback(org.springframework.transaction.TransactionStatus status) {}
+                });
+
+        RepositoryConcurrencyManager soeCm = new RepositoryConcurrencyManager();
         IndexingServiceImpl partialIndexer = new IndexingServiceImpl(
                 parser, converter, vectorStore, mock(GitService.class), jdbcTemplate,
                 packageSummaryGenerator, statisticsCalculator, budgetValidator, chunkingConfig,
-                mock(RepositoryManagementService.class), new RepositoryConcurrencyManager(),
-                null, null, null, null, null, sparseStore, spyExtractor, callSiteStore
+                mock(RepositoryManagementService.class), soeCm,
+                null, null, null, null, null, sparseStore, null, null, null, soeStateStore, null
         );
-        assertThrows(RuntimeException.class,
-                () -> partialIndexer.indexProject(project.toString(), "repo-partial-soe"));
+        partialIndexer.indexProject(project.toString(), "repo-partial-soe");
+        String sparseGen = sparseStore.getCurrentGeneration("repo-partial-soe").orElseThrow();
 
-        assertTrue(callSiteStore.getCurrentGeneration("repo-partial-soe").isEmpty(),
+        StructuralEnrichmentService failingEnricher = new StructuralEnrichmentService(
+                soeCm,
+                soeStateStore,
+                sparseStore,
+                new Stage1ChunkHydrator(sparseStore, null, new EmbeddingQueueConfig(), new LuceneDocumentMapper(), retrievalConfig),
+                spyExtractor,
+                callSiteStoreSpy,
+                null,
+                null,
+                mock(GitService.class),
+                new JavaSourceDiscovery()
+        );
+        assertThrows(StackOverflowError.class,
+                () -> failingEnricher.enrichWithWorkspace("repo-partial-soe", project));
+        assertTrue(writerReceivedHealthy.getCount() == 0,
+                "HealthyCaller must have written staged records before StackOverflowError aborted Stage 2");
+
+        // Cleanup removes staged stage-* data, settles FAILED (never BUILDING), and leaves no active call-site generation
+        Path repoCallSiteDir = tempDir.resolve("call-sites").resolve("repo-partial-soe");
+        if (Files.exists(repoCallSiteDir)) {
+            try (var stream = Files.list(repoCallSiteDir)) {
+                List<Path> leftoverStage = stream.filter(p -> p.getFileName().toString().startsWith("stage-")).toList();
+                assertTrue(leftoverStage.isEmpty(), "Staged call-site directories must be removed after failure: " + leftoverStage);
+            }
+        }
+        assertTrue(callSiteStoreSpy.getCurrentGeneration("repo-partial-soe").isEmpty(),
                 "Partial call-site generation must not be published on extraction failure");
-        CallsService service = new CallsService(callSiteStore, sparseStore, null, null);
+        assertEquals(com.shravan.jcode_intelligence.model.enrichment.EnrichmentStatus.FAILED,
+                soeStateStore.getEffectiveStatus("repo-partial-soe", sparseGen),
+                "Failed Stage 2 run must not remain in BUILDING status");
+        CallsService service = new CallsService(callSiteStoreSpy, sparseStore, null, null,
+                new com.shravan.jcode_intelligence.llm.ResponseFormatter(), new IntentRetrievalConfig(), "vector_store", soeStateStore);
         CallLookupResponse lookup = service.lookup(ChatRequest.forCalls("PartialCaller.firstTarget", "repo-partial-soe"))
                 .getCallLookup();
-        assertNotEquals("NO_CALLERS", lookup.getStatus(),
-                "Incomplete extraction must not yield a false NO_CALLERS response");
+        assertEquals("ENRICHMENT_REQUIRED", lookup.getStatus(),
+                "Failed Stage 2 must report ENRICHMENT_REQUIRED rather than NO_CALLERS");
+
+        // Subsequent retry completes cleanly
+        throwSoeOnPartial.set(false);
+        var retryResp = failingEnricher.enrichWithWorkspace("repo-partial-soe", project);
+        assertEquals("READY", retryResp.getStatus());
+        assertEquals(com.shravan.jcode_intelligence.model.enrichment.EnrichmentStatus.READY,
+                soeStateStore.getEffectiveStatus("repo-partial-soe", sparseGen));
+        CallLookupResponse retryLookup = service.lookup(ChatRequest.forCalls("PartialCaller.firstTarget", "repo-partial-soe"))
+                .getCallLookup();
+        assertEquals("FOUND", retryLookup.getStatus());
     }
 
     @Test
@@ -1196,7 +1420,7 @@ class CallsFeatureIntegrationTest {
                 }
                 """);
 
-        indexingService.indexProject(project.toString(), "repo-init-local");
+        indexingService.indexProject(project.toString(), "repo-init-local", true);
         CallsService service = new CallsService(callSiteStore, sparseStore, null, null);
         ChatResponse chatResp = service.lookup(ChatRequest.forCalls("InitOwner.initTarget", "repo-init-local"));
         CallLookupResponse lookup = chatResp.getCallLookup();
@@ -1307,9 +1531,10 @@ class CallsFeatureIntegrationTest {
                 tinyFragParser, converter, vectorStore, mock(GitService.class), jdbcTemplate,
                 packageSummaryGenerator, statisticsCalculator, budgetValidator, tinyFragmentConfig,
                 mock(RepositoryManagementService.class), new RepositoryConcurrencyManager(),
-                null, null, null, null, null, sparseStore, callSiteExtractor, callSiteStore
+                null, null, null, null, null, sparseStore, callSiteExtractor, callSiteStore,
+                null, null, structuralEnrichmentService
         );
-        fragIndexer.indexProject(project.toString(), "repo-many-fragments");
+        fragIndexer.indexProject(project.toString(), "repo-many-fragments", true);
 
         CallsService sparseOnlyService = new CallsService(callSiteStore, sparseStore, null, null);
         ChatResponse sparseResp = sparseOnlyService.lookup(
@@ -1584,6 +1809,72 @@ class CallsFeatureIntegrationTest {
             assertEquals("com.example.Sub", rec.receiverTypeFqn(),
                     "Both cheap and non-cheap scopes must record static scope type in receiverTypeFqn");
             assertEquals("Sub", rec.receiverTypeSimple());
+        }
+    }
+
+    @Test
+    @DisplayName("CallsService surfaces PROVENANCE_MISSING Stage 1 re-index guidance before generic ENRICHMENT_REQUIRED while keeping ABSENT guidance intact")
+    void testProvenanceMissingReportedBeforeGenericEnrichmentRequired() throws Exception {
+        RetrievalConfig rc = new RetrievalConfig();
+        rc.setIndexDir(tempDir.resolve("calls-prov-sparse").toString());
+        rc.setSparseEnabled(true);
+        LuceneGenerationStore luceneStore = new LuceneGenerationStore(
+                rc, new LuceneDocumentMapper(), new LuceneQueryBuilder(rc));
+        CallSiteIndexStore csStore = new CallSiteIndexStore(tempDir.resolve("calls-prov-cs"), luceneStore);
+        com.shravan.jcode_intelligence.enrichment.RepositoryEnrichmentStateStore stateStore =
+                mock(com.shravan.jcode_intelligence.enrichment.RepositoryEnrichmentStateStore.class);
+
+        try {
+            // Live sparse index without call sites -> CallSiteIndexStore returns ENRICHMENT_REQUIRED
+            LuceneGenerationStore.StagingSession st = luceneStore.stageGeneration("repo-prov-missing");
+            String sparseGen = st.getGenerationName();
+            st.writeDocuments(List.of(new Document("c1", "void a() {}", java.util.Map.of(
+                    "repositoryId", "repo-prov-missing", "generationId", sparseGen,
+                    "filePath", "src/A.java", "chunkId", "com.acme.A::METHOD::a()"))));
+            luceneStore.publishGeneration(st);
+
+            com.shravan.jcode_intelligence.model.enrichment.RepositoryEnrichmentState pmState =
+                    new com.shravan.jcode_intelligence.model.enrichment.RepositoryEnrichmentState(
+                            "repo-prov-missing", sparseGen, null, null, null, null, null,
+                            com.shravan.jcode_intelligence.model.enrichment.EnrichmentStatus.PROVENANCE_MISSING,
+                            null, null, "Manifest missing", null, java.time.Instant.now());
+            when(stateStore.findByRepositoryId("repo-prov-missing")).thenReturn(java.util.Optional.of(pmState));
+            when(stateStore.getEffectiveStatus("repo-prov-missing", sparseGen))
+                    .thenReturn(com.shravan.jcode_intelligence.model.enrichment.EnrichmentStatus.PROVENANCE_MISSING);
+
+            CallsService service = new CallsService(
+                    csStore, luceneStore, null, null,
+                    new ResponseFormatter(), new IntentRetrievalConfig(), "vector_store", stateStore);
+
+            ChatResponse pmResponse = service.lookup(ChatRequest.forCalls("A.a", "repo-prov-missing"));
+            assertEquals("ENRICHMENT_REQUIRED", pmResponse.getCallLookup().getStatus());
+            assertTrue(pmResponse.getAnswer().contains("Stage 1 source provenance is missing")
+                    && pmResponse.getAnswer().contains("Re-index Stage 1 to restore provenance"),
+                    "PROVENANCE_MISSING must surface Stage 1 re-index guidance, got: " + pmResponse.getAnswer());
+
+            // ABSENT repository keeps ordinary structural enrichment message
+            LuceneGenerationStore.StagingSession stAbs = luceneStore.stageGeneration("repo-absent");
+            String absGen = stAbs.getGenerationName();
+            stAbs.writeDocuments(List.of(new Document("c2", "void b() {}", java.util.Map.of(
+                    "repositoryId", "repo-absent", "generationId", absGen,
+                    "filePath", "src/B.java", "chunkId", "com.acme.B::METHOD::b()"))));
+            luceneStore.publishGeneration(stAbs);
+            com.shravan.jcode_intelligence.model.enrichment.RepositoryEnrichmentState absentState =
+                    new com.shravan.jcode_intelligence.model.enrichment.RepositoryEnrichmentState(
+                            "repo-absent", absGen, null, null, null, null, null,
+                            com.shravan.jcode_intelligence.model.enrichment.EnrichmentStatus.ABSENT,
+                            null, null, null, null, java.time.Instant.now());
+            when(stateStore.findByRepositoryId("repo-absent")).thenReturn(java.util.Optional.of(absentState));
+            when(stateStore.getEffectiveStatus("repo-absent", absGen))
+                    .thenReturn(com.shravan.jcode_intelligence.model.enrichment.EnrichmentStatus.ABSENT);
+
+            ChatResponse absResponse = service.lookup(ChatRequest.forCalls("B.b", "repo-absent"));
+            assertEquals("ENRICHMENT_REQUIRED", absResponse.getCallLookup().getStatus());
+            assertTrue(absResponse.getAnswer().contains("Run structural enrichment first"),
+                    "Ordinarily unenriched ABSENT repo must keep enrichment message, got: " + absResponse.getAnswer());
+        } finally {
+            csStore.close();
+            luceneStore.close();
         }
     }
 

@@ -1237,4 +1237,127 @@ class RetrievalRerankerTest {
 
         config.setDiversityEnabled(false);
     }
+
+    @Test
+    @DisplayName("Precision & top-5 protection: default maxGraphEvidenceSlots=3, strict graphScore>=0.40 gate, top-5 floor, selective after consensus, symmetric class cap")
+    void testTightenedGraphPrecisionGatesAndTop5Protection() {
+        assertEquals(3, IntentRetrievalConfig.BASELINE_MAX_GRAPH_EVIDENCE_SLOTS);
+        assertEquals(3, config.getMaxGraphEvidenceSlots());
+
+        config.setDiversityEnabled(true);
+        config.setMaxSiblingChunks(2);
+        config.setMaxClassHelperChunks(6);
+        config.setMaxGraphEvidenceSlots(IntentRetrievalConfig.BASELINE_MAX_GRAPH_EVIDENCE_SLOTS);
+
+        // 1. Multi-hop: top-5 primary consensus hits stay strictly in ranks 1..5, and edge_tier=1 / low-rrfRank with graphScore < 0.40 is NOT strong
+        List<Document> wfPool = new ArrayList<>();
+        for (int i = 1; i <= 7; i++) {
+            wfPool.add(new Document("primary-" + i, "void step" + i + "() {}", Map.of(
+                    "type", "METHOD", "packageName", "com.acme.wf" + i, "className", "Primary" + i, "elementName", "step" + i,
+                    RetrievalConstants.METADATA_RRF_SCORE, 0.028 - (i * 0.001),
+                    RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_DENSE_AND_SPARSE,
+                    RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_VECTOR, RetrievalConstants.ROUTE_SPARSE))));
+        }
+        Map<String, Object> weakMeta = new HashMap<>();
+        weakMeta.put("type", "CLASS");
+        weakMeta.put("packageName", "com.acme.weak");
+        weakMeta.put("className", "WeakTier1");
+        weakMeta.put("elementName", "WeakTier1");
+        weakMeta.put("edge_tier", 1);
+        weakMeta.put(RetrievalConstants.METADATA_GRAPH_SCORE, 0.30);
+        weakMeta.put(RetrievalConstants.METADATA_GRAPH_HOP, 1);
+        weakMeta.put(RetrievalConstants.METADATA_GRAPH_RANK, 1);
+        weakMeta.put(RetrievalConstants.METADATA_RRF_RANK, 3);
+        weakMeta.put(RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_GRAPH_ONLY);
+        weakMeta.put(RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_GRAPH));
+        wfPool.add(new Document("weak-tier1-graph", "class WeakTier1 {}", weakMeta));
+        Map<String, Object> strongMeta = new HashMap<>();
+        strongMeta.put("type", "CLASS");
+        strongMeta.put("packageName", "com.acme.strong");
+        strongMeta.put("className", "StrongCollab");
+        strongMeta.put("elementName", "StrongCollab");
+        strongMeta.put("edge_tier", 1);
+        strongMeta.put(RetrievalConstants.METADATA_GRAPH_SCORE, 0.85);
+        strongMeta.put(RetrievalConstants.METADATA_GRAPH_HOP, 1);
+        strongMeta.put(RetrievalConstants.METADATA_GRAPH_RANK, 2);
+        strongMeta.put(RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_GRAPH_ONLY);
+        strongMeta.put(RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_GRAPH));
+        wfPool.add(new Document("strong-graph", "class StrongCollab {}", strongMeta));
+
+        List<Document> wfTop5 = reranker.rerankWithSymbols(wfPool, QueryIntent.WORKFLOW, null, List.of(), 5);
+        List<String> wfTop5Ids = wfTop5.stream().map(Document::getId).toList();
+        assertEquals(List.of("primary-1", "primary-2", "primary-3", "primary-4", "primary-5"), wfTop5Ids,
+                "Multi-hop top-5 must strictly protect primary consensus hits ahead of graph discoveries");
+
+        List<Document> wfTop8 = reranker.rerankWithSymbols(wfPool, QueryIntent.WORKFLOW, null, List.of(), 8);
+        List<String> wfTop8Ids = wfTop8.stream().map(Document::getId).toList();
+        assertTrue(wfTop8Ids.contains("strong-graph"), "Verified graphScore>=0.40 collaborator must enter top-8: " + wfTop8Ids);
+        assertFalse(wfTop8Ids.contains("weak-tier1-graph"),
+                "Graph-only doc with graphScore=0.30 (<0.40) must NOT qualify as strong even with edge_tier=1/rrfRank=3: " + wfTop8Ids);
+
+        // 2. Single-entity selective: selective slots go AFTER top nonTargetPrimary consensus hits and require hop==1 && graphScore>=0.50
+        List<Document> clsPool = new ArrayList<>();
+        clsPool.add(new Document("target-cls", "class TargetCls {}", Map.of(
+                "type", "CLASS", "packageName", "com.acme.t", "className", "TargetCls", "elementName", "TargetCls",
+                RetrievalConstants.METADATA_RRF_SCORE, 0.030,
+                RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_DENSE_AND_SPARSE)));
+        for (int i = 1; i <= 4; i++) {
+            clsPool.add(new Document("consensus-nontarget-" + i, "class Consensus" + i + " {}", Map.of(
+                    "type", "CLASS", "packageName", "com.acme.cn" + i, "className", "Consensus" + i, "elementName", "Consensus" + i,
+                    RetrievalConstants.METADATA_RRF_SCORE, 0.025 - (i * 0.001),
+                    RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_DENSE_AND_SPARSE)));
+        }
+        clsPool.add(new Document("single-branch-tail", "class TailDoc {}", Map.of(
+                "type", "CLASS", "packageName", "com.acme.tail", "className", "TailDoc", "elementName", "TailDoc",
+                RetrievalConstants.METADATA_RRF_SCORE, 0.010,
+                RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_DENSE_ONLY)));
+        Map<String, Object> selWeakMeta = new HashMap<>();
+        selWeakMeta.put("type", "CLASS");
+        selWeakMeta.put("packageName", "com.acme.sw");
+        selWeakMeta.put("className", "WeakSel");
+        selWeakMeta.put("elementName", "WeakSel");
+        selWeakMeta.put("edge_tier", 1);
+        selWeakMeta.put(RetrievalConstants.METADATA_GRAPH_SCORE, 0.35);
+        selWeakMeta.put(RetrievalConstants.METADATA_GRAPH_HOP, 1);
+        selWeakMeta.put(RetrievalConstants.METADATA_GRAPH_RANK, 1);
+        selWeakMeta.put(RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_GRAPH_ONLY);
+        selWeakMeta.put(RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_GRAPH));
+        clsPool.add(new Document("sel-weak-035", "class WeakSel {}", selWeakMeta));
+        clsPool.add(new Document("sel-strong-075", "class StrongSel {}", Map.of(
+                "type", "CLASS", "packageName", "com.acme.ss", "className", "StrongSel", "elementName", "StrongSel",
+                RetrievalConstants.METADATA_GRAPH_SCORE, 0.75,
+                RetrievalConstants.METADATA_GRAPH_HOP, 1,
+                RetrievalConstants.METADATA_GRAPH_RANK, 2,
+                RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_GRAPH_ONLY,
+                RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_GRAPH))));
+
+        List<Document> clsTop7 = reranker.rerankWithSymbols(clsPool, QueryIntent.CLASS, "TargetCls", List.of("TargetCls"), 7);
+        List<String> clsIds = clsTop7.stream().map(Document::getId).toList();
+        assertTrue(clsIds.indexOf("consensus-nontarget-4") < clsIds.indexOf("sel-strong-075"),
+                "Selective 1-hop graph slot must be placed after top nonTargetPrimary consensus hits: " + clsIds);
+        assertTrue(clsIds.indexOf("sel-strong-075") < clsIds.indexOf("single-branch-tail"),
+                "Selective 1-hop >=0.50 graph slot must stay ahead of single-branch nonTargetPrimary tail: " + clsIds);
+        assertFalse(clsIds.contains("sel-weak-035"),
+                "Selective 1-hop graph doc with graphScore=0.35 (<0.50) must be excluded from selective slots: " + clsIds);
+
+        // 3. Symmetric applyClassHelperCap between no-graph and on-graph runs (same primary ordering)
+        List<Document> noGraphPool = new ArrayList<>();
+        for (int i = 1; i <= 8; i++) {
+            noGraphPool.add(new Document("same-cls-" + i, "void h" + i + "() {}", Map.of(
+                    "type", "METHOD", "packageName", "com.acme.sym", "className", "SymCls", "elementName", "h" + i,
+                    RetrievalConstants.METADATA_RRF_SCORE, 0.030 - (i * 0.001),
+                    RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_DENSE_AND_SPARSE)));
+        }
+        noGraphPool.add(new Document("other-cls", "void other() {}", Map.of(
+                "type", "METHOD", "packageName", "com.acme.other", "className", "OtherCls", "elementName", "other",
+                RetrievalConstants.METADATA_RRF_SCORE, 0.015,
+                RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_DENSE_ONLY)));
+
+        List<String> noGraphSymIds = reranker.rerankWithSymbols(noGraphPool, QueryIntent.WORKFLOW, null, List.of(), 9)
+                .stream().map(Document::getId).toList();
+        assertTrue(noGraphSymIds.indexOf("other-cls") < noGraphSymIds.indexOf("same-cls-7"),
+                "applyClassHelperCap must operate symmetrically in no-graph mode too (deferring 7th helper after primary non-helper): " + noGraphSymIds);
+
+        config.setDiversityEnabled(false);
+    }
 }

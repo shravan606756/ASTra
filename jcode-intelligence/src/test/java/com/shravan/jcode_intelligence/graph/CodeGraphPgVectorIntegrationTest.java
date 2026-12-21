@@ -5,12 +5,15 @@ import com.github.javaparser.JavaParser;
 import com.shravan.jcode_intelligence.config.*;
 import com.shravan.jcode_intelligence.converter.DocumentConverter;
 import com.shravan.jcode_intelligence.dto.request.ChatMode;
+import com.shravan.jcode_intelligence.enrichment.RepositoryEnrichmentStateStore;
+import com.shravan.jcode_intelligence.enrichment.Stage1ChunkHydrator;
 import com.shravan.jcode_intelligence.model.IndexingStatistics;
 import com.shravan.jcode_intelligence.model.QueryIntent;
 import com.shravan.jcode_intelligence.model.RetrievalStrategy;
 import com.shravan.jcode_intelligence.parser.*;
 import com.shravan.jcode_intelligence.service.*;
 import com.shravan.jcode_intelligence.service.classification.*;
+import com.shravan.jcode_intelligence.service.enrichment.StructuralEnrichmentService;
 import com.shravan.jcode_intelligence.service.impl.IndexingServiceImpl;
 import com.shravan.jcode_intelligence.service.impl.RepositoryManagementServiceImpl;
 import com.shravan.jcode_intelligence.service.impl.RetrievalServiceImpl;
@@ -28,6 +31,7 @@ import org.springframework.ai.embedding.Embedding;
 import org.springframework.ai.embedding.EmbeddingModel;
 import org.springframework.ai.embedding.EmbeddingRequest;
 import org.springframework.ai.embedding.EmbeddingResponse;
+import org.springframework.ai.vectorstore.SearchRequest;
 import org.springframework.ai.vectorstore.VectorStore;
 import org.springframework.ai.vectorstore.pgvector.PgVectorStore;
 import org.springframework.beans.factory.ObjectProvider;
@@ -77,6 +81,8 @@ class CodeGraphPgVectorIntegrationTest {
     private CodeGraphStore codeGraphStore;
     private CodeGraphExtractor codeGraphExtractor;
     private CodeGraphService codeGraphService;
+    private RepositoryEnrichmentStateStore enrichmentStateStore;
+    private StructuralEnrichmentService structuralEnrichmentService;
     private RepositoryConcurrencyManager concurrencyManager;
     private RepositoryManagementServiceImpl repoMgmtService;
     private IndexingServiceImpl indexingService;
@@ -181,10 +187,22 @@ class CodeGraphPgVectorIntegrationTest {
         codeGraphStore.initializeSchema();
         codeGraphService = new CodeGraphService(codeGraphExtractor, codeGraphStore, luceneStore);
 
+        enrichmentStateStore = new RepositoryEnrichmentStateStore(jdbcTemplate, txManager);
+        enrichmentStateStore.ensureSchema();
+
         concurrencyManager = new RepositoryConcurrencyManager();
         repoMgmtService = new RepositoryManagementServiceImpl(
-                jdbcTemplate, concurrencyManager, luceneStore, queueConfig, callSiteIndexStore, codeGraphService);
+                jdbcTemplate, concurrencyManager, luceneStore, queueConfig, callSiteIndexStore, codeGraphService,
+                enrichmentStateStore);
         repoMgmtService.init();
+
+        LuceneDocumentMapper luceneMapper = new LuceneDocumentMapper();
+        Stage1ChunkHydrator stage1Hydrator = new Stage1ChunkHydrator(
+                luceneStore, jdbcTemplate, queueConfig, luceneMapper, retrievalConfig);
+        structuralEnrichmentService = new StructuralEnrichmentService(
+                concurrencyManager, enrichmentStateStore, luceneStore, stage1Hydrator,
+                new CallSiteExtractor(metadataExtractor), callSiteIndexStore,
+                codeGraphExtractor, codeGraphService, null, new JavaSourceDiscovery());
 
         ObjectProvider<EmbeddingModel> modelProvider = singleBeanProvider(embeddingModel);
         BatchEmbeddingHelper helper = new BatchEmbeddingHelper(embeddingQueue, embeddingModel);
@@ -192,14 +210,16 @@ class CodeGraphPgVectorIntegrationTest {
                 projectParser, converter, budgetValidator, pkgSummaryGen,
                 largeRepoConfig, chunkingConfig, embeddingQueue, modelProvider,
                 repoMgmtService, helper, null, luceneStore,
-                new CallSiteExtractor(metadataExtractor), callSiteIndexStore, codeGraphService);
+                new CallSiteExtractor(metadataExtractor), callSiteIndexStore, codeGraphService,
+                enrichmentStateStore);
 
         indexingService = new IndexingServiceImpl(
                 projectParser, converter, vectorStore, null, jdbcTemplate,
                 pkgSummaryGen, statsCalc, budgetValidator, chunkingConfig,
                 repoMgmtService, concurrencyManager, embeddingQueue, modelProvider,
                 null, null, streamingIndexingService, luceneStore,
-                new CallSiteExtractor(metadataExtractor), callSiteIndexStore, codeGraphService);
+                new CallSiteExtractor(metadataExtractor), callSiteIndexStore, codeGraphService,
+                enrichmentStateStore, structuralEnrichmentService);
 
         IntentRetrievalConfig intentConfig = new IntentRetrievalConfig();
         intentConfig.setSimilarityThreshold(0.0);
@@ -207,7 +227,8 @@ class CodeGraphPgVectorIntegrationTest {
                 vectorStore, jdbcTemplate, new SymbolExtractor(), intentConfig,
                 new ArchitectureContextBuilder(jdbcTemplate), new ObjectMapper(),
                 Runnable::run, luceneStore, new ReciprocalRankFusion(retrievalConfig),
-                retrievalConfig, new VectorStoreConfig(testSchema, "vector_store"), queueConfig, callSiteIndexStore, codeGraphService);
+                retrievalConfig, new VectorStoreConfig(testSchema, "vector_store"), queueConfig,
+                callSiteIndexStore, codeGraphService, enrichmentStateStore);
         retrievalService = new RetrievalServiceImpl(
                 new QueryIntentClassifier(), strategySelector, new RetrievalReranker(intentConfig),
                 new SymbolExtractor(), intentConfig, retrievalConfig);
@@ -230,13 +251,67 @@ class CodeGraphPgVectorIntegrationTest {
     }
 
     @Test
+    void liveRepositoryMetadataFilterExcludesStagedRowsBeforeTopK() {
+        Document liveA = new Document(UUID.randomUUID().toString(), "same content", Map.of("repositoryId", "repo-a"));
+        Document liveB = new Document(UUID.randomUUID().toString(), "same content", Map.of("repositoryId", "repo-b"));
+        List<Document> documents = new ArrayList<>(List.of(liveA, liveB));
+        for (int i = 0; i < 5; i++) {
+            documents.add(new Document(UUID.randomUUID().toString(), "same content", Map.of("_stagedRepoId", "repo-a")));
+        }
+        vectorStore.add(documents);
+
+        List<Document> hits = vectorStore.similaritySearch(SearchRequest.builder()
+                .query("same content").topK(2).similarityThreshold(0.0)
+                .filterExpression("repositoryId != ''").build());
+        assertEquals(Set.of(liveA.getId(), liveB.getId()),
+                hits.stream().map(Document::getId).collect(java.util.stream.Collectors.toSet()));
+    }
+
+    @Test
+    void pendingPromotionSurvivesRollbackAndIsConsumedBySuccessfulRetry() {
+        String repo = "repo-promotion";
+        String liveId = UUID.randomUUID().toString();
+        String obsoleteId = UUID.randomUUID().toString();
+        String stagedId = UUID.randomUUID().toString();
+        vectorStore.add(List.of(
+                new Document(liveId, "G1 content", Map.of("repositoryId", repo, "generationId", "g1")),
+                new Document(obsoleteId, "G1 obsolete", Map.of("repositoryId", repo, "generationId", "g1")),
+                new Document(stagedId, "G2 content", Map.of("_stagedRepoId", repo,
+                        "_stagedGenerationId", "g2", "_stagedTargetId", liveId, "generationId", "g2"))));
+        repoMgmtService.markStagedVectorPromotionPending(repo, "g2");
+        var transaction = new org.springframework.transaction.support.TransactionTemplate(txManager);
+
+        transaction.executeWithoutResult(status -> {
+            assertEquals(1, repoMgmtService.promoteStagedVectors(repo, "g2"));
+            status.setRollbackOnly();
+        });
+        assertEquals("G1 content", jdbcTemplate.queryForObject(
+                "SELECT content FROM vector_store WHERE id = ?::uuid", String.class, liveId));
+        assertEquals(1, jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM repository_dense_promotion_pending WHERE repository_id = ? AND generation_id = ?",
+                Integer.class, repo, "g2"));
+        assertEquals(1, jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM vector_store WHERE id = ?::uuid", Integer.class, stagedId));
+
+        transaction.executeWithoutResult(status -> assertEquals(1, repoMgmtService.promoteStagedVectors(repo, "g2")));
+        assertEquals("G2 content", jdbcTemplate.queryForObject(
+                "SELECT content FROM vector_store WHERE id = ?::uuid", String.class, liveId));
+        assertEquals(1, jdbcTemplate.queryForObject("SELECT COUNT(*) FROM vector_store", Integer.class));
+        assertEquals(0, jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM repository_dense_promotion_pending WHERE repository_id = ? AND generation_id = ?",
+                Integer.class, repo, "g2"));
+        transaction.executeWithoutResult(status -> assertEquals(0, repoMgmtService.promoteStagedVectors(repo, "g2")));
+    }
+
+    @Test
     @DisplayName("PG16: Both pipelines produce identical deterministic node IDs and edges on same fixture")
     void testBothPipelinesProduceMatchingIdsAndEdges() throws Exception {
         Path fixtureRoot = writeFixtureProject(tempDir.resolve("fixture-v1"));
         List<Path> eligible = new JavaSourceDiscovery().discover(fixtureRoot);
 
-        int normalCount = indexingService.indexProject(fixtureRoot.toString(), "repo-normal");
+        int normalCount = indexingService.indexProject(fixtureRoot.toString(), "repo-normal", true).indexedChunksCount();
         int streamingCount = streamingIndexingService.index("repo-streaming", fixtureRoot, eligible);
+        structuralEnrichmentService.enrichWithWorkspace("repo-streaming", fixtureRoot);
         assertEquals(normalCount, streamingCount, "Both pipelines must produce exact same document count");
 
         List<GraphNodeRecord> normalNodes = codeGraphStore.getActiveNodes("repo-normal");
@@ -270,7 +345,7 @@ class CodeGraphPgVectorIntegrationTest {
                 "Normal and streaming pipelines must resolve identical graph edges");
 
         // Run both pipelines against the SAME repositoryId ("repo-same-id") and assert bit-for-bit identical node_id & edge_id UUIDs
-        indexingService.indexProject(fixtureRoot.toString(), "repo-same-id");
+        indexingService.indexProject(fixtureRoot.toString(), "repo-same-id", true);
         Map<String, String> sameIdNormalNodes = new TreeMap<>();
         codeGraphStore.getActiveNodes("repo-same-id").forEach(n -> sameIdNormalNodes.put(n.nodeId(), n.chunkId()));
         Map<String, String> sameIdNormalEdges = new TreeMap<>();
@@ -279,6 +354,7 @@ class CodeGraphPgVectorIntegrationTest {
 
         repoMgmtService.removeRepository("repo-same-id");
         streamingIndexingService.index("repo-same-id", fixtureRoot, eligible);
+        structuralEnrichmentService.enrichWithWorkspace("repo-same-id", fixtureRoot);
         Map<String, String> sameIdStreamNodes = new TreeMap<>();
         codeGraphStore.getActiveNodes("repo-same-id").forEach(n -> sameIdStreamNodes.put(n.nodeId(), n.chunkId()));
         Map<String, String> sameIdStreamEdges = new TreeMap<>();
@@ -303,8 +379,9 @@ class CodeGraphPgVectorIntegrationTest {
         Path fixtureRoot = writeFixtureProject(tempDir.resolve("fixture-mut"));
         List<Path> v1Files = new JavaSourceDiscovery().discover(fixtureRoot);
 
-        indexingService.indexProject(fixtureRoot.toString(), "mut-normal");
+        indexingService.indexProject(fixtureRoot.toString(), "mut-normal", true);
         streamingIndexingService.index("mut-stream", fixtureRoot, v1Files);
+        structuralEnrichmentService.enrichWithWorkspace("mut-stream", fixtureRoot);
 
         // Mutate fixture:
         // 1. Delete BankGateway.java
@@ -346,8 +423,9 @@ class CodeGraphPgVectorIntegrationTest {
                 """, StandardCharsets.UTF_8);
 
         List<Path> v2Files = new JavaSourceDiscovery().discover(fixtureRoot);
-        indexingService.indexProject(fixtureRoot.toString(), "mut-normal");
+        indexingService.indexProject(fixtureRoot.toString(), "mut-normal", true);
         streamingIndexingService.index("mut-stream", fixtureRoot, v2Files);
+        structuralEnrichmentService.enrichWithWorkspace("mut-stream", fixtureRoot);
 
         for (String repo : List.of("mut-normal", "mut-stream")) {
             Integer activeCount = jdbcTemplate.queryForObject(
@@ -378,7 +456,7 @@ class CodeGraphPgVectorIntegrationTest {
     @DisplayName("PG16: Idempotent retries and completed generation protection against file retries and stale jobs")
     void testIdempotentRetriesAndCompletedGenerationUntouched() throws Exception {
         Path fixtureRoot = writeFixtureProject(tempDir.resolve("fixture-retry"));
-        indexingService.indexProject(fixtureRoot.toString(), "repo-retry");
+        indexingService.indexProject(fixtureRoot.toString(), "repo-retry", true);
 
         GraphGenerationRecord completedG1 = codeGraphStore.getActiveGeneration("repo-retry").orElseThrow();
         List<GraphNodeRecord> nodesBefore = codeGraphStore.getNodesForGeneration("repo-retry", completedG1.generationId());
@@ -402,7 +480,7 @@ class CodeGraphPgVectorIntegrationTest {
         GraphStagingSession staleEarlySession = codeGraphStore.beginStaging("repo-retry", "gen-stale-early", "job-early", null, null);
         codeGraphStore.upsertStagedNodes(staleEarlySession, nodesBefore);
 
-        indexingService.indexProject(fixtureRoot.toString(), "repo-retry");
+        indexingService.indexProject(fixtureRoot.toString(), "repo-retry", true);
         GraphGenerationRecord completedG2 = codeGraphStore.getActiveGeneration("repo-retry").orElseThrow();
         assertNotEquals(completedG1.generationId(), completedG2.generationId());
 
@@ -428,8 +506,8 @@ class CodeGraphPgVectorIntegrationTest {
         Path fixtureA = writeFixtureProject(tempDir.resolve("iso-a"));
         Path fixtureB = writeFixtureProject(tempDir.resolve("iso-b"));
 
-        indexingService.indexProject(fixtureA.toString(), "iso-repo-a");
-        indexingService.indexProject(fixtureB.toString(), "iso-repo-b");
+        indexingService.indexProject(fixtureA.toString(), "iso-repo-a", true);
+        indexingService.indexProject(fixtureB.toString(), "iso-repo-b", true);
 
         assertTrue(repoMgmtService.hasUsableIndex("iso-repo-a"));
         assertTrue(repoMgmtService.hasUsableIndex("iso-repo-b"));
@@ -499,7 +577,7 @@ class CodeGraphPgVectorIntegrationTest {
                 "SELECT COUNT(*) FROM code_graph_edges WHERE repository_id = 'fail-whole-repo-fresh'", Integer.class));
 
         // 2. Publish G1 cleanly, then fail streaming via queue outage -> G1 untouched, failed G2 invisible
-        indexingService.indexProject(fixtureRoot.toString(), "fail-after-g1");
+        indexingService.indexProject(fixtureRoot.toString(), "fail-after-g1", true);
         GraphGenerationRecord g1 = codeGraphStore.getActiveGeneration("fail-after-g1").orElseThrow();
         int g1Nodes = g1.nodeCount();
         int g1Edges = g1.edgeCount();
@@ -535,12 +613,17 @@ class CodeGraphPgVectorIntegrationTest {
         assertEquals(1, genRows, "Failed staging session must be discarded leaving zero staged visibility");
 
         // 3. Live sparse+dense generation with INCOHERENT graph serves existing retrieval path and records why
-        indexingService.indexProject(fixtureRoot.toString(), "repo-incoherent-live");
+        indexingService.indexProject(fixtureRoot.toString(), "repo-incoherent-live", true);
         String liveSparse = luceneStore.getCurrentGeneration("repo-incoherent-live").orElseThrow();
         // Simulate a newer live sparse generation whose graph stage failed
         luceneStore.publishGeneration(stageSingleSparseDoc("repo-incoherent-live", "IncoherentCheck"));
         String newerSparse = luceneStore.getCurrentGeneration("repo-incoherent-live").orElseThrow();
         assertNotEquals(liveSparse, newerSparse);
+        enrichmentStateStore.recordStage1Published(
+                "repo-incoherent-live", newerSparse, null, fixtureRoot.toString(), null, null);
+        enrichmentStateStore.tryMarkBuilding("repo-incoherent-live", newerSparse);
+        enrichmentStateStore.markFailed("repo-incoherent-live", newerSparse,
+                "Graph construction aborted before publication due to AST resolution failure");
         codeGraphService.getStore().beginStaging("repo-incoherent-live", newerSparse, "job-incoherent", newerSparse, null);
         codeGraphService.getStore().recordIncoherentGeneration(
                 "repo-incoherent-live", newerSparse, "job-incoherent", newerSparse, null,
@@ -860,7 +943,7 @@ class CodeGraphPgVectorIntegrationTest {
         Path fixtureV1 = writeFixtureProject(tempDir.resolve("op-seq-v1"));
 
         // Seed an unrelated untouched repository
-        indexingService.indexProject(fixtureV1.toString(), "op-seq-unrelated");
+        indexingService.indexProject(fixtureV1.toString(), "op-seq-unrelated", true);
         GraphGenerationRecord unrelatedGen = codeGraphStore.getActiveGeneration("op-seq-unrelated").orElseThrow();
 
         // 1. Apply additive schema idempotently (simulate v2 schema lacking edge_tier/edge_weight, then reapply initializeSchema)
@@ -888,10 +971,11 @@ class CodeGraphPgVectorIntegrationTest {
 
             // 2. Reindex repository in the selected pipeline (whole-repo or streaming)
             if (!streaming) {
-                indexingService.indexProject(fixtureV1.toString(), repo);
+                indexingService.indexProject(fixtureV1.toString(), repo, true);
             } else {
                 List<Path> files = new JavaSourceDiscovery().discover(fixtureV1);
                 streamingIndexingService.index(repo, fixtureV1, files);
+                structuralEnrichmentService.enrichWithWorkspace(repo, fixtureV1);
             }
 
             // 3. Verify v3 dense, Lucene sparse, call-sites, and active code-graph generation alignment

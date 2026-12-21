@@ -1,15 +1,30 @@
 package com.shravan.jcode_intelligence.sparse.store;
 
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+import com.google.gson.TypeAdapter;
+import com.google.gson.stream.JsonReader;
+import com.google.gson.stream.JsonToken;
+import com.google.gson.stream.JsonWriter;
 import com.shravan.jcode_intelligence.config.RetrievalConfig;
+import com.shravan.jcode_intelligence.enrichment.ChunkMetadataView;
+import com.shravan.jcode_intelligence.model.enrichment.EnrichmentSourceType;
+import com.shravan.jcode_intelligence.model.enrichment.Stage1Provenance;
 import com.shravan.jcode_intelligence.sparse.analyzer.JavaSourceAnalyzer;
 import com.shravan.jcode_intelligence.sparse.mapper.LuceneDocumentMapper;
 import com.shravan.jcode_intelligence.sparse.query.LuceneQueryBuilder;
 import jakarta.annotation.PreDestroy;
 import org.apache.lucene.index.DirectoryReader;
+import org.apache.lucene.index.FieldInfo;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
+import org.apache.lucene.index.LeafReader;
+import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.MultiReader;
+import org.apache.lucene.index.StoredFieldVisitor;
+import org.apache.lucene.index.StoredFields;
 import org.apache.lucene.index.Term;
+import org.apache.lucene.util.Bits;
 import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.IndexSearcher;
@@ -29,7 +44,11 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.util.Optional;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.DirectoryStream;
 import java.nio.file.FileVisitResult;
@@ -44,8 +63,11 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Consumer;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -79,7 +101,31 @@ public class LuceneGenerationStore implements AutoCloseable {
     private final LuceneQueryBuilder queryBuilder;
 
     public static final Pattern SAFE_REPO_ID_PATTERN = Pattern.compile("^[A-Za-z0-9._-]+$");
+    public static final String PROVENANCE_MANIFEST_FILE = "provenance.json";
     private static final long CRASH_REMNANT_SWEEP_THRESHOLD_MS = 300_000L; // 5 minutes
+    private static final Gson PROVENANCE_GSON = new GsonBuilder()
+            .registerTypeAdapter(Instant.class, new TypeAdapter<Instant>() {
+                @Override
+                public void write(JsonWriter out, Instant value) throws IOException {
+                    if (value == null) {
+                        out.nullValue();
+                    } else {
+                        out.value(value.toString());
+                    }
+                }
+
+                @Override
+                public Instant read(JsonReader in) throws IOException {
+                    if (in.peek() == JsonToken.NULL) {
+                        in.nextNull();
+                        return null;
+                    }
+                    return Instant.parse(in.nextString());
+                }
+            })
+            .serializeNulls()
+            .setPrettyPrinting()
+            .create();
 
     private final ConcurrentMap<String, SearcherHolder> searcherCache = new ConcurrentHashMap<>();
     private final Set<StagingSession> activeStagingSessions = ConcurrentHashMap.newKeySet();
@@ -174,6 +220,13 @@ public class LuceneGenerationStore implements AutoCloseable {
     }
 
     /**
+     * Returns whether sparse Lucene storage is enabled in this store's configuration.
+     */
+    public boolean isSparseEnabled() {
+        return config != null && config.isSparseEnabled();
+    }
+
+    /**
      * Staging context for indexing a new generation.
      */
     public static class StagingSession implements AutoCloseable {
@@ -187,6 +240,8 @@ public class LuceneGenerationStore implements AutoCloseable {
         private final AtomicBoolean isClosed = new AtomicBoolean(false);
         private final AtomicInteger stagedDocsCount = new AtomicInteger(0);
         private final AtomicBoolean currentPointerCommitted = new AtomicBoolean(false);
+        private final AtomicBoolean provenanceManifestPersisted = new AtomicBoolean(false);
+        private volatile Stage1Provenance provenance;
 
         public StagingSession(String repositoryId, String generationName, Path stagingDir,
                               Directory directory, IndexWriter indexWriter, LuceneDocumentMapper mapper) {
@@ -235,6 +290,22 @@ public class LuceneGenerationStore implements AutoCloseable {
 
         void markCurrentPointerCommitted() {
             currentPointerCommitted.set(true);
+        }
+
+        public Stage1Provenance getProvenance() {
+            return provenance;
+        }
+
+        public void setProvenance(Stage1Provenance provenance) {
+            this.provenance = provenance;
+        }
+
+        public boolean isProvenanceManifestPersisted() {
+            return provenanceManifestPersisted.get();
+        }
+
+        void markProvenanceManifestPersisted() {
+            provenanceManifestPersisted.set(true);
         }
 
         public void writeDocuments(List<Document> documents) throws IOException {
@@ -315,6 +386,33 @@ public class LuceneGenerationStore implements AutoCloseable {
     }
 
     /**
+     * Validates and writes/fsyncs {@code provenance.json} into the staged generation directory
+     * without promoting {@code CURRENT} yet.
+     */
+    public void stageProvenance(StagingSession session, Stage1Provenance provenance) throws IOException {
+        Objects.requireNonNull(session, "session must not be null");
+        Objects.requireNonNull(provenance, "provenance must not be null");
+        provenance.validateForPublication(session.getGenerationName());
+        synchronized (getRepoLock(session.getRepositoryId())) {
+            writeProvenanceManifest(session.getStagingDir(), provenance);
+        }
+        session.setProvenance(provenance);
+        session.markProvenanceManifestPersisted();
+    }
+
+    /**
+     * Commits the staging session, writes &amp; fsyncs its durable {@code provenance.json} manifest,
+     * and only then atomically flips {@code CURRENT} to this generation.
+     */
+    public void publishGeneration(StagingSession session, Stage1Provenance provenance) throws IOException {
+        Objects.requireNonNull(session, "session must not be null");
+        Objects.requireNonNull(provenance, "provenance must not be null");
+        provenance.validateForPublication(session.getGenerationName());
+        session.setProvenance(provenance);
+        publishGeneration(session);
+    }
+
+    /**
      * Commits the staging session and atomically publishes it as the CURRENT generation for the repository.
      */
     public void publishGeneration(StagingSession session) throws IOException {
@@ -334,6 +432,15 @@ public class LuceneGenerationStore implements AutoCloseable {
             Path currentFile = repoDir.resolve("CURRENT");
             Path currentTmp = repoDir.resolve("CURRENT." + UUID.randomUUID().toString().replace("-", "") + ".tmp");
 
+            Stage1Provenance provenance = session.getProvenance();
+            if (provenance != null) {
+                provenance.validateForPublication(session.getGenerationName());
+                if (!session.isProvenanceManifestPersisted()) {
+                    writeProvenanceManifest(session.getStagingDir(), provenance);
+                    session.markProvenanceManifestPersisted();
+                }
+            }
+
             // Write generation manifest before pointing CURRENT to it
             Path manifestFile = session.getStagingDir().resolve("generation.properties");
             java.util.Properties props = new java.util.Properties();
@@ -351,10 +458,10 @@ public class LuceneGenerationStore implements AutoCloseable {
             }
 
             try {
-                Files.writeString(currentTmp, session.getGenerationName(), StandardCharsets.UTF_8,
-                        StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE);
+                writeAndFsyncFile(currentTmp, session.getGenerationName().getBytes(StandardCharsets.UTF_8));
 
                 atomicMoveWithRetry(currentTmp, currentFile);
+                fsyncDirectoryBestEffort(repoDir);
                 session.markCurrentPointerCommitted();
             } finally {
                 try {
@@ -411,6 +518,131 @@ public class LuceneGenerationStore implements AutoCloseable {
             // Clean up orphan (older non-current) generations, excluding active staging directories
             cleanupOrphans(repoDir, session.getGenerationName());
         }
+    }
+
+    /**
+     * Serializes, fsyncs, and atomically installs {@value #PROVENANCE_MANIFEST_FILE} inside
+     * the staged generation directory prior to activating {@code CURRENT}.
+     */
+    protected void writeProvenanceManifest(Path stagingDir, Stage1Provenance provenance) throws IOException {
+        if (stagingDir == null) {
+            throw new IOException("Staging directory must not be null when writing provenance manifest");
+        }
+        Files.createDirectories(stagingDir);
+        Path target = stagingDir.resolve(PROVENANCE_MANIFEST_FILE);
+        Path tmp = stagingDir.resolve(PROVENANCE_MANIFEST_FILE + "." + UUID.randomUUID().toString().replace("-", "") + ".tmp");
+        byte[] payload = PROVENANCE_GSON.toJson(provenance).getBytes(StandardCharsets.UTF_8);
+        try {
+            writeAndFsyncFile(tmp, payload);
+            atomicMoveWithRetry(tmp, target);
+            fsyncDirectoryBestEffort(stagingDir);
+        } finally {
+            try {
+                Files.deleteIfExists(tmp);
+            } catch (IOException ignored) {
+            }
+        }
+    }
+
+    private static void writeAndFsyncFile(Path target, byte[] bytes) throws IOException {
+        try (FileChannel channel = FileChannel.open(target,
+                StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE)) {
+            ByteBuffer buffer = ByteBuffer.wrap(bytes);
+            while (buffer.hasRemaining()) {
+                channel.write(buffer);
+            }
+            channel.force(true);
+        }
+    }
+
+    private static void fsyncDirectoryBestEffort(Path dir) {
+        if (dir == null) {
+            return;
+        }
+        try (FileChannel dirChannel = FileChannel.open(dir, StandardOpenOption.READ)) {
+            dirChannel.force(true);
+        } catch (IOException | UnsupportedOperationException ignored) {
+            // Directory fsync is unsupported on some platforms (e.g. Windows)
+        }
+    }
+
+    public enum ProvenanceLookupStatus {
+        VALID,
+        MISSING,
+        INVALID
+    }
+
+    public record ProvenanceLookupResult(
+            ProvenanceLookupStatus status,
+            Stage1Provenance provenance,
+            String errorMessage
+    ) {
+        public static ProvenanceLookupResult valid(Stage1Provenance provenance) {
+            return new ProvenanceLookupResult(ProvenanceLookupStatus.VALID, provenance, null);
+        }
+
+        public static ProvenanceLookupResult missing() {
+            return new ProvenanceLookupResult(ProvenanceLookupStatus.MISSING, null, null);
+        }
+
+        public static ProvenanceLookupResult invalid(String errorMessage) {
+            return new ProvenanceLookupResult(ProvenanceLookupStatus.INVALID, null, errorMessage);
+        }
+    }
+
+    /**
+     * Reads and validates the durable {@value #PROVENANCE_MANIFEST_FILE} for a specific sparse generation.
+     */
+    public ProvenanceLookupResult inspectProvenance(String repositoryId, String sparseGenerationId) {
+        if (!isValidRepositoryId(repositoryId) || sparseGenerationId == null || sparseGenerationId.isBlank()) {
+            return ProvenanceLookupResult.missing();
+        }
+        String gen = sparseGenerationId.trim();
+        if (gen.equals(".") || gen.equals("..") || gen.contains("/") || gen.contains("\\")) {
+            return ProvenanceLookupResult.invalid("Invalid sparseGenerationId: " + sparseGenerationId);
+        }
+        Path repoDir = resolveRepoDir(repositoryId);
+        Path genDir = repoDir.resolve(gen).normalize();
+        if (!genDir.startsWith(repoDir) || genDir.equals(repoDir) || !Files.isDirectory(genDir)) {
+            return ProvenanceLookupResult.missing();
+        }
+        Path manifest = genDir.resolve(PROVENANCE_MANIFEST_FILE);
+        if (!Files.exists(manifest)) {
+            return ProvenanceLookupResult.missing();
+        }
+        if (!Files.isRegularFile(manifest)) {
+            return ProvenanceLookupResult.invalid("Provenance manifest is not a regular file for generation '" + gen + "'");
+        }
+        try {
+            String raw = Files.readString(manifest, StandardCharsets.UTF_8);
+            Stage1Provenance parsed = PROVENANCE_GSON.fromJson(raw, Stage1Provenance.class);
+            if (parsed == null) {
+                return ProvenanceLookupResult.invalid("Provenance manifest is empty for generation '" + gen + "'");
+            }
+            parsed.validateForPublication(gen);
+            return ProvenanceLookupResult.valid(parsed);
+        } catch (Exception e) {
+            return ProvenanceLookupResult.invalid(
+                    "Invalid provenance manifest for repository '" + repositoryId + "' generation '" + gen + "': "
+                            + e.getMessage());
+        }
+    }
+
+    /**
+     * Reads a valid {@link Stage1Provenance} manifest for the given generation, or empty if absent/invalid.
+     */
+    public Optional<Stage1Provenance> readProvenance(String repositoryId, String sparseGenerationId) {
+        ProvenanceLookupResult res = inspectProvenance(repositoryId, sparseGenerationId);
+        return res.status() == ProvenanceLookupStatus.VALID
+                ? Optional.of(res.provenance())
+                : Optional.empty();
+    }
+
+    /**
+     * Reads a valid {@link Stage1Provenance} manifest for the repository's currently active generation.
+     */
+    public Optional<Stage1Provenance> readActiveProvenance(String repositoryId) {
+        return getCurrentGeneration(repositoryId).flatMap(gen -> readProvenance(repositoryId, gen));
     }
 
     private void atomicMoveWithRetry(Path source, Path target) throws IOException {
@@ -1328,6 +1560,99 @@ public class LuceneGenerationStore implements AutoCloseable {
             return -1;
         }
         return holder.reader.getRefCount();
+    }
+
+    public static final class SparseGenerationMismatchException extends IllegalStateException {
+        public SparseGenerationMismatchException(String message) {
+            super(message);
+        }
+    }
+
+    /**
+     * Streams chunk IDs and metadata JSON maps from the active Lucene generation without loading
+     * document {@code content} or accumulating documents in memory, strictly fencing against
+     * {@code expectedSparseGenerationId}.
+     */
+    public long streamMetadata(String repositoryId,
+                               String expectedSparseGenerationId,
+                               Consumer<ChunkMetadataView> consumer) throws IOException {
+        Objects.requireNonNull(consumer, "consumer must not be null");
+        ensureOpen();
+        if (!config.isSparseEnabled()) {
+            throw new SparseGenerationMismatchException("Sparse Lucene store is disabled");
+        }
+        String safeRepoId = validateNonBlankRepositoryId(repositoryId);
+        if (expectedSparseGenerationId == null || expectedSparseGenerationId.isBlank()) {
+            throw new SparseGenerationMismatchException(
+                    "expectedSparseGenerationId must not be null or blank for '" + safeRepoId + "'");
+        }
+        String expected = expectedSparseGenerationId.trim();
+
+        SearcherHolder holder = acquireSearcher(safeRepoId);
+        if (holder == null) {
+            throw new SparseGenerationMismatchException(
+                    "No active sparse generation available for repository '" + safeRepoId + "'");
+        }
+        try {
+            if (!expected.equals(holder.genName)) {
+                throw new SparseGenerationMismatchException(
+                        "Leased sparse generation '" + holder.genName + "' does not match expected '"
+                                + expected + "' for repository '" + safeRepoId + "'");
+            }
+
+            long count = 0L;
+            MetadataOnlyStoredFieldVisitor visitor = new MetadataOnlyStoredFieldVisitor();
+            for (LeafReaderContext leafCtx : holder.reader.leaves()) {
+                LeafReader leaf = leafCtx.reader();
+                Bits liveDocs = leaf.getLiveDocs();
+                StoredFields storedFields = leaf.storedFields();
+                int maxDoc = leaf.maxDoc();
+                for (int docId = 0; docId < maxDoc; docId++) {
+                    if (liveDocs != null && !liveDocs.get(docId)) {
+                        continue;
+                    }
+                    visitor.reset();
+                    storedFields.document(docId, visitor);
+                    if (visitor.id == null || visitor.id.isBlank()) {
+                        continue;
+                    }
+                    Map<String, Object> metadata = mapper.parseMetadataJson(visitor.metadataJson);
+                    consumer.accept(new ChunkMetadataView(visitor.id, metadata));
+                    count++;
+                }
+            }
+            return count;
+        } finally {
+            holder.releaseRef();
+        }
+    }
+
+    private static final class MetadataOnlyStoredFieldVisitor extends StoredFieldVisitor {
+        String id;
+        String metadataJson;
+
+        void reset() {
+            this.id = null;
+            this.metadataJson = null;
+        }
+
+        @Override
+        public Status needsField(FieldInfo fieldInfo) {
+            String name = fieldInfo.name;
+            if ("id".equals(name) || "_metadata_json".equals(name)) {
+                return Status.YES;
+            }
+            return Status.NO;
+        }
+
+        @Override
+        public void stringField(FieldInfo fieldInfo, String value) {
+            if ("id".equals(fieldInfo.name)) {
+                this.id = value;
+            } else if ("_metadata_json".equals(fieldInfo.name)) {
+                this.metadataJson = value;
+            }
+        }
     }
 
     private static class SearcherHolder {

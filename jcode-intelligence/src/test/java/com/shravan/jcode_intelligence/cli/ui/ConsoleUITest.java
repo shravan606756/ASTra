@@ -1,8 +1,10 @@
 package com.shravan.jcode_intelligence.cli.ui;
 
+import com.shravan.jcode_intelligence.dto.response.CallLookupResponse;
 import com.shravan.jcode_intelligence.dto.response.ChatResponse;
 import com.shravan.jcode_intelligence.dto.response.ChunkResponse;
 import com.shravan.jcode_intelligence.dto.response.GroupedSourceResponse;
+import com.shravan.jcode_intelligence.dto.response.RepositoryStatsDTO;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -163,6 +165,53 @@ class ConsoleUITest {
         String output = outContent.toString();
         assertTrue(output.contains("Sources (1 chunks supplied / 5 chunks retrieved)"));
         assertTrue(output.contains("OrderService.java:15"));
+    }
+
+    @Test
+    @DisplayName("printStats shows Index Status, Stage 2 Enrichment, and enrich tip for ABSENT/FAILED repos")
+    void testPrintStats_displaysEnrichmentStatusAndTip() {
+        RepositoryStatsDTO absent = new RepositoryStatsDTO(1, 2, 0, 0, 0, 1, 1, 5, 0, 10, "A", "m", 400L);
+        absent.setEnrichmentStatus("ABSENT");
+        consoleUI.printStats("repo-stage1", absent);
+
+        String absentOut = outContent.toString();
+        assertTrue(absentOut.contains("Index Status"));
+        assertTrue(absentOut.contains("CONSISTENT"));
+        assertTrue(absentOut.contains("Stage 2 Enrichment"));
+        assertTrue(absentOut.contains("ABSENT"));
+        assertTrue(absentOut.contains("Tip: Run 'enrich repo-stage1' to build call-site and code-graph indexes."));
+
+        outContent.reset();
+        RepositoryStatsDTO ready = new RepositoryStatsDTO(1, 2, 0, 0, 0, 1, 1, 5, 0, 10, "A", "m", 400L);
+        ready.setEnrichmentStatus("READY");
+        consoleUI.printStats("repo-ready", ready);
+        String readyOut = outContent.toString();
+        assertTrue(readyOut.contains("READY"));
+        assertFalse(readyOut.contains("Tip: Run 'enrich"));
+    }
+
+    @Test
+    @DisplayName("printCallsChatResponse handles ENRICHMENT_REQUIRED with single warning and enrich tip")
+    void testPrintCallsChatResponse_enrichmentRequired() {
+        String msg = "Call-site index has not been built for repository 'repo-1'. Run structural enrichment first.";
+        CallLookupResponse lookup = new CallLookupResponse();
+        lookup.setRepositoryId("repo-1");
+        lookup.setTarget("foo");
+        lookup.setNormalizedTarget("foo");
+        lookup.setTargetKind("METHOD_NAME");
+        lookup.setStatus("ENRICHMENT_REQUIRED");
+        lookup.setStatusMessage(msg);
+
+        ChatResponse response = new ChatResponse("calls foo", msg, List.of());
+        response.setCallLookup(lookup);
+
+        consoleUI.printChatResponse(response);
+
+        String out = outContent.toString();
+        int firstIdx = out.indexOf(msg);
+        assertTrue(firstIdx >= 0, "Expected ENRICHMENT_REQUIRED message");
+        assertEquals(-1, out.indexOf(msg, firstIdx + 1), "Must not print message twice via Summary");
+        assertTrue(out.contains("Tip: Run 'enrich repo-1' to enable call-site lookup."));
     }
 }
 

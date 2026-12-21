@@ -663,6 +663,82 @@ class StreamingIndexingServiceSparseTest {
     }
 
     @Test
+    @DisplayName("Staged dense writes isolate G2 rows from live G1 payloads on sparse publish failure and promote/prune on success")
+    void testStagedDenseWritesIsolateG1OnFailureAndPromoteOnSuccess() throws Exception {
+        String repoId = "staged-g2-repo";
+        Path fileKeep = tempDir.resolve("Keep.java");
+        java.nio.file.Files.writeString(fileKeep, "public class Keep {}", java.nio.charset.StandardCharsets.UTF_8);
+
+        CodeChunk cKeep = new CodeChunk();
+        cKeep.setId("c-keep");
+        cKeep.setRepositoryId(repoId);
+        cKeep.setContent("public class Keep {}");
+        when(parser.parse(List.of(fileKeep))).thenReturn(List.of(cKeep));
+
+        String keepId = DocumentIdGenerator.generateDeterministicId(cKeep);
+        String obsoleteId = "22222222-2222-2222-2222-222222222222";
+        when(repoMgmtService.getRepositoryVectorIds(eq(repoId))).thenReturn(Set.of(keepId, obsoleteId));
+        when(repoMgmtService.supportsStagedVectorPromotion()).thenReturn(true);
+
+        // 1. Failure during publishGeneration -> staged writes carry staging metadata/IDs, discardStagedVectors runs, G1 untouched!
+        LuceneGenerationStore failingStore = mock(LuceneGenerationStore.class);
+        LuceneGenerationStore.StagingSession failSession = mock(LuceneGenerationStore.StagingSession.class);
+        when(failSession.getGenerationName()).thenReturn("gen_fail_2");
+        when(failingStore.stageGeneration(eq(repoId))).thenReturn(failSession);
+        doThrow(new IOException("publish fail")).when(failingStore).publishGeneration(failSession);
+
+        List<Document> capturedBatches = new java.util.ArrayList<>();
+        doAnswer(inv -> {
+            List<Document> docs = inv.getArgument(2);
+            capturedBatches.addAll(docs);
+            return null;
+        }).when(helper).embedAndStage(eq(repoId), anyString(), anyList());
+
+        StreamingIndexingService failingSvc = new StreamingIndexingService(
+                parser, converter, budgetValidator, summaryGenerator,
+                largeRepoConfig, chunkingConfig, embeddingQueue, modelProvider,
+                repoMgmtService, helper, null, failingStore);
+        RuntimeException discardFailure = new RuntimeException("discard failed");
+        doThrow(discardFailure).when(repoMgmtService).discardStagedVectors(repoId, "gen_fail_2");
+        RuntimeException failure = assertThrows(RuntimeException.class,
+                () -> failingSvc.index(repoId, List.of(fileKeep)));
+        assertTrue(failure.getMessage().contains("publish fail"));
+        assertTrue(java.util.Arrays.asList(failure.getSuppressed()).contains(discardFailure));
+        verify(repoMgmtService).markRepositoryInconsistent(eq(repoId), anyString());
+        verify(embeddingQueue).cleanupJob(anyString());
+
+        assertEquals(1, capturedBatches.size());
+        Document stagedDoc = capturedBatches.get(0);
+        assertNotEquals(keepId, stagedDoc.getId(), "Staged G2 write must not overwrite live G1 vector ID before commit");
+        assertNull(stagedDoc.getMetadata().get("repositoryId"), "Staged row must omit live repositoryId until promotion");
+        assertEquals(repoId, stagedDoc.getMetadata().get("_stagedRepoId"));
+        assertEquals("gen_fail_2", stagedDoc.getMetadata().get("_stagedGenerationId"));
+        assertEquals(keepId, stagedDoc.getMetadata().get("_stagedTargetId"));
+
+        verify(repoMgmtService, never()).promoteStagedVectors(anyString(), anyString());
+        verify(repoMgmtService).discardStagedVectors(repoId, "gen_fail_2");
+        verify(repoMgmtService, never()).deleteVectorsByIds(any());
+
+        // 2. Success -> promoteStagedVectors runs after publishGeneration and removes only obsolete G1 rows
+        clearInvocations(repoMgmtService);
+        when(repoMgmtService.getRepositoryVectorIds(eq(repoId))).thenReturn(Set.of(keepId, obsoleteId));
+        when(repoMgmtService.supportsStagedVectorPromotion()).thenReturn(true);
+
+        StreamingIndexingService okSvc = new StreamingIndexingService(
+                parser, converter, budgetValidator, summaryGenerator,
+                largeRepoConfig, chunkingConfig, embeddingQueue, modelProvider,
+                repoMgmtService, helper, null, store);
+        int submitted = okSvc.index(repoId, List.of(fileKeep));
+        assertEquals(1, submitted);
+
+        InOrder promotionOrder = inOrder(repoMgmtService);
+        promotionOrder.verify(repoMgmtService).markStagedVectorPromotionPending(eq(repoId), anyString());
+        promotionOrder.verify(repoMgmtService).promoteStagedVectors(eq(repoId), anyString());
+        verify(repoMgmtService).deleteVectorsByIds(eq(Set.of(obsoleteId)));
+        verify(repoMgmtService, never()).deleteVectorsByIds(argThat(s -> s.contains(keepId)));
+    }
+
+    @Test
     @DisplayName("Closed-admission registerJob failure discards staged graph and sparse sessions cleanly")
     void testClosedAdmissionRegisterJobFailureDiscardsGraphAndSparseSessions() throws Exception {
         String repoId = "closed-admission-repo";
@@ -699,7 +775,7 @@ class StreamingIndexingServiceSparseTest {
     }
 
     @Test
-    @DisplayName("Streaming indexing keeps Lucene, CallSite, and Graph generations aligned and leaves no stage dirs")
+    @DisplayName("Streaming Stage 1 skips graph/call-sites and StructuralEnrichmentService aligns Lucene, CallSite, and Graph with zero stage dirs")
     void testStreamingGenerationLockstepAlignsSparseCallSiteAndGraph() throws Exception {
         String repoId = "lockstep-ok-repo";
         Path srcDir = tempDir.resolve("repo-src/com/example");
@@ -735,9 +811,12 @@ class StreamingIndexingServiceSparseTest {
 
         com.shravan.jcode_intelligence.graph.CodeGraphService mockGraphService =
                 mock(com.shravan.jcode_intelligence.graph.CodeGraphService.class);
-        com.shravan.jcode_intelligence.graph.CodeGraphService.StreamingGraphSession graphSession =
-                mock(com.shravan.jcode_intelligence.graph.CodeGraphService.StreamingGraphSession.class);
-        when(mockGraphService.startStreamingSession(eq(repoId), anyString(), anyString(), anyString(), any(), any(), any()))
+        com.shravan.jcode_intelligence.graph.CodeGraphService.Stage2GraphSession graphSession =
+                mock(com.shravan.jcode_intelligence.graph.CodeGraphService.Stage2GraphSession.class);
+        when(graphSession.getGenerationId()).thenReturn("g-lockstep-1");
+        when(graphSession.isCoherentSoFar()).thenReturn(true);
+        when(graphSession.isPublished()).thenReturn(true);
+        when(mockGraphService.startStage2Session(eq(repoId), anyString(), anyString(), anyString(), any()))
                 .thenReturn(graphSession);
 
         try {
@@ -750,19 +829,44 @@ class StreamingIndexingServiceSparseTest {
             int submitted = service.index(repoId, tempDir.resolve("repo-src"), List.of(file1), "rev-lockstep-1");
             assertEquals(1, submitted);
 
+            // Pure Stage 1 never touches CallSiteIndexStore or CodeGraphService
             String liveSparseGen = store.getCurrentGeneration(repoId).orElseThrow();
+            assertEquals(com.shravan.jcode_intelligence.sparse.store.CallSiteIndexStore.IndexStatus.ENRICHMENT_REQUIRED,
+                    callSiteStore.inspectRepository(repoId).status());
+            verifyNoInteractions(mockGraphService);
+
+            // Stage 2 StructuralEnrichmentService aligns CallSite and Graph to liveSparseGen
+            var mockStateStore = mock(com.shravan.jcode_intelligence.enrichment.RepositoryEnrichmentStateStore.class);
+            when(mockStateStore.tryMarkBuilding(anyString(), anyString())).thenReturn(true);
+            when(mockStateStore.markCompleted(anyString(), anyString(), any(), any(), any(), any())).thenReturn(true);
+            var mapper = new LuceneDocumentMapper();
+            var hydrator = new com.shravan.jcode_intelligence.enrichment.Stage1ChunkHydrator(
+                    store, null, new EmbeddingQueueConfig(), mapper, new RetrievalConfig());
+            var enrichmentService = new com.shravan.jcode_intelligence.service.enrichment.StructuralEnrichmentService(
+                    new com.shravan.jcode_intelligence.service.RepositoryConcurrencyManager(),
+                    mockStateStore,
+                    store,
+                    hydrator,
+                    callSiteExtractor,
+                    callSiteStore,
+                    new com.shravan.jcode_intelligence.graph.CodeGraphExtractor(),
+                    mockGraphService,
+                    new com.shravan.jcode_intelligence.service.impl.GitServiceImpl(),
+                    new com.shravan.jcode_intelligence.parser.JavaSourceDiscovery()
+            );
+            var enrichResp = enrichmentService.enrichWithWorkspace(repoId, tempDir.resolve("repo-src"));
+            assertEquals("READY", enrichResp.getStatus());
+
             com.shravan.jcode_intelligence.sparse.store.CallSiteIndexStore.IndexInspection inspection =
                     callSiteStore.inspectRepository(repoId);
             assertEquals(com.shravan.jcode_intelligence.sparse.store.CallSiteIndexStore.IndexStatus.READY, inspection.status());
-            assertEquals(liveSparseGen, inspection.generationId());
             assertEquals(liveSparseGen, inspection.sparseGenerationId());
-            assertEquals("rev-lockstep-1", inspection.revision());
             assertTrue(inspection.recordCount() > 0);
 
-            verify(mockGraphService).startStreamingSession(
-                    eq(repoId), eq(liveSparseGen), anyString(), eq(liveSparseGen), eq("rev-lockstep-1"), any(), any());
-            verify(mockGraphService).stageStreamingEdgesBeforePublication(graphSession);
-            verify(mockGraphService).completeStreamingPublication(graphSession);
+            verify(mockGraphService).startStage2Session(
+                    eq(repoId), anyString(), anyString(), eq(liveSparseGen), any());
+            verify(mockGraphService).flushAndStageStage2Edges(graphSession);
+            verify(mockGraphService).completeStage2Publication(graphSession);
 
             assertEquals(0L, countStageDirs(tempDir.resolve("sparse-index").resolve(repoId)));
             assertEquals(0L, countStageDirs(callSiteDir.resolve(repoId)));
@@ -772,7 +876,7 @@ class StreamingIndexingServiceSparseTest {
     }
 
     @Test
-    @DisplayName("Streaming failure after CallSite publish rolls back CallSite and cleans sparse/call-site stage dirs")
+    @DisplayName("Streaming sparse v2 failure keeps prior v1 sparse & call-site generations aligned and cleans staging dirs")
     void testStreamingFailureAfterCallSitePublishRollsBackAndCleansStagingDirs() throws Exception {
         String repoId = "lockstep-rollback-repo";
         Path srcDir = tempDir.resolve("rollback-src/com/example");
@@ -809,12 +913,12 @@ class StreamingIndexingServiceSparseTest {
 
         com.shravan.jcode_intelligence.graph.CodeGraphService mockGraphService =
                 mock(com.shravan.jcode_intelligence.graph.CodeGraphService.class);
-        com.shravan.jcode_intelligence.graph.CodeGraphService.StreamingGraphSession v1Graph =
-                mock(com.shravan.jcode_intelligence.graph.CodeGraphService.StreamingGraphSession.class);
-        com.shravan.jcode_intelligence.graph.CodeGraphService.StreamingGraphSession v2Graph =
-                mock(com.shravan.jcode_intelligence.graph.CodeGraphService.StreamingGraphSession.class);
-        when(mockGraphService.startStreamingSession(eq(repoId), anyString(), anyString(), anyString(), any(), any(), any()))
-                .thenReturn(v1Graph, v2Graph);
+        com.shravan.jcode_intelligence.graph.CodeGraphService.Stage2GraphSession v1Graph =
+                mock(com.shravan.jcode_intelligence.graph.CodeGraphService.Stage2GraphSession.class);
+        when(v1Graph.getGenerationId()).thenReturn("g-rb-1");
+        when(v1Graph.isPublished()).thenReturn(true);
+        when(mockGraphService.startStage2Session(eq(repoId), anyString(), anyString(), anyString(), any()))
+                .thenReturn(v1Graph);
 
         try {
             StreamingIndexingService service = new StreamingIndexingService(
@@ -823,12 +927,32 @@ class StreamingIndexingServiceSparseTest {
                     repoMgmtService, helper, null, spyStore, callSiteExtractor, callSiteStore, mockGraphService
             );
 
-            // v1 succeeds cleanly
+            // Stage 1 v1 + Stage 2 v1 succeed cleanly
             service.index(repoId, tempDir.resolve("rollback-src"), List.of(file1), "rev-1");
-            String v1Gen = spyStore.getCurrentGeneration(repoId).orElseThrow();
-            assertEquals(v1Gen, callSiteStore.inspectRepository(repoId).generationId());
+            var mockStateStore = mock(com.shravan.jcode_intelligence.enrichment.RepositoryEnrichmentStateStore.class);
+            when(mockStateStore.tryMarkBuilding(anyString(), anyString())).thenReturn(true);
+            when(mockStateStore.markCompleted(anyString(), anyString(), any(), any(), any(), any())).thenReturn(true);
+            var mapper = new LuceneDocumentMapper();
+            var hydrator = new com.shravan.jcode_intelligence.enrichment.Stage1ChunkHydrator(
+                    spyStore, null, new EmbeddingQueueConfig(), mapper, new RetrievalConfig());
+            var enrichmentService = new com.shravan.jcode_intelligence.service.enrichment.StructuralEnrichmentService(
+                    new com.shravan.jcode_intelligence.service.RepositoryConcurrencyManager(),
+                    mockStateStore,
+                    spyStore,
+                    hydrator,
+                    callSiteExtractor,
+                    callSiteStore,
+                    new com.shravan.jcode_intelligence.graph.CodeGraphExtractor(),
+                    mockGraphService,
+                    new com.shravan.jcode_intelligence.service.impl.GitServiceImpl(),
+                    new com.shravan.jcode_intelligence.parser.JavaSourceDiscovery()
+            );
+            assertEquals("READY", enrichmentService.enrichWithWorkspace(repoId, tempDir.resolve("rollback-src")).getStatus());
+            String v1SparseGen = spyStore.getCurrentGeneration(repoId).orElseThrow();
+            String v1CallSiteGen = callSiteStore.inspectRepository(repoId).generationId();
+            assertEquals(v1SparseGen, callSiteStore.inspectRepository(repoId).sparseGenerationId());
 
-            // v2 fails when LuceneGenerationStore attempts to publish (after CallSiteIndexStore published v2)
+            // Stage 1 v2 fails when LuceneGenerationStore attempts to publish
             doThrow(new IOException("Simulated sparse publish disk error"))
                     .when(spyStore).publishGeneration(any(LuceneGenerationStore.StagingSession.class));
 
@@ -838,17 +962,13 @@ class StreamingIndexingServiceSparseTest {
             assertTrue(thrown.getMessage().contains("Sparse publish failed"));
 
             // Prior aligned v1 generation must remain active in both stores
-            assertEquals(v1Gen, spyStore.getCurrentGeneration(repoId).orElseThrow());
+            assertEquals(v1SparseGen, spyStore.getCurrentGeneration(repoId).orElseThrow());
             com.shravan.jcode_intelligence.sparse.store.CallSiteIndexStore.IndexInspection inspection =
                     callSiteStore.inspectRepository(repoId);
             assertEquals(com.shravan.jcode_intelligence.sparse.store.CallSiteIndexStore.IndexStatus.READY, inspection.status());
-            assertEquals(v1Gen, inspection.generationId());
-            assertEquals(v1Gen, inspection.sparseGenerationId());
-            assertEquals("rev-1", inspection.revision());
+            assertEquals(v1CallSiteGen, inspection.generationId());
+            assertEquals(v1SparseGen, inspection.sparseGenerationId());
 
-            // Graph v2 staging discarded, never published, zero stage-* remnants
-            verify(mockGraphService).discardStreamingSession(eq(v2Graph), anyString());
-            verify(mockGraphService, never()).completeStreamingPublication(v2Graph);
             assertEquals(0L, countStageDirs(tempDir.resolve("sparse-index").resolve(repoId)));
             assertEquals(0L, countStageDirs(callSiteDir.resolve(repoId)));
         } finally {

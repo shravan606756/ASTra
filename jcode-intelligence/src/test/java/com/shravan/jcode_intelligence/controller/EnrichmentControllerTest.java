@@ -274,8 +274,11 @@ class EnrichmentControllerTest {
             tagged.add(d.mutate().metadata(m).build());
         }
         staging.writeDocuments(tagged);
+        String fp = com.shravan.jcode_intelligence.enrichment.WorkspaceFingerprint.compute(srcDir).fingerprint();
+        staging.setProvenance(new com.shravan.jcode_intelligence.model.enrichment.Stage1Provenance(
+                gen, srcType, srcLocation, gitBranch, commitSha, fp, 1, Instant.now()));
         luceneStore.publishGeneration(staging);
-        stateStore.recordStage1Published(repoId, gen, srcType, srcLocation, gitBranch, commitSha);
+        stateStore.recordStage1Published(repoId, gen, srcType, srcLocation, gitBranch, commitSha, fp);
         return gen;
     }
 
@@ -309,6 +312,7 @@ class EnrichmentControllerTest {
                 r.sourceLocation = (String) args[3];
                 r.gitBranch = (String) args[4];
                 r.commitSha = (String) args[5];
+                r.workspaceFingerprint = args.length > 6 ? (String) args[6] : null;
                 r.enrichmentStatus = "ABSENT";
                 r.attemptStatus = "IDLE";
                 r.attemptError = null;
@@ -450,6 +454,7 @@ class EnrichmentControllerTest {
                     when(rs.getString("source_location")).thenReturn(r.sourceLocation);
                     when(rs.getString("git_branch")).thenReturn(r.gitBranch);
                     when(rs.getString("commit_sha")).thenReturn(r.commitSha);
+                    when(rs.getString("workspace_fingerprint")).thenReturn(r.workspaceFingerprint);
                     when(rs.getString("enrichment_status")).thenReturn(r.enrichmentStatus);
                     when(rs.getString("call_sites_generation_id")).thenReturn(r.callSitesGenerationId);
                     when(rs.getString("graph_generation_id")).thenReturn(r.graphGenerationId);
@@ -501,6 +506,7 @@ class EnrichmentControllerTest {
             String sourceLocation;
             String gitBranch;
             String commitSha;
+            String workspaceFingerprint;
             String enrichmentStatus;
             String callSitesGenerationId;
             String graphGenerationId;

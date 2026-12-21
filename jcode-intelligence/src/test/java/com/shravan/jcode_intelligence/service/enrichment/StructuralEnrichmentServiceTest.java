@@ -14,8 +14,10 @@ import com.shravan.jcode_intelligence.dto.response.EnrichResponse;
 import com.shravan.jcode_intelligence.enrichment.RepositoryEnrichmentStateStore;
 import com.shravan.jcode_intelligence.enrichment.Stage1ChunkHydrator;
 import com.shravan.jcode_intelligence.enrichment.ChunkMetadataView;
+import com.shravan.jcode_intelligence.enrichment.WorkspaceFingerprint;
 import com.shravan.jcode_intelligence.exception.EnrichmentGenerationFenceException;
 import com.shravan.jcode_intelligence.exception.EnrichmentNotIndexedException;
+import com.shravan.jcode_intelligence.exception.EnrichmentParityException;
 import com.shravan.jcode_intelligence.exception.EnrichmentSourceException;
 import com.shravan.jcode_intelligence.exception.IndexingConflictException;
 import com.shravan.jcode_intelligence.graph.CodeGraphExtractor;
@@ -62,6 +64,7 @@ import org.springframework.jdbc.core.BatchPreparedStatementSetter;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.ParameterizedPreparedStatementSetter;
 import org.springframework.jdbc.core.RowMapper;
+import java.util.Objects;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.TransactionStatus;
@@ -262,9 +265,11 @@ class StructuralEnrichmentServiceTest {
             verify(graphExtractorSpy, times(9)).extractFromCompilationUnit(any(), any(), any());
             verify(graphExtractorSpy, never()).extractFromFile(any(), any());
 
-            // Now add a syntax-broken file and inject isolated LinkageError in CallSiteExtractor on Caller0.java
+            // Now add a syntax-broken file, re-publish Stage 1 so the tree stays fingerprint-coherent,
+            // and inject isolated LinkageError in CallSiteExtractor on Caller0.java
             clearInvocations(graphExtractorSpy, callSiteExtractorSpy);
             Files.writeString(src.resolve("BrokenSyntax.java"), "package com.acme; public class BrokenSyntax { void bad( ", StandardCharsets.UTF_8);
+            String sparseGen2 = publishStage1LocalRepo(repoId, projectRoot, luceneStore, stateStore, vectorStore);
             doAnswer(inv -> {
                 Path p = inv.getArgument(1);
                 if (p.getFileName().toString().equals("Caller0.java")) {
@@ -275,7 +280,7 @@ class StructuralEnrichmentServiceTest {
 
             EnrichResponse degradedResp = service.enrich(repoId);
             assertEquals("DEGRADED", degradedResp.getStatus());
-            assertEquals(EnrichmentStatus.DEGRADED, stateStore.getEffectiveStatus(repoId, sparseGen));
+            assertEquals(EnrichmentStatus.DEGRADED, stateStore.getEffectiveStatus(repoId, sparseGen2));
             assertTrue(degradedResp.getCallSiteCount() >= 7, "Healthy files must still produce call sites");
             assertTrue(degradedResp.getGraphEdgeCount() > 0, "CodeGraphExtractor must still succeed even on Caller0 LinkageError");
             assertTrue(degradedResp.getMessage().contains("BrokenSyntax.java"),
@@ -649,7 +654,7 @@ class StructuralEnrichmentServiceTest {
                     project.toAbsolutePath().normalize().toString(),
                     null,
                     null,
-                    null,
+                    WorkspaceFingerprint.compute(project).fingerprint(),
                     1,
                     Instant.now()));
             luceneStore.publishGeneration(g2Stage);
@@ -961,9 +966,98 @@ class StructuralEnrichmentServiceTest {
             assertThrows(EnrichmentNotIndexedException.class,
                     () -> service.enrich("jp-gen-mismatch", project),
                     "storedGen with 0 matching vector_store chunks must be rejected instead of adopting unrelated generation rows");
+
+            // Finding 3: expectedSparseGenerationId mismatch rejects legacy adoption BEFORE writing provenance
+            seedLegacyVectorChunks("jp-expected-fence", project, "gen-legacy-real", jdbc);
+            assertThrows(EnrichmentGenerationFenceException.class,
+                    () -> service.enrich("jp-expected-fence", project, "gen-wrong-expected"));
+            assertTrue(stateStore.findByRepositoryId("jp-expected-fence").isEmpty(),
+                    "Legacy adoption must reject expectedSparseGenerationId mismatch before persisting provenance");
+
+            // Finding 6: vector-only retry without --path validates saved sourceLocation against indexed paths
+            seedLegacyVectorChunks("jp-retry-path-check", project, "gen-legacy-path-chk", jdbc);
+            assertEquals("READY", service.enrich("jp-retry-path-check", project).getStatus());
+            Files.deleteIfExists(pkg.resolve("LegacyNull.java"));
+            Files.writeString(pkg.resolve("CompletelyDifferent.java"),
+                    "package com.acme; public class CompletelyDifferent {}", StandardCharsets.UTF_8);
+            assertThrows(EnrichmentParityException.class,
+                    () -> service.enrich("jp-retry-path-check"),
+                    "Vector-only retry without --path must reject mismatched saved sourceLocation just like --path overrides");
         } finally {
             callSiteStore.close();
             luceneStore.close();
+        }
+    }
+
+    @Test
+    @DisplayName("UNMANAGED_NO_MANIFEST with live Lucene CURRENT + legacy vector_store adopts cleanly without false fence failure, and reclaims unowned abandoned BUILDING while preserving READY")
+    void testUnmanagedLiveLuceneAdoptionAndAbandonedBuildingReclamation() throws Exception {
+        Path project = tempDir.resolve("unmanaged-reclaim-proj");
+        Path pkg = project.resolve("src/main/java/com/acme");
+        Files.createDirectories(pkg);
+        Files.writeString(pkg.resolve("ServiceA.java"),
+                "package com.acme; public class ServiceA { public void run() { work(); } private void work() {} }",
+                StandardCharsets.UTF_8);
+
+        RetrievalConfig rc = new RetrievalConfig();
+        rc.setIndexDir(tempDir.resolve("sparse-unmanaged").toString());
+        LuceneDocumentMapper mapper = new LuceneDocumentMapper();
+        LuceneGenerationStore luceneStore = new LuceneGenerationStore(rc, mapper, new LuceneQueryBuilder(rc));
+        CallSiteIndexStore callSiteStore = new CallSiteIndexStore(tempDir.resolve("cs-unmanaged"), luceneStore);
+
+        InMemoryJdbc jdbc = new InMemoryJdbc();
+        RepositoryEnrichmentStateStore stateStore = new RepositoryEnrichmentStateStore(jdbc, noopTxManager());
+        CodeGraphStore graphStore = new CodeGraphStore(jdbc, noopTxManager());
+        graphStore.shutdownSnapshotWarmer();
+        CodeGraphService graphService = new CodeGraphService(new CodeGraphExtractor(), graphStore, luceneStore);
+        Stage1ChunkHydrator hydrator = new Stage1ChunkHydrator(luceneStore, jdbc, new EmbeddingQueueConfig(), mapper, rc);
+
+        StructuralEnrichmentService service = new StructuralEnrichmentService(
+                new RepositoryConcurrencyManager(), stateStore, luceneStore, hydrator,
+                new CallSiteExtractor(), callSiteStore,
+                new CodeGraphExtractor(), graphService,
+                new GitServiceImpl(), new JavaSourceDiscovery(), jdbc, new EmbeddingQueueConfig());
+
+        try {
+            // Finding 2: UNMANAGED_NO_MANIFEST with live Lucene CURRENT + vector_store chunks succeeds cleanly
+            String repoLegacyLucene = "repo-unmanaged-live-lucene";
+            LuceneGenerationStore.StagingSession st = luceneStore.stageGeneration(repoLegacyLucene);
+            String liveGen = st.getGenerationName();
+            st.writeDocuments(List.of(new Document("svc-a-1", "void run() {}", Map.of(
+                    "repositoryId", repoLegacyLucene, "generationId", liveGen,
+                    "filePath", "src/main/java/com/acme/ServiceA.java", "className", "ServiceA",
+                    "elementName", "run", "type", "METHOD", "chunkId", "com.acme.ServiceA::METHOD::run()"))));
+            luceneStore.publishGeneration(st);
+            seedLegacyVectorChunks(repoLegacyLucene, project, liveGen, jdbc);
+
+            EnrichResponse adoptedResp = service.enrich(repoLegacyLucene, project);
+            assertEquals("READY", adoptedResp.getStatus());
+            assertEquals(liveGen, adoptedResp.getSparseGenerationId());
+
+            // Finding 4: Unowned abandoned BUILDING attempt on READY repo is reclaimed (preserving READY), while owned claim returns 409
+            String repoReclaim = "repo-abandoned-reclaim";
+            String managedGen = publishStage1LocalRepo(repoReclaim, project, luceneStore, stateStore, mock(VectorStore.class));
+            assertEquals("READY", service.enrich(repoReclaim).getStatus());
+
+            // Simulate prior attempt that left READY + attemptStatus=BUILDING in DB using an external store instance (no live claim on stateStore)
+            RepositoryEnrichmentStateStore externalStore = new RepositoryEnrichmentStateStore(jdbc, noopTxManager());
+            assertTrue(externalStore.tryMarkBuilding(repoReclaim, managedGen));
+            RepositoryEnrichmentState stuck = stateStore.findByRepositoryId(repoReclaim).orElseThrow();
+            assertEquals(EnrichmentStatus.READY, stuck.enrichmentStatus());
+            assertEquals(EnrichmentAttemptStatus.BUILDING, stuck.attemptStatus());
+
+            // Retry with stateStore reclaims unowned abandoned BUILDING and reaches READY without 409
+            EnrichResponse reclaimedResp = service.enrich(repoReclaim);
+            assertEquals("READY", reclaimedResp.getStatus());
+
+            // Whereas a live in-JVM claim owned by stateStore itself MUST NOT be cleared and throws 409
+            assertTrue(stateStore.tryMarkBuilding(repoReclaim, managedGen));
+            assertThrows(IndexingConflictException.class, () -> service.enrich(repoReclaim));
+            assertTrue(stateStore.markFailed(repoReclaim, managedGen, "cleanup test claim"));
+        } finally {
+            callSiteStore.close();
+            luceneStore.close();
+            graphStore.shutdownSnapshotWarmer();
         }
     }
 
@@ -1280,9 +1374,13 @@ class StructuralEnrichmentServiceTest {
             tagged.add(d.mutate().metadata(m).build());
         }
         staging.writeDocuments(tagged);
+        String fp = WorkspaceFingerprint.compute(projectRoot).fingerprint();
+        staging.setProvenance(new com.shravan.jcode_intelligence.model.enrichment.Stage1Provenance(
+                gen, EnrichmentSourceType.LOCAL, projectRoot.toAbsolutePath().normalize().toString(),
+                null, null, fp, 1, Instant.now()));
         luceneStore.publishGeneration(staging);
         vectorStore.add(tagged);
-        stateStore.recordStage1Published(repoId, gen, EnrichmentSourceType.LOCAL, projectRoot.toString(), null, null);
+        stateStore.recordStage1Published(repoId, gen, EnrichmentSourceType.LOCAL, projectRoot.toString(), null, null, fp);
         return gen;
     }
 
@@ -1338,6 +1436,16 @@ class StructuralEnrichmentServiceTest {
                     if (r == null) {
                         return 0;
                     }
+                    if (sql.contains("AND sparse_generation_id IS NOT DISTINCT FROM ?")) {
+                        String curAttempt = r.attemptStatus != null ? r.attemptStatus : "IDLE";
+                        if (!Objects.equals(args[3], r.sparseGenerationId)
+                                || !Objects.equals(args[4], r.enrichmentStatus)
+                                || !Objects.equals(args[5], r.callSitesGenerationId)
+                                || !Objects.equals(args[6], r.graphGenerationId)
+                                || !Objects.equals(args[7], curAttempt)) {
+                            return 0;
+                        }
+                    }
                     r.sparseGenerationId = (String) args[0];
                     r.sourceType = null;
                     r.sourceLocation = null;
@@ -1354,8 +1462,12 @@ class StructuralEnrichmentServiceTest {
                     r.updatedAt = Instant.now();
                     return 1;
                 }
+                String repo = (String) args[0];
+                if (sql.contains("ON CONFLICT (repository_id) DO NOTHING") && states.containsKey(repo)) {
+                    return 0;
+                }
                 MutableStateRow r = new MutableStateRow();
-                r.repositoryId = (String) args[0];
+                r.repositoryId = repo;
                 r.sparseGenerationId = (String) args[1];
                 r.enrichmentStatus = "PROVENANCE_MISSING";
                 r.lastError = (String) args[2];
@@ -1365,7 +1477,41 @@ class StructuralEnrichmentServiceTest {
                 states.put(r.repositoryId, r);
                 return 1;
             }
+            if (sql.contains("UPDATE repository_enrichment_state")
+                    && sql.contains("enrichment_status = 'ABSENT'")
+                    && sql.contains("AND sparse_generation_id IS NOT DISTINCT FROM ?")) {
+                MutableStateRow r = states.get(args[6]);
+                if (r == null) {
+                    return 0;
+                }
+                String curAttempt = r.attemptStatus != null ? r.attemptStatus : "IDLE";
+                if (!Objects.equals(args[7], r.sparseGenerationId)
+                        || !Objects.equals(args[8], r.enrichmentStatus)
+                        || !Objects.equals(args[9], r.callSitesGenerationId)
+                        || !Objects.equals(args[10], r.graphGenerationId)
+                        || !Objects.equals(args[11], curAttempt)) {
+                    return 0;
+                }
+                r.sparseGenerationId = (String) args[0];
+                r.sourceType = (String) args[1];
+                r.sourceLocation = (String) args[2];
+                r.gitBranch = (String) args[3];
+                r.commitSha = (String) args[4];
+                r.workspaceFingerprint = (String) args[5];
+                r.enrichmentStatus = "ABSENT";
+                r.callSitesGenerationId = null;
+                r.graphGenerationId = null;
+                r.lastError = null;
+                r.attemptStatus = "IDLE";
+                r.attemptError = null;
+                r.startedAt = null;
+                r.updatedAt = Instant.now();
+                return 1;
+            }
             if (sql.contains("INSERT INTO repository_enrichment_state")) {
+                if (sql.contains("ON CONFLICT (repository_id) DO NOTHING") && states.containsKey(args[0])) {
+                    return 0;
+                }
                 MutableStateRow r = new MutableStateRow();
                 r.repositoryId = (String) args[0];
                 r.sparseGenerationId = (String) args[1];
@@ -1413,6 +1559,30 @@ class StructuralEnrichmentServiceTest {
                     return 1;
                 }
                 return 0;
+            }
+            if (sql.contains("AND started_at IS NOT DISTINCT FROM ?") && sql.contains("attempt_status = 'FAILED'")) {
+                MutableStateRow r = states.get(args[2]);
+                if (r == null) {
+                    return 0;
+                }
+                String curAttempt = r.attemptStatus != null ? r.attemptStatus : "IDLE";
+                Timestamp curStarted = r.startedAt != null ? Timestamp.from(r.startedAt) : null;
+                if ((!"BUILDING".equals(r.enrichmentStatus) && !"BUILDING".equals(curAttempt))
+                        || !Objects.equals(args[3], r.sparseGenerationId)
+                        || !Objects.equals(args[4], r.enrichmentStatus)
+                        || !Objects.equals(args[5], curAttempt)
+                        || !Objects.equals(args[6], curStarted)) {
+                    return 0;
+                }
+                boolean alreadyPublished = "READY".equals(r.enrichmentStatus) || "DEGRADED".equals(r.enrichmentStatus);
+                if (!alreadyPublished) {
+                    r.enrichmentStatus = "FAILED";
+                    r.lastError = (String) args[0];
+                }
+                r.attemptStatus = "FAILED";
+                r.attemptError = (String) args[1];
+                r.updatedAt = Instant.now();
+                return 1;
             }
             if (sql.contains("attempt_status = 'FAILED'") && sql.contains("WHERE repository_id = ?")) {
                 MutableStateRow r = states.get(args[2]);

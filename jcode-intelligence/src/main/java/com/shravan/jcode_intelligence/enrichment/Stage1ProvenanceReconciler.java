@@ -3,6 +3,7 @@ package com.shravan.jcode_intelligence.enrichment;
 import com.shravan.jcode_intelligence.model.enrichment.EnrichmentStatus;
 import com.shravan.jcode_intelligence.model.enrichment.RepositoryEnrichmentState;
 import com.shravan.jcode_intelligence.model.enrichment.Stage1Provenance;
+import com.shravan.jcode_intelligence.service.RepositoryConcurrencyManager;
 import com.shravan.jcode_intelligence.sparse.store.LuceneGenerationStore;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -47,13 +48,34 @@ public final class Stage1ProvenanceReconciler {
      * @return number of repositories whose DB state was updated (reconstructed or marked {@code PROVENANCE_MISSING})
      */
     public static int reconcileAll(RepositoryEnrichmentStateStore stateStore, LuceneGenerationStore luceneStore) {
+        return reconcileAll(stateStore, luceneStore, null);
+    }
+
+    /**
+     * Reconciles all repositories that have an active {@code CURRENT} generation in {@code luceneStore},
+     * skipping any repository whose exclusive lock in {@code concurrencyManager} is held by concurrent work.
+     *
+     * @return number of repositories whose DB state was updated (reconstructed or marked {@code PROVENANCE_MISSING})
+     */
+    public static int reconcileAll(RepositoryEnrichmentStateStore stateStore,
+                                   LuceneGenerationStore luceneStore,
+                                   RepositoryConcurrencyManager concurrencyManager) {
         if (stateStore == null || luceneStore == null || !luceneStore.isSparseEnabled()) {
             return 0;
         }
         List<String> repos = luceneStore.listRepositories();
         int updatedCount = 0;
         for (String repoId : repos) {
+            boolean locked = false;
             try {
+                if (concurrencyManager != null) {
+                    if (!concurrencyManager.tryAcquire(repoId)) {
+                        log.debug("Skipping provenance reconciliation for repository '{}': lock held by active indexing/enrichment",
+                                repoId);
+                        continue;
+                    }
+                    locked = true;
+                }
                 ReconcileResult res = reconcileRepository(repoId, stateStore, luceneStore);
                 if (res.outcome() == Outcome.RECONSTRUCTED_FROM_MANIFEST
                         || res.outcome() == Outcome.PROVENANCE_MISSING
@@ -62,6 +84,10 @@ public final class Stage1ProvenanceReconciler {
                 }
             } catch (Exception e) {
                 log.debug("Skipping provenance reconciliation for repository '{}': {}", repoId, e.getMessage());
+            } finally {
+                if (locked) {
+                    concurrencyManager.release(repoId);
+                }
             }
         }
         return updatedCount;
@@ -103,10 +129,28 @@ public final class Stage1ProvenanceReconciler {
                     || !liveGen.equals(stateOpt.get().sparseGenerationId())
                     || stateOpt.get().enrichmentStatus() == EnrichmentStatus.PROVENANCE_MISSING;
             if (needsReconstruct) {
+                Optional<String> currentLive = luceneStore.getCurrentGeneration(repositoryId);
+                if (currentLive.isEmpty() || !liveGen.equals(currentLive.get().trim())) {
+                    RepositoryEnrichmentState latest = stateStore.findByRepositoryId(repositoryId).orElse(null);
+                    return new ReconcileResult(Outcome.ALIGNED,
+                            currentLive.map(String::trim).orElse(liveGen), latest, manifest, null);
+                }
                 log.info("[STAGE-1 PROVENANCE RECOVERY] Reconstructing DB state for '{}' generation '{}' from durable {}",
                         repositoryId, liveGen, LuceneGenerationStore.PROVENANCE_MANIFEST_FILE);
-                stateStore.recordStage1Published(repositoryId, manifest);
+                boolean applied = stateStore.reconstructStage1IfStateUnchanged(
+                        repositoryId, manifest, stateOpt.orElse(null));
                 Optional<RepositoryEnrichmentState> refreshed = stateStore.findByRepositoryId(repositoryId);
+                if (!applied) {
+                    RepositoryEnrichmentState latest = refreshed.orElse(null);
+                    log.debug("[STAGE-1 PROVENANCE RECOVERY] Skipped stale state write for '{}' generation '{}'; concurrent state changed",
+                            repositoryId, liveGen);
+                    return new ReconcileResult(
+                            Outcome.ALIGNED,
+                            latest != null && latest.sparseGenerationId() != null ? latest.sparseGenerationId() : liveGen,
+                            latest,
+                            manifest,
+                            null);
+                }
                 RepositoryEnrichmentState effectiveState = refreshed.orElseGet(() ->
                         new RepositoryEnrichmentState(
                                 repositoryId,
@@ -133,8 +177,17 @@ public final class Stage1ProvenanceReconciler {
                     ? lookup.errorMessage()
                     : ("Invalid Stage 1 provenance manifest for active sparse generation '" + liveGen
                     + "'; re-index Stage 1 to restore provenance.");
-            stateStore.markProvenanceMissing(repositoryId, liveGen, err);
+            boolean applied = stateStore.markProvenanceMissingIfStateUnchanged(
+                    repositoryId, liveGen, err, stateOpt.orElse(null));
             RepositoryEnrichmentState updated = stateStore.findByRepositoryId(repositoryId).orElse(null);
+            if (!applied) {
+                log.debug("[STAGE-1 PROVENANCE RECOVERY] Skipped stale INVALID_MANIFEST write for '{}' generation '{}'; concurrent state changed",
+                        repositoryId, liveGen);
+                return new ReconcileResult(
+                        Outcome.ALIGNED,
+                        updated != null && updated.sparseGenerationId() != null ? updated.sparseGenerationId() : liveGen,
+                        updated, null, null);
+            }
             return new ReconcileResult(Outcome.INVALID_MANIFEST, liveGen, updated, null, err);
         }
 
@@ -147,8 +200,17 @@ public final class Stage1ProvenanceReconciler {
                         + existing.sparseGenerationId() + "'). Re-index Stage 1 to restore source provenance.";
                 log.warn("[STAGE-1 PROVENANCE MISSING] repo='{}' activeSparseGen='{}' priorDbSparseGen='{}': failing closed without copying prior origin",
                         repositoryId, liveGen, existing.sparseGenerationId());
-                stateStore.markProvenanceMissing(repositoryId, liveGen, reason);
+                boolean applied = stateStore.markProvenanceMissingIfStateUnchanged(
+                        repositoryId, liveGen, reason, existing);
                 RepositoryEnrichmentState updated = stateStore.findByRepositoryId(repositoryId).orElse(null);
+                if (!applied) {
+                    log.debug("[STAGE-1 PROVENANCE RECOVERY] Skipped stale PROVENANCE_MISSING write for '{}' generation '{}'; concurrent state changed",
+                            repositoryId, liveGen);
+                    return new ReconcileResult(
+                            Outcome.ALIGNED,
+                            updated != null && updated.sparseGenerationId() != null ? updated.sparseGenerationId() : liveGen,
+                            updated, null, null);
+                }
                 return new ReconcileResult(Outcome.PROVENANCE_MISSING, liveGen, updated, null, reason);
             }
             if (existing.enrichmentStatus() == EnrichmentStatus.PROVENANCE_MISSING) {

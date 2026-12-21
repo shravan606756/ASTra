@@ -1,6 +1,7 @@
 package com.shravan.jcode_intelligence.enrichment;
 
 import com.shravan.jcode_intelligence.graph.CodeGraphStore;
+import com.shravan.jcode_intelligence.service.RepositoryConcurrencyManager;
 import com.shravan.jcode_intelligence.sparse.store.CallSiteIndexStore;
 import com.shravan.jcode_intelligence.sparse.store.LuceneGenerationStore;
 import org.slf4j.Logger;
@@ -43,12 +44,21 @@ public class EnrichmentStartupRecovery {
     private final CodeGraphStore codeGraphStore;
     private final CallSiteIndexStore callSiteIndexStore;
     private final LuceneGenerationStore luceneGenerationStore;
+    private final RepositoryConcurrencyManager repositoryConcurrencyManager;
 
     public EnrichmentStartupRecovery(
             RepositoryEnrichmentStateStore repositoryEnrichmentStateStore,
             CodeGraphStore codeGraphStore,
             CallSiteIndexStore callSiteIndexStore) {
-        this(repositoryEnrichmentStateStore, codeGraphStore, callSiteIndexStore, null);
+        this(repositoryEnrichmentStateStore, codeGraphStore, callSiteIndexStore, null, null);
+    }
+
+    public EnrichmentStartupRecovery(
+            RepositoryEnrichmentStateStore repositoryEnrichmentStateStore,
+            CodeGraphStore codeGraphStore,
+            CallSiteIndexStore callSiteIndexStore,
+            LuceneGenerationStore luceneGenerationStore) {
+        this(repositoryEnrichmentStateStore, codeGraphStore, callSiteIndexStore, luceneGenerationStore, null);
     }
 
     @Autowired
@@ -56,11 +66,13 @@ public class EnrichmentStartupRecovery {
             @Autowired(required = false) RepositoryEnrichmentStateStore repositoryEnrichmentStateStore,
             @Autowired(required = false) CodeGraphStore codeGraphStore,
             @Autowired(required = false) CallSiteIndexStore callSiteIndexStore,
-            @Autowired(required = false) LuceneGenerationStore luceneGenerationStore) {
+            @Autowired(required = false) LuceneGenerationStore luceneGenerationStore,
+            @Autowired(required = false) RepositoryConcurrencyManager repositoryConcurrencyManager) {
         this.repositoryEnrichmentStateStore = repositoryEnrichmentStateStore;
         this.codeGraphStore = codeGraphStore;
         this.callSiteIndexStore = callSiteIndexStore;
         this.luceneGenerationStore = luceneGenerationStore;
+        this.repositoryConcurrencyManager = repositoryConcurrencyManager;
     }
 
     /**
@@ -109,7 +121,7 @@ public class EnrichmentStartupRecovery {
         if (repositoryEnrichmentStateStore != null && luceneGenerationStore != null) {
             try {
                 reconciledProvenance = Stage1ProvenanceReconciler.reconcileAll(
-                        repositoryEnrichmentStateStore, luceneGenerationStore);
+                        repositoryEnrichmentStateStore, luceneGenerationStore, repositoryConcurrencyManager);
             } catch (Exception e) {
                 log.debug("Skipping Stage 1 provenance reconciliation during startup recovery (database not ready): {}",
                         e.getMessage());

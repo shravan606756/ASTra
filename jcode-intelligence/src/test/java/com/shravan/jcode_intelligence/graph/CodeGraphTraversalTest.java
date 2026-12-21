@@ -834,6 +834,54 @@ class CodeGraphTraversalTest {
                 "Source-degree hub damping must attenuate HUB_NODE edge strictly below 0.85 while keeping >= 0.25: " + hubNeighborScore);
     }
 
+    @Test
+    @DisplayName("Production seeds exclude >512 high-weight test neighbors before retention cap while test-only seeds keep test traversal")
+    void testProductionSeedExcludesTestNeighborsBeforeRetentionCap() {
+        List<GraphNodeRecord> allNodes = new ArrayList<>();
+        allNodes.add(node("PROD_SEED", "ProdService", "entry"));
+        allNodes.add(node("PROD_TARGET_A", "ProdWorkerA", "stepA"));
+        allNodes.add(node("PROD_TARGET_B", "ProdWorkerB", "stepB"));
+
+        List<GraphEdgeRecord> allEdges = new ArrayList<>();
+        allEdges.add(edge("e-prod-a", "PROD_SEED", "PROD_TARGET_A", GraphEdgeKind.CALLS, "EXACT", 1, 0.50));
+        allEdges.add(edge("e-prod-b", "PROD_SEED", "PROD_TARGET_B", GraphEdgeKind.CALLS, "EXACT", 1, 0.45));
+
+        for (int i = 0; i < 600; i++) {
+            String tid = String.format("TEST_NEIGHBOR_%03d", i);
+            allNodes.add(new GraphNodeRecord(
+                    REPO, GEN, tid, tid + "::CHUNK", tid + "::LOGICAL", null,
+                    "METHOD", "com.acme", "ProdServiceTest" + i, "testCase" + i, "testCase" + i + "()",
+                    "testCase" + i + "()",
+                    "src/test/java/com/acme/ProdServiceTest" + i + ".java",
+                    1, 10, null, List.of(), List.of("public")));
+            allEdges.add(edge("e-test-" + i, tid, "PROD_SEED", GraphEdgeKind.CALLS, "EXACT", 1, 1.0));
+        }
+
+        Map<String, GraphNodeRecord> nodeById = new HashMap<>();
+        allNodes.forEach(n -> nodeById.put(n.nodeId(), n));
+
+        CodeGraphStore store = new CodeGraphStore(mockParityJdbcTemplate(allNodes, allEdges, nodeById));
+        GraphTraversalOptions opts = new GraphTraversalOptions(
+                1, 0.85, 0.05, 1, 16, 20, 20, EdgeTraversalProfile.BALANCED);
+
+        store.clearCache();
+        List<GraphTraversalHit> uncachedProd = store.traverseGeneration(
+                REPO, GEN, Set.of("PROD_SEED"), List.of(), opts, false);
+        List<GraphTraversalHit> cachedProd = store.traverseGeneration(
+                REPO, GEN, Set.of("PROD_SEED"), List.of(), opts, true);
+
+        Set<String> uncachedIds = uncachedProd.stream().map(GraphTraversalHit::nodeId).collect(java.util.stream.Collectors.toSet());
+        Set<String> cachedIds = cachedProd.stream().map(GraphTraversalHit::nodeId).collect(java.util.stream.Collectors.toSet());
+        assertEquals(Set.of("PROD_TARGET_A", "PROD_TARGET_B"), uncachedIds,
+                "Production neighbors must not be crowded out by >512 high-weight test neighbors");
+        assertEquals(cachedIds, uncachedIds);
+
+        // When only test seeds exist, test exclusion stays inactive and traverses normally
+        List<GraphTraversalHit> testOnlyHits = store.traverseGeneration(
+                REPO, GEN, Set.of("TEST_NEIGHBOR_000"), List.of(), opts, false);
+        assertEquals(List.of("PROD_SEED"), testOnlyHits.stream().map(GraphTraversalHit::nodeId).toList());
+    }
+
     @SuppressWarnings("unchecked")
     private static org.springframework.jdbc.core.JdbcTemplate mockParityJdbcTemplate(
             List<GraphNodeRecord> allNodes,

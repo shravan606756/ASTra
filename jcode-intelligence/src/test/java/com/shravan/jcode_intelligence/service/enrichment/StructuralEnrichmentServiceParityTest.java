@@ -25,6 +25,7 @@ import com.shravan.jcode_intelligence.model.enrichment.EnrichmentAttemptStatus;
 import com.shravan.jcode_intelligence.model.enrichment.EnrichmentSourceType;
 import com.shravan.jcode_intelligence.model.enrichment.EnrichmentStatus;
 import com.shravan.jcode_intelligence.model.enrichment.RepositoryEnrichmentState;
+import com.shravan.jcode_intelligence.model.enrichment.Stage1Provenance;
 import com.shravan.jcode_intelligence.parser.AstVisitor;
 import com.shravan.jcode_intelligence.parser.CallSiteExtractor;
 import com.shravan.jcode_intelligence.parser.CharBasedBudgetEstimator;
@@ -370,6 +371,153 @@ class StructuralEnrichmentServiceParityTest {
             csStore.close();
             luceneStore.close();
             graphStore.shutdownSnapshotWarmer();
+        }
+    }
+
+    @Test
+    @DisplayName("Finding 5: Managed LOCAL generation missing workspaceFingerprint keeps Stage 1 searchable while refusing Stage 2 enrichment")
+    void testManagedLocalWithoutFingerprintRefusesEnrichmentWhileKeepingStage1Searchable() throws Exception {
+        Path project = tempDir.resolve("managed-no-fp-proj");
+        Path pkg = project.resolve("src/main/java/com/acme");
+        Files.createDirectories(pkg);
+        Files.writeString(pkg.resolve("CoreService.java"),
+                "package com.acme; public class CoreService { public void run() {} }", StandardCharsets.UTF_8);
+
+        RetrievalConfig rc = new RetrievalConfig();
+        rc.setIndexDir(tempDir.resolve("sparse-no-fp").toString());
+        rc.setSparseEnabled(true);
+        LuceneDocumentMapper mapper = new LuceneDocumentMapper();
+        LuceneGenerationStore luceneStore = new LuceneGenerationStore(rc, mapper, new LuceneQueryBuilder(rc));
+        CallSiteIndexStore csStore = new CallSiteIndexStore(tempDir.resolve("cs-no-fp"), luceneStore);
+        ParityJdbc jdbc = new ParityJdbc();
+        RepositoryEnrichmentStateStore stateStore = new RepositoryEnrichmentStateStore(jdbc, noopTx());
+        CodeGraphStore graphStore = new CodeGraphStore(jdbc, noopTx());
+        graphStore.shutdownSnapshotWarmer();
+        CodeGraphService graphService = new CodeGraphService(new CodeGraphExtractor(), graphStore, luceneStore);
+        Stage1ChunkHydrator hydrator = new Stage1ChunkHydrator(luceneStore, jdbc, new EmbeddingQueueConfig(), mapper, rc);
+
+        String repoId = "repo-managed-no-fp";
+        try {
+            LuceneGenerationStore.StagingSession stage = luceneStore.stageGeneration(repoId);
+            String gen = stage.getGenerationName();
+            stage.writeDocuments(List.of(new Document("doc-core", "public class CoreService { public void run() {} }", Map.of(
+                    "repositoryId", repoId, "generationId", gen,
+                    "filePath", "src/main/java/com/acme/CoreService.java",
+                    "className", "CoreService", "elementName", "run", "type", "METHOD",
+                    "chunkId", "com.acme.CoreService::METHOD::run()"))));
+            Stage1Provenance noFpManifest = new Stage1Provenance(
+                    gen, EnrichmentSourceType.LOCAL, project.toAbsolutePath().normalize().toString(),
+                    null, null, null, 1, Instant.now());
+            luceneStore.publishGeneration(stage, noFpManifest);
+            stateStore.recordStage1Published(repoId, noFpManifest);
+
+            // Stage 1 remains published & searchable
+            assertEquals(Optional.of(gen), luceneStore.getCurrentGeneration(repoId));
+            assertFalse(luceneStore.search(repoId, "CoreService", 5).isEmpty(),
+                    "Stage 1 must remain searchable when workspaceFingerprint is missing");
+
+            StructuralEnrichmentService service = new StructuralEnrichmentService(
+                    new RepositoryConcurrencyManager(), stateStore, luceneStore, hydrator,
+                    new CallSiteExtractor(), csStore, new CodeGraphExtractor(), graphService,
+                    new GitServiceImpl(), new JavaSourceDiscovery(), jdbc, new EmbeddingQueueConfig());
+
+            EnrichmentParityException ex = assertThrows(EnrichmentParityException.class,
+                    () -> service.enrich(repoId));
+            assertEquals(EnrichmentParityException.ErrorCode.WORKSPACE_MISMATCH, ex.getErrorCode());
+            assertTrue(ex.getMessage().contains("missing a verified workspace fingerprint"));
+            assertFalse(csStore.hasIndex(repoId));
+        } finally {
+            csStore.close();
+            luceneStore.close();
+            graphStore.shutdownSnapshotWarmer();
+        }
+    }
+
+    @Test
+    @DisplayName("Finding 7: Transient mutation read by JavaParserTypeSolver during call.resolve() and restored before worker parse aborts Stage 2 before publication")
+    void testSolverTargetTransientMutationAbortsBeforePublication() throws Exception {
+        Path project = tempDir.resolve("solver-toctou-proj");
+        Path pkg = project.resolve("src/main/java/com/acme");
+        Files.createDirectories(pkg);
+        Path alphaCaller = pkg.resolve("AlphaCaller.java");
+        Path betaTarget = pkg.resolve("BetaTarget.java");
+        String callerSrc = """
+                package com.acme;
+                public class AlphaCaller {
+                    public void invoke() { new BetaTarget().ping(); }
+                }
+                """;
+        String targetOrig = """
+                package com.acme;
+                public class BetaTarget {
+                    public void ping() {}
+                }
+                """;
+        String targetMutated = """
+                package com.acme;
+                public class BetaTarget {
+                    public void ping() { /* transient mutation seen only by solver */ }
+                }
+                """;
+        Files.writeString(alphaCaller, callerSrc, StandardCharsets.UTF_8);
+        Files.writeString(betaTarget, targetOrig, StandardCharsets.UTF_8);
+
+        RetrievalConfig rc = new RetrievalConfig();
+        rc.setIndexDir(tempDir.resolve("sparse-solver-toctou").toString());
+        rc.setSparseEnabled(true);
+        LuceneDocumentMapper mapper = new LuceneDocumentMapper();
+        LuceneGenerationStore luceneStore = new LuceneGenerationStore(rc, mapper, new LuceneQueryBuilder(rc));
+        CallSiteIndexStore csStoreSpy = spy(new CallSiteIndexStore(tempDir.resolve("cs-solver-toctou"), luceneStore));
+        ParityJdbc jdbc = new ParityJdbc();
+        RepositoryEnrichmentStateStore stateStore = new RepositoryEnrichmentStateStore(jdbc, noopTx());
+        CodeGraphStore graphStoreSpy = spy(new CodeGraphStore(jdbc, noopTx()));
+        graphStoreSpy.shutdownSnapshotWarmer();
+        CodeGraphService graphServiceSpy = spy(new CodeGraphService(new CodeGraphExtractor(), graphStoreSpy, luceneStore));
+        Stage1ChunkHydrator hydrator = new Stage1ChunkHydrator(luceneStore, jdbc, new EmbeddingQueueConfig(), mapper, rc);
+
+        IndexingServiceImpl indexer = buildIndexer(jdbc, luceneStore, stateStore);
+        String repoId = "repo-solver-toctou";
+
+        try {
+            assertTrue(indexer.indexProject(project.toString(), repoId) > 0);
+
+            AtomicBoolean mutatedForSolver = new AtomicBoolean(false);
+            StructuralEnrichmentService service = new StructuralEnrichmentService(
+                    new RepositoryConcurrencyManager(), stateStore, luceneStore, hydrator,
+                    new CallSiteExtractor(), csStoreSpy, new CodeGraphExtractor(), graphServiceSpy,
+                    new GitServiceImpl(), new JavaSourceDiscovery(), jdbc, new EmbeddingQueueConfig()) {
+                @Override
+                ParseResult<CompilationUnit> parseWorkerFile(
+                        JavaParser javaParser,
+                        Path workspaceRoot,
+                        Path file,
+                        Map<String, WorkspaceFingerprint.FileEntry> observedDigests) throws IOException {
+                    String name = file.getFileName().toString();
+                    if ("BetaTarget.java".equals(name) && mutatedForSolver.get()) {
+                        // Restore BetaTarget.java before worker parse so observedDigests matches Stage 1
+                        Files.writeString(betaTarget, targetOrig, StandardCharsets.UTF_8);
+                    }
+                    ParseResult<CompilationUnit> res = super.parseWorkerFile(javaParser, workspaceRoot, file, observedDigests);
+                    if ("AlphaCaller.java".equals(name) && mutatedForSolver.compareAndSet(false, true)) {
+                        // Mutate BetaTarget.java before AlphaCaller calls call.resolve()
+                        Files.writeString(betaTarget, targetMutated, StandardCharsets.UTF_8);
+                    }
+                    return res;
+                }
+            };
+
+            EnrichmentParityException ex = assertThrows(EnrichmentParityException.class,
+                    () -> service.enrich(repoId));
+            assertEquals(EnrichmentParityException.ErrorCode.SOURCE_DRIFT_DETECTED, ex.getErrorCode());
+            assertTrue(mutatedForSolver.get());
+            assertFalse(csStoreSpy.hasIndex(repoId));
+            verify(csStoreSpy, never()).publishGeneration(any());
+            verify(graphServiceSpy, never()).completeStage2Publication(any());
+            assertTrue(jdbc.getActiveGraphGens(repoId).isEmpty());
+        } finally {
+            csStoreSpy.close();
+            luceneStore.close();
+            graphStoreSpy.shutdownSnapshotWarmer();
         }
     }
 

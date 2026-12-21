@@ -5,9 +5,12 @@ import com.github.javaparser.ParseResult;
 import com.github.javaparser.ParserConfiguration;
 import com.github.javaparser.ast.CompilationUnit;
 import com.github.javaparser.resolution.TypeSolver;
+import com.github.javaparser.resolution.cache.Cache;
+import com.github.javaparser.resolution.cache.CacheStats;
 import com.github.javaparser.resolution.declarations.ResolvedReferenceTypeDeclaration;
 import com.github.javaparser.resolution.model.SymbolReference;
 import com.github.javaparser.symbolsolver.JavaSymbolSolver;
+import com.github.javaparser.symbolsolver.cache.DefaultCacheStats;
 import com.github.javaparser.symbolsolver.resolution.typesolvers.CombinedTypeSolver;
 import com.github.javaparser.symbolsolver.resolution.typesolvers.JavaParserTypeSolver;
 import com.github.javaparser.symbolsolver.resolution.typesolvers.ReflectionTypeSolver;
@@ -29,6 +32,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletionService;
 import java.util.concurrent.ExecutorCompletionService;
@@ -40,6 +44,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -220,6 +225,17 @@ public final class TypeSolverSupport {
      * threads, so each worker thread must own its own instance.
      */
     public static TypeSolver createTypeSolver(Set<Path> sourceRoots) {
+        return createTypeSolver(sourceRoots, null, null);
+    }
+
+    /**
+     * Builds a dedicated per-worker {@link TypeSolver} wrapped in a bounded cache and,
+     * when {@code solverDigestConsumer} is supplied, records the SHA-256 digest of every
+     * workspace file parsed by {@link JavaParserTypeSolver} while parsing those exact captured bytes.
+     */
+    public static TypeSolver createTypeSolver(Set<Path> sourceRoots,
+                                            Path workspaceRoot,
+                                            Consumer<WorkspaceFingerprint.FileEntry> solverDigestConsumer) {
         ParserConfiguration solverConfig = new ParserConfiguration()
                 .setLanguageLevel(ParserConfiguration.LanguageLevel.JAVA_21);
         CombinedTypeSolver combined = new CombinedTypeSolver();
@@ -227,10 +243,22 @@ public final class TypeSolverSupport {
             long perRootCacheLimit = (sourceRoots.size() > 8)
                     ? Math.max(8L, Math.min(JAVAPARSER_SOLVER_CACHE_LIMIT, 512L / sourceRoots.size()))
                     : JAVAPARSER_SOLVER_CACHE_LIMIT;
+            int cacheMax = (int) Math.max(8L, perRootCacheLimit);
             for (Path root : sourceRoots) {
                 try {
                     if (root != null && Files.isDirectory(root)) {
-                        combined.add(new JavaParserTypeSolver(root, solverConfig, perRootCacheLimit));
+                        if (solverDigestConsumer != null && workspaceRoot != null) {
+                            JavaParser solverParser = new JavaParser(solverConfig);
+                            combined.add(new JavaParserTypeSolver(
+                                    root,
+                                    solverParser,
+                                    new DigestCapturingParsedFilesCache(
+                                            cacheMax, solverParser, workspaceRoot, solverDigestConsumer),
+                                    new BoundedSolverCache<>(cacheMax),
+                                    new BoundedSolverCache<>(cacheMax)));
+                        } else {
+                            combined.add(new JavaParserTypeSolver(root, solverConfig, perRootCacheLimit));
+                        }
                     }
                 } catch (Exception e) {
                     log.debug("Skipping JavaParserTypeSolver for {}: {}", root, e.getMessage());
@@ -240,6 +268,147 @@ public final class TypeSolverSupport {
         // Strictly restrict reflection resolution to JRE types so ASTra's own runtime classpath never leaks into target repos.
         combined.add(new ReflectionTypeSolver(true));
         return new CachingTypeSolver(combined, POSITIVE_TYPE_CACHE_LIMIT, NEGATIVE_TYPE_CACHE_LIMIT);
+    }
+
+    private static final class DigestCapturingParsedFilesCache implements Cache<Path, Optional<CompilationUnit>> {
+        private final BoundedSolverCache<Path, Optional<CompilationUnit>> delegate;
+        private final JavaParser javaParser;
+        private final Path normRoot;
+        private final Consumer<WorkspaceFingerprint.FileEntry> solverDigestConsumer;
+
+        private DigestCapturingParsedFilesCache(int maxEntries,
+                                                JavaParser javaParser,
+                                                Path workspaceRoot,
+                                                Consumer<WorkspaceFingerprint.FileEntry> solverDigestConsumer) {
+            this.delegate = new BoundedSolverCache<>(maxEntries);
+            this.javaParser = javaParser;
+            this.normRoot = workspaceRoot.toAbsolutePath().normalize();
+            this.solverDigestConsumer = solverDigestConsumer;
+        }
+
+        @Override
+        public void put(Path key, Optional<CompilationUnit> value) {
+            delegate.put(key.toAbsolutePath().normalize(), value);
+        }
+
+        @Override
+        public Optional<Optional<CompilationUnit>> get(Path key) {
+            Path absFile = key.toAbsolutePath().normalize();
+            Optional<Optional<CompilationUnit>> cached = delegate.get(absFile);
+            if (cached.isPresent()) {
+                return cached;
+            }
+            if (!Files.exists(absFile) || !Files.isRegularFile(absFile)) {
+                return Optional.empty();
+            }
+            try {
+                byte[] rawBytes = Files.readAllBytes(absFile);
+                if (absFile.startsWith(normRoot)) {
+                    WorkspaceFingerprint.FileEntry entry =
+                            WorkspaceFingerprint.digestBytes(normRoot, absFile, rawBytes);
+                    solverDigestConsumer.accept(entry);
+                }
+                Charset encoding = javaParser.getParserConfiguration().getCharacterEncoding();
+                Optional<CompilationUnit> parsed;
+                synchronized (javaParser) {
+                    try (ByteArrayInputStream bais = new ByteArrayInputStream(rawBytes)) {
+                        parsed = javaParser.parse(bais, encoding).getResult();
+                    }
+                }
+                parsed.ifPresent(cu -> {
+                    cu.setStorage(absFile, encoding);
+                    JavaProjectParser.attachRelativePath(cu, absFile, normRoot);
+                });
+                delegate.put(absFile, parsed);
+                return Optional.of(parsed);
+            } catch (IOException e) {
+                log.debug("Failed captured-bytes parse in JavaParserTypeSolver for {}: {}", absFile, e.getMessage());
+                return Optional.empty();
+            }
+        }
+
+        @Override
+        public void remove(Path key) {
+            delegate.remove(key.toAbsolutePath().normalize());
+        }
+
+        @Override
+        public void removeAll() {
+            delegate.removeAll();
+        }
+
+        @Override
+        public boolean contains(Path key) {
+            return delegate.contains(key.toAbsolutePath().normalize());
+        }
+
+        @Override
+        public long size() {
+            return delegate.size();
+        }
+
+        @Override
+        public boolean isEmpty() {
+            return delegate.isEmpty();
+        }
+
+        @Override
+        public CacheStats stats() {
+            return delegate.stats();
+        }
+    }
+
+    private static final class BoundedSolverCache<K, V> implements Cache<K, V> {
+        private final Map<K, V> map;
+
+        private BoundedSolverCache(int maxEntries) {
+            this.map = new LinkedHashMap<>(16, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<K, V> eldest) {
+                    return size() > maxEntries;
+                }
+            };
+        }
+
+        @Override
+        public void put(K key, V value) {
+            map.put(key, value);
+        }
+
+        @Override
+        public Optional<V> get(K key) {
+            return Optional.ofNullable(map.get(key));
+        }
+
+        @Override
+        public void remove(K key) {
+            map.remove(key);
+        }
+
+        @Override
+        public void removeAll() {
+            map.clear();
+        }
+
+        @Override
+        public boolean contains(K key) {
+            return map.containsKey(key);
+        }
+
+        @Override
+        public long size() {
+            return map.size();
+        }
+
+        @Override
+        public boolean isEmpty() {
+            return map.isEmpty();
+        }
+
+        @Override
+        public CacheStats stats() {
+            return new DefaultCacheStats();
+        }
     }
 
     /**

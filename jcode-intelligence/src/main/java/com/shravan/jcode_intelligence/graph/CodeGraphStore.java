@@ -1928,7 +1928,7 @@ public class CodeGraphStore {
                         batch.add(queued.nodeId());
                     }
                 }
-                loadAdjacencyBatch(repo, gen, options, resolvedSeeds, batch, loadedAdjacencyNodes, incidentEdges, nodeDegrees, testPathByNode);
+                loadAdjacencyBatch(repo, gen, options, resolvedSeeds, batch, loadedAdjacencyNodes, incidentEdges, nodeDegrees, testPathByNode, filterTestNeighbors);
             }
 
             TraversalState current = pq.poll();
@@ -2025,7 +2025,8 @@ public class CodeGraphStore {
                                     Set<String> loadedAdjacencyNodes,
                                     Map<String, List<IncidentEdge>> incidentEdges,
                                     Map<String, Integer> nodeDegrees,
-                                    Map<String, Boolean> testPathByNode) {
+                                    Map<String, Boolean> testPathByNode,
+                                    boolean filterTestNeighbors) {
         if (batch.isEmpty()) {
             return;
         }
@@ -2051,6 +2052,9 @@ public class CodeGraphStore {
                 .thenComparing(ie -> ie.direction() != null ? ie.direction().ordinal() : 0);
 
         int maxRetainedNeighborsPerNode = Math.max(options.maxFanoutPerNode() * 64, 512);
+        // When production seeds filter out test neighbors, avoid capping before test-path filtering
+        // so high-weight test hubs cannot crowd out eligible production neighbors.
+        int scanRetainedLimit = filterTestNeighbors ? Integer.MAX_VALUE : maxRetainedNeighborsPerNode;
         Map<String, Map<String, IncidentEdge>> bestByNodeAndNeighbor = new HashMap<>(batch.size() * 2);
         Map<String, TreeSet<IncidentEdge>> overflowTrees = new HashMap<>();
 
@@ -2065,16 +2069,20 @@ public class CodeGraphStore {
                 return;
             }
             if (batch.contains(edge.sourceNodeId())) {
-                acceptIncidentCandidate(
-                        edge.sourceNodeId(), edge.targetNodeId(), edge, EdgeDirection.OUTGOING,
-                        resolvedSeeds, profile, perNeighborOrder, maxRetainedNeighborsPerNode,
-                        bestByNodeAndNeighbor, overflowTrees);
+                if (!filterTestNeighbors || !Boolean.TRUE.equals(testPathByNode.get(edge.targetNodeId()))) {
+                    acceptIncidentCandidate(
+                            edge.sourceNodeId(), edge.targetNodeId(), edge, EdgeDirection.OUTGOING,
+                            resolvedSeeds, profile, perNeighborOrder, scanRetainedLimit,
+                            bestByNodeAndNeighbor, overflowTrees);
+                }
             }
             if (batch.contains(edge.targetNodeId())) {
-                acceptIncidentCandidate(
-                        edge.targetNodeId(), edge.sourceNodeId(), edge, EdgeDirection.INCOMING,
-                        resolvedSeeds, profile, perNeighborOrder, maxRetainedNeighborsPerNode,
-                        bestByNodeAndNeighbor, overflowTrees);
+                if (!filterTestNeighbors || !Boolean.TRUE.equals(testPathByNode.get(edge.sourceNodeId()))) {
+                    acceptIncidentCandidate(
+                            edge.targetNodeId(), edge.sourceNodeId(), edge, EdgeDirection.INCOMING,
+                            resolvedSeeds, profile, perNeighborOrder, scanRetainedLimit,
+                            bestByNodeAndNeighbor, overflowTrees);
+                }
             }
         };
 
@@ -2110,20 +2118,51 @@ public class CodeGraphStore {
             }
         }
 
+        if (filterTestNeighbors) {
+            Set<String> allCandidateNeighbors = new LinkedHashSet<>();
+            for (String loadedNode : batch) {
+                Map<String, IncidentEdge> map = bestByNodeAndNeighbor.get(loadedNode);
+                if (map != null) {
+                    allCandidateNeighbors.addAll(map.keySet());
+                }
+            }
+            loadNodeTestPathsBatch(repo, gen, allCandidateNeighbors, testPathByNode);
+        }
+
         Set<String> candidateNeighbors = new LinkedHashSet<>();
         for (String loadedNode : batch) {
-            TreeSet<IncidentEdge> ordered = overflowTrees.get(loadedNode);
             List<IncidentEdge> retained;
-            if (ordered != null) {
-                retained = List.copyOf(ordered);
-            } else {
+            if (filterTestNeighbors) {
                 Map<String, IncidentEdge> map = bestByNodeAndNeighbor.get(loadedNode);
                 if (map == null || map.isEmpty()) {
                     retained = List.of();
                 } else {
-                    List<IncidentEdge> sorted = new ArrayList<>(map.values());
-                    sorted.sort(perNeighborOrder);
-                    retained = List.copyOf(sorted);
+                    List<IncidentEdge> eligible = new ArrayList<>(map.size());
+                    for (IncidentEdge ie : map.values()) {
+                        if (!isNodeTestPath(ie.neighborNodeId(), null, testPathByNode)) {
+                            eligible.add(ie);
+                        }
+                    }
+                    eligible.sort(perNeighborOrder);
+                    if (eligible.size() > maxRetainedNeighborsPerNode) {
+                        retained = List.copyOf(eligible.subList(0, maxRetainedNeighborsPerNode));
+                    } else {
+                        retained = List.copyOf(eligible);
+                    }
+                }
+            } else {
+                TreeSet<IncidentEdge> ordered = overflowTrees.get(loadedNode);
+                if (ordered != null) {
+                    retained = List.copyOf(ordered);
+                } else {
+                    Map<String, IncidentEdge> map = bestByNodeAndNeighbor.get(loadedNode);
+                    if (map == null || map.isEmpty()) {
+                        retained = List.of();
+                    } else {
+                        List<IncidentEdge> sorted = new ArrayList<>(map.values());
+                        sorted.sort(perNeighborOrder);
+                        retained = List.copyOf(sorted);
+                    }
                 }
             }
             if (!retained.isEmpty()) {
@@ -2144,7 +2183,9 @@ public class CodeGraphStore {
         if (!missingDegreeNodes.isEmpty()) {
             loadNodeDegreesBatch(repo, gen, options.maxTier(), missingDegreeNodes, nodeDegrees);
         }
-        loadNodeTestPathsBatch(repo, gen, candidateNeighbors, testPathByNode);
+        if (!filterTestNeighbors) {
+            loadNodeTestPathsBatch(repo, gen, candidateNeighbors, testPathByNode);
+        }
     }
 
     private static void acceptIncidentCandidate(String loadedNodeId,

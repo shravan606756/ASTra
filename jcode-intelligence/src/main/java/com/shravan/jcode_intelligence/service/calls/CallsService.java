@@ -240,64 +240,66 @@ public class CallsService {
         if (inspection != null && inspection.status() == CallSiteIndexStore.IndexStatus.LEGACY_INDEX) {
             return null;
         }
-        if (inspection != null && inspection.status() == CallSiteIndexStore.IndexStatus.ENRICHMENT_REQUIRED) {
-            return inspection.message();
-        }
         String liveSparseGen = resolveLiveSparseGeneration(repoId);
+        java.util.Optional<RepositoryEnrichmentState> stateOpt = java.util.Optional.empty();
+        EnrichmentStatus effectiveStatus = null;
+        boolean stateQueriedSuccessfully = false;
         if (repositoryEnrichmentStateStore != null) {
             try {
-                java.util.Optional<RepositoryEnrichmentState> stateOpt =
-                        repositoryEnrichmentStateStore.findByRepositoryId(repoId.trim());
+                stateOpt = repositoryEnrichmentStateStore.findByRepositoryId(repoId.trim());
                 if (stateOpt.isPresent()) {
-                    RepositoryEnrichmentState state = stateOpt.get();
-                    boolean sameGeneration = (liveSparseGen == null || liveSparseGen.isBlank())
-                            || liveSparseGen.equals(state.sparseGenerationId());
-                    EnrichmentStatus effectiveStatus = repositoryEnrichmentStateStore.getEffectiveStatus(
+                    effectiveStatus = repositoryEnrichmentStateStore.getEffectiveStatus(
                             repoId.trim(), liveSparseGen);
-                    if (!sameGeneration) {
-                        // A Stage 1 re-index advanced sparse_generation_id without Stage 2 being built for it yet
-                        if (effectiveStatus == EnrichmentStatus.PROVENANCE_MISSING) {
-                            return "Stage 1 source provenance is missing for repository '" + repoId
-                                    + "'. Re-index Stage 1 to restore provenance.";
-                        }
-                        if (effectiveStatus == EnrichmentStatus.ABSENT
-                                || effectiveStatus == EnrichmentStatus.FAILED
-                                || effectiveStatus == EnrichmentStatus.BUILDING) {
-                            return "Call-site index has not been built for repository '" + repoId
-                                    + "'. Run structural enrichment first.";
-                        }
-                        // Otherwise state still claims READY/DEGRADED for a different sparseGenerationId -> genuine mismatch
-                        return null;
-                    }
                     if (effectiveStatus == EnrichmentStatus.PROVENANCE_MISSING) {
                         return "Stage 1 source provenance is missing for repository '" + repoId
                                 + "'. Re-index Stage 1 to restore provenance.";
                     }
+                }
+                stateQueriedSuccessfully = true;
+            } catch (Exception e) {
+                log.debug("Unable to check RepositoryEnrichmentStateStore during CallsService lookup for '{}': {}",
+                        repoId, e.getMessage());
+            }
+        }
+        if (inspection != null && inspection.status() == CallSiteIndexStore.IndexStatus.ENRICHMENT_REQUIRED) {
+            return inspection.message();
+        }
+        if (stateQueriedSuccessfully) {
+            if (stateOpt.isPresent()) {
+                RepositoryEnrichmentState state = stateOpt.get();
+                boolean sameGeneration = (liveSparseGen == null || liveSparseGen.isBlank())
+                        || liveSparseGen.equals(state.sparseGenerationId());
+                if (!sameGeneration) {
                     if (effectiveStatus == EnrichmentStatus.ABSENT
                             || effectiveStatus == EnrichmentStatus.FAILED
                             || effectiveStatus == EnrichmentStatus.BUILDING) {
                         return "Call-site index has not been built for repository '" + repoId
                                 + "'. Run structural enrichment first.";
                     }
-                    if (state.callSitesGenerationId() == null || state.callSitesGenerationId().isBlank()) {
-                        return "Call-site index has not been built for repository '" + repoId
-                                + "'. Run structural enrichment first.";
-                    }
-                    if (inspection != null && inspection.isReady()
-                            && state.sparseGenerationId() != null && inspection.sparseGenerationId() != null
-                            && !state.sparseGenerationId().equals(inspection.sparseGenerationId())) {
-                        return "Call-site index generation (" + inspection.sparseGenerationId()
-                                + ") is out of sync with enriched generation (" + state.sparseGenerationId()
-                                + ") for repository '" + repoId + "'. Run structural enrichment first.";
-                    }
-                } else if (liveSparseGen != null && !liveSparseGen.isBlank()
-                        && (inspection == null || !inspection.isReady())) {
+                    // Otherwise state still claims READY/DEGRADED for a different sparseGenerationId -> genuine mismatch
+                    return null;
+                }
+                if (effectiveStatus == EnrichmentStatus.ABSENT
+                        || effectiveStatus == EnrichmentStatus.FAILED
+                        || effectiveStatus == EnrichmentStatus.BUILDING) {
                     return "Call-site index has not been built for repository '" + repoId
                             + "'. Run structural enrichment first.";
                 }
-            } catch (Exception e) {
-                log.debug("Unable to check RepositoryEnrichmentStateStore during CallsService lookup for '{}': {}",
-                        repoId, e.getMessage());
+                if (state.callSitesGenerationId() == null || state.callSitesGenerationId().isBlank()) {
+                    return "Call-site index has not been built for repository '" + repoId
+                            + "'. Run structural enrichment first.";
+                }
+                if (inspection != null && inspection.isReady()
+                        && state.sparseGenerationId() != null && inspection.sparseGenerationId() != null
+                        && !state.sparseGenerationId().equals(inspection.sparseGenerationId())) {
+                    return "Call-site index generation (" + inspection.sparseGenerationId()
+                            + ") is out of sync with enriched generation (" + state.sparseGenerationId()
+                            + ") for repository '" + repoId + "'. Run structural enrichment first.";
+                }
+            } else if (liveSparseGen != null && !liveSparseGen.isBlank()
+                    && (inspection == null || !inspection.isReady())) {
+                return "Call-site index has not been built for repository '" + repoId
+                        + "'. Run structural enrichment first.";
             }
         }
         return null;

@@ -1141,7 +1141,8 @@ class CallsFeatureIntegrationTest {
                 if (sql.contains("INSERT INTO repository_enrichment_state")) {
                     stateRowHolder.put((String) args[0], new Object[]{
                             args[0], args[1], args[2], args[3], args[4], args[5],
-                            "ABSENT", null, null, null, null, java.sql.Timestamp.from(java.time.Instant.now()), "IDLE", null});
+                            "ABSENT", null, null, null, null, java.sql.Timestamp.from(java.time.Instant.now()), "IDLE", null,
+                            args.length > 6 ? args[6] : null});
                     return 1;
                 }
                 if (sql.contains("attempt_status = 'BUILDING'") && sql.contains("WHERE repository_id = ?")) {
@@ -1206,6 +1207,7 @@ class CallsFeatureIntegrationTest {
                     when(rs.getString("source_location")).thenReturn((String) r[3]);
                     when(rs.getString("git_branch")).thenReturn((String) r[4]);
                     when(rs.getString("commit_sha")).thenReturn((String) r[5]);
+                    when(rs.getString("workspace_fingerprint")).thenReturn((String) r[14]);
                     when(rs.getString("enrichment_status")).thenReturn((String) r[6]);
                     when(rs.getString("call_sites_generation_id")).thenReturn((String) r[7]);
                     when(rs.getString("graph_generation_id")).thenReturn((String) r[8]);
@@ -1807,6 +1809,72 @@ class CallsFeatureIntegrationTest {
             assertEquals("com.example.Sub", rec.receiverTypeFqn(),
                     "Both cheap and non-cheap scopes must record static scope type in receiverTypeFqn");
             assertEquals("Sub", rec.receiverTypeSimple());
+        }
+    }
+
+    @Test
+    @DisplayName("CallsService surfaces PROVENANCE_MISSING Stage 1 re-index guidance before generic ENRICHMENT_REQUIRED while keeping ABSENT guidance intact")
+    void testProvenanceMissingReportedBeforeGenericEnrichmentRequired() throws Exception {
+        RetrievalConfig rc = new RetrievalConfig();
+        rc.setIndexDir(tempDir.resolve("calls-prov-sparse").toString());
+        rc.setSparseEnabled(true);
+        LuceneGenerationStore luceneStore = new LuceneGenerationStore(
+                rc, new LuceneDocumentMapper(), new LuceneQueryBuilder(rc));
+        CallSiteIndexStore csStore = new CallSiteIndexStore(tempDir.resolve("calls-prov-cs"), luceneStore);
+        com.shravan.jcode_intelligence.enrichment.RepositoryEnrichmentStateStore stateStore =
+                mock(com.shravan.jcode_intelligence.enrichment.RepositoryEnrichmentStateStore.class);
+
+        try {
+            // Live sparse index without call sites -> CallSiteIndexStore returns ENRICHMENT_REQUIRED
+            LuceneGenerationStore.StagingSession st = luceneStore.stageGeneration("repo-prov-missing");
+            String sparseGen = st.getGenerationName();
+            st.writeDocuments(List.of(new Document("c1", "void a() {}", java.util.Map.of(
+                    "repositoryId", "repo-prov-missing", "generationId", sparseGen,
+                    "filePath", "src/A.java", "chunkId", "com.acme.A::METHOD::a()"))));
+            luceneStore.publishGeneration(st);
+
+            com.shravan.jcode_intelligence.model.enrichment.RepositoryEnrichmentState pmState =
+                    new com.shravan.jcode_intelligence.model.enrichment.RepositoryEnrichmentState(
+                            "repo-prov-missing", sparseGen, null, null, null, null, null,
+                            com.shravan.jcode_intelligence.model.enrichment.EnrichmentStatus.PROVENANCE_MISSING,
+                            null, null, "Manifest missing", null, java.time.Instant.now());
+            when(stateStore.findByRepositoryId("repo-prov-missing")).thenReturn(java.util.Optional.of(pmState));
+            when(stateStore.getEffectiveStatus("repo-prov-missing", sparseGen))
+                    .thenReturn(com.shravan.jcode_intelligence.model.enrichment.EnrichmentStatus.PROVENANCE_MISSING);
+
+            CallsService service = new CallsService(
+                    csStore, luceneStore, null, null,
+                    new ResponseFormatter(), new IntentRetrievalConfig(), "vector_store", stateStore);
+
+            ChatResponse pmResponse = service.lookup(ChatRequest.forCalls("A.a", "repo-prov-missing"));
+            assertEquals("ENRICHMENT_REQUIRED", pmResponse.getCallLookup().getStatus());
+            assertTrue(pmResponse.getAnswer().contains("Stage 1 source provenance is missing")
+                    && pmResponse.getAnswer().contains("Re-index Stage 1 to restore provenance"),
+                    "PROVENANCE_MISSING must surface Stage 1 re-index guidance, got: " + pmResponse.getAnswer());
+
+            // ABSENT repository keeps ordinary structural enrichment message
+            LuceneGenerationStore.StagingSession stAbs = luceneStore.stageGeneration("repo-absent");
+            String absGen = stAbs.getGenerationName();
+            stAbs.writeDocuments(List.of(new Document("c2", "void b() {}", java.util.Map.of(
+                    "repositoryId", "repo-absent", "generationId", absGen,
+                    "filePath", "src/B.java", "chunkId", "com.acme.B::METHOD::b()"))));
+            luceneStore.publishGeneration(stAbs);
+            com.shravan.jcode_intelligence.model.enrichment.RepositoryEnrichmentState absentState =
+                    new com.shravan.jcode_intelligence.model.enrichment.RepositoryEnrichmentState(
+                            "repo-absent", absGen, null, null, null, null, null,
+                            com.shravan.jcode_intelligence.model.enrichment.EnrichmentStatus.ABSENT,
+                            null, null, null, null, java.time.Instant.now());
+            when(stateStore.findByRepositoryId("repo-absent")).thenReturn(java.util.Optional.of(absentState));
+            when(stateStore.getEffectiveStatus("repo-absent", absGen))
+                    .thenReturn(com.shravan.jcode_intelligence.model.enrichment.EnrichmentStatus.ABSENT);
+
+            ChatResponse absResponse = service.lookup(ChatRequest.forCalls("B.b", "repo-absent"));
+            assertEquals("ENRICHMENT_REQUIRED", absResponse.getCallLookup().getStatus());
+            assertTrue(absResponse.getAnswer().contains("Run structural enrichment first"),
+                    "Ordinarily unenriched ABSENT repo must keep enrichment message, got: " + absResponse.getAnswer());
+        } finally {
+            csStore.close();
+            luceneStore.close();
         }
     }
 

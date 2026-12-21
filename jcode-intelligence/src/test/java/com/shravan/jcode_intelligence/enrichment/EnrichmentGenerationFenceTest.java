@@ -343,8 +343,13 @@ class EnrichmentGenerationFenceTest {
             tagged.add(d.mutate().metadata(m).build());
         }
         session.writeDocuments(tagged);
+        String fp = WorkspaceFingerprint.compute(projectRoot).fingerprint();
+        session.setProvenance(new com.shravan.jcode_intelligence.model.enrichment.Stage1Provenance(
+                gen, EnrichmentSourceType.LOCAL, projectRoot.toAbsolutePath().normalize().toString(),
+                null, revision, fp, 1, Instant.now()));
         luceneStore.publishGeneration(session);
-        stateStore.recordStage1Published(repoId, gen, EnrichmentSourceType.LOCAL, projectRoot.toString(), null, revision);
+        stateStore.recordStage1Published(
+                repoId, gen, EnrichmentSourceType.LOCAL, projectRoot.toString(), null, revision, fp);
         return gen;
     }
 
@@ -382,6 +387,7 @@ class EnrichmentGenerationFenceTest {
                 r.sourceLocation = (String) args[3];
                 r.gitBranch = (String) args[4];
                 r.commitSha = (String) args[5];
+                r.workspaceFingerprint = args.length > 6 ? (String) args[6] : null;
                 r.enrichmentStatus = "ABSENT";
                 r.attemptStatus = "IDLE";
                 r.attemptError = null;
@@ -556,6 +562,7 @@ class EnrichmentGenerationFenceTest {
                     when(rs.getString("source_location")).thenReturn(r.sourceLocation);
                     when(rs.getString("git_branch")).thenReturn(r.gitBranch);
                     when(rs.getString("commit_sha")).thenReturn(r.commitSha);
+                    when(rs.getString("workspace_fingerprint")).thenReturn(r.workspaceFingerprint);
                     when(rs.getString("enrichment_status")).thenReturn(r.enrichmentStatus);
                     when(rs.getString("call_sites_generation_id")).thenReturn(r.callSitesGenerationId);
                     when(rs.getString("graph_generation_id")).thenReturn(r.graphGenerationId);
@@ -610,6 +617,7 @@ class EnrichmentGenerationFenceTest {
             String sourceLocation;
             String gitBranch;
             String commitSha;
+            String workspaceFingerprint;
             String enrichmentStatus;
             String callSitesGenerationId;
             String graphGenerationId;

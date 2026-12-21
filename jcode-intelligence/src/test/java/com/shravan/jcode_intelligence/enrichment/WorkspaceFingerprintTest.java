@@ -121,14 +121,17 @@ class WorkspaceFingerprintTest {
         Files.createDirectories(lfPkg);
         Files.createDirectories(crlfPkg);
 
-        String padding = "a".repeat(8191 - "package com.acme;\n// ".length());
+        String padding = "a".repeat(8190 - "package com.acme;\n// ".length());
         String lfContent = "package com.acme;\n// " + padding + "\npublic class Boundary { void run() {} }\n";
         String crlfContent = lfContent.replace("\n", "\r\n");
+        byte[] crlfBytes = crlfContent.getBytes(StandardCharsets.UTF_8);
+        assertEquals((byte) '\r', crlfBytes[8191], "Target CR must sit at offset 8191 (end of first 8 KB chunk)");
+        assertEquals((byte) '\n', crlfBytes[8192], "Target LF must sit at offset 8192 (start of second 8 KB chunk)");
 
         Path lfFile = lfPkg.resolve("Boundary.java");
         Path crlfFile = crlfPkg.resolve("Boundary.java");
         Files.writeString(lfFile, lfContent, StandardCharsets.UTF_8);
-        Files.writeString(crlfFile, crlfContent, StandardCharsets.UTF_8);
+        Files.write(crlfFile, crlfBytes);
 
         WorkspaceFingerprint.Result lfRes = WorkspaceFingerprint.compute(lfTree);
         WorkspaceFingerprint.Result crlfRes = WorkspaceFingerprint.compute(crlfTree);
@@ -137,6 +140,57 @@ class WorkspaceFingerprintTest {
         WorkspaceFingerprint.Result inMemCrlf = WorkspaceFingerprint.computeFromEntries(
                 List.of(WorkspaceFingerprint.digestBytes(crlfTree, crlfFile, Files.readAllBytes(crlfFile))));
         assertEquals(lfRes.fingerprint(), inMemCrlf.fingerprint());
+
+        // Force exact 8192-byte + 1-byte + tail reads independently of OS buffer sizes
+        java.io.InputStream splitStream = new java.io.InputStream() {
+            private final int[] chunkLimits = {8192, 1};
+            private int pos = 0;
+            private int readIdx = 0;
+
+            @Override
+            public int read() {
+                if (pos >= crlfBytes.length) return -1;
+                return crlfBytes[pos++] & 0xff;
+            }
+
+            @Override
+            public int read(byte[] b, int off, int len) {
+                if (pos >= crlfBytes.length) return -1;
+                int maxChunk = readIdx < chunkLimits.length ? chunkLimits[readIdx++] : len;
+                int toCopy = Math.min(len, Math.min(maxChunk, crlfBytes.length - pos));
+                System.arraycopy(crlfBytes, pos, b, off, toCopy);
+                pos += toCopy;
+                return toCopy;
+            }
+        };
+        WorkspaceFingerprint.FileEntry splitEntry = WorkspaceFingerprint.digestStream(
+                "src/main/java/com/acme/Boundary.java", splitStream, new byte[8192]);
+        assertEquals(lfRes.fingerprint(), WorkspaceFingerprint.computeFromEntries(List.of(splitEntry)).fingerprint());
+    }
+
+    @Test
+    @DisplayName("Relative paths preserve leading and trailing spaces as distinct map keys and accurate file counts")
+    void testPreservesLeadingAndTrailingSpacesInRelativePaths() throws Exception {
+        Path root = tempDir.resolve("space-tree");
+        Path pkg = root.resolve("src/main/java/com/acme");
+        Files.createDirectories(pkg);
+
+        Path plain = pkg.resolve("Sample.java");
+        Path leadingSpace = pkg.resolve(" Sample.java");
+        Path trailingSpace = pkg.resolve("Sample.java ");
+        Files.writeString(plain, "package com.acme; public class Sample {}\n", StandardCharsets.UTF_8);
+        Files.writeString(leadingSpace, "package com.acme; public class Leading {}\n", StandardCharsets.UTF_8);
+        Files.writeString(trailingSpace, "package com.acme; public class Trailing {}\n", StandardCharsets.UTF_8);
+
+        assertEquals("src/main/java/com/acme/Sample.java", WorkspaceFingerprint.normalizeRelativePath(root, plain));
+        assertEquals("src/main/java/com/acme/ Sample.java", WorkspaceFingerprint.normalizeRelativePath(root, leadingSpace));
+        assertEquals("src/main/java/com/acme/Sample.java ", WorkspaceFingerprint.normalizeRelativePath(root, trailingSpace));
+
+        WorkspaceFingerprint.Result computed = WorkspaceFingerprint.computeFromEntries(List.of(
+                WorkspaceFingerprint.digestBytes(root, plain, Files.readAllBytes(plain)),
+                WorkspaceFingerprint.digestBytes(root, leadingSpace, Files.readAllBytes(leadingSpace)),
+                WorkspaceFingerprint.digestBytes(root, trailingSpace, Files.readAllBytes(trailingSpace))));
+        assertEquals(3, computed.fileCount());
     }
 
     private static void writeTree(Path root) throws Exception {

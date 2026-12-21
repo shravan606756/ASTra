@@ -1,5 +1,6 @@
 package com.shravan.jcode_intelligence.service.impl;
 
+import com.shravan.jcode_intelligence.model.enrichment.Stage1Provenance;
 import com.shravan.jcode_intelligence.service.GitService;
 import org.eclipse.jgit.api.CloneCommand;
 import org.eclipse.jgit.api.Git;
@@ -69,6 +70,7 @@ public class GitServiceImpl implements GitService {
      * @throws IOException if cloning fails
      */
     public Path cloneRepository(String gitUrl, String branch, Path tempDir) throws IOException {
+        Stage1Provenance.rejectEmbeddedCredentials(gitUrl);
         long startTime = System.currentTimeMillis();
         String branchDisplay = (branch != null && !branch.isBlank()) ? branch.trim() : "DEFAULT";
         try {

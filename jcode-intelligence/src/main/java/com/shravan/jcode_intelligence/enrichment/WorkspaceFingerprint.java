@@ -142,7 +142,7 @@ public final class WorkspaceFingerprint {
             throw new IllegalArgumentException(
                     "Indexable file '" + absFile + "' lies outside workspace root '" + absRoot + "'");
         }
-        String rel = absRoot.relativize(absFile).toString().replace('\\', '/').trim();
+        String rel = absRoot.relativize(absFile).toString().replace('\\', '/');
         while (rel.startsWith("/")) {
             rel = rel.substring(1);
         }
@@ -153,13 +153,17 @@ public final class WorkspaceFingerprint {
     }
 
     private static FileEntry digestStreaming(String relPath, Path file, byte[] buffer) throws IOException {
-        CanonicalHasher hasher = new CanonicalHasher();
         try (InputStream in = Files.newInputStream(file)) {
-            int read;
-            while ((read = in.read(buffer)) != -1) {
-                if (read > 0) {
-                    hasher.update(buffer, 0, read);
-                }
+            return digestStream(relPath, in, buffer);
+        }
+    }
+
+    static FileEntry digestStream(String relPath, InputStream in, byte[] buffer) throws IOException {
+        CanonicalHasher hasher = new CanonicalHasher();
+        int read;
+        while ((read = in.read(buffer)) != -1) {
+            if (read > 0) {
+                hasher.update(buffer, 0, read);
             }
         }
         return hasher.finish(relPath);

@@ -1,6 +1,9 @@
 package com.shravan.jcode_intelligence.model.enrichment;
 
+import java.net.URI;
 import java.time.Instant;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Immutable durable Stage 1 source provenance manifest stored inside a Lucene
@@ -16,6 +19,11 @@ public record Stage1Provenance(
         int indexedFileCount,
         Instant createdAt
 ) {
+    private static final Pattern AUTHORITY_USERINFO_PATTERN =
+            Pattern.compile("^[a-zA-Z][a-zA-Z0-9+.-]*://([^/?#]+)@[^/?#]+");
+    private static final Pattern SCP_USERINFO_PATTERN =
+            Pattern.compile("^[^/\\\\:@\\s]+@[^:/\\\\\\s]+:.*");
+
     public Stage1Provenance {
         sparseGenerationId = trimToNull(sparseGenerationId);
         location = trimToNull(location);
@@ -25,6 +33,47 @@ public record Stage1Provenance(
         if (indexedFileCount < 0) {
             throw new IllegalArgumentException("indexedFileCount must not be negative");
         }
+    }
+
+    /**
+     * Validates that {@code gitUrl} does not embed userinfo credentials (`user@` or `user:token@`)
+     * before cloning or persisting provenance manifests.
+     */
+    public static void rejectEmbeddedCredentials(String gitUrl) {
+        String trimmed = trimToNull(gitUrl);
+        if (trimmed == null) {
+            return;
+        }
+        if (containsEmbeddedCredentials(trimmed)) {
+            throw new IllegalArgumentException(
+                    "Git URL must not contain embedded credentials or userinfo; use a credential-free URL.");
+        }
+    }
+
+    /**
+     * Returns {@code true} when {@code gitUrl} embeds authority userinfo or SCP-style {@code user@host:} syntax.
+     */
+    public static boolean containsEmbeddedCredentials(String gitUrl) {
+        String trimmed = trimToNull(gitUrl);
+        if (trimmed == null) {
+            return false;
+        }
+        if (SCP_USERINFO_PATTERN.matcher(trimmed).matches()) {
+            return true;
+        }
+        Matcher auth = AUTHORITY_USERINFO_PATTERN.matcher(trimmed);
+        if (auth.find()) {
+            return true;
+        }
+        try {
+            URI parsed = URI.create(trimmed);
+            if (parsed.getRawUserInfo() != null) {
+                return true;
+            }
+        } catch (IllegalArgumentException ignored) {
+            // Covered by authority/SCP patterns above for non-strict URIs
+        }
+        return false;
     }
 
     /**
@@ -47,6 +96,7 @@ public record Stage1Provenance(
                 throw new IllegalArgumentException(
                         "Non-legacy GIT Stage1Provenance requires a non-blank location");
             }
+            rejectEmbeddedCredentials(location);
             if (commitSha == null) {
                 throw new IllegalArgumentException(
                         "Non-legacy GIT Stage1Provenance requires a non-blank commitSha");

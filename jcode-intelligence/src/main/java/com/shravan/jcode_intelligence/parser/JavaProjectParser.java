@@ -3,21 +3,76 @@ package com.shravan.jcode_intelligence.parser;
 import com.github.javaparser.JavaParser;
 import com.github.javaparser.ParseResult;
 import com.github.javaparser.ast.CompilationUnit;
+import com.shravan.jcode_intelligence.enrichment.WorkspaceFingerprint;
 import com.shravan.jcode_intelligence.model.CodeChunk;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.nio.charset.Charset;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 @Component
 public class JavaProjectParser {
 
     private static final Logger log = LoggerFactory.getLogger(JavaProjectParser.class);
+
+    private static final ThreadLocal<DigestCaptureScope> ACTIVE_DIGEST_CAPTURE = new ThreadLocal<>();
+
+    /**
+     * Scoped capture collecting SHA-256 digests of the exact source bytes fed to {@link JavaParser}
+     * without storing file payloads in heap or retaining a second directory pass.
+     */
+    public static final class DigestCaptureScope implements AutoCloseable {
+        private final DigestCaptureScope previous;
+        private final Map<String, WorkspaceFingerprint.FileEntry> entries = new LinkedHashMap<>();
+        private boolean invoked = false;
+
+        private DigestCaptureScope(DigestCaptureScope previous) {
+            this.previous = previous;
+        }
+
+        void record(Path projectRoot, Path absFile, byte[] rawBytes) {
+            invoked = true;
+            if (projectRoot != null && absFile != null && rawBytes != null) {
+                WorkspaceFingerprint.FileEntry entry = WorkspaceFingerprint.digestBytes(projectRoot, absFile, rawBytes);
+                entries.put(entry.relativePath(), entry);
+            }
+        }
+
+        void markInvoked() {
+            invoked = true;
+        }
+
+        public boolean wasInvoked() {
+            return invoked;
+        }
+
+        public Collection<WorkspaceFingerprint.FileEntry> entries() {
+            return entries.values();
+        }
+
+        @Override
+        public void close() {
+            ACTIVE_DIGEST_CAPTURE.set(previous);
+        }
+    }
+
+    public static DigestCaptureScope captureFileDigests() {
+        DigestCaptureScope prev = ACTIVE_DIGEST_CAPTURE.get();
+        DigestCaptureScope scope = new DigestCaptureScope(prev);
+        ACTIVE_DIGEST_CAPTURE.set(scope);
+        return scope;
+    }
 
     private final JavaParser javaParser;
     private final AstVisitor visitor;
@@ -108,17 +163,44 @@ public class JavaProjectParser {
             return chunks;
         }
 
+        DigestCaptureScope captureScope = ACTIVE_DIGEST_CAPTURE.get();
+        if (captureScope != null) {
+            captureScope.markInvoked();
+        }
+        Path normRoot = projectRoot != null ? projectRoot.toAbsolutePath().normalize() : null;
+        Charset encoding = javaParser.getParserConfiguration() != null
+                ? javaParser.getParserConfiguration().getCharacterEncoding()
+                : java.nio.charset.StandardCharsets.UTF_8;
+
         for (Path path : files) {
             try {
-                ParseResult<CompilationUnit> result = javaParser.parse(path);
-                if (result.isSuccessful() && result.getResult().isPresent()) {
+                Path absPath = path.toAbsolutePath().normalize();
+                ParseResult<CompilationUnit> result;
+                if (Files.isRegularFile(absPath)) {
+                    byte[] rawBytes = Files.readAllBytes(absPath);
+                    if (captureScope != null) {
+                        captureScope.record(normRoot, absPath, rawBytes);
+                    }
+                    try (ByteArrayInputStream bais = new ByteArrayInputStream(rawBytes)) {
+                        result = javaParser.parse(bais, encoding);
+                    }
+                    if (result != null && result.getResult().isPresent()) {
+                        result.getResult().get().setStorage(absPath, encoding);
+                    }
+                } else {
+                    result = javaParser.parse(path);
+                }
+                if (result != null && result.isSuccessful() && result.getResult().isPresent()) {
                     CompilationUnit cu = result.getResult().get();
-                    attachRelativePath(cu, path, projectRoot);
+                    if (cu.getStorage().isEmpty()) {
+                        cu.setStorage(absPath, encoding);
+                    }
+                    attachRelativePath(cu, absPath, projectRoot);
                     List<CodeChunk> fileChunks = new ArrayList<>();
                     visitor.visit(cu, fileChunks);
                     chunks.addAll(fileChunks);
                 } else {
-                    log.error("Failed to parse file: {} | Problems: {}", path, result.getProblems());
+                    log.error("Failed to parse file: {} | Problems: {}", path, result != null ? result.getProblems() : "null");
                 }
             } catch (Exception e) {
                 log.error("Exception parsing file: {}", path, e);

@@ -240,6 +240,7 @@ public class LuceneGenerationStore implements AutoCloseable {
         private final AtomicBoolean isClosed = new AtomicBoolean(false);
         private final AtomicInteger stagedDocsCount = new AtomicInteger(0);
         private final AtomicBoolean currentPointerCommitted = new AtomicBoolean(false);
+        private final AtomicBoolean provenanceManifestPersisted = new AtomicBoolean(false);
         private volatile Stage1Provenance provenance;
 
         public StagingSession(String repositoryId, String generationName, Path stagingDir,
@@ -297,6 +298,14 @@ public class LuceneGenerationStore implements AutoCloseable {
 
         public void setProvenance(Stage1Provenance provenance) {
             this.provenance = provenance;
+        }
+
+        public boolean isProvenanceManifestPersisted() {
+            return provenanceManifestPersisted.get();
+        }
+
+        void markProvenanceManifestPersisted() {
+            provenanceManifestPersisted.set(true);
         }
 
         public void writeDocuments(List<Document> documents) throws IOException {
@@ -377,6 +386,21 @@ public class LuceneGenerationStore implements AutoCloseable {
     }
 
     /**
+     * Validates and writes/fsyncs {@code provenance.json} into the staged generation directory
+     * without promoting {@code CURRENT} yet.
+     */
+    public void stageProvenance(StagingSession session, Stage1Provenance provenance) throws IOException {
+        Objects.requireNonNull(session, "session must not be null");
+        Objects.requireNonNull(provenance, "provenance must not be null");
+        provenance.validateForPublication(session.getGenerationName());
+        synchronized (getRepoLock(session.getRepositoryId())) {
+            writeProvenanceManifest(session.getStagingDir(), provenance);
+        }
+        session.setProvenance(provenance);
+        session.markProvenanceManifestPersisted();
+    }
+
+    /**
      * Commits the staging session, writes &amp; fsyncs its durable {@code provenance.json} manifest,
      * and only then atomically flips {@code CURRENT} to this generation.
      */
@@ -411,7 +435,10 @@ public class LuceneGenerationStore implements AutoCloseable {
             Stage1Provenance provenance = session.getProvenance();
             if (provenance != null) {
                 provenance.validateForPublication(session.getGenerationName());
-                writeProvenanceManifest(session.getStagingDir(), provenance);
+                if (!session.isProvenanceManifestPersisted()) {
+                    writeProvenanceManifest(session.getStagingDir(), provenance);
+                    session.markProvenanceManifestPersisted();
+                }
             }
 
             // Write generation manifest before pointing CURRENT to it

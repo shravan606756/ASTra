@@ -58,6 +58,7 @@ import org.springframework.jdbc.core.BatchPreparedStatementSetter;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.ParameterizedPreparedStatementSetter;
 import org.springframework.jdbc.core.RowMapper;
+import java.util.Objects;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.TransactionStatus;
@@ -82,6 +83,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -332,12 +334,15 @@ class EnrichmentProvenanceDurabilityTest {
             EnrichResponse ready1 = enrichService.enrich(repoId);
             assertEquals("READY", ready1.getStatus());
 
-            // Simulate failure after G2 docs are staged when writing/fsyncing G2 provenance.json (before CURRENT flip)
+            // Simulate failure after G2 docs are staged when writing/fsyncing G2 provenance.json (before STEP 5 vector deletion & CURRENT flip)
             Files.writeString(pkg.resolve("Core.java"),
                     "package com.acme; public class Core { public void ping2() { pong(); } private void pong() {} }",
                     StandardCharsets.UTF_8);
+            jdbc.vectorDeletes.set(0);
             failManifestWrite.set(true);
             assertThrows(RuntimeException.class, () -> indexer.indexProject(project.toString(), repoId));
+            assertEquals(0, jdbc.vectorDeletes.get(),
+                    "Live G1 vectors must NOT be deleted when staging G2 provenance.json fails");
 
             // Also run startup recovery cleanly
             failManifestWrite.set(false);
@@ -508,6 +513,184 @@ class EnrichmentProvenanceDurabilityTest {
         }
     }
 
+    @Test
+    @DisplayName("Startup provenance reconciliation skips locked repos and refuses CAS overwrite of concurrent READY state")
+    void testStartupReconciliationSkipsLockedRepoAndPreservesConcurrentEnrichment() throws Exception {
+        Path project = tempDir.resolve("conc-reconcile-repo");
+        Files.createDirectories(project.resolve("src/main/java/com/acme"));
+        Path src = project.resolve("src/main/java/com/acme/Worker.java");
+        Files.writeString(src, "package com.acme; public class Worker { void run() {} }\n", StandardCharsets.UTF_8);
+
+        RetrievalConfig rc = new RetrievalConfig();
+        rc.setIndexDir(tempDir.resolve("lucene-conc").toString());
+        LuceneQueryBuilder qb = new LuceneQueryBuilder(rc);
+        LuceneGenerationStore luceneStore = new LuceneGenerationStore(rc, new LuceneDocumentMapper(), qb);
+        CallSiteIndexStore csStore = new CallSiteIndexStore(tempDir.resolve("cs-conc"), luceneStore);
+        DurabilityJdbc jdbc = new DurabilityJdbc();
+        RepositoryEnrichmentStateStore stateStore = new RepositoryEnrichmentStateStore(jdbc, noopTx());
+        CodeGraphStore graphStore = new CodeGraphStore(jdbc, noopTx());
+        graphStore.shutdownSnapshotWarmer();
+        RepositoryConcurrencyManager concurrencyManager = new RepositoryConcurrencyManager();
+
+        String repoId = "conc-reconcile-repo";
+        try {
+            Stage1Provenance prov = new Stage1Provenance(
+                    "placeholder", EnrichmentSourceType.LOCAL, project.toString(), null, null, null, 1, Instant.now());
+            LuceneGenerationStore.StagingSession g1Stage = luceneStore.stageGeneration(repoId);
+            String g1 = g1Stage.getGenerationName();
+            Stage1Provenance prov1 = new Stage1Provenance(
+                    g1, prov.sourceType(), prov.location(), null, null, null, 1, Instant.now());
+            g1Stage.writeDocuments(List.of(new Document("w1", "void run() {}", Map.of(
+                    "repositoryId", repoId, "generationId", g1,
+                    "filePath", "src/main/java/com/acme/Worker.java", "className", "Worker",
+                    "elementName", "run", "type", "METHOD", "chunkId", "com.acme.Worker::METHOD::run()"))));
+            g1Stage.setProvenance(prov1);
+            luceneStore.publishGeneration(g1Stage);
+
+            // 1. When concurrent enrichment holds the repo lock, startup recovery skips reconciliation cleanly
+            assertTrue(concurrencyManager.tryAcquire(repoId));
+            try {
+                EnrichmentStartupRecovery recovery = new EnrichmentStartupRecovery(
+                        stateStore, graphStore, csStore, luceneStore, concurrencyManager);
+                EnrichmentStartupRecovery.RecoverySummary summary = recovery.recoverOnStartup();
+                assertEquals(0, summary.reconciledProvenanceRepos());
+                assertTrue(stateStore.findByRepositoryId(repoId).isEmpty());
+            } finally {
+                concurrencyManager.release(repoId);
+            }
+
+            // 2. Simulate read-before-write race where concurrent enrichment reaches READY before reconciler's DB write
+            stateStore.recordStage1Published(repoId, prov1);
+            assertTrue(stateStore.tryMarkBuilding(repoId, g1));
+            assertTrue(stateStore.markCompleted(repoId, g1, EnrichmentStatus.READY, "cs-conc-1", "g-conc-1", null));
+
+            RepositoryEnrichmentState staleAbsent = new RepositoryEnrichmentState(
+                    repoId, "prior-old-gen", EnrichmentSourceType.LOCAL, project.toString(), null, null, null,
+                    EnrichmentStatus.ABSENT, null, null, null, null, Instant.now());
+            assertFalse(stateStore.reconstructStage1IfStateUnchanged(repoId, prov1, null));
+            assertFalse(stateStore.reconstructStage1IfStateUnchanged(repoId, prov1, staleAbsent));
+            RepositoryEnrichmentState afterRace = stateStore.findByRepositoryId(repoId).orElseThrow();
+            assertEquals(EnrichmentStatus.READY, afterRace.enrichmentStatus());
+            assertEquals("cs-conc-1", afterRace.callSitesGenerationId());
+            assertEquals("g-conc-1", afterRace.graphGenerationId());
+        } finally {
+            csStore.close();
+            luceneStore.close();
+            graphStore.shutdownSnapshotWarmer();
+        }
+    }
+
+    @Test
+    @DisplayName("Stage 1 derives fingerprints from exact parsed bytes in NORMAL/STREAMING and rejects credential-bearing Git URLs")
+    void testParsedByteFingerprintParityAndCredentialFreeGitUrls() throws Exception {
+        Path project = tempDir.resolve("parsed-bytes-fp");
+        Path pkg = project.resolve("src/main/java/com/acme");
+        Files.createDirectories(pkg);
+        Path usedFile = pkg.resolve("Used.java");
+        Path extraFile = pkg.resolve("Extra.java");
+        String originalUsed = "package com.acme; public class Used { public void run() {} }\n";
+        Files.writeString(usedFile, originalUsed, StandardCharsets.UTF_8);
+        Files.writeString(extraFile, "package com.acme; public class Extra { public void skip() {} }\n", StandardCharsets.UTF_8);
+
+        RetrievalConfig rc = new RetrievalConfig();
+        rc.setIndexDir(tempDir.resolve("sparse-fp-bytes").toString());
+        LuceneDocumentMapper mapper = new LuceneDocumentMapper();
+        LuceneGenerationStore luceneStore = new LuceneGenerationStore(rc, mapper, new LuceneQueryBuilder(rc));
+        DurabilityJdbc jdbc = new DurabilityJdbc();
+        RepositoryEnrichmentStateStore stateStore = new RepositoryEnrichmentStateStore(jdbc, noopTx());
+
+        // 1. Mutate file AFTER JavaProjectParser reads it and BEFORE sparse staging -> fingerprint matches exact parsed bytes!
+        ChunkingConfig cc = new ChunkingConfig();
+        MetadataExtractor me = new MetadataExtractor();
+        CharBasedBudgetEstimator be = new CharBasedBudgetEstimator(cc);
+        JavaProjectParser mutatingAfterParse = new JavaProjectParser(
+                new JavaParserConfig().javaParser(),
+                new AstVisitor(new ChunkGenerator(me, new ClassSummaryBuilder(be), new MethodFragmenter(me, be), be))) {
+            @Override
+            public List<CodeChunk> parse(Path root, List<Path> files) {
+                List<CodeChunk> chunks = super.parse(root, files);
+                try {
+                    Files.writeString(usedFile, originalUsed + "\n// mutated post-parse on disk\n", StandardCharsets.UTF_8);
+                } catch (IOException ignored) {
+                }
+                return chunks;
+            }
+        };
+        IndexingServiceImpl normalIndexer = new IndexingServiceImpl(
+                mutatingAfterParse, new DocumentConverter(), mock(VectorStore.class), new GitServiceImpl(), jdbc,
+                new PackageSummaryGenerator(), new IndexingStatisticsCalculator(),
+                new EmbeddingBudgetValidator(be), cc, mock(RepositoryManagementService.class),
+                new RepositoryConcurrencyManager(), null, null, null, null, null,
+                luceneStore, null, null, null, stateStore, null);
+
+        try {
+            assertTrue(normalIndexer.indexProject(project.toString(), "repo-fp-normal-bytes") > 0);
+            Stage1Provenance normalProv = luceneStore.readActiveProvenance("repo-fp-normal-bytes").orElseThrow();
+            WorkspaceFingerprint.Result expectedExactTwoFiles = WorkspaceFingerprint.computeFromEntries(List.of(
+                    WorkspaceFingerprint.digestBytes(project, usedFile, originalUsed.getBytes(StandardCharsets.UTF_8)),
+                    WorkspaceFingerprint.digestBytes(project, extraFile, Files.readAllBytes(extraFile))));
+            assertEquals(expectedExactTwoFiles.fingerprint(), normalProv.workspaceFingerprint(),
+                    "NORMAL Stage 1 fingerprint must reflect exact bytes parsed into chunks, not post-parse disk edits");
+
+            // 2. STREAMING fingerprints only processed eligibleFiles (excluding Extra.java) from exact parsed bytes
+            Files.writeString(usedFile, originalUsed, StandardCharsets.UTF_8);
+            EmbeddingQueue mockQueue = mock(EmbeddingQueue.class);
+            when(mockQueue.getCapacity()).thenReturn(64);
+            when(mockQueue.awaitJobCompletion(anyString(), any(Duration.class))).thenReturn(java.util.Set.of("ok"));
+            when(mockQueue.getPersistedRecordIds(anyString())).thenReturn(java.util.Set.of("ok"));
+            @SuppressWarnings("unchecked")
+            ObjectProvider<EmbeddingModel> modelProvider = mock(ObjectProvider.class);
+            when(modelProvider.getIfAvailable()).thenReturn(mock(EmbeddingModel.class));
+            RepositoryManagementService mockMgmt = mock(RepositoryManagementService.class);
+            when(mockMgmt.getRepositoryVectorIds(anyString())).thenReturn(Collections.emptySet());
+            JavaProjectParser cleanParser = new JavaProjectParser(
+                    new JavaParserConfig().javaParser(),
+                    new AstVisitor(new ChunkGenerator(me, new ClassSummaryBuilder(be), new MethodFragmenter(me, be), be)));
+            StreamingIndexingService streaming = new StreamingIndexingService(
+                    cleanParser, new DocumentConverter(), new EmbeddingBudgetValidator(be), new PackageSummaryGenerator(),
+                    new LargeRepoIndexingConfig(), cc, mockQueue, modelProvider, mockMgmt,
+                    mock(BatchEmbeddingHelper.class), null, luceneStore, null, null, null, stateStore);
+
+            streaming.index("repo-fp-stream-subset", project, List.of(usedFile), "sha-sub",
+                    EnrichmentSourceType.LOCAL, project.toUri().toString(), "main");
+            Stage1Provenance streamProv = luceneStore.readActiveProvenance("repo-fp-stream-subset").orElseThrow();
+            assertEquals(1, streamProv.indexedFileCount(),
+                    "STREAMING must fingerprint only processed eligibleFiles instead of rediscovering directory");
+            assertEquals(WorkspaceFingerprint.compute(project, List.of(usedFile)).fingerprint(), streamProv.workspaceFingerprint());
+
+            // 3. Reject URLs containing embedded userinfo in NORMAL clone path, STREAMING, and Stage1Provenance
+            GitService gitMock = mock(GitService.class);
+            IndexingServiceImpl gitGuardIndexer = new IndexingServiceImpl(
+                    cleanParser, new DocumentConverter(), mock(VectorStore.class), gitMock, jdbc,
+                    new PackageSummaryGenerator(), new IndexingStatisticsCalculator(),
+                    new EmbeddingBudgetValidator(be), cc, mock(RepositoryManagementService.class),
+                    new RepositoryConcurrencyManager(), null, null, null, null, null,
+                    luceneStore, null, null, null, stateStore, null);
+            assertThrows(IllegalArgumentException.class, () ->
+                    gitGuardIndexer.indexGitRepository("https://user:secret@github.com/org/repo.git", "cred-repo", "main"));
+            assertThrows(IllegalArgumentException.class, () ->
+                    gitGuardIndexer.indexGitRepository("https://token@github.com/org/repo.git", "cred-repo", "main"));
+            assertThrows(IllegalArgumentException.class, () ->
+                    gitGuardIndexer.indexGitRepository("git@github.com:org/repo.git", "cred-repo", "main"));
+            verify(gitMock, never()).cloneRepository(anyString(), any());
+            assertTrue(stateStore.findByRepositoryId("cred-repo").isEmpty());
+
+            assertThrows(IllegalArgumentException.class, () ->
+                    new GitServiceImpl().cloneRepository("https://user:pass@github.com/org/repo.git", "main", tempDir.resolve("unused")));
+            assertThrows(IllegalArgumentException.class, () ->
+                    streaming.index("cred-stream", project, List.of(usedFile), "sha-cred",
+                            EnrichmentSourceType.GIT, "https://user:token@github.com/org/repo.git", "main"));
+
+            // Credential-free URL validates cleanly
+            Stage1Provenance cleanGitProv = new Stage1Provenance(
+                    "g-clean", EnrichmentSourceType.GIT, "https://github.com/org/repo.git",
+                    "main", "deadbeef", null, 1, Instant.now());
+            cleanGitProv.validateForPublication("g-clean");
+        } finally {
+            luceneStore.close();
+        }
+    }
+
     private IndexingServiceImpl buildIndexer(JdbcTemplate jdbc,
                                              LuceneGenerationStore luceneStore,
                                              RepositoryEnrichmentStateStore stateStore) {
@@ -578,6 +761,7 @@ class EnrichmentProvenanceDurabilityTest {
     @SuppressWarnings("unchecked")
     private static final class DurabilityJdbc extends JdbcTemplate {
         final AtomicBoolean failNextEnrichmentUpsert = new AtomicBoolean(false);
+        final AtomicInteger vectorDeletes = new AtomicInteger(0);
         private final AtomicLong seqGen = new AtomicLong(0L);
         private final Map<String, RepositoryEnrichmentState> states = new ConcurrentHashMap<>();
         private final Map<String, Map<String, GenRow>> graphGens = new ConcurrentHashMap<>();
@@ -606,6 +790,7 @@ class EnrichmentProvenanceDurabilityTest {
         @Override
         public synchronized int update(String sql, Object... args) {
             if (sql.contains("DELETE FROM vector_store")) {
+                vectorDeletes.incrementAndGet();
                 return 0;
             }
             if (sql.contains("enrichment_status = 'PROVENANCE_MISSING'")) {
@@ -615,15 +800,52 @@ class EnrichmentProvenanceDurabilityTest {
                     if (cur == null) {
                         return 0;
                     }
+                    if (sql.contains("AND sparse_generation_id IS NOT DISTINCT FROM ?")) {
+                        String curAttempt = cur.attemptStatus() != null ? cur.attemptStatus().name() : "IDLE";
+                        if (!Objects.equals(args[3], cur.sparseGenerationId())
+                                || !Objects.equals(args[4], cur.enrichmentStatus().name())
+                                || !Objects.equals(args[5], cur.callSitesGenerationId())
+                                || !Objects.equals(args[6], cur.graphGenerationId())
+                                || !Objects.equals(args[7], curAttempt)) {
+                            return 0;
+                        }
+                    }
                     states.put(repo, new RepositoryEnrichmentState(
                             repo, (String) args[0], null, null, null, null, null,
                             EnrichmentStatus.PROVENANCE_MISSING, null, null, (String) args[1], null, Instant.now()));
                     return 1;
                 }
                 String repo = (String) args[0];
+                if (sql.contains("ON CONFLICT (repository_id) DO NOTHING") && states.containsKey(repo)) {
+                    return 0;
+                }
                 states.put(repo, new RepositoryEnrichmentState(
                         repo, (String) args[1], null, null, null, null, null,
                         EnrichmentStatus.PROVENANCE_MISSING, null, null, (String) args[2], null, Instant.now()));
+                return 1;
+            }
+            if (sql.contains("UPDATE repository_enrichment_state")
+                    && sql.contains("AND sparse_generation_id IS NOT DISTINCT FROM ?")) {
+                String repo = (String) args[6];
+                RepositoryEnrichmentState cur = states.get(repo);
+                if (cur == null) {
+                    return 0;
+                }
+                String curAttempt = cur.attemptStatus() != null ? cur.attemptStatus().name() : "IDLE";
+                if (!Objects.equals(args[7], cur.sparseGenerationId())
+                        || !Objects.equals(args[8], cur.enrichmentStatus().name())
+                        || !Objects.equals(args[9], cur.callSitesGenerationId())
+                        || !Objects.equals(args[10], cur.graphGenerationId())
+                        || !Objects.equals(args[11], curAttempt)) {
+                    return 0;
+                }
+                EnrichmentSourceType srcType = args[1] != null
+                        ? EnrichmentSourceType.valueOf((String) args[1])
+                        : null;
+                states.put(repo, new RepositoryEnrichmentState(
+                        repo, (String) args[0], srcType, (String) args[2], (String) args[3],
+                        (String) args[4], (String) args[5], EnrichmentStatus.ABSENT,
+                        null, null, null, null, Instant.now()));
                 return 1;
             }
             if (sql.contains("INSERT INTO repository_enrichment_state")) {
@@ -631,6 +853,9 @@ class EnrichmentProvenanceDurabilityTest {
                     throw new TransientDataAccessResourceException("Simulated DB outage writing provenance");
                 }
                 String repo = (String) args[0];
+                if (sql.contains("ON CONFLICT (repository_id) DO NOTHING") && states.containsKey(repo)) {
+                    return 0;
+                }
                 EnrichmentSourceType srcType = args[2] != null
                         ? EnrichmentSourceType.valueOf((String) args[2])
                         : null;

@@ -2,15 +2,20 @@ package com.shravan.jcode_intelligence.service;
 
 import com.shravan.jcode_intelligence.config.ChunkingConfig;
 import com.shravan.jcode_intelligence.converter.DocumentConverter;
+import com.shravan.jcode_intelligence.dto.response.EnrichResponse;
+import com.shravan.jcode_intelligence.enrichment.RepositoryEnrichmentStateStore;
 import com.shravan.jcode_intelligence.model.CodeChunk;
 import com.shravan.jcode_intelligence.model.IndexingStatistics;
+import com.shravan.jcode_intelligence.model.enrichment.EnrichmentStatus;
 import com.shravan.jcode_intelligence.parser.EmbeddingBudgetValidator;
 import com.shravan.jcode_intelligence.parser.IndexingStatisticsCalculator;
 import com.shravan.jcode_intelligence.parser.JavaProjectParser;
 import com.shravan.jcode_intelligence.parser.PackageSummaryGenerator;
 import com.shravan.jcode_intelligence.service.classification.*;
+import com.shravan.jcode_intelligence.service.enrichment.StructuralEnrichmentService;
 import com.shravan.jcode_intelligence.service.impl.IndexingServiceImpl;
 import com.shravan.jcode_intelligence.service.streaming.StreamingIndexingService;
+import com.shravan.jcode_intelligence.sparse.store.LuceneGenerationStore;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -508,5 +513,60 @@ public class IndexingServicePipelineSelectionTest {
         assertEquals(1, count10);
         verify(mockParser, times(2)).parse(Path.of("."));
         verify(mockParser, never()).parse(anyList());
+    }
+
+    @Test
+    @DisplayName("Finding 8: STREAMING includeGraph uses published generation ID from indexWithOutcome and never falls back to unfenced enrichWithWorkspace")
+    void testStreamingInlineEnrichmentUsesOutcomeGenerationIdAndFailsWithoutUnfencedFallback() throws Exception {
+        List<Path> eligibleFiles = List.of(Path.of("src/StreamA.java"));
+        RepositoryClassificationResult result = new RepositoryClassificationResult(
+                RepositoryClass.LARGE,
+                100_000L,
+                eligibleFiles.size(),
+                eligibleFiles,
+                100_000_000L,
+                40_000_000L,
+                60_000_000L,
+                false
+        );
+        when(mockClassifier.classify(any(Path.class))).thenReturn(result);
+        when(mockSelector.select(eq(result), anyString()))
+                .thenReturn(new PipelineSelection(IndexingPipeline.STREAMING, IndexingPipeline.STREAMING, false, null));
+
+        LuceneGenerationStore mockLuceneStore = mock(LuceneGenerationStore.class);
+        // Simulate drifted CURRENT in Lucene while streaming published gen-stream-published
+        when(mockLuceneStore.getCurrentGeneration(anyString())).thenReturn(java.util.Optional.of("gen-drifted-other"));
+        StructuralEnrichmentService mockEnrich = mock(StructuralEnrichmentService.class);
+        RepositoryEnrichmentStateStore mockStateStore = mock(RepositoryEnrichmentStateStore.class);
+
+        IndexingServiceImpl service = new IndexingServiceImpl(
+                mockParser, mockConverter, mockVectorStore, mockGitService,
+                mockJdbcTemplate, mockSummaryGenerator, mockStatsCalculator,
+                mockBudgetValidator, chunkingConfig, mockRepoMgmtService,
+                concurrencyManager, mockQueue, mockModelProvider,
+                mockClassifier, mockSelector, mockStreamingService,
+                mockLuceneStore, null, null, null, mockStateStore, mockEnrich);
+
+        when(mockStreamingService.indexWithOutcome(eq("repo-stream-fence"), any(Path.class), eq(eligibleFiles)))
+                .thenReturn(new StreamingIndexingService.StreamingIndexResult(42, "gen-stream-published"));
+        when(mockEnrich.enrichWithWorkspace(eq("repo-stream-fence"), any(Path.class), eq("gen-stream-published")))
+                .thenReturn(new EnrichResponse("repo-stream-fence", "READY", "gen-stream-published", "cs-1", "g-1", 1, 2, 3, 5L, "OK"));
+
+        IndexingService.IndexExecutionResult res = service.indexProject(".", "repo-stream-fence", true);
+        assertEquals(42, res.indexedChunksCount());
+        assertEquals("READY", res.enrichmentStatus());
+        verify(mockEnrich).enrichWithWorkspace("repo-stream-fence", Path.of("."), "gen-stream-published");
+        verify(mockEnrich, never()).enrichWithWorkspace(anyString(), any(Path.class));
+        verify(mockLuceneStore, never()).getCurrentGeneration("repo-stream-fence");
+
+        // When Stage 1 does not return a published generation ID, preserve chunks count, report FAILED, and never call unfenced overload
+        when(mockStreamingService.indexWithOutcome(eq("repo-stream-nogen"), any(Path.class), eq(eligibleFiles)))
+                .thenReturn(new StreamingIndexingService.StreamingIndexResult(17, null));
+        IndexingService.IndexExecutionResult noGenRes = service.indexProject(".", "repo-stream-nogen", true);
+        assertEquals(17, noGenRes.indexedChunksCount());
+        assertEquals(EnrichmentStatus.FAILED.name(), noGenRes.enrichmentStatus());
+        assertTrue(noGenRes.enrichmentMessage().contains("did not return a published sparse generation ID"));
+        verify(mockEnrich, never()).enrichWithWorkspace(eq("repo-stream-nogen"), any(Path.class));
+        verify(mockEnrich, never()).enrichWithWorkspace(eq("repo-stream-nogen"), any(Path.class), anyString());
     }
 }

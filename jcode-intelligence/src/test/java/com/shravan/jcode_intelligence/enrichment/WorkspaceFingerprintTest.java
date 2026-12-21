@@ -177,20 +177,40 @@ class WorkspaceFingerprintTest {
 
         Path plain = pkg.resolve("Sample.java");
         Path leadingSpace = pkg.resolve(" Sample.java");
-        Path trailingSpace = pkg.resolve("Sample.java ");
+        byte[] trailingBytes = "package com.acme; public class Trailing {}\n".getBytes(StandardCharsets.UTF_8);
         Files.writeString(plain, "package com.acme; public class Sample {}\n", StandardCharsets.UTF_8);
         Files.writeString(leadingSpace, "package com.acme; public class Leading {}\n", StandardCharsets.UTF_8);
-        Files.writeString(trailingSpace, "package com.acme; public class Trailing {}\n", StandardCharsets.UTF_8);
 
         assertEquals("src/main/java/com/acme/Sample.java", WorkspaceFingerprint.normalizeRelativePath(root, plain));
         assertEquals("src/main/java/com/acme/ Sample.java", WorkspaceFingerprint.normalizeRelativePath(root, leadingSpace));
-        assertEquals("src/main/java/com/acme/Sample.java ", WorkspaceFingerprint.normalizeRelativePath(root, trailingSpace));
 
+        WorkspaceFingerprint.FileEntry plainEntry = WorkspaceFingerprint.digestBytes(root, plain, Files.readAllBytes(plain));
+        WorkspaceFingerprint.FileEntry leadingEntry = WorkspaceFingerprint.digestBytes(root, leadingSpace, Files.readAllBytes(leadingSpace));
+        WorkspaceFingerprint.FileEntry trailingEntry = WorkspaceFingerprint.digestStream(
+                "src/main/java/com/acme/Sample.java ",
+                new java.io.ByteArrayInputStream(trailingBytes),
+                new byte[8192]);
+
+        // On POSIX filesystems that allow trailing spaces in filenames, also exercise normalizeRelativePath
+        try {
+            Path trailingSpace = pkg.resolve("Sample.java ");
+            Files.write(trailingSpace, trailingBytes);
+            assertEquals("src/main/java/com/acme/Sample.java ", WorkspaceFingerprint.normalizeRelativePath(root, trailingSpace));
+            trailingEntry = WorkspaceFingerprint.digestBytes(root, trailingSpace, Files.readAllBytes(trailingSpace));
+        } catch (java.nio.file.InvalidPathException ignored) {
+            // Windows forbids trailing space characters in filesystem paths
+        }
+
+        assertEquals("src/main/java/com/acme/Sample.java ", trailingEntry.relativePath());
         WorkspaceFingerprint.Result computed = WorkspaceFingerprint.computeFromEntries(List.of(
-                WorkspaceFingerprint.digestBytes(root, plain, Files.readAllBytes(plain)),
-                WorkspaceFingerprint.digestBytes(root, leadingSpace, Files.readAllBytes(leadingSpace)),
-                WorkspaceFingerprint.digestBytes(root, trailingSpace, Files.readAllBytes(trailingSpace))));
+                plainEntry, leadingEntry, trailingEntry));
         assertEquals(3, computed.fileCount());
+        assertNotEquals(
+                WorkspaceFingerprint.computeFromEntries(List.of(plainEntry, WorkspaceFingerprint.digestStream(
+                        "src/main/java/com/acme/Sample.java",
+                        new java.io.ByteArrayInputStream(trailingBytes),
+                        new byte[8192]))).fingerprint(),
+                WorkspaceFingerprint.computeFromEntries(List.of(plainEntry, trailingEntry)).fingerprint());
     }
 
     private static void writeTree(Path root) throws Exception {

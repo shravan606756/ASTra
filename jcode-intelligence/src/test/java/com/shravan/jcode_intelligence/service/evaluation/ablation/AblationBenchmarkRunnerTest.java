@@ -1184,6 +1184,60 @@ class AblationBenchmarkRunnerTest {
         assertEquals(0.0, q1Res.getQualityMetrics().getCutoffMetrics().get(10).recall(), 1e-9);
     }
 
+    @Test
+    @DisplayName("Legacy suite with null relevantChunks entry records FAILED safely without aborting subsequent ablation queries")
+    void testNullRelevantChunkEntryRecordsFailureSafelyAndContinuesArmExecution() {
+        Document okDoc = doc("ok-1", "src/main/java/com/acme/Ok.java", "Ok", "run", 1, 5, "void run() {}", Map.of());
+        RelevantChunkDefinition validGt = new RelevantChunkDefinition("src/main/java/com/acme/Ok.java", "run", 1, 5, 3);
+
+        BenchmarkQueryDefinition qNullOnly = new BenchmarkQueryDefinition(
+                "Q1", "Broken null-only GT", "Method", "ablation-repo", "METHOD",
+                Collections.singletonList(null), null, List.of());
+        BenchmarkQueryDefinition qMixedNull = new BenchmarkQueryDefinition(
+                "Q2", "Mixed null and valid GT", "Method", "ablation-repo", "METHOD",
+                Arrays.asList(null, validGt), null, List.of());
+        BenchmarkQueryDefinition qValid = new BenchmarkQueryDefinition(
+                "Q3", "Valid query continues", "Method", "ablation-repo", "METHOD",
+                List.of(validGt), null, List.of("src/main/java/com/acme/Ok.java"));
+        BenchmarkSuite suite = new BenchmarkSuite("null-gt-ablation", "", "1.0.0", "ablation-repo",
+                List.of(qNullOnly, qMixedNull, qValid));
+
+        AblationBenchmarkRunner runner = new AblationBenchmarkRunner(
+                mockService(okDoc, null, null), new RetrievalEvaluator(), createPromptBuilder(),
+                new RetrievalConfig(), new IntentRetrievalConfig(), null, null);
+
+        ArmInvariantConfig cfg = new ArmInvariantConfig(
+                "ablation-repo", "idx-null-gt", "heuristic", 5, 5, 4000, 200,
+                null, "rev-1", "stub-embed", "none",
+                new JudgeSettings("none", 0.0, false, "none"),
+                WarmColdState.COLD, 1L, 1024L, false);
+
+        AblationSuiteReport report = runner.runArms(suite, List.of(AblationArm.A2), cfg);
+        ArmEvaluationResult armRes = report.armResults().get(0);
+        assertEquals(3, armRes.queryResults().size());
+        assertEquals(2, armRes.failuresAndFallbacks().failedQueries());
+
+        var r1 = armRes.queryResults().get(0);
+        assertEquals("FAILED", r1.getStatus());
+        assertFalse(r1.isHasGroundTruth());
+        assertNull(r1.getQualityMetrics());
+
+        var r2 = armRes.queryResults().get(1);
+        assertEquals("FAILED", r2.getStatus());
+        assertTrue(r2.isHasGroundTruth());
+        assertEquals(List.of(validGt), r2.getUnmatchedGroundTruths());
+        assertNotNull(r2.getQualityMetrics());
+        assertEquals(0.0, r2.getQualityMetrics().getContextRecall(), 1e-9);
+        assertEquals(0.0, r2.getQualityMetrics().getSuppliedSpanFraction(), 1e-9);
+
+        var r3 = armRes.queryResults().get(2);
+        assertEquals("SUCCESS", r3.getStatus());
+        assertEquals(1.0, r3.getQualityMetrics().getContextRecall(), 1e-9);
+
+        // Q2 (zeroed GT failure) + Q3 (1.0) averaged across annotated queries -> 0.5
+        assertEquals(0.5, armRes.metrics().cutoffMetrics().get(5).recall(), 1e-9);
+    }
+
     private static RetrievalService mockService(Document d, String graphStatus, String fallbackReason) {
         return new RetrievalService() {
             @Override

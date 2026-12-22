@@ -695,7 +695,28 @@ public class RetrievalEvaluator {
         QueryQualityMetricsDTO recorded = result.getQualityMetrics();
         boolean hasRoles = recorded != null && recorded.getAnswerHitRateAt3() != null;
         List<RelevantChunkDefinition> unmatched = result.getUnmatchedGroundTruths();
-        hasRoles |= unmatched != null && unmatched.stream().anyMatch(gt -> gt.getRole() != null);
+        hasRoles |= unmatched != null && unmatched.stream().anyMatch(gt -> gt != null && gt.getRole() != null);
+        QueryQualityMetricsDTO zero = zeroMetrics(hasRoles);
+        if (recorded != null) {
+            if (recorded.getSuppliedSpanFraction() != null) zero.setSuppliedSpanFraction(0.0);
+            if (recorded.getSuppliedAllEvidenceHit() != null) zero.setSuppliedAllEvidenceHit(0.0);
+            if (recorded.getEdgePrecision() != null) zero.setEdgePrecision(0.0);
+            if (recorded.getEdgeRecall() != null) zero.setEdgeRecall(0.0);
+        }
+        return zero;
+    }
+
+    /**
+     * Builds zeroed retrieval quality metrics from non-null ground truths without re-running
+     * document evaluation (safe to call from failure handlers when annotations are malformed).
+     */
+    public static QueryQualityMetricsDTO zeroMetricsForGroundTruths(List<RelevantChunkDefinition> safeGroundTruths) {
+        boolean hasRoles = safeGroundTruths != null
+                && safeGroundTruths.stream().anyMatch(gt -> gt != null && gt.getRole() != null);
+        return zeroMetrics(hasRoles);
+    }
+
+    private static QueryQualityMetricsDTO zeroMetrics(boolean hasRoles) {
         QueryQualityMetricsDTO zero = new QueryQualityMetricsDTO();
         Map<Integer, CutoffMetricsDTO> cutoffs = new LinkedHashMap<>();
         Double answerZero = hasRoles ? 0.0 : null;
@@ -704,13 +725,11 @@ public class RetrievalEvaluator {
                     answerZero, answerZero, answerZero));
         }
         zero.setCutoffMetrics(cutoffs);
+        zero.setReciprocalRank(0.0);
+        zero.setContextPrecision(0.0);
+        zero.setContextRecall(0.0);
+        zero.setAllEvidenceHit(0.0);
         zero.setAveragePrecision(0.0);
-        if (recorded != null) {
-            if (recorded.getSuppliedSpanFraction() != null) zero.setSuppliedSpanFraction(0.0);
-            if (recorded.getSuppliedAllEvidenceHit() != null) zero.setSuppliedAllEvidenceHit(0.0);
-            if (recorded.getEdgePrecision() != null) zero.setEdgePrecision(0.0);
-            if (recorded.getEdgeRecall() != null) zero.setEdgeRecall(0.0);
-        }
         return zero;
     }
 

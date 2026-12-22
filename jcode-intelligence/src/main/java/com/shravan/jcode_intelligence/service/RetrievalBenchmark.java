@@ -8,7 +8,6 @@ import com.shravan.jcode_intelligence.dto.request.ChatMode;
 import com.shravan.jcode_intelligence.dto.response.BenchmarkGenerationSummaryDTO;
 import com.shravan.jcode_intelligence.dto.response.BenchmarkResponse;
 import com.shravan.jcode_intelligence.dto.response.BenchmarkSummaryDTO;
-import com.shravan.jcode_intelligence.dto.response.CutoffMetricsDTO;
 import com.shravan.jcode_intelligence.dto.response.QueryBenchmarkResultDTO;
 import com.shravan.jcode_intelligence.dto.response.QueryBenchmarkResultDTO.QueryOperationalMetricsDTO;
 import com.shravan.jcode_intelligence.dto.response.QueryBenchmarkResultDTO.QueryQualityMetricsDTO;
@@ -592,7 +591,7 @@ public class RetrievalBenchmark {
                     "FAILED",
                     ex.getMessage(),
                     retrievedChunks,
-                    hasValidGroundTruth ? buildFailedQualityMetrics(safeGroundTruths) : null,
+                    hasValidGroundTruth ? RetrievalEvaluator.zeroMetricsForGroundTruths(safeGroundTruths) : null,
                     operationalMetrics);
             result.setCandidateCount(null);
             result.setHasGroundTruth(hasValidGroundTruth);
@@ -608,24 +607,6 @@ public class RetrievalBenchmark {
             }
             return new SingleQueryEvaluation(result, List.of(), QueryIntent.UNKNOWN);
         }
-    }
-
-    private static QueryQualityMetricsDTO buildFailedQualityMetrics(List<RelevantChunkDefinition> safeGroundTruths) {
-        boolean hasRoles = safeGroundTruths.stream().anyMatch(gt -> gt.getRole() != null);
-        QueryQualityMetricsDTO failed = new QueryQualityMetricsDTO();
-        Map<Integer, CutoffMetricsDTO> cutoffs = new LinkedHashMap<>();
-        for (int cutoff : RetrievalEvaluator.CUTOFFS) {
-            cutoffs.put(cutoff, new CutoffMetricsDTO(
-                    0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
-                    hasRoles ? 0.0 : null, hasRoles ? 0.0 : null, hasRoles ? 0.0 : null));
-        }
-        failed.setCutoffMetrics(cutoffs);
-        failed.setReciprocalRank(0.0);
-        failed.setContextPrecision(0.0);
-        failed.setContextRecall(0.0);
-        failed.setAllEvidenceHit(0.0);
-        failed.setAveragePrecision(0.0);
-        return failed;
     }
 
     private static boolean isIntentSkippedGraphStatus(String status) {

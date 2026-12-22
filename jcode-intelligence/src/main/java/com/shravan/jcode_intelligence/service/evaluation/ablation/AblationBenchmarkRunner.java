@@ -22,6 +22,7 @@ import com.shravan.jcode_intelligence.model.RetrievalStrategy;
 import com.shravan.jcode_intelligence.model.enrichment.EnrichmentStatus;
 import com.shravan.jcode_intelligence.model.benchmark.BenchmarkQueryDefinition;
 import com.shravan.jcode_intelligence.model.benchmark.BenchmarkSuite;
+import com.shravan.jcode_intelligence.model.benchmark.RelevantChunkDefinition;
 import com.shravan.jcode_intelligence.service.RetrievalConstants;
 import com.shravan.jcode_intelligence.service.RetrievalEvaluator;
 import com.shravan.jcode_intelligence.service.RetrievalService;
@@ -610,6 +611,11 @@ public class AblationBenchmarkRunner {
                 acc.timeoutCount++;
             }
             log.warn("[ABLATION {}] Query '{}' failed: {}", arm.getArmId(), bq.getQueryId(), ex.getMessage());
+            List<RelevantChunkDefinition> safeGroundTruths = (bq.getRelevantChunks() != null)
+                    ? bq.getRelevantChunks().stream().filter(Objects::nonNull).toList()
+                    : List.of();
+            boolean hasValidGroundTruth = !safeGroundTruths.isEmpty();
+
             QueryBenchmarkResultDTO failDto = new QueryBenchmarkResultDTO(
                     bq.getQueryId(),
                     bq.getQuery(),
@@ -620,13 +626,13 @@ public class AblationBenchmarkRunner {
                     "FAILED",
                     ex.getMessage(),
                     chunkDtos,
-                    hasGroundTruth ? evaluator.evaluateQuery(List.of(), bq.getRelevantChunks(), null) : null,
+                    hasValidGroundTruth ? RetrievalEvaluator.zeroMetricsForGroundTruths(safeGroundTruths) : null,
                     new QueryOperationalMetricsDTO(qLatency, 0L, 0L, 0L, 0, null)
             );
-            failDto.setHasGroundTruth(hasGroundTruth);
-            if (hasGroundTruth) failDto.setUnmatchedGroundTruths(bq.getRelevantChunks());
+            failDto.setHasGroundTruth(hasValidGroundTruth);
+            if (hasValidGroundTruth) failDto.setUnmatchedGroundTruths(safeGroundTruths);
             RetrievalEvaluator.SuppliedAndEdgeMetrics emptySupplied = evaluator.evaluateSuppliedAndEdges(
-                    List.of(), bq.getRelevantChunks(), bq.getExpectedEdges());
+                    List.of(), safeGroundTruths, bq.getExpectedEdges());
             if (failDto.getQualityMetrics() != null || emptySupplied.edgeRecall() != null) {
                 QueryQualityMetricsDTO failedQuality = failDto.getQualityMetrics() != null
                         ? failDto.getQualityMetrics() : new QueryQualityMetricsDTO();

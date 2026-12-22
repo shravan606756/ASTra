@@ -21,6 +21,8 @@ import com.shravan.jcode_intelligence.dto.response.RepositoryStatsDTO;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -608,6 +610,43 @@ class BenchmarkCommandTest {
                 new Scanner(new ByteArrayInputStream(interactiveStructured.getBytes(StandardCharsets.UTF_8))));
         assertEquals(CommandResult.SUCCESS, cmdInteractive.execute(List.of()));
         assertEquals("STRUCTURED", captured.get().getHeuristicRankingMode());
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "--ranking, 1, LEGACY",
+            "--ranking, 2, STRUCTURED",
+            "--ranking-mode, structured, STRUCTURED",
+            "--ranking-mode, unsupported,",
+            "--ranking-mode,,"
+    })
+    void rankingFlagPreservesFollowingOptionsAndCustomQuestions(String flag, String value, String expectedMode) {
+        AtomicReference<BenchmarkRequest> captured = new AtomicReference<>();
+        ApiClient client = new ApiClient("http://localhost:8080") {
+            @Override
+            public BenchmarkResponse runBenchmark(BenchmarkRequest request) {
+                captured.set(request);
+                return new BenchmarkResponse(request.getRepositoryName(), "custom",
+                        request.getRetrievalConfiguration(), request.getTopK(), new BenchmarkSummaryDTO(), List.of());
+            }
+        };
+        List<String> args = new ArrayList<>(List.of("repo-a", flag));
+        if (value != null) {
+            args.add(value);
+        }
+        String question = "Who calls Parser.parse()?";
+        args.addAll(List.of("--top-k", "7", question));
+
+        try (Scanner input = new Scanner("")) {
+            var command = new BenchmarkCommand(client, context, consoleUI, input);
+            assertEquals(CommandResult.SUCCESS, command.execute(args));
+        }
+
+        BenchmarkRequest request = captured.get();
+        assertNotNull(request);
+        assertEquals(expectedMode, request.getHeuristicRankingMode());
+        assertEquals(7, request.getTopK());
+        assertEquals(List.of(question), request.getQuestions());
     }
 
     @Test

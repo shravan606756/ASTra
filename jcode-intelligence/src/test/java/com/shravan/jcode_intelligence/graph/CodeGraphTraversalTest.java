@@ -1039,6 +1039,135 @@ class CodeGraphTraversalTest {
         };
     }
 
+    @Test
+    @DisplayName("Pass 2: Path tier, separate pathConfidence, missing tier unknown, relation policy, hub anchor relaxation, seed corroboration, and cache key parity")
+    void testPass2StructuredPathsRelationPolicySeedCorroborationAndCacheKeyParity() {
+        List<GraphNodeRecord> allNodes = new ArrayList<>();
+        allNodes.add(node("AnchorHub", "AnchorHub", "accept"));
+        allNodes.add(node("Caller1", "Caller1", "runCaller1"));
+        allNodes.add(node("Caller2", "Caller2", "runCaller2"));
+        allNodes.add(node("CalleeOut", "CalleeOut", "finish"));
+        allNodes.add(node("DispatchImpl", "DispatchImpl", "visit"));
+        allNodes.add(node("Tier2Bridge", "Tier2Bridge", "bridge"));
+        allNodes.add(node("MissingTierTarget", "MissingTierTarget", "mystery"));
+        allNodes.add(node("OtherSeed", "OtherSeed", "sink"));
+        for (int i = 0; i < 20; i++) {
+            String hId = "NoiseHub_" + i;
+            allNodes.add(node(hId, "NoiseHub" + i, "noisy"));
+        }
+
+        List<GraphEdgeRecord> allEdges = new ArrayList<>();
+        // Directed 2-hop incoming CALLERS chain: Caller2 -> Caller1 -> AnchorHub
+        allEdges.add(edge("e-in-1", "Caller1", "AnchorHub", GraphEdgeKind.CALLS, "DIRECT", 1, 0.90));
+        allEdges.add(edge("e-in-2", "Caller2", "Caller1", GraphEdgeKind.CALLS, "DIRECT", 1, 0.90));
+        // Mixed-tier 2-hop incoming path via Tier2Bridge (tier 2) and MissingTierTarget (tier 0 = missing/unknown)
+        allEdges.add(edge("e-in-t2", "Tier2Bridge", "AnchorHub", GraphEdgeKind.CALLS, "INHERITED", 2, 0.85));
+        allEdges.add(edge("e-in-missing", "MissingTierTarget", "AnchorHub", GraphEdgeKind.CALLS, "DIRECT", 0, 0.95));
+        // Outgoing callee + verified INTERFACE_DISPATCH
+        allEdges.add(edge("e-out-call", "AnchorHub", "CalleeOut", GraphEdgeKind.CALLS, "DIRECT", 1, 0.95));
+        allEdges.add(edge("e-out-disp", "AnchorHub", "DispatchImpl", GraphEdgeKind.INTERFACE_DISPATCH, "EXACT", 1, 0.92));
+        // Seed-to-seed corroboration: Caller1 -> OtherSeed (hops >= 1), self-loop/cycle blocked
+        allEdges.add(edge("e-corrob", "Caller1", "OtherSeed", GraphEdgeKind.CALLS, "DIRECT", 1, 0.88));
+        allEdges.add(edge("e-self-cycle", "Caller1", "AnchorHub", GraphEdgeKind.CALLS, "DIRECT", 1, 0.50));
+        // Hub noise edges giving AnchorHub high degree (> 8 pivot)
+        for (int i = 0; i < 20; i++) {
+            allEdges.add(edge("e-noise-" + i, "AnchorHub", "NoiseHub_" + i, GraphEdgeKind.CALLS, "DIRECT", 1, 0.40));
+        }
+
+        Map<String, GraphNodeRecord> nodeById = new HashMap<>();
+        allNodes.forEach(n -> nodeById.put(n.nodeId(), n));
+        CodeGraphStore store = new CodeGraphStore(mockParityJdbcTemplate(allNodes, allEdges, nodeById));
+
+        // 1. CALLERS_INCOMING traverses directed 2-hop incoming callers (Caller1, Caller2), ignores outgoing CalleeOut,
+        // and derives pathConfidence separately from direction/degree-adjusted traversal score while treating tier 0 as null.
+        List<WeightedGraphSeed> weighted = List.of(
+                new WeightedGraphSeed("AnchorHub", "AnchorHub", "AnchorHub", "AnchorHub", "AnchorHub",
+                        WeightedGraphSeed.SeedOrigin.EXACT_QUALIFIED_DECLARATION, 0.95, true),
+                new WeightedGraphSeed("OtherSeed", "OtherSeed", "OtherSeed", "OtherSeed", "OtherSeed",
+                        WeightedGraphSeed.SeedOrigin.DENSE_SPARSE_CONSENSUS, 0.90, false)
+        );
+        GraphTraversalOptions callersOpts = new GraphTraversalOptions(
+                2, 0.85, 0.15, 2, 16, 100, 20,
+                EdgeTraversalProfile.CALLERS,
+                EdgeTraversalProfile.TraversalRelationPolicy.CALLERS_INCOMING,
+                weighted, Set.of("AnchorHub"));
+
+        store.clearCache();
+        List<GraphTraversalHit> cachedCallers = store.traverseGeneration(
+                REPO, GEN, Set.of("AnchorHub", "OtherSeed"), List.of(), callersOpts, true);
+        List<GraphTraversalHit> uncachedCallers = store.traverseGeneration(
+                REPO, GEN, Set.of("AnchorHub", "OtherSeed"), List.of(), callersOpts, false);
+        assertEquals(cachedCallers, uncachedCallers, "SQL vs cached traversal must match identically for weighted CALLERS_INCOMING");
+
+        assertTrue(cachedCallers.stream().anyMatch(h -> "Caller1".equals(h.nodeId()) && h.hops() == 1));
+        assertTrue(cachedCallers.stream().anyMatch(h -> "Caller2".equals(h.nodeId()) && h.hops() == 2));
+        assertFalse(cachedCallers.stream().anyMatch(h -> "CalleeOut".equals(h.nodeId())),
+                "CALLERS_INCOMING must exclude outgoing callees: " + cachedCallers);
+
+        GraphTraversalHit t2Hit = cachedCallers.stream().filter(h -> "Tier2Bridge".equals(h.nodeId())).findFirst().orElseThrow();
+        assertEquals(2, t2Hit.edgeTier(), "Tier-2 step must yield pathTier=2");
+        assertTrue(t2Hit.pathConfidence() > 0.0 && t2Hit.pathConfidence() <= 1.0);
+        assertEquals(t2Hit.paths().get(0).toTriplets(), t2Hit.triplets());
+
+        GraphTraversalHit missingHit = cachedCallers.stream().filter(h -> "MissingTierTarget".equals(h.nodeId())).findFirst().orElseThrow();
+        assertNull(missingHit.edgeTier(), "Missing/0 edgeTier must stay null (unknown) rather than injecting default tier");
+        assertFalse(missingHit.paths().isEmpty());
+        assertNull(missingHit.paths().get(0).pathTier());
+
+        GraphTraversalHit caller = cachedCallers.stream().filter(h -> h.nodeId().equals("Caller1")).findFirst().orElseThrow();
+        assertEquals(Set.of("AnchorHub", "OtherSeed"), caller.paths().stream().map(GraphPath::seedNodeId)
+                .collect(java.util.stream.Collectors.toSet()));
+        var terminalOptions = new GraphTraversalOptions(1, 0.85, 0.15, 2, 16, 100, 20,
+                EdgeTraversalProfile.CALLERS, EdgeTraversalProfile.TraversalRelationPolicy.CALLERS_INCOMING, weighted, Set.of("AnchorHub"));
+        var terminal = store.traverseGeneration(REPO, GEN, Set.of("AnchorHub", "OtherSeed"), List.of(), terminalOptions, false)
+                .stream().filter(h -> h.nodeId().equals("Caller1")).findFirst().orElseThrow();
+        assertEquals(Set.of("AnchorHub", "OtherSeed"), terminal.paths().stream().map(GraphPath::seedNodeId)
+                .collect(java.util.stream.Collectors.toSet()));
+        var firstToken = new WeightedGraphSeed("key", "a", "symbol", null, null, WeightedGraphSeed.SeedOrigin.SYMBOL_FALLBACK, 0.6, false);
+        var secondToken = new WeightedGraphSeed("key", "b", "symbol", null, null, WeightedGraphSeed.SeedOrigin.SYMBOL_FALLBACK, 0.6, false);
+        var thirdToken = new WeightedGraphSeed("key", "a", "different", null, null, WeightedGraphSeed.SeedOrigin.SYMBOL_FALLBACK, 0.6, false);
+        assertNotEquals(firstToken.canonicalCacheToken(), secondToken.canonicalCacheToken());
+        assertNotEquals(firstToken.canonicalCacheToken(), thirdToken.canonicalCacheToken());
+
+        // 2. WORKFLOW_MIXED on the SAME (REPO, GEN) must NOT collide in traversal cache with CALLERS_INCOMING,
+        // permits verified INTERFACE_DISPATCH, and attaches nonzero-length corroboration path Caller1 -> OtherSeed or AnchorHub -> ... -> OtherSeed.
+        GraphTraversalOptions workflowOpts = callersOpts
+                .withProfile(EdgeTraversalProfile.WORKFLOW_FLOW)
+                .withRelationPolicy(EdgeTraversalProfile.TraversalRelationPolicy.WORKFLOW_MIXED);
+        List<GraphTraversalHit> workflowCached = store.traverseGeneration(
+                REPO, GEN, Set.of("AnchorHub", "OtherSeed"), List.of(), workflowOpts, true);
+        List<GraphTraversalHit> workflowSql = store.traverseGeneration(
+                REPO, GEN, Set.of("AnchorHub", "OtherSeed"), List.of(), workflowOpts, false);
+        assertEquals(workflowCached, workflowSql);
+        assertTrue(workflowCached.stream().anyMatch(h -> "DispatchImpl".equals(h.nodeId()) && Integer.valueOf(1).equals(h.edgeTier())),
+                "WORKFLOW_MIXED must admit verified tier-1 INTERFACE_DISPATCH and invalidate traversal cache by policy");
+        assertTrue(workflowCached.stream().anyMatch(h -> "OtherSeed".equals(h.nodeId()) && h.hops() >= 1 && !h.paths().isEmpty()),
+                "Nonzero-length path ending at AnotherSeed must attach corroborating evidence: " + workflowCached);
+        assertFalse(workflowCached.stream().anyMatch(h -> "AnchorHub".equals(h.nodeId())),
+                "Self-support path ending back at origin AnchorHub must never be recorded");
+        // Verify AnchorHub relaxed source degree damping (Caller1 -> AnchorHub or AnchorHub -> CalleeOut > hub-dampened threshold)
+        double calleeScore = workflowCached.stream().filter(h -> "CalleeOut".equals(h.nodeId()))
+                .mapToDouble(GraphTraversalHit::score).findFirst().orElse(0.0);
+        assertTrue(calleeScore > 0.70,
+                "Explicit query anchor AnchorHub must relax source-degree damping on outgoing edge: score=" + calleeScore);
+    }
+
+    @Test
+    void qualifiedSymbolResolutionRetainsOverloadAndCannotOverflowAllocatedFrontier() {
+        List<GraphNodeRecord> nodes = new ArrayList<>();
+        nodes.add(new GraphNodeRecord(REPO, GEN, "wrong", "wrong", "wrong", null, "METHOD", "p",
+                "Parser", "parse", "parse(int)", "parse(int)", "Parser.java", 1, 5, null, List.of(), List.of()));
+        nodes.add(new GraphNodeRecord(REPO, GEN, "right", "right", "right", null, "METHOD", "p",
+                "Parser", "parse", "parse(String)", "parse(String)", "Parser.java", 6, 10, null, List.of(), List.of()));
+        for (int i = 0; i < 20; i++) nodes.add(node("noise-" + i, "Noise", "noise"));
+        var seed = new WeightedGraphSeed("symbol", null, "p.Parser.parse(String)", "p.Parser.parse(String)",
+                "p.Parser", WeightedGraphSeed.SeedOrigin.SYMBOL_FALLBACK, 0.6, true);
+        var options = GraphTraversalOptions.defaults().withFrontier(List.of(seed), Set.of());
+        var resolved = CodeGraphStore.assembleFrontierFromCandidateNodes(Set.of("wrong"), List.of("Parser", "parse", "noise"), nodes, options);
+        assertEquals(Set.of("right"), resolved.keySet());
+        assertTrue(resolved.get("right").explicitAnchor());
+    }
+
     private record MockSqlArray(String[] values) implements java.sql.Array {
         @Override public String getBaseTypeName() { return "text"; }
         @Override public int getBaseType() { return java.sql.Types.VARCHAR; }

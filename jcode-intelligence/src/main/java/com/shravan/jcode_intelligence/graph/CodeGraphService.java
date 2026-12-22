@@ -679,6 +679,8 @@ public class CodeGraphService {
         }
     }
 
+    public static final int MAX_QUERY_TRAVERSAL_HOPS = 2;
+
     public GraphTraversalOptions defaultTraversalOptions() {
         return defaultTraversalOptions(EdgeTraversalProfile.BALANCED);
     }
@@ -689,7 +691,7 @@ public class CodeGraphService {
             return GraphTraversalOptions.defaults().withProfile(effectiveProfile);
         }
         return new GraphTraversalOptions(
-                retrievalConfig.getGraphMaxHops(),
+                Math.min(MAX_QUERY_TRAVERSAL_HOPS, Math.max(1, retrievalConfig.getGraphMaxHops())),
                 retrievalConfig.getGraphHopDecay(),
                 retrievalConfig.getGraphMinScoreThreshold(),
                 retrievalConfig.getGraphMaxTier(),
@@ -720,16 +722,67 @@ public class CodeGraphService {
         GraphTraversalOptions base = defaultTraversalOptions(profile);
         int maxCandidates = limit > 0 ? limit : base.maxCandidates();
         GraphTraversalOptions effective = new GraphTraversalOptions(
-                base.maxHops(),
+                Math.min(MAX_QUERY_TRAVERSAL_HOPS, base.maxHops()),
                 base.hopDecay(),
                 base.minScoreThreshold(),
                 base.maxTier(),
                 base.maxFanoutPerNode(),
                 Math.max(base.maxVisitedNodes(), maxCandidates),
                 maxCandidates,
-                base.profile()
+                base.profile(),
+                base.relationPolicy(),
+                base.weightedSeeds(),
+                base.explicitAnchorIds()
         );
         return expandConnectedNodes(repositoryId, seedNodeIds, seedSymbols, effective);
+    }
+
+    /**
+     * Expands connected nodes using a canonical weighted seed frontier and plan-conditioned
+     * traversal options.
+     */
+    public GraphRetrievalOutcome expandConnectedNodesWithFrontier(String repositoryId,
+                                                                 com.shravan.jcode_intelligence.model.StructuralQueryPlan plan,
+                                                                 Collection<WeightedGraphSeed> seeds,
+                                                                 GraphTraversalOptions options) {
+        GraphTraversalOptions base = options != null ? options : defaultTraversalOptions();
+        EdgeTraversalProfile.TraversalRelationPolicy policy = plan != null
+                ? EdgeTraversalProfile.resolveRelationPolicy(plan)
+                : base.relationPolicy();
+        Set<String> explicitNodeIds = new LinkedHashSet<>();
+        Set<String> seedSymbols = new LinkedHashSet<>();
+        Set<String> anchorIds = new LinkedHashSet<>(base.explicitAnchorIds());
+        List<WeightedGraphSeed> validSeeds = new ArrayList<>();
+        if (seeds != null) {
+            for (WeightedGraphSeed seed : seeds) {
+                if (seed == null || seed.weight() <= 0.0) {
+                    continue;
+                }
+                validSeeds.add(seed);
+                if (seed.nodeId() != null) {
+                    explicitNodeIds.add(seed.nodeId());
+                    if (seed.explicitQueryAnchor()) {
+                        anchorIds.add(seed.nodeId());
+                    }
+                } else if (seed.symbol() != null) {
+                    seedSymbols.add(seed.symbol());
+                }
+            }
+        }
+        GraphTraversalOptions effective = new GraphTraversalOptions(
+                Math.min(MAX_QUERY_TRAVERSAL_HOPS, base.maxHops()),
+                base.hopDecay(),
+                base.minScoreThreshold(),
+                base.maxTier(),
+                base.maxFanoutPerNode(),
+                base.maxVisitedNodes(),
+                base.maxCandidates(),
+                base.profile(),
+                policy,
+                validSeeds,
+                anchorIds
+        );
+        return expandConnectedNodes(repositoryId, explicitNodeIds, seedSymbols, effective);
     }
 
     /**
@@ -758,8 +811,25 @@ public class CodeGraphService {
         }
 
         try {
-            GraphTraversalOptions effective = options != null ? options : defaultTraversalOptions();
-            List<GraphTraversalHit> hits = store.traverseGeneration(
+            GraphTraversalOptions rawEffective = options != null ? options : defaultTraversalOptions();
+            boolean planDriven = !rawEffective.weightedSeeds().isEmpty()
+                    || rawEffective.relationPolicy() != EdgeTraversalProfile.TraversalRelationPolicy.PROFILE_DEFAULT;
+            GraphTraversalOptions effective = (planDriven && rawEffective.maxHops() > MAX_QUERY_TRAVERSAL_HOPS)
+                    ? new GraphTraversalOptions(
+                            MAX_QUERY_TRAVERSAL_HOPS,
+                            rawEffective.hopDecay(),
+                            rawEffective.minScoreThreshold(),
+                            rawEffective.maxTier(),
+                            rawEffective.maxFanoutPerNode(),
+                            rawEffective.maxVisitedNodes(),
+                            rawEffective.maxCandidates(),
+                            rawEffective.profile(),
+                            rawEffective.relationPolicy(),
+                            rawEffective.weightedSeeds(),
+                            rawEffective.explicitAnchorIds())
+                    : rawEffective;
+
+            List<GraphTraversalHit> rawHits = store.traverseGeneration(
                     repositoryId, coherence.activeGenerationId(), seedNodeIds, seedSymbols, effective, true);
 
             // Re-verify live sparse and graph identities before returning hits (prevents returning stale hits across swaps)
@@ -787,6 +857,10 @@ public class CodeGraphService {
                 return new GraphRetrievalOutcome(degraded, List.of(), List.of());
             }
 
+            String activeGen = rechecked.activeGenerationId();
+            List<GraphTraversalHit> hits = (rawHits == null || rawHits.isEmpty())
+                    ? List.of()
+                    : rawHits.stream().map(h -> h.withGenerationId(activeGen)).toList();
             List<String> neighborIds = hits.stream().map(GraphTraversalHit::nodeId).toList();
             return new GraphRetrievalOutcome(rechecked, neighborIds, hits);
         } catch (CodeGraphStore.GenerationUnavailableException unavailableEx) {

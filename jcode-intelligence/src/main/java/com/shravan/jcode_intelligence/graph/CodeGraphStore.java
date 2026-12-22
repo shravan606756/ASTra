@@ -177,9 +177,20 @@ public class CodeGraphStore {
         }
     }
 
+    private static final int DEFAULT_TRAVERSAL_CACHE_MAX_ENTRIES = 256;
+    private static final int MAX_RETAINED_PATHS_PER_NODE = 4;
+    private static final int DEFAULT_FRONTIER_MAX_SEEDS = 16;
+
     private final AtomicBoolean schemaInitialized = new AtomicBoolean(false);
     private final Object schemaLock = new Object();
     private final Map<GenerationCacheKey, GenerationGraphSnapshot> snapshotCache = new ConcurrentHashMap<>();
+    private final Map<TraversalCacheKey, List<GraphTraversalHit>> traversalCache =
+            Collections.synchronizedMap(new LinkedHashMap<>(64, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<TraversalCacheKey, List<GraphTraversalHit>> eldest) {
+                    return size() > DEFAULT_TRAVERSAL_CACHE_MAX_ENTRIES;
+                }
+            });
     private final ConcurrentHashMap<GenerationCacheKey, InFlightSnapshotLoad> inFlightSnapshotLoads = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<GenerationCacheKey, Long> snapshotAccessTicks = new ConcurrentHashMap<>();
     private final AtomicLong snapshotAccessClock = new AtomicLong(0L);
@@ -1351,23 +1362,28 @@ public class CodeGraphStore {
                 .map(String::trim)
                 .distinct()
                 .toList();
-        if (explicitSeeds.isEmpty() && syms.isEmpty()) {
+        if (explicitSeeds.isEmpty() && syms.isEmpty() && effective.weightedSeeds().isEmpty()) {
             return List.of();
         }
 
         if (useCache) {
             GenerationCacheKey key = new GenerationCacheKey(repo, gen);
+            TraversalCacheKey travKey = TraversalCacheKey.of(repo, gen, explicitSeeds, syms, effective);
+            List<GraphTraversalHit> cachedHits = traversalCache.get(travKey);
+            if (cachedHits != null) {
+                return cachedHits;
+            }
             GenerationGraphSnapshot snapshot = snapshotCache.get(key);
             if (snapshot != null) {
                 touchSnapshotAccess(key);
-                Set<String> resolvedSeeds = new LinkedHashSet<>(explicitSeeds);
-                if (!syms.isEmpty()) {
-                    resolvedSeeds.addAll(snapshot.resolveSymbolNodeIds(syms));
-                }
-                if (resolvedSeeds.isEmpty()) {
+                Map<String, WeightedSeedState> frontier = resolveSnapshotFrontier(snapshot, explicitSeeds, syms, effective);
+                if (frontier.isEmpty()) {
                     return List.of();
                 }
-                return runBoundedTraversal(snapshot.nodesById(), snapshot.incidentEdgesByNode(), resolvedSeeds, effective, null, null);
+                List<GraphTraversalHit> computed = runBoundedTraversal(
+                        gen, snapshot.nodesById(), snapshot.incidentEdgesByNode(), frontier, effective, null, null);
+                traversalCache.put(travKey, computed);
+                return computed;
             }
             // Cold cache: warm snapshot asynchronously only when within cache caps and serve via bounded SQL
             if (!oversizedGenerations.contains(key)) {
@@ -1387,6 +1403,9 @@ public class CodeGraphStore {
         synchronized (repoCacheLock(repo)) {
             cacheEpochCounter(repo).incrementAndGet();
             snapshotCache.keySet().removeIf(k -> k.repositoryId().equals(repo));
+            synchronized (traversalCache) {
+                traversalCache.keySet().removeIf(k -> k.repositoryId().equals(repo));
+            }
             inFlightSnapshotLoads.keySet().removeIf(k -> k.repositoryId().equals(repo));
             snapshotAccessTicks.keySet().removeIf(k -> k.repositoryId().equals(repo));
             oversizedGenerations.removeIf(k -> k.repositoryId().equals(repo));
@@ -1399,6 +1418,7 @@ public class CodeGraphStore {
             epoch.incrementAndGet();
         }
         snapshotCache.clear();
+        traversalCache.clear();
         inFlightSnapshotLoads.clear();
         snapshotAccessTicks.clear();
         oversizedGenerations.clear();
@@ -1854,31 +1874,11 @@ public class CodeGraphStore {
             throw new GenerationUnavailableException(
                     "Code graph generation '" + gen + "' for repository '" + repo + "' is no longer active");
         }
-        Set<String> resolvedSeeds = new LinkedHashSet<>(explicitSeeds);
-        if (!syms.isEmpty()) {
-            String[] symArray = syms.toArray(new String[0]);
-            List<GraphNodeRecord> matchedNodes = jdbcTemplate.query(
-                    """
-                    SELECT * FROM code_graph_nodes
-                    WHERE repository_id = ? AND generation_id = ?
-                      AND (element_name = ANY (?) OR class_name = ANY (?) OR chunk_id = ANY (?))
-                    ORDER BY chunk_id ASC, node_id ASC
-                    """,
-                    ps -> {
-                        ps.setString(1, repo);
-                        ps.setString(2, gen);
-                        var arr = ps.getConnection().createArrayOf("text", symArray);
-                        ps.setArray(3, arr);
-                        ps.setArray(4, arr);
-                        ps.setArray(5, arr);
-                    },
-                    this::mapNodeRow
-            );
-            resolvedSeeds.addAll(selectSymbolSeedNodeIds(matchedNodes, syms));
-        }
-        if (resolvedSeeds.isEmpty()) {
+        Map<String, WeightedSeedState> resolvedFrontier = resolveSqlFrontier(repo, gen, explicitSeeds, syms, options);
+        if (resolvedFrontier.isEmpty()) {
             return List.of();
         }
+        Set<String> resolvedSeeds = resolvedFrontier.keySet();
 
         Set<String> loadedAdjacencyNodes = new HashSet<>();
         Map<String, List<IncidentEdge>> incidentEdges = new HashMap<>();
@@ -1887,17 +1887,14 @@ public class CodeGraphStore {
         loadNodeTestPathsBatch(repo, gen, resolvedSeeds, testPathByNode);
         boolean filterTestNeighbors = hasAnyProductionSeed(resolvedSeeds, null, testPathByNode);
 
-        Comparator<TraversalState> stateOrder = Comparator
-                .comparingDouble(TraversalState::score).reversed()
-                .thenComparingInt(TraversalState::hops)
-                .thenComparing(TraversalState::nodeId);
-        PriorityQueue<TraversalState> pq = new PriorityQueue<>(stateOrder);
+        PriorityQueue<TraversalState> pq = new PriorityQueue<>(TRAVERSAL_STATE_ORDER);
         Map<String, NavigableMap<Integer, List<TraversalState>>> bestStatesByNode = new HashMap<>();
-        List<String> sortedSeeds = new ArrayList<>(resolvedSeeds);
-        Collections.sort(sortedSeeds);
-        for (String seedId : sortedSeeds) {
-            TraversalState initial = new TraversalState(seedId, 1.0, 0, Set.of(seedId), List.of());
-            bestStatesByNode.computeIfAbsent(seedId, k -> new TreeMap<>())
+        double maxSeedWeight = seedFrontierMaxWeight(resolvedFrontier);
+        for (WeightedSeedState seed : sortFrontierSeeds(resolvedFrontier)) {
+            TraversalState initial = new TraversalState(
+                    seed.nodeId(), seed.weight(), 0, seed.nodeId(), seed.origin(), seed.weight(),
+                    Set.of(seed.nodeId()), List.of());
+            bestStatesByNode.computeIfAbsent(seed.nodeId(), k -> new TreeMap<>())
                     .computeIfAbsent(0, h -> new ArrayList<>())
                     .add(initial);
             pq.add(initial);
@@ -1932,7 +1929,7 @@ public class CodeGraphStore {
             }
 
             TraversalState current = pq.poll();
-            if (current.hops() > 0) {
+            if (current.hops() > 0 && !resolvedSeeds.contains(current.nodeId())) {
                 if (settledNonSeeds.containsKey(current.nodeId())) {
                     TraversalState prevSettled = settledNonSeeds.get(current.nodeId());
                     if (isStrictlyBetter(current, prevSettled)) {
@@ -1951,14 +1948,17 @@ public class CodeGraphStore {
 
             List<IncidentEdge> rawNodeEdges = incidentEdges.getOrDefault(current.nodeId(), List.of());
             int sourceDegree = resolveNodeDegree(current.nodeId(), incidentEdges, nodeDegrees, options);
+            boolean sourceIsExplicitAnchor = isExplicitHubAnchor(current.nodeId(), options);
+            int fanoutCap = computePreferentialFanout(current.originSeedWeight(), maxSeedWeight, options.maxFanoutPerNode(), current.hops());
             List<IncidentEdge> topFanout = selectTopFanoutEdges(
-                    rawNodeEdges, sourceDegree, options, resolvedSeeds, current.pathNodeIds(),
+                    rawNodeEdges, sourceDegree, sourceIsExplicitAnchor, fanoutCap, options, resolvedSeeds, current.pathNodeIds(),
                     nid -> resolveNodeDegree(nid, incidentEdges, nodeDegrees, options),
                     filterTestNeighbors ? nid -> isNodeTestPath(nid, null, testPathByNode) : null);
             for (IncidentEdge incident : topFanout) {
                 String neighborId = incident.neighborNodeId();
                 int neighborDegree = resolveNodeDegree(neighborId, incidentEdges, nodeDegrees, options);
-                double effectiveWeight = computeEffectiveEdgeWeight(incident, sourceDegree, neighborDegree, options.profile());
+                double effectiveWeight = computeEffectiveEdgeWeight(
+                        incident, sourceDegree, neighborDegree, options.profile(), options.relationPolicy(), sourceIsExplicitAnchor);
                 double nextScore = current.score() * effectiveWeight * options.hopDecay();
                 if (nextScore + 1e-12 < options.minScoreThreshold()) {
                     continue;
@@ -1972,7 +1972,9 @@ public class CodeGraphStore {
                 nextPathNodes.addAll(current.pathNodeIds());
                 nextPathNodes.add(neighborId);
 
-                TraversalState candidate = new TraversalState(neighborId, nextScore, nextHops, nextPathNodes, nextEdges);
+                TraversalState candidate = new TraversalState(
+                        neighborId, nextScore, nextHops, current.originSeedId(), current.originSeedOrigin(),
+                        current.originSeedWeight(), nextPathNodes, nextEdges);
                 if (!isDominated(bestStatesByNode, candidate, resolvedSeeds, options)) {
                     if (!settledNonSeeds.containsKey(neighborId)
                             && settledNonSeeds.size() >= options.maxVisitedNodes()) {
@@ -1990,6 +1992,14 @@ public class CodeGraphStore {
             for (GraphEdgeRecord e : state.pathEdges()) {
                 nodeIdsToHydrate.add(e.sourceNodeId());
                 nodeIdsToHydrate.add(e.targetNodeId());
+            }
+        }
+        for (List<IncidentEdge> ieList : incidentEdges.values()) {
+            for (IncidentEdge ie : ieList) {
+                if (ie.edge() != null) {
+                    nodeIdsToHydrate.add(ie.edge().sourceNodeId());
+                    nodeIdsToHydrate.add(ie.edge().targetNodeId());
+                }
             }
         }
 
@@ -2014,7 +2024,7 @@ public class CodeGraphStore {
                 }
             }
         }
-        return runBoundedTraversal(nodesById, incidentEdges, resolvedSeeds, options, nodeDegrees, testPathByNode);
+        return runBoundedTraversal(gen, nodesById, incidentEdges, resolvedFrontier, options, nodeDegrees, testPathByNode);
     }
 
     private void loadAdjacencyBatch(String repo,
@@ -2033,9 +2043,12 @@ public class CodeGraphStore {
         EdgeTraversalProfile profile = (options != null && options.profile() != null)
                 ? options.profile()
                 : EdgeTraversalProfile.BALANCED;
+        EdgeTraversalProfile.TraversalRelationPolicy relationPolicy = (options != null && options.relationPolicy() != null)
+                ? options.relationPolicy()
+                : EdgeTraversalProfile.TraversalRelationPolicy.PROFILE_DEFAULT;
         Comparator<IncidentEdge> perNeighborOrder = Comparator
                 .comparingDouble(IncidentEdge::retentionWeight).reversed()
-                .thenComparingInt(ie -> ie.edge().edgeTier())
+                .thenComparingInt(ie -> normalizedTierSortKey(ie.edge().edgeTier()))
                 .thenComparing(ie -> ie.edge().edgeKind().name())
                 .thenComparing(IncidentEdge::neighborNodeId)
                 .thenComparing(ie -> ie.edge().edgeId())
@@ -2137,14 +2150,14 @@ public class CodeGraphStore {
                         && (!filterTestNeighbors || !Boolean.TRUE.equals(blockTestPaths.get(edge.targetNodeId())))) {
                     acceptIncidentCandidate(
                             edge.sourceNodeId(), edge.targetNodeId(), edge, EdgeDirection.OUTGOING,
-                            resolvedSeeds, profile, blockDegrees, blockTestPaths, perNeighborOrder, maxRetainedNeighborsPerNode,
+                            options, profile, relationPolicy, blockDegrees, blockTestPaths, perNeighborOrder, maxRetainedNeighborsPerNode,
                             bestByNodeAndNeighbor, overflowTrees);
                 }
                 if (batch.contains(edge.targetNodeId())
                         && (!filterTestNeighbors || !Boolean.TRUE.equals(blockTestPaths.get(edge.sourceNodeId())))) {
                     acceptIncidentCandidate(
                             edge.targetNodeId(), edge.sourceNodeId(), edge, EdgeDirection.INCOMING,
-                            resolvedSeeds, profile, blockDegrees, blockTestPaths, perNeighborOrder, maxRetainedNeighborsPerNode,
+                            options, profile, relationPolicy, blockDegrees, blockTestPaths, perNeighborOrder, maxRetainedNeighborsPerNode,
                             bestByNodeAndNeighbor, overflowTrees);
                 }
             }
@@ -2188,24 +2201,26 @@ public class CodeGraphStore {
                                                 String neighborNodeId,
                                                 GraphEdgeRecord edge,
                                                 EdgeDirection direction,
-                                                Set<String> resolvedSeeds,
+                                                GraphTraversalOptions options,
                                                 EdgeTraversalProfile profile,
+                                                EdgeTraversalProfile.TraversalRelationPolicy relationPolicy,
                                                 Map<String, Integer> degrees,
                                                 Map<String, Boolean> testPaths,
                                                 Comparator<IncidentEdge> perNeighborOrder,
                                                 int maxRetainedNeighborsPerNode,
                                                 Map<String, Map<String, IncidentEdge>> bestByNodeAndNeighbor,
                                                 Map<String, TreeSet<IncidentEdge>> overflowTrees) {
-        if (neighborNodeId == null || (resolvedSeeds != null && resolvedSeeds.contains(neighborNodeId))) {
+        if (neighborNodeId == null || neighborNodeId.equals(loadedNodeId)) {
             return;
         }
-        if (profile.directionalMultiplier(edge.edgeKind(), direction == EdgeDirection.INCOMING) <= 0.0) {
+        if (profile.directionalMultiplier(edge.edgeKind(), direction == EdgeDirection.INCOMING, relationPolicy) <= 0.0) {
             return;
         }
         IncidentEdge incident = new IncidentEdge(neighborNodeId, edge, direction);
         int neighborDegree = degrees.getOrDefault(neighborNodeId, 0);
+        boolean sourceAnchor = isExplicitHubAnchor(loadedNodeId, options);
         double weight = computeEffectiveEdgeWeight(incident, degrees.getOrDefault(loadedNodeId, 0),
-                neighborDegree, profile);
+                neighborDegree, profile, relationPolicy, sourceAnchor);
         IncidentEdge candidate = new IncidentEdge(neighborNodeId, edge, direction, weight,
                 neighborDegree, Boolean.TRUE.equals(testPaths.get(neighborNodeId)));
         Map<String, IncidentEdge> byNeighbor =
@@ -2342,6 +2357,12 @@ public class CodeGraphStore {
         return Collections.unmodifiableMap(frozen);
     }
 
+    private static final Comparator<TraversalState> TRAVERSAL_STATE_ORDER = Comparator
+            .comparingDouble(TraversalState::score).reversed()
+            .thenComparingInt(TraversalState::hops)
+            .thenComparing(TraversalState::nodeId)
+            .thenComparing(s -> canonicalEdgePath(s.pathEdges()));
+
     static List<GraphTraversalHit> runBoundedTraversal(Map<String, GraphNodeRecord> nodesById,
                                                          Map<String, List<IncidentEdge>> incidentEdgesByNode,
                                                          Set<String> resolvedSeeds,
@@ -2358,28 +2379,47 @@ public class CodeGraphStore {
         if (resolvedSeeds == null || resolvedSeeds.isEmpty()) {
             return List.of();
         }
+        Map<String, WeightedSeedState> unweighted = new LinkedHashMap<>();
+        for (String id : resolvedSeeds) {
+            if (id != null && !id.isBlank()) {
+                unweighted.put(id, new WeightedSeedState(id, 1.0, WeightedGraphSeed.SeedOrigin.EXACT_QUALIFIED_DECLARATION.name(),
+                        options != null && options.explicitAnchorIds().contains(id)));
+            }
+        }
+        return runBoundedTraversal(null, nodesById, incidentEdgesByNode, unweighted, options, precomputedNodeDegrees, precomputedTestPaths);
+    }
+
+    static List<GraphTraversalHit> runBoundedTraversal(String generationId,
+                                                         Map<String, GraphNodeRecord> nodesById,
+                                                         Map<String, List<IncidentEdge>> incidentEdgesByNode,
+                                                         Map<String, WeightedSeedState> resolvedFrontier,
+                                                         GraphTraversalOptions options,
+                                                         Map<String, Integer> precomputedNodeDegrees,
+                                                         Map<String, Boolean> precomputedTestPaths) {
+        if (resolvedFrontier == null || resolvedFrontier.isEmpty()) {
+            return List.of();
+        }
+        Set<String> resolvedSeeds = resolvedFrontier.keySet();
         Map<String, Integer> degreeCache = (precomputedNodeDegrees != null)
                 ? precomputedNodeDegrees
                 : new HashMap<>();
-        Comparator<TraversalState> stateOrder = Comparator
-                .comparingDouble(TraversalState::score).reversed()
-                .thenComparingInt(TraversalState::hops)
-                .thenComparing(TraversalState::nodeId);
 
-        PriorityQueue<TraversalState> pq = new PriorityQueue<>(stateOrder);
+        PriorityQueue<TraversalState> pq = new PriorityQueue<>(TRAVERSAL_STATE_ORDER);
         Map<String, NavigableMap<Integer, List<TraversalState>>> bestStatesByNode = new HashMap<>();
+        double maxSeedWeight = seedFrontierMaxWeight(resolvedFrontier);
 
-        List<String> sortedSeeds = new ArrayList<>(resolvedSeeds);
-        Collections.sort(sortedSeeds);
-        for (String seedId : sortedSeeds) {
-            TraversalState initial = new TraversalState(seedId, 1.0, 0, Set.of(seedId), List.of());
-            bestStatesByNode.computeIfAbsent(seedId, k -> new TreeMap<>())
+        for (WeightedSeedState seed : sortFrontierSeeds(resolvedFrontier)) {
+            TraversalState initial = new TraversalState(
+                    seed.nodeId(), seed.weight(), 0, seed.nodeId(), seed.origin(), seed.weight(),
+                    Set.of(seed.nodeId()), List.of());
+            bestStatesByNode.computeIfAbsent(seed.nodeId(), k -> new TreeMap<>())
                     .computeIfAbsent(0, h -> new ArrayList<>())
                     .add(initial);
             pq.add(initial);
         }
 
         Map<String, TraversalState> settledNonSeeds = new LinkedHashMap<>();
+        Map<String, Map<String, TraversalState>> retainedPathsByNode = new LinkedHashMap<>();
         boolean filterTestNeighbors = hasAnyProductionSeed(resolvedSeeds, nodesById, precomputedTestPaths);
 
         while (!pq.isEmpty()) {
@@ -2387,9 +2427,8 @@ public class CodeGraphStore {
             if (!isStateActive(bestStatesByNode, current)) {
                 continue;
             }
-            if (current.hops() > 0) {
+            if (current.hops() > 0 && !resolvedSeeds.contains(current.nodeId())) {
                 if (settledNonSeeds.containsKey(current.nodeId())) {
-                    // Retain strongest valid path per node; do not consume extra visited slots or skip expanding shorter-hop paths
                     TraversalState prevSettled = settledNonSeeds.get(current.nodeId());
                     if (isStrictlyBetter(current, prevSettled)) {
                         settledNonSeeds.put(current.nodeId(), current);
@@ -2400,6 +2439,7 @@ public class CodeGraphStore {
                     }
                     settledNonSeeds.put(current.nodeId(), current);
                 }
+                recordRetainedPath(retainedPathsByNode, current);
             }
             if (current.hops() >= options.maxHops()) {
                 continue;
@@ -2407,14 +2447,21 @@ public class CodeGraphStore {
 
             List<IncidentEdge> rawNodeEdges = incidentEdgesByNode.getOrDefault(current.nodeId(), List.of());
             int sourceDegree = resolveNodeDegree(current.nodeId(), incidentEdgesByNode, degreeCache, options);
+            boolean sourceIsExplicitAnchor = isExplicitHubAnchor(current.nodeId(), options);
+            rawNodeEdges = selectTopFanoutEdges(rawNodeEdges, sourceDegree, sourceIsExplicitAnchor,
+                    Math.max(options.maxFanoutPerNode() * 64, 512), options, Set.of(), Set.of(),
+                    nid -> resolveNodeDegree(nid, incidentEdgesByNode, degreeCache, options),
+                    filterTestNeighbors ? nid -> isNodeTestPath(nid, nodesById, precomputedTestPaths) : null);
+            int fanoutCap = computePreferentialFanout(current.originSeedWeight(), maxSeedWeight, options.maxFanoutPerNode(), current.hops());
             List<IncidentEdge> topFanout = selectTopFanoutEdges(
-                    rawNodeEdges, sourceDegree, options, resolvedSeeds, current.pathNodeIds(),
+                    rawNodeEdges, sourceDegree, sourceIsExplicitAnchor, fanoutCap, options, resolvedSeeds, current.pathNodeIds(),
                     nid -> resolveNodeDegree(nid, incidentEdgesByNode, degreeCache, options),
                     filterTestNeighbors ? nid -> isNodeTestPath(nid, nodesById, precomputedTestPaths) : null);
             for (IncidentEdge incident : topFanout) {
                 String neighborId = incident.neighborNodeId();
                 int neighborDegree = resolveNodeDegree(neighborId, incidentEdgesByNode, degreeCache, options);
-                double effectiveWeight = computeEffectiveEdgeWeight(incident, sourceDegree, neighborDegree, options.profile());
+                double effectiveWeight = computeEffectiveEdgeWeight(
+                        incident, sourceDegree, neighborDegree, options.profile(), options.relationPolicy(), sourceIsExplicitAnchor);
                 double nextScore = current.score() * effectiveWeight * options.hopDecay();
                 if (nextScore + 1e-12 < options.minScoreThreshold()) {
                     continue;
@@ -2428,7 +2475,11 @@ public class CodeGraphStore {
                 nextPathNodes.addAll(current.pathNodeIds());
                 nextPathNodes.add(neighborId);
 
-                TraversalState candidate = new TraversalState(neighborId, nextScore, nextHops, nextPathNodes, nextEdges);
+                TraversalState candidate = new TraversalState(
+                        neighborId, nextScore, nextHops, current.originSeedId(), current.originSeedOrigin(),
+                        current.originSeedWeight(), nextPathNodes, nextEdges);
+
+                recordRetainedPath(retainedPathsByNode, candidate);
                 if (!isDominated(bestStatesByNode, candidate, resolvedSeeds, options)) {
                     if (!settledNonSeeds.containsKey(neighborId) && settledNonSeeds.size() >= options.maxVisitedNodes()) {
                         continue;
@@ -2437,27 +2488,97 @@ public class CodeGraphStore {
                     pq.add(candidate);
                 }
             }
+
+            // Seed-to-seed corroboration: permit nonzero-length paths ending at another distinct seed
+            // without consuming non-seed fanout slots, counting self-support, or re-expanding cycles.
+            boolean enableSeedCorroboration = resolvedSeeds.size() > 1
+                    && (!options.weightedSeeds().isEmpty()
+                            || options.relationPolicy() != EdgeTraversalProfile.TraversalRelationPolicy.PROFILE_DEFAULT);
+            if (enableSeedCorroboration) {
+                for (IncidentEdge incident : rawNodeEdges) {
+                    if (incident == null || incident.edge() == null) {
+                        continue;
+                    }
+                    String neighborId = incident.neighborNodeId();
+                    if (neighborId == null
+                            || !resolvedSeeds.contains(neighborId)
+                            || neighborId.equals(current.originSeedId())
+                            || current.pathNodeIds().contains(neighborId)
+                            || (incident.edge().sourceNodeId() != null
+                                    && incident.edge().sourceNodeId().equals(incident.edge().targetNodeId()))) {
+                        continue;
+                    }
+                    if (incident.edge().edgeTier() > options.maxTier()) {
+                        continue;
+                    }
+                    int neighborDegree = resolveNodeDegree(neighborId, incidentEdgesByNode, degreeCache, options);
+                    double effectiveWeight = computeEffectiveEdgeWeight(
+                            incident, sourceDegree, neighborDegree, options.profile(), options.relationPolicy(), sourceIsExplicitAnchor);
+                    if (effectiveWeight <= 0.0) {
+                        continue;
+                    }
+                    double nextScore = current.score() * effectiveWeight * options.hopDecay();
+                    if (nextScore + 1e-12 < options.minScoreThreshold()) {
+                        continue;
+                    }
+                    List<GraphEdgeRecord> nextEdges = new ArrayList<>(current.pathEdges().size() + 1);
+                    nextEdges.addAll(current.pathEdges());
+                    nextEdges.add(incident.edge());
+                    Set<String> nextPathNodes = new HashSet<>(current.pathNodeIds().size() + 2);
+                    nextPathNodes.addAll(current.pathNodeIds());
+                    nextPathNodes.add(neighborId);
+                    recordRetainedPath(retainedPathsByNode, new TraversalState(
+                            neighborId, nextScore, current.hops() + 1, current.originSeedId(),
+                            current.originSeedOrigin(), current.originSeedWeight(), nextPathNodes, nextEdges));
+                }
+            }
+        }
+
+        Set<String> hitCandidateIds = new LinkedHashSet<>(settledNonSeeds.keySet());
+        retainedPathsByNode.keySet().stream().filter(resolvedSeeds::contains).forEach(hitCandidateIds::add);
+        List<GraphTraversalHit> hits = new ArrayList<>(hitCandidateIds.size());
+        for (String nodeId : hitCandidateIds) {
+            List<TraversalState> retained = selectDiverseRetainedStates(retainedPathsByNode.get(nodeId));
+            TraversalState best = settledNonSeeds.get(nodeId);
+            if (best == null && !retained.isEmpty()) {
+                best = retained.get(0);
+            }
+            if (best == null) {
+                continue;
+            }
+            if (retained.isEmpty()) {
+                retained = List.of(best);
+            }
+            List<GraphPath> paths = new ArrayList<>(retained.size());
+            for (TraversalState state : retained) {
+                paths.add(buildGraphPath(generationId, state, nodesById, options.hopDecay()));
+            }
+            paths.sort(Comparator
+                    .comparingDouble(GraphPath::traversalScore).reversed()
+                    .thenComparing(Comparator.comparingDouble(GraphPath::pathConfidence).reversed())
+                    .thenComparingInt(GraphPath::hops)
+                    .thenComparing(GraphPath::canonicalPathKey));
+
+            GraphPath bestPath = paths.get(0);
+            double bestPathConfidence = paths.stream().mapToDouble(GraphPath::pathConfidence).max().orElse(0.0);
+            hits.add(new GraphTraversalHit(
+                    nodeId,
+                    best.score(),
+                    best.hops(),
+                    nodesById.get(nodeId),
+                    null,
+                    paths,
+                    bestPathConfidence,
+                    bestPath.pathTier(),
+                    generationId
+            ));
         }
 
         Comparator<GraphTraversalHit> hitOrder = Comparator
                 .comparingDouble(GraphTraversalHit::score).reversed()
                 .thenComparingInt(GraphTraversalHit::hops)
-                .thenComparing(GraphTraversalHit::nodeId);
-
-        List<GraphTraversalHit> hits = new ArrayList<>(settledNonSeeds.size());
-        for (TraversalState state : settledNonSeeds.values()) {
-            List<String> triplets = new ArrayList<>(state.pathEdges().size());
-            for (GraphEdgeRecord edge : state.pathEdges()) {
-                triplets.add(formatTriplet(edge, nodesById));
-            }
-            hits.add(new GraphTraversalHit(
-                    state.nodeId(),
-                    state.score(),
-                    state.hops(),
-                    nodesById.get(state.nodeId()),
-                    triplets
-            ));
-        }
+                .thenComparing(GraphTraversalHit::nodeId)
+                .thenComparing(h -> h.paths().isEmpty() ? "" : h.paths().get(0).canonicalPathKey());
         hits.sort(hitOrder);
         if (hits.size() > options.maxCandidates()) {
             return List.copyOf(hits.subList(0, options.maxCandidates()));
@@ -2465,23 +2586,122 @@ public class CodeGraphStore {
         return List.copyOf(hits);
     }
 
+    private static GraphPath buildGraphPath(String generationId,
+                                            TraversalState state,
+                                            Map<String, GraphNodeRecord> nodesById,
+                                            double hopDecay) {
+        List<GraphPathStep> steps = new ArrayList<>(state.pathEdges().size());
+        String cursor = state.originSeedId();
+        for (GraphEdgeRecord edge : state.pathEdges()) {
+            boolean incoming = cursor != null && cursor.equals(edge.targetNodeId())
+                    && !cursor.equals(edge.sourceNodeId());
+            String direction = incoming ? EdgeDirection.INCOMING.name() : EdgeDirection.OUTGOING.name();
+            String nextCursor = incoming ? edge.sourceNodeId() : edge.targetNodeId();
+            String sourceLabel = resolveNodeLabel(nodesById.get(edge.sourceNodeId()), edge.sourceChunkId(), edge.sourceNodeId());
+            String targetLabel = resolveNodeLabel(nodesById.get(edge.targetNodeId()), edge.targetChunkId(), edge.targetNodeId());
+            Integer stepTier = edge.edgeTier() > 0 ? edge.edgeTier() : null;
+            steps.add(new GraphPathStep(
+                    edge.edgeId(),
+                    edge.edgeKind(),
+                    direction,
+                    edge.resolutionMode(),
+                    stepTier,
+                    edge.edgeWeight(),
+                    edge.sourceNodeId(),
+                    edge.targetNodeId(),
+                    sourceLabel,
+                    targetLabel,
+                    resolveNodeBinding(nodesById.get(edge.sourceNodeId()), sourceLabel),
+                    resolveNodeBinding(nodesById.get(edge.targetNodeId()), targetLabel)
+            ));
+            cursor = nextCursor;
+        }
+        String effGen = (generationId != null && !generationId.isBlank())
+                ? generationId
+                : (!state.pathEdges().isEmpty() ? state.pathEdges().get(0).generationId() : null);
+        GraphPath path = GraphPath.of(
+                state.originSeedId(),
+                state.originSeedOrigin(),
+                state.originSeedWeight(),
+                effGen,
+                steps,
+                state.score(),
+                hopDecay
+        );
+        String repositoryId = state.pathEdges().isEmpty() ? null : state.pathEdges().get(0).repositoryId();
+        return new GraphPath(path.seedNodeId(), path.seedOrigin(), path.seedConfidence(), path.generationId(),
+                path.steps(), path.hops(), path.traversalScore(), path.pathConfidence(), path.pathTier(), repositoryId);
+    }
+
+    private static void recordRetainedPath(Map<String, Map<String, TraversalState>> retainedPathsByNode,
+                                           TraversalState state) {
+        if (state == null || state.hops() <= 0) {
+            return;
+        }
+        String key = state.originSeedId() + ":" + canonicalEdgePath(state.pathEdges());
+        Map<String, TraversalState> retained = retainedPathsByNode.computeIfAbsent(state.nodeId(), k -> new LinkedHashMap<>());
+        retained.merge(key, state, (a, b) -> isStrictlyBetter(b, a) ? b : a);
+        if (retained.size() > MAX_RETAINED_PATHS_PER_NODE) {
+            List<TraversalState> best = selectDiverseRetainedStates(retained);
+            retained.clear();
+            for (TraversalState witness : best) {
+                retained.put(witness.originSeedId() + ":" + canonicalEdgePath(witness.pathEdges()), witness);
+            }
+        }
+    }
+
+    private static List<TraversalState> selectDiverseRetainedStates(Map<String, TraversalState> byKey) {
+        if (byKey == null || byKey.isEmpty()) {
+            return List.of();
+        }
+        List<TraversalState> sorted = new ArrayList<>(byKey.values());
+        sorted.sort(TRAVERSAL_STATE_ORDER);
+        List<TraversalState> selected = new ArrayList<>(Math.min(MAX_RETAINED_PATHS_PER_NODE, sorted.size()));
+        Set<String> usedSeeds = new HashSet<>();
+        List<TraversalState> remainder = new ArrayList<>();
+        for (TraversalState state : sorted) {
+            if (selected.size() >= MAX_RETAINED_PATHS_PER_NODE) {
+                break;
+            }
+            if (usedSeeds.add(state.originSeedId())) {
+                selected.add(state);
+            } else {
+                remainder.add(state);
+            }
+        }
+        for (TraversalState state : remainder) {
+            if (selected.size() >= MAX_RETAINED_PATHS_PER_NODE) {
+                break;
+            }
+            selected.add(state);
+        }
+        selected.sort(TRAVERSAL_STATE_ORDER);
+        return List.copyOf(selected);
+    }
+
     private static List<IncidentEdge> selectTopFanoutEdges(List<IncidentEdge> rawEdges,
                                                             int sourceDegree,
+                                                            boolean sourceIsExplicitAnchor,
+                                                            int fanoutCap,
                                                             GraphTraversalOptions options,
                                                             Set<String> resolvedSeeds,
                                                             Set<String> pathNodeIds,
                                                             java.util.function.ToIntFunction<String> neighborDegreeLookup,
                                                             java.util.function.Predicate<String> excludeTestNeighbor) {
-        if (rawEdges == null || rawEdges.isEmpty()) {
+        if (rawEdges == null || rawEdges.isEmpty() || fanoutCap <= 0) {
             return List.of();
         }
         EdgeTraversalProfile profile = (options != null && options.profile() != null)
                 ? options.profile()
                 : EdgeTraversalProfile.BALANCED;
+        EdgeTraversalProfile.TraversalRelationPolicy relationPolicy = (options != null && options.relationPolicy() != null)
+                ? options.relationPolicy()
+                : EdgeTraversalProfile.TraversalRelationPolicy.PROFILE_DEFAULT;
         Comparator<IncidentEdge> edgeOrder = Comparator
                 .comparingDouble((IncidentEdge ie) -> computeEffectiveEdgeWeight(
-                        ie, sourceDegree, neighborDegreeLookup.applyAsInt(ie.neighborNodeId()), profile)).reversed()
-                .thenComparingInt(ie -> ie.edge().edgeTier())
+                        ie, sourceDegree, neighborDegreeLookup.applyAsInt(ie.neighborNodeId()),
+                        profile, relationPolicy, sourceIsExplicitAnchor)).reversed()
+                .thenComparingInt(ie -> normalizedTierSortKey(ie.edge().edgeTier()))
                 .thenComparing(ie -> ie.edge().edgeKind().name())
                 .thenComparing(IncidentEdge::neighborNodeId)
                 .thenComparing(ie -> ie.edge().edgeId())
@@ -2502,7 +2722,9 @@ public class CodeGraphStore {
                 continue;
             }
             if (ie.edge().edgeTier() <= options.maxTier()
-                    && computeEffectiveEdgeWeight(ie, sourceDegree, neighborDegreeLookup.applyAsInt(neighborId), profile) > 0.0) {
+                    && computeEffectiveEdgeWeight(
+                            ie, sourceDegree, neighborDegreeLookup.applyAsInt(neighborId),
+                            profile, relationPolicy, sourceIsExplicitAnchor) > 0.0) {
                 filtered.add(ie);
             }
         }
@@ -2515,11 +2737,52 @@ public class CodeGraphStore {
         Map<String, IncidentEdge> bestPerNeighbor = new LinkedHashMap<>();
         for (IncidentEdge ie : filtered) {
             bestPerNeighbor.putIfAbsent(ie.neighborNodeId(), ie);
-            if (bestPerNeighbor.size() >= options.maxFanoutPerNode()) {
+            if (bestPerNeighbor.size() >= fanoutCap) {
                 break;
             }
         }
         return List.copyOf(bestPerNeighbor.values());
+    }
+
+    private static int normalizedTierSortKey(int tier) {
+        return tier > 0 ? tier : Integer.MAX_VALUE;
+    }
+
+    private static int computePreferentialFanout(double seedWeight,
+                                                 double maxSeedWeight,
+                                                 int maxFanoutPerNode,
+                                                 int currentHops) {
+        if (currentHops > 0 || maxFanoutPerNode <= 2 || maxSeedWeight <= 0.0) {
+            return maxFanoutPerNode;
+        }
+        double ratio = Math.max(0.0, Math.min(1.0, seedWeight / maxSeedWeight));
+        if (ratio >= 0.90) {
+            return maxFanoutPerNode;
+        }
+        return Math.min(maxFanoutPerNode, Math.max(2, (int) Math.ceil(maxFanoutPerNode * ratio)));
+    }
+
+    private static boolean isExplicitHubAnchor(String nodeId, GraphTraversalOptions options) {
+        return nodeId != null && options != null && options.explicitAnchorIds() != null
+                && options.explicitAnchorIds().contains(nodeId);
+    }
+
+    private static double seedFrontierMaxWeight(Map<String, WeightedSeedState> frontier) {
+        double max = 0.0;
+        for (WeightedSeedState s : frontier.values()) {
+            if (s.weight() > max) {
+                max = s.weight();
+            }
+        }
+        return max > 0.0 ? max : 1.0;
+    }
+
+    private static List<WeightedSeedState> sortFrontierSeeds(Map<String, WeightedSeedState> frontier) {
+        List<WeightedSeedState> list = new ArrayList<>(frontier.values());
+        list.sort(Comparator
+                .comparingDouble(WeightedSeedState::weight).reversed()
+                .thenComparing(WeightedSeedState::nodeId));
+        return list;
     }
 
     private static int resolveNodeDegree(String nodeId,
@@ -2571,6 +2834,17 @@ public class CodeGraphStore {
                                              int sourceDegree,
                                              int neighborDegree,
                                              EdgeTraversalProfile profile) {
+        return computeEffectiveEdgeWeight(
+                incident, sourceDegree, neighborDegree, profile,
+                EdgeTraversalProfile.TraversalRelationPolicy.PROFILE_DEFAULT, false);
+    }
+
+    static double computeEffectiveEdgeWeight(IncidentEdge incident,
+                                             int sourceDegree,
+                                             int neighborDegree,
+                                             EdgeTraversalProfile profile,
+                                             EdgeTraversalProfile.TraversalRelationPolicy relationPolicy,
+                                             boolean sourceIsExplicitAnchor) {
         if (incident == null || incident.edge() == null) {
             return 0.0;
         }
@@ -2581,10 +2855,16 @@ public class CodeGraphStore {
         EdgeTraversalProfile effectiveProfile = (profile != null) ? profile : EdgeTraversalProfile.BALANCED;
         double dirMultiplier = effectiveProfile.directionalMultiplier(
                 incident.edge().edgeKind(),
-                incident.direction() == EdgeDirection.INCOMING
+                incident.direction() == EdgeDirection.INCOMING,
+                relationPolicy
         );
-        // Source- and target-degree hub dampening keeps pervasive AST hubs (Node, Visitable) from flooding 1-hop fanout
-        int effectiveDegree = Math.max(sourceDegree, neighborDegree);
+        if (dirMultiplier <= 0.0) {
+            return 0.0;
+        }
+        // Relax source degree damping only for explicitly resolved query hub anchors;
+        // always keep neighbor degree damping to prevent un-requested hub flooding.
+        int effectiveSourceDegree = sourceIsExplicitAnchor ? 0 : sourceDegree;
+        int effectiveDegree = Math.max(effectiveSourceDegree, neighborDegree);
         double hubMultiplier = (effectiveDegree > HUB_DEGREE_PIVOT)
                 ? Math.max(0.45, 1.0 / (1.0 + 0.15 * Math.log1p(effectiveDegree - HUB_DEGREE_PIVOT)))
                 : 1.0;
@@ -2698,6 +2978,10 @@ public class CodeGraphStore {
         if (hopCmp != 0) {
             return hopCmp < 0;
         }
+        int nodeCmp = candidate.nodeId().compareTo(existing.nodeId());
+        if (nodeCmp != 0) {
+            return nodeCmp < 0;
+        }
         String candKey = canonicalEdgePath(candidate.pathEdges());
         String existKey = canonicalEdgePath(existing.pathEdges());
         return candKey.compareTo(existKey) < 0;
@@ -2727,6 +3011,21 @@ public class CodeGraphStore {
         String targetLabel = resolveNodeLabel(nodesById.get(edge.targetNodeId()), edge.targetChunkId(), edge.targetNodeId());
         String predicate = edge.edgeKind() != null ? edge.edgeKind().name() : "RELATED_TO";
         return sanitizeLine(sourceLabel) + " -[" + predicate + "]-> " + sanitizeLine(targetLabel);
+    }
+
+    private static String resolveNodeBinding(GraphNodeRecord node, String fallback) {
+        if (node == null || node.className() == null) return fallback;
+        String owner = node.className();
+        if (node.packageName() != null && !node.packageName().isBlank()
+                && !owner.startsWith(node.packageName() + ".")) owner = node.packageName() + "." + owner;
+        String identity = node.identityKey();
+        if ("CONSTRUCTOR".equals(node.nodeType())) return owner + "::new";
+        if (identity != null && identity.contains("(")) return owner + "." + identity;
+        if ("METHOD".equals(node.nodeType()) || "FIELD".equals(node.nodeType())
+                || "CONSTRUCTOR".equals(node.nodeType()) || "METHOD_FRAGMENT".equals(node.nodeType())) {
+            return owner + "." + node.elementName();
+        }
+        return owner;
     }
 
     private static String resolveNodeLabel(GraphNodeRecord node, String fallbackChunkId, String fallbackNodeId) {
@@ -2894,7 +3193,7 @@ public class CodeGraphStore {
         String resolutionMode = rs.getString("resolution_mode");
         int tier = rs.getInt("edge_tier");
         if (rs.wasNull() || tier <= 0) {
-            tier = GraphEdgeRecord.defaultTier(kind, resolutionMode);
+            tier = 0; // Unknown/missing tier: never inject fake defaults
         }
         double weight = rs.getDouble("edge_weight");
         if (rs.wasNull() || weight <= 0.0) {
@@ -3134,10 +3433,201 @@ public class CodeGraphStore {
         }
     }
 
+    private Map<String, WeightedSeedState> resolveSnapshotFrontier(GenerationGraphSnapshot snapshot,
+                                                                   Set<String> explicitSeeds,
+                                                                   List<String> syms,
+                                                                   GraphTraversalOptions options) {
+        Collection<GraphNodeRecord> allNodes = snapshot.nodesById().values();
+        return assembleFrontierFromCandidateNodes(explicitSeeds, syms, allNodes, options);
+    }
+
+    private Map<String, WeightedSeedState> resolveSqlFrontier(String repo,
+                                                              String gen,
+                                                              Set<String> explicitSeeds,
+                                                              List<String> syms,
+                                                              GraphTraversalOptions options) {
+        Set<String> symbolsToQuery = new LinkedHashSet<>();
+        if (options.weightedSeeds().isEmpty()) symbolsToQuery.addAll(syms);
+        for (WeightedGraphSeed ws : options.weightedSeeds()) {
+            if (ws != null && ws.nodeId() == null && ws.symbol() != null) {
+                symbolsToQuery.add(ws.symbol());
+                try {
+                    var target = com.shravan.jcode_intelligence.service.calls.CallTargetParser.parse(ws.symbol());
+                    if (target.methodName() != null) symbolsToQuery.add(target.methodName());
+                    if (target.ownerType() != null) symbolsToQuery.add(target.ownerType().substring(target.ownerType().lastIndexOf('.') + 1));
+                } catch (IllegalArgumentException ignored) {
+                    // Ordinary symbol lookup remains supported.
+                }
+            }
+        }
+        List<GraphNodeRecord> matchedNodes = List.of();
+        if (!symbolsToQuery.isEmpty()) {
+            String[] symArray = symbolsToQuery.toArray(new String[0]);
+            matchedNodes = jdbcTemplate.query(
+                    """
+                    SELECT * FROM code_graph_nodes
+                    WHERE repository_id = ? AND generation_id = ?
+                      AND (element_name = ANY (?) OR class_name = ANY (?) OR chunk_id = ANY (?))
+                    ORDER BY chunk_id ASC, node_id ASC
+                    """,
+                    ps -> {
+                        ps.setString(1, repo);
+                        ps.setString(2, gen);
+                        var arr = ps.getConnection().createArrayOf("text", symArray);
+                        ps.setArray(3, arr);
+                        ps.setArray(4, arr);
+                        ps.setArray(5, arr);
+                    },
+                    this::mapNodeRow
+            );
+        }
+        return assembleFrontierFromCandidateNodes(explicitSeeds, syms, matchedNodes, options);
+    }
+
+    static Map<String, WeightedSeedState> assembleFrontierFromCandidateNodes(Set<String> explicitSeeds,
+                                                                                    List<String> syms,
+                                                                                    Collection<GraphNodeRecord> candidateNodes,
+                                                                                    GraphTraversalOptions options) {
+        Map<String, WeightedSeedState> byNode = new LinkedHashMap<>();
+        boolean hasWeightedSeeds = options != null && !options.weightedSeeds().isEmpty();
+        if (hasWeightedSeeds) {
+            // The selector allocates one bounded slot per weighted entry, including named
+            // targets that require symbol resolution. Raw aliases must not bypass that allocation.
+            Map<String, Integer> owners = new HashMap<>();
+            Map<String, Integer> targets = new HashMap<>();
+            List<WeightedGraphSeed> ordered = options.weightedSeeds().stream()
+                    .sorted(Comparator.comparing(WeightedGraphSeed::explicitQueryAnchor).reversed()
+                            .thenComparing(Comparator.comparingDouble(WeightedGraphSeed::weight).reversed())
+                            .thenComparing(WeightedGraphSeed::canonicalCacheToken)).toList();
+            for (WeightedGraphSeed ws : ordered) {
+                if (ws.weight() <= 0.0 || byNode.size() >= DEFAULT_FRONTIER_MAX_SEEDS) continue;
+                if (ws.ownerKey() != null && owners.getOrDefault(ws.ownerKey(), 0) >= 4) continue;
+                if (ws.targetKey() != null && targets.getOrDefault(ws.targetKey(), 0) >= 4) continue;
+                String nodeId = ws.nodeId();
+                double weight = ws.weight();
+                if (nodeId == null && ws.symbol() != null) {
+                    Set<String> resolved = resolveWeightedSymbol(candidateNodes, ws);
+                    weight = attenuateSymbolWeight(weight, resolved.size());
+                    nodeId = resolved.stream().filter(nid -> !byNode.containsKey(nid)).findFirst().orElse(null);
+                }
+                if (nodeId == null) continue;
+                boolean newNode = !byNode.containsKey(nodeId);
+                mergeSeedState(byNode, new WeightedSeedState(nodeId, weight, ws.origin().name(),
+                        ws.explicitQueryAnchor() || options.explicitAnchorIds().contains(nodeId)));
+                if (newNode && ws.ownerKey() != null) owners.merge(ws.ownerKey(), 1, Integer::sum);
+                if (newNode && ws.targetKey() != null) targets.merge(ws.targetKey(), 1, Integer::sum);
+            }
+        } else {
+            for (String nid : explicitSeeds) {
+                if (nid != null && !nid.isBlank()) {
+                    mergeSeedState(byNode, new WeightedSeedState(nid, 1.0,
+                            WeightedGraphSeed.SeedOrigin.EXACT_QUALIFIED_DECLARATION.name(), options.explicitAnchorIds().contains(nid)));
+                }
+            }
+            for (String nid : selectSymbolSeedNodeIds(candidateNodes, syms)) {
+                mergeSeedState(byNode, new WeightedSeedState(nid, 1.0,
+                        WeightedGraphSeed.SeedOrigin.SYMBOL_FALLBACK.name(), options.explicitAnchorIds().contains(nid)));
+            }
+        }
+
+        return byNode;
+    }
+
+    private static Set<String> resolveWeightedSymbol(Collection<GraphNodeRecord> nodes, WeightedGraphSeed seed) {
+        if (seed.targetKey() == null) return selectSymbolSeedNodeIds(nodes, List.of(seed.symbol()));
+        try {
+            var parsed = com.shravan.jcode_intelligence.service.calls.CallTargetParser.parse(seed.targetKey());
+            var target = new com.shravan.jcode_intelligence.model.QualifiedTarget(parsed.ownerType(), parsed.methodName(),
+                    parsed.methodName() == null ? com.shravan.jcode_intelligence.model.QualifiedTarget.EntityKind.TYPE
+                            : com.shravan.jcode_intelligence.model.QualifiedTarget.EntityKind.METHOD, parsed.parameterTypes());
+            return nodes.stream().filter(node -> {
+                Map<String, Object> meta = new HashMap<>();
+                meta.put("className", node.className());
+                meta.put("packageName", node.packageName());
+                meta.put("elementName", node.elementName());
+                meta.put("type", node.nodeType());
+                meta.put("identityKey", node.identityKey());
+                meta.put("chunkId", node.chunkId());
+                return target.matchesOwner(meta) && target.matchesMember(meta) && target.matchesSignature(meta)
+                        && (target.member() != null || isTypeDeclarationNode(node.nodeType()));
+            }).sorted(Comparator.comparing((GraphNodeRecord n) -> isTestFilePath(n.filePath()))
+                    .thenComparing(GraphNodeRecord::nodeId))
+                    .map(GraphNodeRecord::nodeId).collect(java.util.stream.Collectors.toCollection(LinkedHashSet::new));
+        } catch (IllegalArgumentException ignored) {
+            return Set.of();
+        }
+    }
+
+    private static void mergeSeedState(Map<String, WeightedSeedState> dest, WeightedSeedState incoming) {
+        dest.merge(incoming.nodeId(), incoming, (a, b) -> {
+            if (b.weight() > a.weight()) {
+                return new WeightedSeedState(a.nodeId(), b.weight(), b.origin(), a.explicitAnchor() || b.explicitAnchor());
+            }
+            return new WeightedSeedState(a.nodeId(), a.weight(), a.origin(), a.explicitAnchor() || b.explicitAnchor());
+        });
+    }
+
+    private static double attenuateSymbolWeight(double baseWeight, int matchedCount) {
+        if (matchedCount <= 1) {
+            return baseWeight;
+        }
+        return Math.max(0.35, baseWeight / (1.0 + 0.15 * Math.log1p(matchedCount - 1.0)));
+    }
+
+    private record TraversalCacheKey(
+            String repositoryId,
+            String generationId,
+            List<String> explicitSeeds,
+            List<String> symbols,
+            int maxHops,
+            double hopDecay,
+            double minScoreThreshold,
+            int maxTier,
+            int maxFanoutPerNode,
+            int maxVisitedNodes,
+            int maxCandidates,
+            EdgeTraversalProfile profile,
+            EdgeTraversalProfile.TraversalRelationPolicy relationPolicy,
+            List<String> weightedSeedTokens,
+            List<String> explicitAnchors
+    ) {
+        static TraversalCacheKey of(String repo,
+                                    String gen,
+                                    Set<String> explicitSeeds,
+                                    List<String> syms,
+                                    GraphTraversalOptions options) {
+            List<String> sortedExplicit = explicitSeeds.stream().sorted().toList();
+            List<String> sortedSyms = syms.stream().sorted().toList();
+            List<String> sortedWeighted = options.weightedSeeds().stream()
+                    .map(WeightedGraphSeed::canonicalCacheToken)
+                    .sorted()
+                    .toList();
+            List<String> sortedAnchors = options.explicitAnchorIds().stream().sorted().toList();
+            return new TraversalCacheKey(
+                    repo, gen, sortedExplicit, sortedSyms,
+                    options.maxHops(), options.hopDecay(), options.minScoreThreshold(),
+                    options.maxTier(), options.maxFanoutPerNode(), options.maxVisitedNodes(),
+                    options.maxCandidates(), options.profile(), options.relationPolicy(),
+                    sortedWeighted, sortedAnchors
+            );
+        }
+    }
+
+    record WeightedSeedState(
+            String nodeId,
+            double weight,
+            String origin,
+            boolean explicitAnchor
+    ) {
+    }
+
     private record TraversalState(
             String nodeId,
             double score,
             int hops,
+            String originSeedId,
+            String originSeedOrigin,
+            double originSeedWeight,
             Set<String> pathNodeIds,
             List<GraphEdgeRecord> pathEdges
     ) {

@@ -1,7 +1,14 @@
 package com.shravan.jcode_intelligence.graph;
 
+import java.util.Collection;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Set;
+
 /**
- * Bounded traversal configuration for multi-hop graph candidate expansion.
+ * Bounded traversal configuration for multi-hop graph candidate expansion, optionally
+ * carrying a plan-conditioned {@link EdgeTraversalProfile.TraversalRelationPolicy},
+ * bounded weighted seed frontier, and explicitly resolved hub anchor identities.
  */
 public record GraphTraversalOptions(
         int maxHops,
@@ -11,7 +18,10 @@ public record GraphTraversalOptions(
         int maxFanoutPerNode,
         int maxVisitedNodes,
         int maxCandidates,
-        EdgeTraversalProfile profile
+        EdgeTraversalProfile profile,
+        EdgeTraversalProfile.TraversalRelationPolicy relationPolicy,
+        List<WeightedGraphSeed> weightedSeeds,
+        Set<String> explicitAnchorIds
 ) {
     /**
      * Backward-compatible 7-argument constructor defaulting to {@link EdgeTraversalProfile#BALANCED}.
@@ -26,7 +36,26 @@ public record GraphTraversalOptions(
             int maxCandidates
     ) {
         this(maxHops, hopDecay, minScoreThreshold, maxTier, maxFanoutPerNode, maxVisitedNodes, maxCandidates,
-                EdgeTraversalProfile.BALANCED);
+                EdgeTraversalProfile.BALANCED, EdgeTraversalProfile.TraversalRelationPolicy.PROFILE_DEFAULT,
+                List.of(), Set.of());
+    }
+
+    /**
+     * Backward-compatible 8-argument constructor defaulting to {@code PROFILE_DEFAULT}.
+     */
+    public GraphTraversalOptions(
+            int maxHops,
+            double hopDecay,
+            double minScoreThreshold,
+            int maxTier,
+            int maxFanoutPerNode,
+            int maxVisitedNodes,
+            int maxCandidates,
+            EdgeTraversalProfile profile
+    ) {
+        this(maxHops, hopDecay, minScoreThreshold, maxTier, maxFanoutPerNode, maxVisitedNodes, maxCandidates,
+                profile, EdgeTraversalProfile.TraversalRelationPolicy.PROFILE_DEFAULT,
+                List.of(), Set.of());
     }
 
     public static GraphTraversalOptions defaults() {
@@ -36,7 +65,33 @@ public record GraphTraversalOptions(
     public GraphTraversalOptions withProfile(EdgeTraversalProfile targetProfile) {
         return new GraphTraversalOptions(
                 maxHops, hopDecay, minScoreThreshold, maxTier, maxFanoutPerNode, maxVisitedNodes, maxCandidates,
-                targetProfile != null ? targetProfile : EdgeTraversalProfile.BALANCED
+                targetProfile != null ? targetProfile : EdgeTraversalProfile.BALANCED,
+                relationPolicy, weightedSeeds, explicitAnchorIds
+        );
+    }
+
+    public GraphTraversalOptions withRelationPolicy(EdgeTraversalProfile.TraversalRelationPolicy targetPolicy) {
+        return new GraphTraversalOptions(
+                maxHops, hopDecay, minScoreThreshold, maxTier, maxFanoutPerNode, maxVisitedNodes, maxCandidates,
+                profile,
+                targetPolicy != null ? targetPolicy : EdgeTraversalProfile.TraversalRelationPolicy.PROFILE_DEFAULT,
+                weightedSeeds, explicitAnchorIds
+        );
+    }
+
+    public GraphTraversalOptions withFrontier(Collection<WeightedGraphSeed> seeds, Collection<String> anchorIds) {
+        List<WeightedGraphSeed> copySeeds = seeds != null ? List.copyOf(seeds) : List.of();
+        Set<String> copyAnchors = new LinkedHashSet<>();
+        if (anchorIds != null) {
+            for (String a : anchorIds) {
+                if (a != null && !a.isBlank()) {
+                    copyAnchors.add(a.trim());
+                }
+            }
+        }
+        return new GraphTraversalOptions(
+                maxHops, hopDecay, minScoreThreshold, maxTier, maxFanoutPerNode, maxVisitedNodes, maxCandidates,
+                profile, relationPolicy, copySeeds, Set.copyOf(copyAnchors)
         );
     }
 
@@ -63,5 +118,10 @@ public record GraphTraversalOptions(
             throw new IllegalArgumentException("maxCandidates must be >= 1");
         }
         profile = (profile != null) ? profile : EdgeTraversalProfile.BALANCED;
+        relationPolicy = (relationPolicy != null)
+                ? relationPolicy
+                : EdgeTraversalProfile.TraversalRelationPolicy.PROFILE_DEFAULT;
+        weightedSeeds = (weightedSeeds != null) ? List.copyOf(weightedSeeds) : List.of();
+        explicitAnchorIds = (explicitAnchorIds != null) ? Set.copyOf(explicitAnchorIds) : Set.of();
     }
 }

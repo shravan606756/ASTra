@@ -308,7 +308,7 @@ public class AblationBenchmarkRunner {
                             retrievalService.retrieveWithDiagnostics(
                                     queries.get(wi).getQuery(),
                                     retrievalConfig.getMaxCandidateDepth(),
-                                    Math.max(baseEffectiveInvariants.finalTopK(), RetrievalEvaluator.MAX_CUTOFF),
+                                    baseEffectiveInvariants.finalTopK(),
                                     repoId,
                                     ChatMode.AUTO,
                                     arm.getStrategy(),
@@ -322,7 +322,7 @@ public class AblationBenchmarkRunner {
             }
 
             int execSeq = 0;
-            int retrievalDepth = Math.max(baseEffectiveInvariants.finalTopK(), RetrievalEvaluator.MAX_CUTOFF);
+            int retrievalDepth = baseEffectiveInvariants.finalTopK();
             for (int qIdx = 0; qIdx < queries.size(); qIdx++) {
                 BenchmarkQueryDefinition bq = queries.get(qIdx);
                 for (int step = 0; step < armCount; step++) {
@@ -537,17 +537,17 @@ public class AblationBenchmarkRunner {
                 acc.degradedSparseFallbacks++;
             }
 
-            // Evaluate retrieval metrics (Recall@5/10/20, MRR, nDCG@10, Context Precision, All-Evidence Hit Rate)
-            QueryQualityMetricsDTO qm = hasGroundTruth
-                    ? evaluator.evaluateQuery(rankedDocs, bq.getRelevantChunks(), chunkDtos, invariants.finalTopK())
-                    : new QueryQualityMetricsDTO();
-            if (!hasGroundTruth) {
-                evaluator.populateRetrievedChunks(rankedDocs, chunkDtos, invariants.finalTopK());
-            }
-
-            // Enforce identical final top K boundary before prompt building
+            // Enforce identical final top K boundary before evaluation & prompt building
             int topKLimit = Math.min(invariants.finalTopK(), rankedDocs.size());
             List<Document> finalTopKDocs = new ArrayList<>(rankedDocs.subList(0, topKLimit));
+
+            // Evaluate retrieval metrics (Recall@5/10/20, MRR, nDCG@10, Context Precision, All-Evidence Hit Rate)
+            QueryQualityMetricsDTO qm = hasGroundTruth
+                    ? evaluator.evaluateQuery(finalTopKDocs, bq.getRelevantChunks(), chunkDtos, invariants.finalTopK())
+                    : new QueryQualityMetricsDTO();
+            if (!hasGroundTruth) {
+                evaluator.populateRetrievedChunks(finalTopKDocs, chunkDtos, invariants.finalTopK());
+            }
 
             // Build prompt under uniform benchmark limits (<=20 docs, <=16,000 rendered chars)
             PromptContextResult promptResult = promptBuilder.buildBenchmarkPromptContext(

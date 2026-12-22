@@ -8,6 +8,7 @@ import com.shravan.jcode_intelligence.dto.request.ChatMode;
 import com.shravan.jcode_intelligence.dto.response.BenchmarkGenerationSummaryDTO;
 import com.shravan.jcode_intelligence.dto.response.BenchmarkResponse;
 import com.shravan.jcode_intelligence.dto.response.BenchmarkSummaryDTO;
+import com.shravan.jcode_intelligence.dto.response.CutoffMetricsDTO;
 import com.shravan.jcode_intelligence.dto.response.QueryBenchmarkResultDTO;
 import com.shravan.jcode_intelligence.dto.response.QueryBenchmarkResultDTO.QueryOperationalMetricsDTO;
 import com.shravan.jcode_intelligence.dto.response.QueryBenchmarkResultDTO.QueryQualityMetricsDTO;
@@ -19,6 +20,7 @@ import com.shravan.jcode_intelligence.model.QueryIntent;
 import com.shravan.jcode_intelligence.model.RetrievalStrategy;
 import com.shravan.jcode_intelligence.model.benchmark.BenchmarkQueryDefinition;
 import com.shravan.jcode_intelligence.model.benchmark.BenchmarkSuite;
+import com.shravan.jcode_intelligence.model.benchmark.RelevantChunkDefinition;
 import com.shravan.jcode_intelligence.model.enrichment.EnrichmentStatus;
 import com.shravan.jcode_intelligence.service.evaluation.generation.GenerationBenchmarkRunner;
 import com.shravan.jcode_intelligence.sparse.store.LuceneGenerationStore;
@@ -487,7 +489,7 @@ public class RetrievalBenchmark {
 
         try {
             // Step 1: Retrieve documents with configured topK and retrieval mode using retrieveWithDiagnostics
-            int retrievalTopK = hasGroundTruth ? Math.max(topK, RetrievalEvaluator.MAX_CUTOFF) : topK;
+            int retrievalTopK = topK;
             int candidateInputCap = retrievalConfig != null ? retrievalConfig.getMaxCandidateDepth()
                     : RetrievalConfig.BASELINE_MAX_CANDIDATE_DEPTH;
             ChatMode effectiveChatMode = (chatMode != null) ? chatMode : ChatMode.AUTO;
@@ -495,7 +497,13 @@ public class RetrievalBenchmark {
             RetrievalService.RetrievalDiagnostics diagnostics = retrievalService.retrieveWithDiagnostics(
                     bq.getQuery(), candidateInputCap, retrievalTopK, repositoryId, effectiveChatMode, strategyOverride, rerankingStrategy);
 
-            List<Document> documents = diagnostics.documents();
+            List<Document> rawReturnedDocuments = diagnostics.documents();
+            int prefixLimit = (rawReturnedDocuments != null && topK > 0)
+                    ? Math.min(topK, rawReturnedDocuments.size())
+                    : 0;
+            List<Document> documents = (rawReturnedDocuments != null && prefixLimit > 0)
+                    ? rawReturnedDocuments.subList(0, prefixLimit)
+                    : List.of();
             QueryIntent classified = (diagnostics.intent() != null) ? diagnostics.intent() : QueryIntent.UNKNOWN;
             Integer candidateCount = (diagnostics.rawDocuments() != null) ? diagnostics.rawDocuments().size() : null;
             long candidateRetrievalLatency = diagnostics.candidateRetrievalLatencyMs();
@@ -561,17 +569,18 @@ public class RetrievalBenchmark {
                 result.setUnmatchedGroundTruths(evaluator.findUnmatchedGroundTruths(documents, bq.getRelevantChunks()));
             }
 
-            int prefixLimit = (documents != null && topK > 0) ? Math.min(topK, documents.size()) : 0;
-            List<Document> topKPrefix = (documents != null && prefixLimit > 0)
-                    ? documents.subList(0, prefixLimit)
-                    : List.of();
-            return new SingleQueryEvaluation(result, topKPrefix, classified);
+            return new SingleQueryEvaluation(result, documents, classified);
         } catch (Exception ex) {
             long totalQueryLatency = System.currentTimeMillis() - queryStart;
             log.warn("Benchmark query '{}' failed: {}", bq.getQueryId(), ex.getMessage());
 
             QueryOperationalMetricsDTO operationalMetrics = new QueryOperationalMetricsDTO(
                     totalQueryLatency, 0L, 0L, 0L, 0, null);
+
+            List<RelevantChunkDefinition> safeGroundTruths = (bq.getRelevantChunks() != null)
+                    ? bq.getRelevantChunks().stream().filter(Objects::nonNull).toList()
+                    : List.of();
+            boolean hasValidGroundTruth = !safeGroundTruths.isEmpty();
 
             QueryBenchmarkResultDTO result = new QueryBenchmarkResultDTO(
                     bq.getQueryId(),
@@ -583,11 +592,11 @@ public class RetrievalBenchmark {
                     "FAILED",
                     ex.getMessage(),
                     retrievedChunks,
-                    hasGroundTruth ? evaluator.evaluateQuery(List.of(), bq.getRelevantChunks(), null) : null,
+                    hasValidGroundTruth ? buildFailedQualityMetrics(safeGroundTruths) : null,
                     operationalMetrics);
             result.setCandidateCount(null);
-            result.setHasGroundTruth(hasGroundTruth);
-            if (hasGroundTruth) result.setUnmatchedGroundTruths(bq.getRelevantChunks());
+            result.setHasGroundTruth(hasValidGroundTruth);
+            if (hasValidGroundTruth) result.setUnmatchedGroundTruths(safeGroundTruths);
             if (!effectiveGraphEnabled) {
                 result.setGraphStatus("DISABLED");
             } else if (effectiveStrategy != RetrievalStrategy.HYBRID) {
@@ -599,6 +608,24 @@ public class RetrievalBenchmark {
             }
             return new SingleQueryEvaluation(result, List.of(), QueryIntent.UNKNOWN);
         }
+    }
+
+    private static QueryQualityMetricsDTO buildFailedQualityMetrics(List<RelevantChunkDefinition> safeGroundTruths) {
+        boolean hasRoles = safeGroundTruths.stream().anyMatch(gt -> gt.getRole() != null);
+        QueryQualityMetricsDTO failed = new QueryQualityMetricsDTO();
+        Map<Integer, CutoffMetricsDTO> cutoffs = new LinkedHashMap<>();
+        for (int cutoff : RetrievalEvaluator.CUTOFFS) {
+            cutoffs.put(cutoff, new CutoffMetricsDTO(
+                    0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                    hasRoles ? 0.0 : null, hasRoles ? 0.0 : null, hasRoles ? 0.0 : null));
+        }
+        failed.setCutoffMetrics(cutoffs);
+        failed.setReciprocalRank(0.0);
+        failed.setContextPrecision(0.0);
+        failed.setContextRecall(0.0);
+        failed.setAllEvidenceHit(0.0);
+        failed.setAveragePrecision(0.0);
+        return failed;
     }
 
     private static boolean isIntentSkippedGraphStatus(String status) {

@@ -828,6 +828,169 @@ class GraphRetrievalFusionAndPromptTest {
         }
     }
 
+    @Test
+    @DisplayName("Pass 2: Mixed-tier paths flow end-to-end through traversal, RRF, dedup, reranker promotion gating, and prompt triplets")
+    void testPass2MixedTierPathProvenanceEndToEndPipeline() {
+        RetrievalConfig retConfig = new RetrievalConfig();
+        retConfig.setGraphEnabled(true);
+        ReciprocalRankFusion rrf = new ReciprocalRankFusion(retConfig);
+
+        // Build real GraphPaths for tier-1, tier-2, and missing/unknown tier
+        com.shravan.jcode_intelligence.graph.GraphPath pTier1 = com.shravan.jcode_intelligence.graph.GraphPath.of(
+                "seed-1", "EXACT_QUALIFIED_DECLARATION", 0.95, "gen-2",
+                List.of(new com.shravan.jcode_intelligence.graph.GraphPathStep(
+                        "e1", com.shravan.jcode_intelligence.graph.GraphEdgeKind.CALLS, "OUTGOING", "DIRECT",
+                        1, 0.95, "seed-1", "tier1-node", "Anchor.entry", "VerifiedCollab.step")),
+                0.85, 0.85);
+        com.shravan.jcode_intelligence.graph.GraphPath pTier2 = com.shravan.jcode_intelligence.graph.GraphPath.of(
+                "seed-1", "EXACT_QUALIFIED_DECLARATION", 0.95, "gen-2",
+                List.of(
+                        new com.shravan.jcode_intelligence.graph.GraphPathStep(
+                                "e2a", com.shravan.jcode_intelligence.graph.GraphEdgeKind.CALLS, "OUTGOING", "DIRECT",
+                                1, 0.95, "seed-1", "mid", "Anchor.entry", "Mid.relay"),
+                        new com.shravan.jcode_intelligence.graph.GraphPathStep(
+                                "e2b", com.shravan.jcode_intelligence.graph.GraphEdgeKind.CALLS, "OUTGOING", "INHERITED",
+                                2, 0.90, "mid", "tier2-node", "Mid.relay", "InheritedCollab.handle")),
+                0.80, 0.85);
+        com.shravan.jcode_intelligence.graph.GraphPath pMissing = com.shravan.jcode_intelligence.graph.GraphPath.of(
+                "seed-1", "EXACT_QUALIFIED_DECLARATION", 0.95, "gen-2",
+                List.of(new com.shravan.jcode_intelligence.graph.GraphPathStep(
+                        "e3", com.shravan.jcode_intelligence.graph.GraphEdgeKind.CALLS, "OUTGOING", "DIRECT",
+                        null, 0.95, "seed-1", "missing-tier-node", "Anchor.entry", "UnknownTier.help")),
+                0.88, 0.85);
+
+        assertEquals(1, pTier1.pathTier());
+        assertEquals(2, pTier2.pathTier(), "Weakest link max(edge.tier) across 2-hop path must be 2");
+        assertNull(pMissing.pathTier(), "Missing step tier must keep pathTier null");
+
+        Document dTier1 = doc("tier1-node", "void step() {}", Map.of(
+                "repositoryId", "repo-p2", "generationId", "gen-2", "className", "VerifiedCollab", "elementName", "step",
+                RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_GRAPH)));
+        Map<String, Object> mTier1 = new LinkedHashMap<>(dTier1.getMetadata());
+        GraphEvidenceMerger.applyTraversalHit(mTier1, new GraphTraversalHit(
+                "tier1-node", 0.85, 1, null, null, List.of(pTier1), pTier1.pathConfidence(), pTier1.pathTier(), "gen-2"));
+        dTier1 = dTier1.mutate().metadata(mTier1).build();
+
+        Document dTier2 = doc("tier2-node", "void handle() {}", Map.of(
+                "repositoryId", "repo-p2", "generationId", "gen-2", "className", "InheritedCollab", "elementName", "handle",
+                RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_GRAPH)));
+        Map<String, Object> mTier2 = new LinkedHashMap<>(dTier2.getMetadata());
+        GraphEvidenceMerger.applyTraversalHit(mTier2, new GraphTraversalHit(
+                "tier2-node", 0.80, 2, null, null, List.of(pTier2), pTier2.pathConfidence(), pTier2.pathTier(), "gen-2"));
+        dTier2 = dTier2.mutate().metadata(mTier2).build();
+
+        Document dMissing = doc("missing-tier-node", "void help() {}", Map.of(
+                "repositoryId", "repo-p2", "generationId", "gen-2", "className", "UnknownTier", "elementName", "help",
+                RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_GRAPH)));
+        Map<String, Object> mMissing = new LinkedHashMap<>(dMissing.getMetadata());
+        GraphEvidenceMerger.applyTraversalHit(mMissing, new GraphTraversalHit(
+                "missing-tier-node", 0.88, 1, null, null, List.of(pMissing), pMissing.pathConfidence(), null, "gen-2"));
+        dMissing = dMissing.mutate().metadata(mMissing).build();
+
+        assertEquals(1, dTier1.getMetadata().get(RetrievalConstants.METADATA_EDGE_TIER));
+        assertEquals(2, dTier2.getMetadata().get(RetrievalConstants.METADATA_EDGE_TIER));
+        assertFalse(dMissing.getMetadata().containsKey(RetrievalConstants.METADATA_EDGE_TIER),
+                "Hydration must never inject fake default edge_tier when missing");
+
+        Map<String, Object> aliasMeta = new LinkedHashMap<>(dTier1.getMetadata());
+        aliasMeta.put("chunkId", "logical-step");
+        GraphEvidenceMerger.applyCallSiteEvidence(aliasMeta, List.of(new com.shravan.jcode_intelligence.model.calls.CallSiteEvidence(
+                com.shravan.jcode_intelligence.model.calls.CallSiteEvidence.CallSiteCategory.CONFIRMED_CALL,
+                com.shravan.jcode_intelligence.model.calls.CallSiteEvidence.AnswerClassification.DIRECT_ANSWER,
+                "Anchor.entry", "Anchor", "entry", "logical-step", "VerifiedCollab", "step", "VerifiedCollab.java",
+                12, true, true, "DIRECT")));
+        Document aliasGraph = dTier1.mutate().metadata(aliasMeta).build();
+        Document aliasText = doc("physical-alias", "void step() {}", Map.of(
+                "repositoryId", "repo-p2", "generationId", "gen-2", "chunkId", "logical-step",
+                "className", "VerifiedCollab", "elementName", "step",
+                "filePath", dTier1.getMetadata().get("filePath"),
+                RetrievalConstants.METADATA_FROZEN_HYBRID_ORDER, 0.75));
+        var aliased = rrf.fuse(List.of(aliasText), List.of(), List.of(aliasGraph), QueryIntent.WORKFLOW, 5);
+        assertEquals(1, aliased.size());
+        assertEquals(List.of(pTier1), GraphEvidenceMerger.extractPaths(aliased.getFirst().getMetadata()));
+        assertEquals(1, aliased.getFirst().getMetadata().get(RetrievalConstants.METADATA_EDGE_TIER));
+        assertEquals(pTier1.pathConfidence(), (Double) aliased.getFirst().getMetadata().get(RetrievalConstants.METADATA_GRAPH_PATH_CONFIDENCE), 1e-10);
+        assertEquals(1, GraphEvidenceMerger.extractCallSiteEvidence(aliased.getFirst().getMetadata()).size());
+        assertEquals(0.75, aliased.getFirst().getMetadata().get(RetrievalConstants.METADATA_FROZEN_HYBRID_ORDER));
+        // An incomplete dense representation cannot bridge conflicting sparse and graph coordinates.
+        Map<String, Object> incompleteDense = new LinkedHashMap<>(aliasText.getMetadata());
+        incompleteDense.remove("filePath");
+        Map<String, Object> conflictingSparse = new LinkedHashMap<>(aliasText.getMetadata());
+        conflictingSparse.put("filePath", "src/main/java/Other.java");
+        assertEquals(2, rrf.fuse(List.of(aliasText.mutate().metadata(incompleteDense).build()),
+                List.of(new Document("other-physical", "void step() {}", conflictingSparse)),
+                List.of(aliasGraph), QueryIntent.WORKFLOW, 5).size());
+        aliasMeta.put("generationId", "other-generation");
+        assertEquals(2, rrf.fuse(List.of(aliasText), List.of(), List.of(aliasGraph.mutate().metadata(aliasMeta).build()),
+                QueryIntent.WORKFLOW, 5).size());
+
+        // Primary consensus docs saturating ranks 1..6 + dense intersection with tier1-node to prove RRF preservation
+        List<Document> dense = new ArrayList<>();
+        List<Document> sparse = new ArrayList<>();
+        for (int i = 1; i <= 6; i++) {
+            Document p = doc("primary-" + i, "void primary" + i + "() {}", Map.of(
+                    "repositoryId", "repo-p2", "generationId", "gen-2",
+                    "className", "Primary" + i, "elementName", "primary" + i,
+                    RetrievalConstants.METADATA_DENSE_SCORE, 0.90 - i * 0.02));
+            dense.add(p);
+            sparse.add(p);
+        }
+
+        List<Document> fused = rrf.fuse(dense, sparse, List.of(dMissing, dTier1, dTier2), QueryIntent.WORKFLOW, 20);
+        Document fusedTier1 = fused.stream().filter(d -> "tier1-node".equals(d.getId())).findFirst().orElseThrow();
+        assertEquals(1, fusedTier1.getMetadata().get(RetrievalConstants.METADATA_EDGE_TIER));
+        assertNotNull(fusedTier1.getMetadata().get(RetrievalConstants.METADATA_GRAPH_PATH_CONFIDENCE));
+
+        IntentRetrievalConfig intentConfig = new IntentRetrievalConfig();
+        intentConfig.setDiversityEnabled(true);
+        intentConfig.setMaxSiblingChunks(2);
+        intentConfig.setMaxClassHelperChunks(3);
+        intentConfig.setMaxGraphEvidenceSlots(2);
+        RetrievalReranker reranker = new RetrievalReranker(intentConfig);
+
+        // Top-8 should admit primary 1..5 plus verified tier1-node; missing-tier-node and tier2-node must NOT qualify as strong verified discoveries
+        List<Document> reranked = reranker.rerankWithSymbols(fused, QueryIntent.WORKFLOW, null, List.of(), 7);
+        List<String> rerankedIds = reranked.stream().map(Document::getId).toList();
+        assertTrue(rerankedIds.contains("tier1-node"), "Verified tier-1 collaborator must be promoted: " + rerankedIds);
+        assertFalse(rerankedIds.contains("missing-tier-node"),
+                "Missing-tier hit must remain ineligible for verified promotion even with graphScore=0.88: " + rerankedIds);
+
+        // PromptBuilder must render the triplets derived from GraphPath directly
+        PromptBuilder pb = createPromptBuilder();
+        var promptResult = pb.buildPromptContext(
+                "How does Anchor.entry work?", reranked, "repo-p2", QueryIntent.WORKFLOW);
+        assertTrue(promptResult.promptText().contains("Anchor.entry -[CALLS]-> VerifiedCollab.step"),
+                "Prompt must render GraphPath-derived triplets: " + promptResult.promptText());
+
+        // Mid-request coherence failure discards all graph evidence cleanly via GraphEvidenceMerger.stripGraphEvidence
+        Document stripped = GraphEvidenceMerger.stripGraphEvidence(fusedTier1);
+        assertFalse(stripped.getMetadata().containsKey(RetrievalConstants.METADATA_EDGE_TIER));
+        assertFalse(stripped.getMetadata().containsKey(RetrievalConstants.METADATA_GRAPH_PATHS));
+        assertFalse(stripped.getMetadata().containsKey(RetrievalConstants.METADATA_GRAPH_TRIPLETS));
+    }
+
+    @Test
+    @DisplayName("PromptBuilder renders inline ownerContext on graph-only method without consuming an extra document slot")
+    void testPromptBuilderRendersInlineOwnerContextWithoutExtraSlot() {
+        PromptBuilder pb = createPromptBuilder();
+        Document methodWithInlineOwner = doc("graph-m1", "public void resolve() {}", Map.of(
+                "filePath", "src/main/java/com/acme/Resolver.java",
+                "startLine", 25,
+                "endLine", 40,
+                "type", "METHOD",
+                "packageName", "com.acme",
+                "className", "Resolver",
+                "elementName", "resolve",
+                RetrievalConstants.METADATA_OWNER_CONTEXT, "com.acme.Resolver | public class Resolver",
+                RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_GRAPH)));
+
+        PromptContextResult result = pb.buildPromptContext(
+                "How does Resolver work?", List.of(methodWithInlineOwner), "repo-p3", QueryIntent.RELATIONSHIP);
+        assertEquals(1, result.suppliedDocuments().size());
+        assertTrue(result.promptText().contains("Owner Context: com.acme.Resolver | public class Resolver"),
+                "PromptBuilder should render inline owner context: " + result.promptText());
+    }
+
     private static String extractRenderedContext(String fullPrompt) {
         int start = fullPrompt.indexOf("--- RETRIEVED JAVA CODE CONTEXT ---");
         if (start >= 0) {

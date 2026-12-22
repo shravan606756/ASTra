@@ -6,6 +6,7 @@ import com.shravan.jcode_intelligence.enrichment.RepositoryEnrichmentStateStore;
 import com.shravan.jcode_intelligence.graph.CodeGraphService;
 import com.shravan.jcode_intelligence.graph.EdgeTraversalProfile;
 import com.shravan.jcode_intelligence.graph.GraphCoherenceResult;
+import com.shravan.jcode_intelligence.graph.GraphPath;
 import com.shravan.jcode_intelligence.graph.GraphTraversalHit;
 import com.shravan.jcode_intelligence.graph.GraphTraversalOptions;
 import com.shravan.jcode_intelligence.model.calls.CallSiteRecord;
@@ -19,6 +20,8 @@ import com.shravan.jcode_intelligence.config.IntentRetrievalConfig;
 import com.shravan.jcode_intelligence.config.RetrievalConfig;
 import com.shravan.jcode_intelligence.config.VectorStoreConfig;
 import com.shravan.jcode_intelligence.model.QueryIntent;
+import com.shravan.jcode_intelligence.model.StructuralQueryPlan;
+import com.shravan.jcode_intelligence.model.QualifiedTarget;
 import com.shravan.jcode_intelligence.model.RetrievalStrategy;
 import com.shravan.jcode_intelligence.sparse.fusion.ReciprocalRankFusion;
 import com.shravan.jcode_intelligence.sparse.store.LuceneGenerationStore;
@@ -341,42 +344,88 @@ public class RetrievalStrategySelector {
      */
     public RetrievalOutcome retrieveWithOutcome(
             String query, QueryIntent intent, String repositoryId, RetrievalStrategy strategy, int requestedTopK) {
-        triggerBestEffortGraphWarm(repositoryId);
+        return retrieveWithOutcome(preparePlan(query, intent, repositoryId), repositoryId, strategy, requestedTopK);
+    }
+
+    public RetrievalOutcome retrieveWithOutcome(StructuralQueryPlan plan, String repositoryId,
+                                                RetrievalStrategy strategy, int requestedTopK) {
+        String query = plan.query();
+        QueryIntent intent = plan.intent();
         int rawTopK = resolveEffectiveRawTopK(intent, requestedTopK);
         RetrievalStrategy effectiveStrategy = resolveStrategy(strategy);
+        GraphRequest graphRequest = graphRequest(plan, effectiveStrategy, rawTopK, requestedTopK);
+        if (retrievalConfig != null && retrievalConfig.isGraphEnabled()) {
+            triggerBestEffortGraphWarm(repositoryId);
+        }
         AtomicReference<CodeGraphService.GraphRetrievalOutcome> queryGraphOutcome = new AtomicReference<>();
 
+        // CLASS/METHOD caller questions keep their ordinary intent-specific retrieval,
+        // while using the same caller source and bounded seed path as RELATIONSHIP.
+        if (intent != QueryIntent.RELATIONSHIP && plan.clauses().stream()
+                .anyMatch(c -> c.relation() == StructuralQueryPlan.Relation.CALLERS)
+                && shouldLookupCallSitesForPlan(plan, graphRequest.policy())) {
+            graphRequest.callSiteDocsCarrier().set(lookupCallSiteCallerChunks(
+                    plan, List.of(), rawTopK, repositoryId, graphRequest.policy()));
+        }
+
         List<Document> docs = switch (intent) {
-            case METHOD -> retrieveForMethod(query, rawTopK, repositoryId, effectiveStrategy, queryGraphOutcome);
-            case CLASS -> retrieveForClass(query, rawTopK, repositoryId, effectiveStrategy, queryGraphOutcome);
-            case PACKAGE -> retrieveForPackage(query, rawTopK, repositoryId, effectiveStrategy, queryGraphOutcome);
-            case ARCHITECTURE -> retrieveForArchitecture(query, rawTopK, repositoryId, effectiveStrategy, queryGraphOutcome);
-            case WORKFLOW -> retrieveForWorkflow(query, rawTopK, repositoryId, effectiveStrategy, queryGraphOutcome);
-            case RELATIONSHIP -> retrieveForRelationship(query, rawTopK, repositoryId, effectiveStrategy, queryGraphOutcome);
-            case SEARCH -> retrieveForSearch(query, rawTopK, repositoryId, effectiveStrategy, queryGraphOutcome);
-            case DESIGN -> retrieveForDesign(query, rawTopK, repositoryId, effectiveStrategy, queryGraphOutcome);
-            case UNKNOWN -> retrieveForUnknown(query, rawTopK, repositoryId, effectiveStrategy, queryGraphOutcome);
+            case METHOD -> retrieveForMethod(query, rawTopK, repositoryId, effectiveStrategy, queryGraphOutcome, graphRequest);
+            case CLASS -> retrieveForClass(query, rawTopK, repositoryId, effectiveStrategy, queryGraphOutcome, graphRequest);
+            case PACKAGE -> retrieveForPackage(query, rawTopK, repositoryId, effectiveStrategy, queryGraphOutcome, graphRequest);
+            case ARCHITECTURE -> retrieveForArchitecture(query, rawTopK, repositoryId, effectiveStrategy, queryGraphOutcome, graphRequest);
+            case WORKFLOW -> retrieveForWorkflow(query, rawTopK, repositoryId, effectiveStrategy, queryGraphOutcome, graphRequest);
+            case RELATIONSHIP -> retrieveForRelationship(query, rawTopK, repositoryId, effectiveStrategy, queryGraphOutcome, graphRequest);
+            case SEARCH -> retrieveForSearch(query, rawTopK, repositoryId, effectiveStrategy, queryGraphOutcome, graphRequest);
+            case DESIGN -> retrieveForDesign(query, rawTopK, repositoryId, effectiveStrategy, queryGraphOutcome, graphRequest);
+            case UNKNOWN -> retrieveForUnknown(query, rawTopK, repositoryId, effectiveStrategy, queryGraphOutcome, graphRequest);
         };
         if (effectiveStrategy == RetrievalStrategy.HYBRID
                 && retrievalConfig != null
                 && retrievalConfig.isGraphEnabled()
                 && queryGraphOutcome.get() == null) {
-            if (isUnenrichedForActiveSparseGeneration(repositoryId) && retrievalConfig.getGraphWeight(intent) > 0.0) {
-                queryGraphOutcome.set(new CodeGraphService.GraphRetrievalOutcome(
-                        GraphCoherenceResult.skippedUnenriched(
-                                "Structural enrichment has not been built for repository '" + repositoryId + "'"),
-                        List.of(),
-                        List.of()));
-            } else if (retrievalConfig.getGraphWeight(intent) <= 0.0) {
+            if (graphRequest.activation().activation() == RetrievalConfig.GraphActivation.OFF) {
                 queryGraphOutcome.set(new CodeGraphService.GraphRetrievalOutcome(
                         com.shravan.jcode_intelligence.graph.GraphCoherenceResult.skippedByIntent(
                                 "Graph expansion skipped for intent " + intent.name()
                                         + " (graphWeight=" + retrievalConfig.getGraphWeight(intent) + ")"),
                         List.of(),
                         List.of()));
+            } else if (isUnenrichedForActiveSparseGeneration(repositoryId)) {
+                queryGraphOutcome.set(new CodeGraphService.GraphRetrievalOutcome(
+                        GraphCoherenceResult.skippedUnenriched(
+                                "Structural enrichment has not been built for repository '" + repositoryId + "'"),
+                        List.of(),
+                        List.of()));
             }
         }
-        return new RetrievalOutcome(docs, queryGraphOutcome.get());
+        if (intent != QueryIntent.RELATIONSHIP && !graphRequest.policy().usesStructuredCandidatePool()
+                && !graphRequest.callSiteDocsCarrier().get().isEmpty()) {
+            docs = deduplicate(combineSeedDocs(graphRequest.callSiteDocsCarrier().get(), docs));
+        }
+        List<Document> qualified = lookupQualifiedTargetsCached(graphRequest, repositoryId);
+        if (!qualified.isEmpty()) {
+            docs = deduplicate(combineSeedDocs(qualified, docs));
+        }
+        CodeGraphService.GraphRetrievalOutcome finalOutcome = queryGraphOutcome.get();
+        boolean graphUsable = finalOutcome == null || finalOutcome.isUsable();
+        if (!graphUsable) {
+            List<Document> sanitized = new ArrayList<>(docs.size());
+            for (Document doc : docs) {
+                sanitized.add(GraphEvidenceMerger.stripGraphEvidence(doc));
+            }
+            docs = sanitized;
+        }
+        if (graphRequest.policy().usesStructuredCandidatePool()) {
+            List<Document> graphDocs = graphUsable ? graphRequest.graphDocsCarrier().get() : List.of();
+            List<Document> callSiteDocs = graphRequest.policy().callSitesPermitted()
+                    ? graphRequest.callSiteDocsCarrier().get()
+                    : List.of();
+            if ((graphDocs != null && !graphDocs.isEmpty()) || (callSiteDocs != null && !callSiteDocs.isEmpty())) {
+                docs = admitStructuredEvidenceOnce(
+                        docs, graphDocs, callSiteDocs, qualified, plan, graphRequest.policy(), repositoryId);
+            }
+        }
+        return new RetrievalOutcome(docs, finalOutcome);
     }
 
     /**
@@ -459,6 +508,15 @@ public class RetrievalStrategySelector {
     public BranchCandidateMetrics retrieveWithBranchMetrics(String query, QueryIntent intent, String repositoryId,
                                                              RetrievalStrategy strategy, double overrideThreshold,
                                                              int overrideRawTopK) {
+        return retrieveWithBranchMetrics(
+                preparePlan(query, intent, repositoryId), repositoryId, strategy, overrideThreshold, overrideRawTopK);
+    }
+
+    public BranchCandidateMetrics retrieveWithBranchMetrics(StructuralQueryPlan plan, String repositoryId,
+                                                             RetrievalStrategy strategy, double overrideThreshold,
+                                                             int overrideRawTopK) {
+        String query = plan.query();
+        QueryIntent intent = plan.intent();
         long totalStart = System.currentTimeMillis();
         RetrievalStrategy effectiveStrategy = resolveStrategy(strategy);
         int rawTopK = (overrideRawTopK > 0)
@@ -488,20 +546,27 @@ public class RetrievalStrategySelector {
 
         // 3. Fusion branch
         long rrfStart = System.currentTimeMillis();
-        boolean graphFeatureActive = (effectiveStrategy == RetrievalStrategy.HYBRID) && retrievalConfig.isGraphEnabled();
-        List<String> querySymbols = (graphFeatureActive && symbolExtractor != null && query != null)
-                ? symbolExtractor.extractAll(query)
+        GraphRequest graphRequest = graphRequest(plan, effectiveStrategy, candidateDepth, rawTopK);
+        RetrievalConfig.EffectiveRetrievalPolicy policy = graphRequest.policy();
+        GraphDispatchPolicy graphPolicy = resolveGraphDispatchPolicy(graphRequest, intent, candidateDepth);
+        List<Document> qualifiedSeedDocs = lookupQualifiedTargets(plan, repositoryId);
+        List<Document> callSiteDocs = ((intent == QueryIntent.RELATIONSHIP || plan.clauses().stream()
+                .anyMatch(c -> c.relation() == StructuralQueryPlan.Relation.CALLERS))
+                && shouldLookupCallSitesForPlan(plan, policy))
+                ? lookupCallSiteCallerChunks(plan, symbolExtractor != null ? symbolExtractor.extractAll(query) : List.of(), candidateDepth, repositoryId, policy)
                 : List.of();
-        List<Document> graphSeedDocs = graphFeatureActive
-                ? combineGraphSeeds(intent, List.of(), denseCandidates, sparseCandidates)
-                : List.of();
-        GraphDispatchPolicy graphPolicy = resolveGraphDispatchPolicy(
-                query, intent, graphFeatureActive, graphSeedDocs, querySymbols, candidateDepth);
+        List<Document> graphSeedDocs = combineSeedDocs(callSiteDocs, qualifiedSeedDocs);
+        WeightedSeedFrontier frontier = graphPolicy.allowGraph()
+                ? buildWeightedSeedFrontier(plan, graphSeedDocs, denseCandidates, sparseCandidates,
+                        graphPolicy.selectiveClassOrMethod())
+                : WeightedSeedFrontier.empty();
+        AtomicReference<CodeGraphService.GraphRetrievalOutcome> branchGraphOutcome = new AtomicReference<>();
         List<Document> graphCandidates = graphPolicy.allowGraph()
-                ? fetchGraphCandidates(query, intent, graphSeedDocs, repositoryId, graphPolicy.graphBudget(),
-                        graphPolicy.selectiveClassOrMethod(), null)
+                ? fetchGraphCandidates(plan, intent, frontier, repositoryId, graphPolicy.graphBudget(),
+                        graphPolicy.selectiveClassOrMethod(), branchGraphOutcome)
                 : List.of();
-        boolean graphContributes = graphPolicy.allowGraph() && !graphCandidates.isEmpty();
+        boolean graphUsable = branchGraphOutcome.get() == null || branchGraphOutcome.get().isUsable();
+        boolean graphContributes = graphPolicy.allowGraph() && graphUsable && !graphCandidates.isEmpty();
         double denseWeight = retrievalConfig.getDenseWeight(intent);
         double sparseWeight = retrievalConfig.getSparseWeight(intent);
         List<Document> rrfCandidates;
@@ -509,6 +574,11 @@ public class RetrievalStrategySelector {
             rrfCandidates = denseCandidates;
         } else if (effectiveStrategy == RetrievalStrategy.SPARSE) {
             rrfCandidates = sparseCandidates;
+        } else if (policy.usesStructuredCandidatePool()) {
+            boolean denseBranchFailed = denseCandidates.isEmpty();
+            boolean sparseBranchFailed = !sparseReady || sparseCandidates.isEmpty();
+            rrfCandidates = computeTextReferenceList(
+                    denseCandidates, sparseCandidates, intent, candidateDepth, denseBranchFailed, sparseBranchFailed);
         } else {
             if ((!sparseReady || sparseCandidates.isEmpty()) && !graphContributes) {
                 rrfCandidates = denseCandidates;
@@ -557,20 +627,49 @@ public class RetrievalStrategySelector {
         }
 
         // 4. Intent-specific SQL lookups
-        List<Document> sqlCandidates = extractIntentSqlDocs(query, intent, repositoryId);
+        List<Document> intentSqlDocs = extractIntentSqlDocs(query, intent, repositoryId);
+        List<Document> sqlCandidates = combineSeedDocs(qualifiedSeedDocs, intentSqlDocs);
 
-        // 5. Combine and Deduplicate
-        List<Document> rawPool = new ArrayList<>(sqlCandidates.size() + rrfCandidates.size());
-        rawPool.addAll(sqlCandidates);
-        rawPool.addAll(rrfCandidates);
-        List<Document> deduplicated = deduplicate(rawPool);
+        // 5. Combine, Deduplicate, and Enrich using unified baseline + single structured admission
+        List<Document> finalWithParents;
+        if (policy.usesStructuredCandidatePool()) {
+            List<Document> baseRaw = new ArrayList<>(sqlCandidates.size() + callSiteDocs.size() + rrfCandidates.size());
+            baseRaw.addAll(intentSqlDocs);
+            baseRaw.addAll(rrfCandidates);
+            List<Document> baseDedup = deduplicate(baseRaw);
+            List<Document> baseWithParents = enrichWithParentContext(baseDedup, repositoryId);
+            List<Document> referenceDocs = !qualifiedSeedDocs.isEmpty()
+                    ? deduplicate(combineSeedDocs(qualifiedSeedDocs, baseWithParents))
+                    : baseWithParents;
+            List<Document> usableGraphDocs = graphContributes ? graphCandidates : List.of();
+            if (!usableGraphDocs.isEmpty() || !callSiteDocs.isEmpty()) {
+                finalWithParents = admitStructuredEvidenceOnce(
+                        referenceDocs, usableGraphDocs, callSiteDocs, qualifiedSeedDocs, plan, policy, repositoryId);
+            } else {
+                finalWithParents = referenceDocs;
+            }
+        } else {
+            List<Document> rawPool = new ArrayList<>(callSiteDocs.size() + sqlCandidates.size() + rrfCandidates.size());
+            if (!callSiteDocs.isEmpty()) {
+                rawPool.addAll(callSiteDocs);
+            }
+            rawPool.addAll(sqlCandidates);
+            rawPool.addAll(rrfCandidates);
+            List<Document> deduplicated = deduplicate(rawPool);
+            if (!graphUsable) {
+                List<Document> sanitized = new ArrayList<>(deduplicated.size());
+                for (Document d : deduplicated) {
+                    sanitized.add(GraphEvidenceMerger.stripGraphEvidence(d));
+                }
+                deduplicated = sanitized;
+            }
+            finalWithParents = enrichWithParentContext(deduplicated, repositoryId);
+        }
 
-        // 6. Parent Enrichment
-        List<Document> finalWithParents = enrichWithParentContext(deduplicated, repositoryId);
-        int parentCount = Math.max(0, finalWithParents.size() - deduplicated.size());
-        List<Document> parentDocs = (parentCount > 0)
-                ? finalWithParents.subList(0, parentCount)
-                : List.of();
+        List<Document> parentDocs = finalWithParents.stream()
+                .filter(RetrievalStrategySelector::isParentContextDocument)
+                .toList();
+        int parentCount = parentDocs.size();
 
         long totalLatency = System.currentTimeMillis() - totalStart;
 
@@ -711,6 +810,11 @@ public class RetrievalStrategySelector {
 
     private static final int WORKFLOW_BRANCH_SEED_LIMIT = 12;
     private static final int NON_WORKFLOW_BRANCH_SEED_LIMIT = 8;
+    private static final int MAX_FRONTIER_SEEDS_DEFAULT = 12;
+    private static final int MAX_FRONTIER_SEEDS_SELECTIVE = 8;
+    private static final int MAX_SUPPLEMENTARY_ORIGIN_SEEDS = 4;
+    private static final int MAX_FRONTIER_SEEDS_PER_TARGET = 4;
+    private static final int MAX_FRONTIER_SEEDS_PER_OWNER = 4;
     private static final int WORKFLOW_GRAPH_CANDIDATE_CAP = 12;
     private static final int RELATIONSHIP_GRAPH_CANDIDATE_CAP = 12;
     private static final int WORKFLOW_GRAPH_MAX_TIER = 1;
@@ -718,26 +822,283 @@ public class RetrievalStrategySelector {
     private static final int SELECTIVE_CLASS_METHOD_MAX_TIER = 1;
     private static final int SELECTIVE_CLASS_METHOD_MAX_CANDIDATES = 6;
 
-    private static final Pattern PURE_DEFINITION_OR_LOCATION_PATTERN = Pattern.compile(
-            "^\\s*(?:where\\s+is\\s+\\S+(?:\\s+\\S+)?\\s+(?:located|implemented|defined)\\??"
-                    + "|what\\s+is\\s+\\S+(?:\\s+class|\\s+interface)?\\??"
-                    + "|explain\\s+\\S+\\s+class\\s+responsibilit\\w*\\??"
-                    + "|which\\s+class\\s+represents\\b.*)\\s*$",
-            Pattern.CASE_INSENSITIVE
+    public StructuralQueryPlan preparePlan(String query, QueryIntent intent, String repositoryId) {
+        StructuralQueryPlan plan = StructuralQueryPlanner.plan(query, intent);
+        if (repositoryId == null || repositoryId.isBlank() || jdbcTemplate == null) {
+            return plan;
+        }
+        Set<QualifiedTarget> targets = new LinkedHashSet<>(plan.targets());
+
+        // Resolve lowercase / unqualified operation names as qualified members only when declarations
+        // of a named owner in the query support them AND the query actually contains candidate
+        // lowercase unbound operation tokens for that owner.
+        Set<String> namedOwners = new LinkedHashSet<>();
+        Set<String> ownerPackageSegments = new HashSet<>();
+        for (QualifiedTarget target : plan.targets()) {
+            if (target.owner() != null) {
+                namedOwners.add(target.owner());
+                int lastDot = target.owner().lastIndexOf('.');
+                if (lastDot > 0) {
+                    for (String seg : target.owner().substring(0, lastDot).split("\\.")) {
+                        if (!seg.isBlank()) {
+                            ownerPackageSegments.add(seg);
+                        }
+                    }
+                }
+            }
+        }
+        Set<String> candidateLowerOps = new LinkedHashSet<>();
+        if (!namedOwners.isEmpty()) {
+            java.util.regex.Matcher pkgPrefixMatcher = PACKAGE_PREFIX_BEFORE_TYPE_PATTERN.matcher(plan.query());
+            while (pkgPrefixMatcher.find()) {
+                for (String seg : pkgPrefixMatcher.group(1).split("\\.")) {
+                    if (!seg.isBlank()) {
+                        ownerPackageSegments.add(seg);
+                    }
+                }
+            }
+            java.util.regex.Matcher standaloneLowerMatcher = STANDALONE_LOWERCASE_TOKEN_PATTERN.matcher(plan.query());
+            while (standaloneLowerMatcher.find()) {
+                String tok = standaloneLowerMatcher.group(1);
+                if (!isCommonPlanProseToken(tok) && !ownerPackageSegments.contains(tok)) {
+                    candidateLowerOps.add(tok);
+                }
+            }
+        }
+        Set<String> newlyQualifiedMembers = new HashSet<>();
+        for (String owner : namedOwners) {
+            Set<String> unboundForOwner = new LinkedHashSet<>();
+            for (String tok : candidateLowerOps) {
+                if (targets.stream().noneMatch(t -> t.owner() != null && tok.equals(t.member()))) {
+                    unboundForOwner.add(tok);
+                }
+            }
+            if (unboundForOwner.isEmpty()) {
+                continue;
+            }
+            QualifiedTarget ownerProbe = new QualifiedTarget(owner, null, QualifiedTarget.EntityKind.TYPE, null);
+            for (Document declaration : lookupOwnerDeclarationsForPlan(owner, repositoryId)) {
+                Map<String, Object> meta = declaration.getMetadata();
+                if (meta == null || !ownerProbe.matchesOwner(meta)) {
+                    continue;
+                }
+                String declType = String.valueOf(meta.getOrDefault("type", "")).trim().toUpperCase(Locale.ROOT);
+                if (!"METHOD".equals(declType) && !"CONSTRUCTOR".equals(declType) && !"FIELD".equals(declType)) {
+                    continue;
+                }
+                String member = String.valueOf(meta.getOrDefault("elementName", "")).trim();
+                if (!member.isEmpty() && unboundForOwner.contains(member)) {
+                    QualifiedTarget.EntityKind declKind = switch (declType) {
+                        case "FIELD" -> QualifiedTarget.EntityKind.FIELD;
+                        case "CONSTRUCTOR" -> QualifiedTarget.EntityKind.CONSTRUCTOR;
+                        default -> QualifiedTarget.EntityKind.METHOD;
+                    };
+                    boolean alreadyBound = targets.stream()
+                            .anyMatch(t -> owner.equals(t.owner()) && member.equals(t.member()));
+                    if (!alreadyBound) {
+                        List<QualifiedTarget> unbound = targets.stream().filter(t -> t.owner() == null && member.equals(t.member())).toList();
+                        if (unbound.isEmpty()) {
+                            targets.add(new QualifiedTarget(owner, member, declKind, null));
+                        } else {
+                            for (QualifiedTarget t : unbound) {
+                                QualifiedTarget bound = new QualifiedTarget(owner, member, declKind, t.erasedSignature());
+                                if (bound.matchesSignature(meta)) targets.add(bound);
+                            }
+                        }
+                    }
+                    if (targets.stream().anyMatch(t -> owner.equals(t.owner()) && member.equals(t.member()))) newlyQualifiedMembers.add(member);
+                }
+            }
+        }
+        if (!newlyQualifiedMembers.isEmpty()) {
+            targets.removeIf(t -> t.owner() == null && t.member() != null && newlyQualifiedMembers.contains(t.member()));
+        }
+
+        Set<String> unqualifiedMembers = new LinkedHashSet<>();
+        for (QualifiedTarget target : targets) {
+            if (target.member() != null && target.owner() == null) {
+                unqualifiedMembers.add(target.member());
+            }
+        }
+        Map<String, Integer> counts = new HashMap<>();
+        if (!unqualifiedMembers.isEmpty()) {
+            String generation = resolveLiveSparseGeneration(repositoryId);
+            String sql = "SELECT count(*) FROM (SELECT DISTINCT metadata->>'className', metadata->>'packageName', "
+                    + "COALESCE(metadata->>'identityKey', metadata->>'signature', metadata->>'elementName'), "
+                    + "metadata->>'filePath' FROM " + targetTableName
+                    + " WHERE metadata->>'repositoryId' = ? AND metadata->>'elementName' = ?"
+                    + " AND metadata->>'type' IN ('METHOD','CONSTRUCTOR','FIELD')"
+                    + (generation == null ? "" : " AND (metadata->>'generationId' = ? OR metadata->>'generationId' IS NULL)")
+                    + " LIMIT 100) declarations";
+            for (String member : unqualifiedMembers) {
+                try {
+                    Integer count = generation == null
+                            ? jdbcTemplate.queryForObject(sql, Integer.class, repositoryId, member)
+                            : jdbcTemplate.queryForObject(sql, Integer.class, repositoryId, member, generation);
+                    if (count != null) {
+                        counts.put(member, count);
+                    }
+                } catch (Exception e) {
+                    log.debug("Declaration frequency unavailable for {}", member);
+                }
+            }
+        }
+        List<QualifiedTarget> resolved = List.copyOf(targets);
+        List<StructuralQueryPlan.RelationshipClause> updatedClauses = plan.clauses().stream()
+                .map(clause -> {
+                    Set<QualifiedTarget> clauseAnchors = new LinkedHashSet<>();
+                    for (QualifiedTarget existing : clause.anchors()) {
+                        if (existing.owner() != null || existing.member() == null
+                                || !newlyQualifiedMembers.contains(existing.member())) {
+                            clauseAnchors.add(existing);
+                        }
+                    }
+                    for (QualifiedTarget bound : resolved) {
+                        if (bound.owner() != null && bound.member() != null
+                                && newlyQualifiedMembers.contains(bound.member())
+                                && clause.anchors().stream().anyMatch(a -> bound.owner().equals(a.owner())
+                                        || (a.owner() == null && bound.member().equals(a.member())))) {
+                            clauseAnchors.add(bound);
+                        }
+                    }
+                    if (clauseAnchors.isEmpty()) {
+                        clauseAnchors.addAll(resolved);
+                    }
+                    return new StructuralQueryPlan.RelationshipClause(
+                            List.copyOf(clauseAnchors), clause.relation(), clause.direction(),
+                            clause.answerKinds(), clause.confidence(), clause.reason());
+                })
+                .toList();
+        return new StructuralQueryPlan(plan.query(), intent, resolved, updatedClauses, counts);
+    }
+
+    private static final java.util.regex.Pattern PACKAGE_PREFIX_BEFORE_TYPE_PATTERN = java.util.regex.Pattern
+            .compile("(?:^|[^A-Za-z0-9_$.])((?:[a-z_$][\\w$]*\\.)+)[A-Z][\\w$]*");
+    private static final java.util.regex.Pattern STANDALONE_LOWERCASE_TOKEN_PATTERN = java.util.regex.Pattern
+            .compile("(?<![.:])\\b([a-z_$][A-Za-z0-9_$]+)\\b");
+
+    private static final Set<String> PLAN_PROSE_STOPWORDS = Set.of(
+            "a", "an", "the", "and", "or", "but", "for", "with", "from", "into", "onto", "in", "on", "at",
+            "of", "to", "by", "as", "is", "are", "was", "were", "be", "been", "being", "am",
+            "do", "does", "did", "done", "doing", "have", "has", "had",
+            "can", "could", "will", "would", "should", "shall", "may", "might", "must",
+            "what", "which", "where", "when", "why", "who", "whom", "whose", "how",
+            "it", "its", "their", "they", "them", "this", "that", "these", "those", "you", "your", "we", "our",
+            "if", "so", "than", "then", "only", "also", "about", "after", "before", "between", "during",
+            "other", "another", "all", "any", "each", "no", "not", "end",
+            "use", "uses", "used", "using", "call", "calls", "called", "calling",
+            "invoke", "invokes", "invoked", "throw", "throws", "thrown",
+            "explain", "trace", "describe", "show", "determine", "represent", "represents",
+            "work", "works", "working", "located", "defined", "implemented", "implements", "implement",
+            "extend", "extends", "extended", "inherit", "inherits", "override", "overrides",
+            "class", "classes", "method", "methods", "interface", "interfaces", "type", "types",
+            "file", "files", "java", "source", "code", "start", "finish", "flow", "workflow", "pipeline", "logic",
+            "responsibility", "responsibilities", "implementation", "implementations",
+            "hierarchy", "subclass", "subclasses", "subtype", "subtypes",
+            "caller", "callers", "callee", "callees", "reference", "references",
+            "multiple", "individual", "instance", "instances", "dependency", "injection"
     );
 
-    private static final Pattern RELATIONAL_OR_BEHAVIORAL_CUE_PATTERN = Pattern.compile(
-            "\\b(when\\s+is\\s+it\\s+thrown|thrown?|comput\\w*|resolv\\w*|resolution|delegat\\w*"
-                    + "|implements?|implementing|implemented|extends?|extending|extended"
-                    + "|calls?|uses?|used|contain\\w*|caller\\w*|invok\\w*)\\b",
-            Pattern.CASE_INSENSITIVE
-    );
+    private static boolean isCommonPlanProseToken(String token) {
+        return PLAN_PROSE_STOPWORDS.contains(token.toLowerCase(Locale.ROOT));
+    }
 
-    private static final Pattern HIERARCHY_OR_CALLER_CUE_PATTERN = Pattern.compile(
-            "\\b(hierarch\\w*|subclass\\w*|subtype\\w*|superclass\\w*|supertype\\w*|interface\\w*|abstract"
-                    + "|overrid\\w*|implementations?|callee\\w*|dispatch\\w*)\\b",
-            Pattern.CASE_INSENSITIVE
-    );
+    private List<Document> lookupOwnerDeclarationsForPlan(String owner, String repositoryId) {
+        String simpleOwner = owner.contains(".") ? owner.substring(owner.lastIndexOf('.') + 1) : owner;
+        try {
+            String sql = "SELECT id, content, metadata FROM " + targetTableName
+                    + " WHERE (metadata->>'className' = ? OR metadata->>'className' = ?)"
+                    + " AND metadata->>'type' IN ('METHOD', 'CONSTRUCTOR', 'FIELD')"
+                    + " AND metadata->>'repositoryId' = ? LIMIT 200";
+            return executeQuery(sql, new Object[]{simpleOwner, owner, repositoryId});
+        } catch (Exception e) {
+            log.debug("Owner declaration lookup failed for {}: {}", owner, e.getMessage());
+            return List.of();
+        }
+    }
+
+    private List<Document> lookupQualifiedTargets(StructuralQueryPlan plan, String repositoryId) {
+        if (repositoryId == null || repositoryId.isBlank() || jdbcTemplate == null) {
+            return List.of();
+        }
+        List<Document> result = new ArrayList<>();
+        for (QualifiedTarget target : plan.targets()) {
+            if (target.owner() == null || target.member() == null) {
+                continue;
+            }
+            String simpleOwner = target.owner().contains(".")
+                    ? target.owner().substring(target.owner().lastIndexOf('.') + 1)
+                    : target.owner();
+            boolean hasSuppliedSig = target.erasedSignature() != null;
+            String sql = "SELECT id, content, metadata FROM " + targetTableName
+                    + " WHERE metadata->>'repositoryId' = ?"
+                    + " AND (metadata->>'className' = ? OR metadata->>'className' = ?)"
+                    + " AND (metadata->>'elementName' = ? OR metadata->>'methodName' = ? OR metadata->>'elementName' LIKE ?)"
+                    + (hasSuppliedSig ? " ORDER BY CASE WHEN metadata->>'identityKey' = ? THEN 0 ELSE 1 END" : "")
+                    + " LIMIT 60";
+            String fragPattern = target.member() + "#%";
+            Object[] params;
+            if (hasSuppliedSig) {
+                String identity = target.member() + "(" + String.join(",", target.erasedSignature()) + ")";
+                params = new Object[]{repositoryId, simpleOwner, target.owner(),
+                        target.member(), target.member(), fragPattern, identity};
+            } else {
+                params = new Object[]{repositoryId, simpleOwner, target.owner(),
+                        target.member(), target.member(), fragPattern};
+            }
+            try {
+                List<Document> matches = executeQuery(sql, params);
+                List<Document> ordered = matches.stream()
+                        .filter(d -> target.matchesOwner(d.getMetadata()) && target.matchesMember(d.getMetadata()))
+                        .sorted(Comparator.comparing((Document d) -> !target.matchesSignature(d.getMetadata()))
+                                .thenComparing(RetrievalStrategySelector::isTestDocumentPath))
+                        .limit(20)
+                        .toList();
+                result.addAll(ordered);
+            } catch (Exception e) {
+                log.warn("Qualified lookup failed for {}", target.symbol(), e);
+            }
+        }
+        return result;
+    }
+
+    private record GraphRequest(
+            StructuralQueryPlan plan,
+            RetrievalConfig.GraphActivationDecision activation,
+            RetrievalConfig.EffectiveRetrievalPolicy policy,
+            AtomicReference<List<Document>> graphDocsCarrier,
+            AtomicReference<List<Document>> callSiteDocsCarrier,
+            AtomicReference<List<Document>> qualifiedTargetsCache
+    ) {}
+
+    private GraphRequest graphRequest(StructuralQueryPlan plan, RetrievalStrategy strategy,
+                                      int candidateInputCapacity, int requestedOutputDepth) {
+        RetrievalConfig.EffectiveRetrievalPolicy policy = RetrievalConfig.resolveEffectivePolicy(
+                retrievalConfig, plan, strategy, candidateInputCapacity, requestedOutputDepth);
+        RetrievalConfig.GraphActivationDecision activation = retrievalConfig != null
+                ? retrievalConfig.resolveGraphActivation(plan, strategy)
+                : new RetrievalConfig.GraphActivationDecision(RetrievalConfig.GraphActivation.OFF, 0.0);
+        return new GraphRequest(plan, activation, policy,
+                new AtomicReference<>(List.of()), new AtomicReference<>(List.of()), new AtomicReference<>(null));
+    }
+
+    private GraphRequest graphRequest(StructuralQueryPlan plan, RetrievalStrategy strategy) {
+        int raw = plan != null && config != null ? resolveEffectiveRawTopK(plan.intent(), 0) : 10;
+        return graphRequest(plan, strategy, raw, raw);
+    }
+
+    private List<Document> lookupQualifiedTargetsCached(GraphRequest request, String repositoryId) {
+        if (request == null || request.plan() == null) {
+            return List.of();
+        }
+        List<Document> cached = request.qualifiedTargetsCache().get();
+        if (cached != null) {
+            return cached;
+        }
+        List<Document> lookedUp = lookupQualifiedTargets(request.plan(), repositoryId);
+        request.qualifiedTargetsCache().compareAndSet(null, lookedUp);
+        return lookedUp;
+    }
 
     private record GraphDispatchPolicy(
             boolean selectiveClassOrMethod,
@@ -746,22 +1107,11 @@ public class RetrievalStrategySelector {
             int graphBudget
     ) {}
 
-    private GraphDispatchPolicy resolveGraphDispatchPolicy(String query,
-                                                         QueryIntent intent,
-                                                         boolean graphFeatureActive,
-                                                         List<Document> seedDocs,
-                                                         List<String> querySymbols,
-                                                         int rawTopK) {
-        double configuredIntentGraphWeight = (retrievalConfig != null) ? retrievalConfig.getGraphWeight(intent) : 0.0;
-        boolean selectiveClassOrMethod = graphFeatureActive
-                && configuredIntentGraphWeight <= 0.0
-                && shouldActivateSelectiveClassOrMethodGraph(query, intent, seedDocs, querySymbols);
-        double effectiveGraphWeight = (configuredIntentGraphWeight > 0.0)
-                ? configuredIntentGraphWeight
-                : (selectiveClassOrMethod ? RetrievalConfig.SELECTIVE_CLASS_METHOD_GRAPH_WEIGHT : 0.0);
-        boolean allowGraph = graphFeatureActive && effectiveGraphWeight > 0.0;
-        int graphBudget = resolveGraphCandidateBudget(intent, rawTopK, selectiveClassOrMethod);
-        return new GraphDispatchPolicy(selectiveClassOrMethod, effectiveGraphWeight, allowGraph, graphBudget);
+    private GraphDispatchPolicy resolveGraphDispatchPolicy(GraphRequest request, QueryIntent intent, int rawTopK) {
+        boolean selective = request.activation().activation() == RetrievalConfig.GraphActivation.SELECTIVE;
+        double weight = request.activation().weight();
+        return new GraphDispatchPolicy(selective, weight, weight > 0,
+                resolveGraphCandidateBudget(intent, rawTopK, selective));
     }
 
     private static int resolveGraphCandidateBudget(QueryIntent intent, int rawTopK, boolean selectiveClassOrMethod) {
@@ -782,13 +1132,13 @@ public class RetrievalStrategySelector {
 
     public CompletableFuture<List<Document>> fetchCandidatesAsync(
             String query, int rawTopK, String repositoryId, RetrievalStrategy strategy, QueryIntent intent) {
-        return fetchCandidatesAsync(query, rawTopK, repositoryId, strategy, intent, true, null, null, null);
+        return fetchCandidatesAsync(query, rawTopK, repositoryId, strategy, intent, true, null, null, null, graphRequest(StructuralQueryPlanner.plan(query, intent), resolveStrategy(strategy)));
     }
 
     private CompletableFuture<List<Document>> fetchCandidatesAsync(
             String query, int rawTopK, String repositoryId, RetrievalStrategy strategy, QueryIntent intent,
             boolean includeGraphExpansion, CompletableFuture<List<Document>> extraSeedFuture, String[] degradedCarrier,
-            AtomicReference<CodeGraphService.GraphRetrievalOutcome> queryGraphOutcome) {
+            AtomicReference<CodeGraphService.GraphRetrievalOutcome> queryGraphOutcome, GraphRequest graphRequest) {
         RetrievalStrategy effectiveStrategy = resolveStrategy(strategy);
 
         return switch (effectiveStrategy) {
@@ -811,6 +1161,12 @@ public class RetrievalStrategySelector {
             case HYBRID -> {
                 final Boolean callerGraphOverride = (retrievalConfig != null)
                         ? retrievalConfig.getGraphEnabledOverride()
+                        : null;
+                final Boolean callerCallSitesOverride = (retrievalConfig != null)
+                        ? retrievalConfig.getCallSitesEnabledOverride()
+                        : null;
+                final RetrievalConfig.HeuristicRankingMode callerRankingModeOverride = (retrievalConfig != null)
+                        ? retrievalConfig.getHeuristicRankingModeOverride()
                         : null;
                 boolean sparseReady = isSparseGenerationReady(repositoryId);
                 CompletableFuture<BranchResult> denseFuture = CompletableFuture.supplyAsync(
@@ -835,8 +1191,16 @@ public class RetrievalStrategySelector {
                     Boolean previousWorkerOverride = (retrievalConfig != null)
                             ? retrievalConfig.getGraphEnabledOverride()
                             : null;
+                    Boolean previousWorkerCallSitesOverride = (retrievalConfig != null)
+                            ? retrievalConfig.getCallSitesEnabledOverride()
+                            : null;
+                    RetrievalConfig.HeuristicRankingMode previousWorkerRankingMode = (retrievalConfig != null)
+                            ? retrievalConfig.getHeuristicRankingModeOverride()
+                            : null;
                     if (retrievalConfig != null) {
                         retrievalConfig.setGraphEnabledOverride(callerGraphOverride);
+                        retrievalConfig.setCallSitesEnabledOverride(callerCallSitesOverride);
+                        retrievalConfig.setHeuristicRankingModeOverride(callerRankingModeOverride);
                     }
                     try {
                     List<Document> filteredDense = filterStaleRevisions(denseRes.documents(), repositoryId);
@@ -848,23 +1212,17 @@ public class RetrievalStrategySelector {
                     boolean sparseStale = !sparseRes.documents().isEmpty() && filteredSparse.isEmpty();
                     boolean sparseFailed = !sparseReady || sparseRes.failed() || sparseStale;
 
-                    List<String> querySymbols = (symbolExtractor != null && query != null)
-                            ? symbolExtractor.extractAll(query)
+                    GraphDispatchPolicy graphPolicy = resolveGraphDispatchPolicy(graphRequest, intent, rawTopK);
+                    List<Document> extraSeeds = graphPolicy.allowGraph()
+                            ? combineSeedDocs(graphRequest.callSiteDocsCarrier().get(), resolveExtraSeeds(extraSeedFuture))
                             : List.of();
-                    boolean graphFeatureActive = includeGraphExpansion && retrievalConfig.isGraphEnabled();
-                    List<Document> extraSeeds = graphFeatureActive ? resolveExtraSeeds(extraSeedFuture) : List.of();
-
-                    List<Document> activeDenseForGate = denseFailed ? List.of() : filteredDense;
-                    List<Document> activeSparseForGate = sparseFailed ? List.of() : filteredSparse;
-                    List<Document> gateSeedDocs = combineGraphSeeds(intent, extraSeeds, activeDenseForGate, activeSparseForGate);
-                    GraphDispatchPolicy graphPolicy = resolveGraphDispatchPolicy(
-                            query, intent, graphFeatureActive, gateSeedDocs, querySymbols, rawTopK);
                     boolean selectiveClassOrMethod = graphPolicy.selectiveClassOrMethod();
                     double effectiveGraphWeight = graphPolicy.effectiveGraphWeight();
                     boolean allowGraph = graphPolicy.allowGraph();
                     int graphBudget = graphPolicy.graphBudget();
                     double denseWeight = retrievalConfig.getDenseWeight(intent);
                     double sparseWeight = retrievalConfig.getSparseWeight(intent);
+                    boolean structuredPoolMode = graphRequest.policy().usesStructuredCandidatePool();
 
                     if (sparseFailed && !denseFailed) {
                         log.warn("Sparse index unready or failed for repository '{}'; reporting degraded dense-only retrieval", repositoryId);
@@ -873,15 +1231,25 @@ public class RetrievalStrategySelector {
                             degradedCarrier[0] = RetrievalConstants.STATUS_DEGRADED_SPARSE_UNAVAILABLE;
                             degradedCarrier[1] = reason;
                         }
-                        List<Document> seedDocs = combineGraphSeeds(intent, extraSeeds, filteredDense, List.of());
+                        WeightedSeedFrontier frontier = allowGraph
+                                ? buildWeightedSeedFrontier(graphRequest.plan(), extraSeeds, filteredDense, List.of(), selectiveClassOrMethod)
+                                : WeightedSeedFrontier.empty();
                         List<Document> graphDocs = allowGraph
-                                ? fetchGraphCandidates(query, intent, seedDocs, repositoryId, graphBudget, selectiveClassOrMethod, queryGraphOutcome)
+                                ? fetchGraphCandidates(graphRequest.plan(), intent, frontier, repositoryId, graphBudget, selectiveClassOrMethod, queryGraphOutcome)
                                 : List.of();
                         boolean graphContributes = allowGraph && !graphDocs.isEmpty();
-                        int fusionLimit = resolveFusionLimit(rawTopK, graphDocs.size(), graphContributes);
-                        List<Document> base = graphContributes
-                                ? rrf.fuse(filteredDense, List.of(), graphDocs, denseWeight, sparseWeight, effectiveGraphWeight, fusionLimit)
-                                : filteredDense;
+                        List<Document> base;
+                        if (structuredPoolMode) {
+                            if (graphContributes) {
+                                graphRequest.graphDocsCarrier().set(graphDocs);
+                            }
+                            base = computeTextReferenceList(filteredDense, List.of(), intent, rawTopK, false, true);
+                        } else {
+                            int fusionLimit = resolveFusionLimit(rawTopK, graphDocs.size(), graphContributes);
+                            base = graphContributes
+                                    ? rrf.fuse(filteredDense, List.of(), graphDocs, denseWeight, sparseWeight, effectiveGraphWeight, fusionLimit)
+                                    : filteredDense;
+                        }
                         List<Document> degraded = new ArrayList<>(base.size());
                         for (Document d : base) {
                             Map<String, Object> meta = new LinkedHashMap<>(d.getMetadata() != null ? d.getMetadata() : Map.of());
@@ -897,15 +1265,25 @@ public class RetrievalStrategySelector {
                             degradedCarrier[0] = RetrievalConstants.STATUS_DEGRADED_DENSE_FAILED;
                             degradedCarrier[1] = reason;
                         }
-                        List<Document> seedDocs = combineGraphSeeds(intent, extraSeeds, List.of(), filteredSparse);
+                        WeightedSeedFrontier frontier = allowGraph
+                                ? buildWeightedSeedFrontier(graphRequest.plan(), extraSeeds, List.of(), filteredSparse, selectiveClassOrMethod)
+                                : WeightedSeedFrontier.empty();
                         List<Document> graphDocs = allowGraph
-                                ? fetchGraphCandidates(query, intent, seedDocs, repositoryId, graphBudget, selectiveClassOrMethod, queryGraphOutcome)
+                                ? fetchGraphCandidates(graphRequest.plan(), intent, frontier, repositoryId, graphBudget, selectiveClassOrMethod, queryGraphOutcome)
                                 : List.of();
                         boolean graphContributes = allowGraph && !graphDocs.isEmpty();
-                        int fusionLimit = resolveFusionLimit(rawTopK, graphDocs.size(), graphContributes);
-                        List<Document> base = graphContributes
-                                ? rrf.fuse(List.of(), filteredSparse, graphDocs, denseWeight, sparseWeight, effectiveGraphWeight, fusionLimit)
-                                : filteredSparse;
+                        List<Document> base;
+                        if (structuredPoolMode) {
+                            if (graphContributes) {
+                                graphRequest.graphDocsCarrier().set(graphDocs);
+                            }
+                            base = computeTextReferenceList(List.of(), filteredSparse, intent, rawTopK, true, false);
+                        } else {
+                            int fusionLimit = resolveFusionLimit(rawTopK, graphDocs.size(), graphContributes);
+                            base = graphContributes
+                                    ? rrf.fuse(List.of(), filteredSparse, graphDocs, denseWeight, sparseWeight, effectiveGraphWeight, fusionLimit)
+                                    : filteredSparse;
+                        }
                         List<Document> degraded = new ArrayList<>(base.size());
                         for (Document d : base) {
                             Map<String, Object> meta = new LinkedHashMap<>(d.getMetadata() != null ? d.getMetadata() : Map.of());
@@ -918,15 +1296,25 @@ public class RetrievalStrategySelector {
                         log.warn("Both dense and sparse branches failed in hybrid search for repository '{}'", repositoryId);
                         return List.of();
                     } else {
-                        List<Document> seedDocs = combineGraphSeeds(intent, extraSeeds, filteredDense, filteredSparse);
+                        WeightedSeedFrontier frontier = allowGraph
+                                ? buildWeightedSeedFrontier(graphRequest.plan(), extraSeeds, filteredDense, filteredSparse, selectiveClassOrMethod)
+                                : WeightedSeedFrontier.empty();
                         List<Document> graphDocs = allowGraph
-                                ? fetchGraphCandidates(query, intent, seedDocs, repositoryId, graphBudget, selectiveClassOrMethod, queryGraphOutcome)
+                                ? fetchGraphCandidates(graphRequest.plan(), intent, frontier, repositoryId, graphBudget, selectiveClassOrMethod, queryGraphOutcome)
                                 : List.of();
                         boolean graphContributes = allowGraph && !graphDocs.isEmpty();
-                        int fusionLimit = resolveFusionLimit(rawTopK, graphDocs.size(), graphContributes);
-                        List<Document> fused = graphContributes
-                                ? rrf.fuse(filteredDense, filteredSparse, graphDocs, denseWeight, sparseWeight, effectiveGraphWeight, fusionLimit)
-                                : rrf.fuse(filteredDense, filteredSparse, intent, fusionLimit);
+                        List<Document> fused;
+                        if (structuredPoolMode) {
+                            if (graphContributes) {
+                                graphRequest.graphDocsCarrier().set(graphDocs);
+                            }
+                            fused = computeTextReferenceList(filteredDense, filteredSparse, intent, rawTopK, false, false);
+                        } else {
+                            int fusionLimit = resolveFusionLimit(rawTopK, graphDocs.size(), graphContributes);
+                            fused = graphContributes
+                                    ? rrf.fuse(filteredDense, filteredSparse, graphDocs, denseWeight, sparseWeight, effectiveGraphWeight, fusionLimit)
+                                    : rrf.fuse(filteredDense, filteredSparse, intent, fusionLimit);
+                        }
                         List<Document> tagged = new ArrayList<>(fused.size());
                         for (Document d : fused) {
                             Map<String, Object> meta = new LinkedHashMap<>(d.getMetadata() != null ? d.getMetadata() : Map.of());
@@ -938,6 +1326,8 @@ public class RetrievalStrategySelector {
                     } finally {
                         if (retrievalConfig != null) {
                             retrievalConfig.setGraphEnabledOverride(previousWorkerOverride);
+                            retrievalConfig.setCallSitesEnabledOverride(previousWorkerCallSitesOverride);
+                            retrievalConfig.setHeuristicRankingModeOverride(previousWorkerRankingMode);
                         }
                     }
                 });
@@ -1006,14 +1396,14 @@ public class RetrievalStrategySelector {
      */
     public List<Document> fetchCandidates(
             String query, int rawTopK, String repositoryId, RetrievalStrategy strategy, QueryIntent intent) {
-        return fetchCandidates(query, rawTopK, repositoryId, strategy, intent, null);
+        return fetchCandidates(query, rawTopK, repositoryId, strategy, intent, null, graphRequest(StructuralQueryPlanner.plan(query, intent), resolveStrategy(strategy)));
     }
 
     private List<Document> fetchCandidates(
             String query, int rawTopK, String repositoryId, RetrievalStrategy strategy, QueryIntent intent,
-            AtomicReference<CodeGraphService.GraphRetrievalOutcome> queryGraphOutcome) {
+            AtomicReference<CodeGraphService.GraphRetrievalOutcome> queryGraphOutcome, GraphRequest graphRequest) {
         try {
-            return fetchCandidatesAsync(query, rawTopK, repositoryId, strategy, intent, true, null, null, queryGraphOutcome).join();
+            return fetchCandidatesAsync(query, rawTopK, repositoryId, strategy, intent, true, null, null, queryGraphOutcome, graphRequest).join();
         } catch (Exception e) {
             log.warn("Candidate retrieval failed for query '{}': {}", query, e.getMessage());
             return List.of();
@@ -1056,21 +1446,25 @@ public class RetrievalStrategySelector {
      * 3. Enrich with parent class summaries
      */
     private List<Document> retrieveForMethod(String query, int rawTopK, String repositoryId, RetrievalStrategy strategy,
-                                             AtomicReference<CodeGraphService.GraphRetrievalOutcome> queryGraphOutcome) {
+                                             AtomicReference<CodeGraphService.GraphRetrievalOutcome> queryGraphOutcome, GraphRequest graphRequest) {
         Optional<String> symbol = symbolExtractor.extract(query);
 
         CompletableFuture<List<Document>> metadataFuture = CompletableFuture.supplyAsync(
-                () -> symbol.map(s -> {
+                () -> {
+                    List<Document> qualified = lookupQualifiedTargetsCached(graphRequest, repositoryId);
+                    if (!qualified.isEmpty()) return qualified;
+                    return symbol.map(s -> {
                     List<Document> exact = lookupMethodBySymbol(s, repositoryId);
                     log.info("METHOD strategy: exact lookup for '{}' returned {} doc(s)", s, exact.size());
                     return exact;
-                }).orElseGet(List::of),
+                }).orElseGet(List::of);
+                },
                 retrievalExecutor
         );
 
         String[] degradedCarrier = new String[2];
         CompletableFuture<List<Document>> candidateFuture = fetchCandidatesAsync(
-                query, rawTopK, repositoryId, strategy, QueryIntent.METHOD, true, metadataFuture, degradedCarrier, queryGraphOutcome);
+                query, rawTopK, repositoryId, strategy, QueryIntent.METHOD, true, metadataFuture, degradedCarrier, queryGraphOutcome, graphRequest);
 
         List<Document> results = new ArrayList<>();
         try {
@@ -1096,7 +1490,7 @@ public class RetrievalStrategySelector {
      * 3. Enrich with parent context
      */
     private List<Document> retrieveForClass(String query, int rawTopK, String repositoryId, RetrievalStrategy strategy,
-                                            AtomicReference<CodeGraphService.GraphRetrievalOutcome> queryGraphOutcome) {
+                                            AtomicReference<CodeGraphService.GraphRetrievalOutcome> queryGraphOutcome, GraphRequest graphRequest) {
         Optional<String> symbol = symbolExtractor.extract(query);
 
         CompletableFuture<List<Document>> metadataFuture = CompletableFuture.supplyAsync(
@@ -1122,7 +1516,7 @@ public class RetrievalStrategySelector {
 
         String[] degradedCarrier = new String[2];
         CompletableFuture<List<Document>> candidateFuture = fetchCandidatesAsync(
-                query, rawTopK, repositoryId, strategy, QueryIntent.CLASS, true, metadataFuture, degradedCarrier, queryGraphOutcome);
+                query, rawTopK, repositoryId, strategy, QueryIntent.CLASS, true, metadataFuture, degradedCarrier, queryGraphOutcome, graphRequest);
 
         List<Document> results = new ArrayList<>();
         try {
@@ -1147,7 +1541,7 @@ public class RetrievalStrategySelector {
      * according to the effective strategy (DENSE, SPARSE, or HYBRID).
      */
     private List<Document> retrieveForPackage(String query, int rawTopK, String repositoryId, RetrievalStrategy strategy,
-                                              AtomicReference<CodeGraphService.GraphRetrievalOutcome> queryGraphOutcome) {
+                                              AtomicReference<CodeGraphService.GraphRetrievalOutcome> queryGraphOutcome, GraphRequest graphRequest) {
         CompletableFuture<List<Document>> structuralFuture = CompletableFuture.supplyAsync(
                 () -> {
                     List<Document> structural = new ArrayList<>();
@@ -1166,7 +1560,7 @@ public class RetrievalStrategySelector {
         );
 
         CompletableFuture<List<Document>> candidateFuture = (query != null && !query.isBlank())
-                ? fetchCandidatesAsync(query, rawTopK, repositoryId, strategy, QueryIntent.PACKAGE, true, null, null, queryGraphOutcome)
+                ? fetchCandidatesAsync(query, rawTopK, repositoryId, strategy, QueryIntent.PACKAGE, true, null, null, queryGraphOutcome, graphRequest)
                 : CompletableFuture.completedFuture(List.of());
 
         List<Document> results = new ArrayList<>();
@@ -1195,7 +1589,7 @@ public class RetrievalStrategySelector {
      * architectural interfaces, orchestration methods, and dependency graph.
      */
     private List<Document> retrieveForArchitecture(String query, int rawTopK, String repositoryId, RetrievalStrategy strategy,
-                                                   AtomicReference<CodeGraphService.GraphRetrievalOutcome> queryGraphOutcome) {
+                                                   AtomicReference<CodeGraphService.GraphRetrievalOutcome> queryGraphOutcome, GraphRequest graphRequest) {
         com.shravan.jcode_intelligence.model.ArchitectureContext context =
                 architectureContextBuilder.buildContext(repositoryId);
 
@@ -1206,7 +1600,7 @@ public class RetrievalStrategySelector {
             int candidateDepth = (config != null)
                     ? config.getEffectiveCandidateDepth(QueryIntent.ARCHITECTURE, rawTopK)
                     : Math.min(rawTopK, 5);
-            List<Document> candidateDocs = fetchCandidates(query, candidateDepth, repositoryId, strategy, QueryIntent.ARCHITECTURE, queryGraphOutcome);
+            List<Document> candidateDocs = fetchCandidates(query, candidateDepth, repositoryId, strategy, QueryIntent.ARCHITECTURE, queryGraphOutcome, graphRequest);
             for (Document cdoc : candidateDocs) {
                 String type = String.valueOf(cdoc.getMetadata().getOrDefault("type", ""));
                 if (!"FIELD".equalsIgnoreCase(type)) { // Zero fields!
@@ -1224,7 +1618,7 @@ public class RetrievalStrategySelector {
      * Executes metadata lookups and candidate search concurrently across all detected symbols.
      */
     private List<Document> retrieveForWorkflow(String query, int rawTopK, String repositoryId, RetrievalStrategy strategy,
-                                               AtomicReference<CodeGraphService.GraphRetrievalOutcome> queryGraphOutcome) {
+                                               AtomicReference<CodeGraphService.GraphRetrievalOutcome> queryGraphOutcome, GraphRequest graphRequest) {
         List<String> symbols = symbolExtractor.extractAll(query);
 
         List<String> boundedSymbols = symbols.stream().limit(3).toList();
@@ -1255,7 +1649,7 @@ public class RetrievalStrategySelector {
         // Seed WORKFLOW graph traversal only from exact symbol declarations + top dense/sparse hits,
         // avoiding broad class-member fan-out that draws in unrelated AST hubs.
         CompletableFuture<List<Document>> candidateFuture = fetchCandidatesAsync(
-                query, rawTopK, repositoryId, strategy, QueryIntent.WORKFLOW, true, exactMetadataFuture, degradedCarrier, queryGraphOutcome);
+                query, rawTopK, repositoryId, strategy, QueryIntent.WORKFLOW, true, exactMetadataFuture, degradedCarrier, queryGraphOutcome, graphRequest);
 
         List<Document> results = new ArrayList<>();
         try {
@@ -1285,17 +1679,18 @@ public class RetrievalStrategySelector {
      * Executes metadata lookups and candidate search concurrently.
      */
     private List<Document> retrieveForRelationship(String query, int rawTopK, String repositoryId, RetrievalStrategy strategy,
-                                                   AtomicReference<CodeGraphService.GraphRetrievalOutcome> queryGraphOutcome) {
+                                                   AtomicReference<CodeGraphService.GraphRetrievalOutcome> queryGraphOutcome, GraphRequest graphRequest) {
         List<String> symbols = symbolExtractor.extractAll(query);
 
-        final boolean allowCallSiteLookup = shouldLookupCallSitesForRelationship()
-                && !(retrievalConfig != null && retrievalConfig.isGraphEnabled()
-                        && isUnenrichedForActiveSparseGeneration(repositoryId));
+        final boolean allowCallSiteLookup = shouldLookupCallSitesForPlan(graphRequest.plan(), graphRequest.policy());
         final Boolean callerCallSitesOverride = (retrievalConfig != null)
                 ? retrievalConfig.getCallSitesEnabledOverride()
                 : null;
         final Boolean callerGraphOverride = (retrievalConfig != null)
                 ? retrievalConfig.getGraphEnabledOverride()
+                : null;
+        final RetrievalConfig.HeuristicRankingMode callerRankingMode = (retrievalConfig != null)
+                ? retrievalConfig.getHeuristicRankingModeOverride()
                 : null;
         CompletableFuture<List<Document>> callSiteFuture = allowCallSiteLookup
                 ? CompletableFuture.supplyAsync(
@@ -1306,16 +1701,21 @@ public class RetrievalStrategySelector {
                             Boolean prevGraphOverride = (retrievalConfig != null)
                                     ? retrievalConfig.getGraphEnabledOverride()
                                     : null;
+                            RetrievalConfig.HeuristicRankingMode prevRankingMode = (retrievalConfig != null)
+                                    ? retrievalConfig.getHeuristicRankingModeOverride()
+                                    : null;
                             if (retrievalConfig != null) {
                                 retrievalConfig.setCallSitesEnabledOverride(callerCallSitesOverride);
                                 retrievalConfig.setGraphEnabledOverride(callerGraphOverride);
+                                retrievalConfig.setHeuristicRankingModeOverride(callerRankingMode);
                             }
                             try {
-                                return lookupCallSiteCallerChunks(query, symbols, rawTopK, repositoryId);
+                                return lookupCallSiteCallerChunks(graphRequest.plan(), symbols, rawTopK, repositoryId, graphRequest.policy());
                             } finally {
                                 if (retrievalConfig != null) {
                                     retrievalConfig.setCallSitesEnabledOverride(prevCallSitesOverride);
                                     retrievalConfig.setGraphEnabledOverride(prevGraphOverride);
+                                    retrievalConfig.setHeuristicRankingModeOverride(prevRankingMode);
                                 }
                             }
                         },
@@ -1344,24 +1744,37 @@ public class RetrievalStrategySelector {
                 );
         String[] degradedCarrier = new String[2];
         CompletableFuture<List<Document>> candidateFuture = fetchCandidatesAsync(
-                query, rawTopK, repositoryId, strategy, QueryIntent.RELATIONSHIP, true, extraSeedsFuture, degradedCarrier, queryGraphOutcome);
+                query, rawTopK, repositoryId, strategy, QueryIntent.RELATIONSHIP, true, extraSeedsFuture, degradedCarrier, queryGraphOutcome, graphRequest);
 
-        List<Document> results = new ArrayList<>();
+        List<Document> callSiteDocs = List.of();
         try {
-            results.addAll(callSiteFuture.join());
+            callSiteDocs = callSiteFuture.join();
         } catch (Exception e) {
             log.warn("Concurrent call-site lookup failed in RELATIONSHIP strategy: {}", e.getMessage());
         }
+        List<Document> metaDocs = List.of();
         try {
-            results.addAll(metadataFuture.join());
+            metaDocs = metadataFuture.join();
         } catch (Exception e) {
             log.warn("Concurrent metadata lookup failed in RELATIONSHIP strategy: {}", e.getMessage());
         }
+        List<Document> candidates = List.of();
         try {
-            results.addAll(candidateFuture.join());
+            candidates = candidateFuture.join();
         } catch (Exception e) {
             log.warn("Concurrent candidate search failed in RELATIONSHIP strategy: {}", e.getMessage());
         }
+
+        List<Document> results = new ArrayList<>(callSiteDocs.size() + metaDocs.size() + candidates.size());
+        if (graphRequest.policy().usesStructuredCandidatePool()) {
+            if (callSiteDocs != null && !callSiteDocs.isEmpty()) {
+                graphRequest.callSiteDocsCarrier().set(callSiteDocs);
+            }
+        } else if (callSiteDocs != null && !callSiteDocs.isEmpty()) {
+            results.addAll(callSiteDocs);
+        }
+        results.addAll(metaDocs);
+        results.addAll(candidates);
 
         List<Document> deduplicated = deduplicate(results);
         List<Document> withDegradedStatus = propagateDegradedMetadataIfPresent(deduplicated, deduplicated, degradedCarrier);
@@ -1381,11 +1794,60 @@ public class RetrievalStrategySelector {
         return true;
     }
 
+    private boolean shouldLookupCallSitesForPlan(StructuralQueryPlan plan, RetrievalConfig.EffectiveRetrievalPolicy policy) {
+        if (policy != null && !policy.callSitesPermitted()) {
+            return false;
+        }
+        if (!shouldLookupCallSitesForRelationship()) {
+            return false;
+        }
+        if (plan == null || plan.clauses().isEmpty()) {
+            return true;
+        }
+        boolean hasCallers = false;
+        boolean hasCallees = false;
+        boolean hasImplementationsOrInheritance = false;
+        boolean hasWorkflow = false;
+        for (StructuralQueryPlan.RelationshipClause clause : plan.clauses()) {
+            switch (clause.relation()) {
+                case CALLERS -> hasCallers = true;
+                case CALLEES -> hasCallees = true;
+                case IMPLEMENTATIONS, INHERITANCE -> hasImplementationsOrInheritance = true;
+                case WORKFLOW -> hasWorkflow = true;
+                default -> {}
+            }
+        }
+        if (hasCallers) {
+            return true;
+        }
+        if (hasCallees) {
+            return false;
+        }
+        if (hasImplementationsOrInheritance) {
+            return false;
+        }
+        if (hasWorkflow) {
+            return false;
+        }
+        return plan.intent() == QueryIntent.RELATIONSHIP && plan.isUncertain();
+    }
+
     private List<Document> lookupCallSiteCallerChunks(String query,
                                                       List<String> symbols,
                                                       int rawTopK,
                                                       String repositoryId) {
-        if (!shouldLookupCallSitesForRelationship()
+        StructuralQueryPlan plan = StructuralQueryPlanner.plan(query, QueryIntent.RELATIONSHIP);
+        RetrievalConfig.EffectiveRetrievalPolicy policy = RetrievalConfig.resolveEffectivePolicy(
+                retrievalConfig, plan, null, rawTopK, rawTopK);
+        return lookupCallSiteCallerChunks(plan, symbols, rawTopK, repositoryId, policy);
+    }
+
+    private List<Document> lookupCallSiteCallerChunks(StructuralQueryPlan plan,
+                                                      List<String> symbols,
+                                                      int rawTopK,
+                                                      String repositoryId,
+                                                      RetrievalConfig.EffectiveRetrievalPolicy policy) {
+        if (!shouldLookupCallSitesForPlan(plan, policy)
                 || callSiteIndexStore == null
                 || repositoryId == null
                 || repositoryId.isBlank()) {
@@ -1396,45 +1858,154 @@ public class RetrievalStrategySelector {
             return List.of();
         }
 
-        Set<String> candidateTargets = new LinkedHashSet<>();
-        if (symbols != null && !symbols.isEmpty()) {
-            candidateTargets.add(symbols.get(0));
-            for (String s : symbols) {
-                candidateTargets.add(s);
+        boolean hasExplicitCallersClause = plan != null && plan.clauses().stream()
+                .anyMatch(c -> c.relation() == StructuralQueryPlan.Relation.CALLERS);
+        String query = plan != null ? plan.query() : null;
+        List<QualifiedTarget> callerTargets = hasExplicitCallersClause
+                ? plan.clauses().stream().filter(c -> c.relation() == StructuralQueryPlan.Relation.CALLERS)
+                        .flatMap(c -> c.anchors().stream()).distinct().toList()
+                : plan != null ? plan.targets() : List.of();
+        List<CallTarget> qualifiedTargets = new ArrayList<>();
+        Set<String> seenDisplays = new LinkedHashSet<>();
+        if (plan != null) {
+            for (QualifiedTarget qt : callerTargets) {
+                if (qt.owner() != null && qt.member() != null) {
+                    CallTarget ct = buildCallTargetFromQualifiedTarget(qt, query);
+                    if (ct != null && seenDisplays.add(ct.displayTarget())) {
+                        qualifiedTargets.add(ct);
+                    }
+                }
             }
         }
-        // Check if query contains a qualified form or method reference like Type.method or Type::method
-        if (query != null) {
+
+        List<CallTarget> fallbackTargets = new ArrayList<>();
+        if (plan != null) {
+            for (QualifiedTarget qt : callerTargets) {
+                if (qt.owner() == null && qt.member() != null) {
+                    CallTarget ct = new CallTarget(
+                            qt.symbol(), CallTarget.TargetKind.METHOD, null, qt.member(),
+                            qt.erasedSignature(), qt.symbol());
+                    if (seenDisplays.add(ct.displayTarget())) {
+                        fallbackTargets.add(ct);
+                    }
+                } else if (hasExplicitCallersClause && qt.owner() != null && qt.member() == null) {
+                    CallTarget ct = new CallTarget(
+                            qt.owner(), CallTarget.TargetKind.TYPE, qt.owner(), null, null, qt.owner());
+                    if (seenDisplays.add(ct.displayTarget())) {
+                        fallbackTargets.add(ct);
+                    }
+                }
+            }
+        }
+        if (callerTargets.isEmpty() && symbols != null) {
+            for (String s : symbols) {
+                try {
+                    CallTarget parsed = CallTargetParser.parse(s);
+                    if (parsed.kind() == CallTarget.TargetKind.TYPE && !hasExplicitCallersClause) {
+                        continue;
+                    }
+                    if (seenDisplays.add(parsed.displayTarget())) {
+                        if (parsed.kind() == CallTarget.TargetKind.QUALIFIED_METHOD
+                                || (parsed.kind() == CallTarget.TargetKind.METHOD_REFERENCE && parsed.isOwnerQualified())) {
+                            qualifiedTargets.add(parsed);
+                        } else {
+                            fallbackTargets.add(parsed);
+                        }
+                    }
+                } catch (IllegalArgumentException ignored) {
+                    // Skip non-target natural language tokens
+                }
+            }
+        }
+        if (callerTargets.isEmpty() && query != null) {
             for (String token : query.split("\\s+")) {
                 String cleaned = token.replaceAll("[?.,!;:\"'`]+$", "");
                 if (!cleaned.isBlank() && (cleaned.contains(".") || cleaned.contains("::") || cleaned.contains("("))) {
-                    candidateTargets.add(cleaned);
+                    try {
+                        CallTarget parsed = CallTargetParser.parse(cleaned);
+                        if (parsed.kind() == CallTarget.TargetKind.TYPE && !hasExplicitCallersClause) {
+                            continue;
+                        }
+                        if (seenDisplays.add(parsed.displayTarget())) {
+                            if (parsed.kind() == CallTarget.TargetKind.QUALIFIED_METHOD
+                                    || (parsed.kind() == CallTarget.TargetKind.METHOD_REFERENCE && parsed.isOwnerQualified())) {
+                                qualifiedTargets.add(parsed);
+                            } else {
+                                fallbackTargets.add(parsed);
+                            }
+                        }
+                    } catch (IllegalArgumentException ignored) {
+                        // Skip prose punctuation
+                    }
                 }
             }
         }
 
-        Set<String> callerChunkIds = new LinkedHashSet<>();
-        int bound = Math.max(rawTopK, 25);
-        for (String candidate : candidateTargets) {
-            try {
-                CallTarget parsed = CallTargetParser.parse(candidate);
-                CallSiteIndexStore.SearchResult sr = callSiteIndexStore.search(repositoryId, parsed, bound);
+        if (qualifiedTargets.isEmpty() && fallbackTargets.isEmpty()) {
+            return List.of();
+        }
+        int totalBound = qualifiedTargets.isEmpty()
+                ? Math.min(Math.max(8, rawTopK / 4), 16)
+                : Math.min(Math.max(rawTopK, 25), 32);
+        Set<String> admittedChunkIds = new LinkedHashSet<>();
+        Map<String, List<com.shravan.jcode_intelligence.model.calls.CallSiteEvidence>> evidenceByChunkId = new LinkedHashMap<>();
+
+        // 1. Reserve quota for qualified targets first, distributing capacity fairly round-robin across targets
+        List<CallSiteIndexStore.SearchResult> allResults = new ArrayList<>();
+        if (!qualifiedTargets.isEmpty()) {
+            List<CallSiteIndexStore.SearchResult> qualifiedResults = new ArrayList<>(qualifiedTargets.size());
+            for (CallTarget qt : qualifiedTargets) {
+                CallSiteIndexStore.SearchResult sr = callSiteIndexStore.search(repositoryId, qt, totalBound);
                 if (sr.inspection().isReady() && !sr.isEmpty()) {
-                    collectCallerChunkIds(sr.confirmedCalls(), callerChunkIds);
-                    collectCallerChunkIds(sr.interfaceDispatchCandidates(), callerChunkIds);
-                    collectCallerChunkIds(sr.methodReferences(), callerChunkIds);
-                    collectCallerChunkIds(sr.relatedSpringUsages(), callerChunkIds);
-                    collectCallerChunkIds(sr.unresolvedCandidates(), callerChunkIds);
+                    qualifiedResults.add(sr);
                 }
-            } catch (IllegalArgumentException ignored) {
-                // Skip non-target natural language tokens
+            }
+            if (!qualifiedResults.isEmpty()) {
+                admitFairAcrossTargets(qualifiedResults, totalBound, admittedChunkIds, evidenceByChunkId);
+                allResults.addAll(qualifiedResults);
             }
         }
-        if (callerChunkIds.isEmpty()) {
+
+        // 2. Bounded ambiguous fallback only with remaining capacity
+        int remainingAfterQualified = totalBound - admittedChunkIds.size();
+        if (remainingAfterQualified > 0 && !fallbackTargets.isEmpty()) {
+            int fallbackQuota = !admittedChunkIds.isEmpty()
+                    ? Math.min(remainingAfterQualified, Math.max(4, totalBound / 3))
+                    : remainingAfterQualified;
+            int fallbackStartSize = admittedChunkIds.size();
+            List<CallSiteIndexStore.SearchResult> fallbackResults = new ArrayList<>();
+            for (CallTarget ft : fallbackTargets) {
+                if (admittedChunkIds.size() - fallbackStartSize >= fallbackQuota) {
+                    break;
+                }
+                CallSiteIndexStore.SearchResult sr = callSiteIndexStore.search(
+                        repositoryId, ft, Math.max(1, fallbackQuota));
+                if (sr.inspection().isReady() && !sr.isEmpty()) {
+                    fallbackResults.add(sr);
+                }
+            }
+            if (!fallbackResults.isEmpty()) {
+                admitFairAcrossTargets(
+                        fallbackResults, fallbackStartSize + fallbackQuota, admittedChunkIds, evidenceByChunkId);
+                allResults.addAll(fallbackResults);
+            }
+        }
+
+        // Step 2: Once unique callers are bounded/admitted, collect ALL relevant evidence occurrences
+        // across all searched targets for those admitted callers (including multi-target overlap beyond cap).
+        if (!admittedChunkIds.isEmpty() && !allResults.isEmpty()) {
+            aggregateRemainingOccurrencesForAdmittedCallers(allResults, admittedChunkIds, evidenceByChunkId);
+        }
+
+        if (admittedChunkIds.isEmpty()) {
             return List.of();
         }
 
-        List<String> limitedChunkIds = callerChunkIds.stream().limit(bound).toList();
+        String generationAfterSearch = resolveLiveSparseGeneration(repositoryId);
+        if (generationAfterSearch != null && !generationAfterSearch.equals(inspection.sparseGenerationId())) {
+            return List.of();
+        }
+        List<String> limitedChunkIds = admittedChunkIds.stream().limit(totalBound).toList();
         List<Document> docs = new ArrayList<>();
         if (luceneStore != null) {
             docs.addAll(luceneStore.lookupByChunkIds(repositoryId, limitedChunkIds));
@@ -1450,28 +2021,181 @@ public class RetrievalStrategySelector {
                 log.warn("Call-site chunkId fallback lookup failed for repo '{}': {}", repositoryId, e.getMessage());
             }
         }
+
+        List<Document> hydrated = new ArrayList<>(docs.size());
         for (Document doc : docs) {
-            Object routesObj = doc.getMetadata().get(RetrievalConstants.METADATA_RETRIEVAL_ROUTES);
-            List<String> routes = new ArrayList<>();
-            if (routesObj instanceof Collection<?> c) {
-                for (Object item : c) {
-                    routes.add(String.valueOf(item));
-                }
+            if (doc == null) {
+                continue;
             }
-            if (!routes.contains(RetrievalConstants.ROUTE_CALL_SITE)) {
+            Map<String, Object> meta = new LinkedHashMap<>(doc.getMetadata() != null ? doc.getMetadata() : Map.of());
+            List<com.shravan.jcode_intelligence.model.calls.CallSiteEvidence> matchedEvidence =
+                    collectMatchingCallSiteEvidence(doc, meta, evidenceByChunkId);
+            if (!matchedEvidence.isEmpty()) {
+                GraphEvidenceMerger.applyCallSiteEvidence(meta, matchedEvidence);
+            } else {
+                Set<String> routes = new LinkedHashSet<>(extractRoutes(meta));
                 routes.add(RetrievalConstants.ROUTE_CALL_SITE);
+                meta.put(RetrievalConstants.METADATA_RETRIEVAL_ROUTES, routes);
             }
-            doc.getMetadata().put(RetrievalConstants.METADATA_RETRIEVAL_ROUTES, routes);
+            hydrated.add(doc.mutate().metadata(meta).build());
         }
-        return docs;
+        String generationAfterHydration = resolveLiveSparseGeneration(repositoryId);
+        if (generationAfterHydration != null && !generationAfterHydration.equals(inspection.sparseGenerationId())) return List.of();
+        return deduplicate(hydrated);
     }
 
-    private void collectCallerChunkIds(List<CallSiteRecord> records, Set<String> target) {
-        for (CallSiteRecord r : records) {
-            if (r.callerChunkId() != null && !r.callerChunkId().isBlank()) {
-                target.add(r.callerChunkId());
+    private static CallTarget buildCallTargetFromQualifiedTarget(QualifiedTarget qt, String query) {
+        if (qt == null || qt.owner() == null || qt.member() == null) {
+            return null;
+        }
+        boolean isMethodRef = "<init>".equals(qt.member())
+                || qt.kind() == QualifiedTarget.EntityKind.CONSTRUCTOR && query != null && query.contains("::");
+        if (isMethodRef) {
+            String display = qt.owner() + "::" + ("<init>".equals(qt.member()) ? "new" : qt.member());
+            return new CallTarget(qt.symbol(), CallTarget.TargetKind.METHOD_REFERENCE,
+                    qt.owner(), qt.member(), null, display);
+        }
+        String sigDisplay = qt.erasedSignature() != null
+                ? (qt.erasedSignature().isEmpty() ? "(void)" : "(" + String.join(", ", qt.erasedSignature()) + ")")
+                : "";
+        String display = qt.owner() + "." + qt.member() + sigDisplay;
+        return new CallTarget(qt.symbol(), CallTarget.TargetKind.QUALIFIED_METHOD,
+                qt.owner(), qt.member(), qt.erasedSignature(), display);
+    }
+
+    private static void admitFairAcrossTargets(
+            List<CallSiteIndexStore.SearchResult> searchResults,
+            int totalCap,
+            Set<String> admittedChunkIds,
+            Map<String, List<com.shravan.jcode_intelligence.model.calls.CallSiteEvidence>> evidenceByChunkId) {
+        List<List<com.shravan.jcode_intelligence.model.calls.CallSiteEvidence>> perTargetOrdered = buildPerTargetOrderedEvidence(searchResults);
+
+        int[] cursors = new int[perTargetOrdered.size()];
+        // Admit non-unresolved categories first in round-robin passes so one target cannot crowd out others
+        // or let unresolved candidates fill slots ahead of verified matches from any target.
+        for (boolean allowUnresolved : new boolean[]{false, true}) {
+            boolean progressed;
+            do {
+                progressed = false;
+                for (int t = 0; t < perTargetOrdered.size() && admittedChunkIds.size() < totalCap; t++) {
+                    List<com.shravan.jcode_intelligence.model.calls.CallSiteEvidence> list = perTargetOrdered.get(t);
+                    while (cursors[t] < list.size()) {
+                        var ev = list.get(cursors[t]);
+                        if (!allowUnresolved
+                                && ev.category() == com.shravan.jcode_intelligence.model.calls.CallSiteEvidence.CallSiteCategory.UNRESOLVED_CANDIDATE) {
+                            break;
+                        }
+                        cursors[t]++;
+                        String cid = ev.callerChunkId();
+                        if (cid != null && !cid.isBlank()) {
+                            boolean wasPresent = admittedChunkIds.contains(cid);
+                            if (wasPresent || admittedChunkIds.size() < totalCap) {
+                                admittedChunkIds.add(cid);
+                                addUniqueOccurrence(evidenceByChunkId, cid, ev);
+                                if (!wasPresent) {
+                                    progressed = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            } while (progressed && admittedChunkIds.size() < totalCap);
+        }
+    }
+
+    private static List<List<com.shravan.jcode_intelligence.model.calls.CallSiteEvidence>> buildPerTargetOrderedEvidence(
+            List<CallSiteIndexStore.SearchResult> searchResults) {
+        List<List<com.shravan.jcode_intelligence.model.calls.CallSiteEvidence>> perTargetOrdered = new ArrayList<>(searchResults.size());
+        for (CallSiteIndexStore.SearchResult sr : searchResults) {
+            List<com.shravan.jcode_intelligence.model.calls.CallSiteEvidence> items = new ArrayList<>();
+            appendCategoryEvidence(items, com.shravan.jcode_intelligence.model.calls.CallSiteEvidence.CallSiteCategory.CONFIRMED_CALL, sr.target(), sr.confirmedCalls(), sr.inspection());
+            appendCategoryEvidence(items, com.shravan.jcode_intelligence.model.calls.CallSiteEvidence.CallSiteCategory.INTERFACE_DISPATCH, sr.target(), sr.interfaceDispatchCandidates(), sr.inspection());
+            appendCategoryEvidence(items, com.shravan.jcode_intelligence.model.calls.CallSiteEvidence.CallSiteCategory.METHOD_REFERENCE, sr.target(), sr.methodReferences(), sr.inspection());
+            appendCategoryEvidence(items, com.shravan.jcode_intelligence.model.calls.CallSiteEvidence.CallSiteCategory.SPRING_USAGE, sr.target(), sr.relatedSpringUsages(), sr.inspection());
+            appendCategoryEvidence(items, com.shravan.jcode_intelligence.model.calls.CallSiteEvidence.CallSiteCategory.UNRESOLVED_CANDIDATE, sr.target(), sr.unresolvedCandidates(), sr.inspection());
+            items.sort(Comparator
+                    .comparingInt((com.shravan.jcode_intelligence.model.calls.CallSiteEvidence e) -> e.category().rankOrder())
+                    .thenComparing(e -> e.answerClassification() == com.shravan.jcode_intelligence.model.calls.CallSiteEvidence.AnswerClassification.DIRECT_ANSWER ? 0 : 1)
+                    .thenComparingInt(com.shravan.jcode_intelligence.model.calls.CallSiteEvidence::callLine));
+            perTargetOrdered.add(items);
+        }
+        return perTargetOrdered;
+    }
+
+    private static void aggregateRemainingOccurrencesForAdmittedCallers(
+            List<CallSiteIndexStore.SearchResult> searchResults,
+            Set<String> admittedChunkIds,
+            Map<String, List<com.shravan.jcode_intelligence.model.calls.CallSiteEvidence>> evidenceByChunkId) {
+        for (List<com.shravan.jcode_intelligence.model.calls.CallSiteEvidence> items : buildPerTargetOrderedEvidence(searchResults)) {
+            for (var ev : items) {
+                String cid = ev.callerChunkId();
+                if (cid != null && admittedChunkIds.contains(cid)) {
+                    addUniqueOccurrence(evidenceByChunkId, cid, ev);
+                }
             }
         }
+    }
+
+    private static void addUniqueOccurrence(
+            Map<String, List<com.shravan.jcode_intelligence.model.calls.CallSiteEvidence>> evidenceByChunkId,
+            String chunkId,
+            com.shravan.jcode_intelligence.model.calls.CallSiteEvidence ev) {
+        List<com.shravan.jcode_intelligence.model.calls.CallSiteEvidence> list =
+                evidenceByChunkId.computeIfAbsent(chunkId, k -> new ArrayList<>());
+        String key = ev.occurrenceKey();
+        for (var existing : list) {
+            if (key.equals(existing.occurrenceKey())) {
+                return;
+            }
+        }
+        list.add(ev);
+    }
+
+    private static void appendCategoryEvidence(
+            List<com.shravan.jcode_intelligence.model.calls.CallSiteEvidence> dest,
+            com.shravan.jcode_intelligence.model.calls.CallSiteEvidence.CallSiteCategory category,
+            CallTarget target,
+            List<CallSiteRecord> records, CallSiteIndexStore.IndexInspection inspection) {
+        if (records == null || records.isEmpty()) {
+            return;
+        }
+        for (CallSiteRecord rec : records) {
+            if (rec != null && rec.callerChunkId() != null && !rec.callerChunkId().isBlank()
+                    && (inspection == null || (Objects.equals(inspection.repositoryId(), rec.repositoryId())
+                            && Objects.equals(inspection.generationId(), rec.generationId())))) {
+                dest.add(com.shravan.jcode_intelligence.model.calls.CallSiteEvidence.fromRecord(category, target, rec,
+                        inspection != null ? inspection.sparseGenerationId() : null));
+            }
+        }
+    }
+
+    private static List<com.shravan.jcode_intelligence.model.calls.CallSiteEvidence> collectMatchingCallSiteEvidence(
+            Document doc,
+            Map<String, Object> meta,
+            Map<String, List<com.shravan.jcode_intelligence.model.calls.CallSiteEvidence>> evidenceByChunkId) {
+        Set<String> candidateKeys = new LinkedHashSet<>();
+        if (meta != null) {
+            Object chunkId = meta.get("chunkId");
+            if (chunkId != null && !String.valueOf(chunkId).isBlank()) {
+                candidateKeys.add(String.valueOf(chunkId).trim());
+            }
+            Object parentCallableId = meta.get("parentCallableId");
+            if (parentCallableId != null && !String.valueOf(parentCallableId).isBlank()) {
+                candidateKeys.add(String.valueOf(parentCallableId).trim());
+            }
+        }
+        if (doc.getId() != null && !doc.getId().isBlank()) {
+            candidateKeys.add(doc.getId().trim());
+        }
+        List<com.shravan.jcode_intelligence.model.calls.CallSiteEvidence> out = new ArrayList<>();
+        for (String key : candidateKeys) {
+            List<com.shravan.jcode_intelligence.model.calls.CallSiteEvidence> list = evidenceByChunkId.get(key);
+            if (list != null) {
+                out.addAll(list);
+            }
+        }
+        return out;
     }
 
     /**
@@ -1481,7 +2205,7 @@ public class RetrievalStrategySelector {
      * 3. Strategy-aware candidate search as fallback
      */
     private List<Document> retrieveForSearch(String query, int rawTopK, String repositoryId, RetrievalStrategy strategy,
-                                             AtomicReference<CodeGraphService.GraphRetrievalOutcome> queryGraphOutcome) {
+                                             AtomicReference<CodeGraphService.GraphRetrievalOutcome> queryGraphOutcome, GraphRequest graphRequest) {
         List<Document> results = new ArrayList<>();
 
         Optional<String> symbol = symbolExtractor.extract(query);
@@ -1501,7 +2225,7 @@ public class RetrievalStrategySelector {
 
         // 3. Candidate fallback
         if (results.isEmpty()) {
-            List<Document> candidateDocs = fetchCandidates(query, rawTopK, repositoryId, strategy, QueryIntent.SEARCH, queryGraphOutcome);
+            List<Document> candidateDocs = fetchCandidates(query, rawTopK, repositoryId, strategy, QueryIntent.SEARCH, queryGraphOutcome, graphRequest);
             results.addAll(candidateDocs);
         }
 
@@ -1512,7 +2236,7 @@ public class RetrievalStrategySelector {
      * DESIGN: CLASS + PACKAGE + INTERFACE. Avoids FIELD chunks.
      */
     private List<Document> retrieveForDesign(String query, int rawTopK, String repositoryId, RetrievalStrategy strategy,
-                                             AtomicReference<CodeGraphService.GraphRetrievalOutcome> queryGraphOutcome) {
+                                             AtomicReference<CodeGraphService.GraphRetrievalOutcome> queryGraphOutcome, GraphRequest graphRequest) {
         List<Document> results = new ArrayList<>();
 
         // 1. Package summaries
@@ -1528,7 +2252,7 @@ public class RetrievalStrategySelector {
         }
 
         // 4. Candidate search
-        List<Document> candidateDocs = fetchCandidates(query, rawTopK, repositoryId, strategy, QueryIntent.DESIGN, queryGraphOutcome);
+        List<Document> candidateDocs = fetchCandidates(query, rawTopK, repositoryId, strategy, QueryIntent.DESIGN, queryGraphOutcome, graphRequest);
         results.addAll(candidateDocs);
 
         return deduplicate(results);
@@ -1539,7 +2263,7 @@ public class RetrievalStrategySelector {
      * Executes metadata lookup and candidate search concurrently.
      */
     private List<Document> retrieveForUnknown(String query, int rawTopK, String repositoryId, RetrievalStrategy strategy,
-                                              AtomicReference<CodeGraphService.GraphRetrievalOutcome> queryGraphOutcome) {
+                                              AtomicReference<CodeGraphService.GraphRetrievalOutcome> queryGraphOutcome, GraphRequest graphRequest) {
         Optional<String> symbol = symbolExtractor.extract(query);
 
         CompletableFuture<List<Document>> metadataFuture = CompletableFuture.supplyAsync(
@@ -1557,19 +2281,24 @@ public class RetrievalStrategySelector {
 
         String[] degradedCarrier = new String[2];
         CompletableFuture<List<Document>> candidateFuture = fetchCandidatesAsync(
-                query, rawTopK, repositoryId, strategy, QueryIntent.UNKNOWN, true, metadataFuture, degradedCarrier, queryGraphOutcome);
+                query, rawTopK, repositoryId, strategy, QueryIntent.UNKNOWN, true, metadataFuture, degradedCarrier, queryGraphOutcome, graphRequest);
 
-        List<Document> results = new ArrayList<>();
+        List<Document> supplementary = new ArrayList<>();
         try {
-            results.addAll(metadataFuture.join());
+            supplementary.addAll(metadataFuture.join());
         } catch (Exception e) {
             log.warn("Concurrent metadata lookup failed in UNKNOWN strategy: {}", e.getMessage());
         }
+        List<Document> candidates = List.of();
         try {
-            results.addAll(candidateFuture.join());
+            candidates = candidateFuture.join();
         } catch (Exception e) {
             log.warn("Concurrent candidate search failed in UNKNOWN strategy: {}", e.getMessage());
         }
+
+        List<Document> results = new ArrayList<>(supplementary.size() + candidates.size());
+        results.addAll(supplementary);
+        results.addAll(candidates);
 
         List<Document> deduplicated = deduplicate(results);
         List<Document> withDegradedStatus = propagateDegradedMetadataIfPresent(deduplicated, deduplicated, degradedCarrier);
@@ -2092,6 +2821,312 @@ public class RetrievalStrategySelector {
         return combined;
     }
 
+    record WeightedSeedFrontier(
+            List<com.shravan.jcode_intelligence.graph.WeightedGraphSeed> seeds,
+            List<Document> frontierDocs,
+            Set<String> explicitAnchorIds
+    ) {
+        static WeightedSeedFrontier empty() {
+            return new WeightedSeedFrontier(List.of(), List.of(), Set.of());
+        }
+    }
+
+    static WeightedSeedFrontier buildWeightedSeedFrontier(StructuralQueryPlan plan,
+                                                          List<Document> extraSeeds,
+                                                          List<Document> denseDocs,
+                                                          List<Document> sparseDocs,
+                                                          boolean selectiveClassOrMethod) {
+        Set<String> dualChannelIds = collectDualChannelSeedIds(denseDocs, sparseDocs);
+        Map<String, SeedCandidate> deduplicated = new LinkedHashMap<>();
+
+        collectFrontierCandidates(deduplicated, extraSeeds, plan, dualChannelIds, true, denseDocs, sparseDocs);
+        collectFrontierCandidates(deduplicated, denseDocs, plan, dualChannelIds, false, denseDocs, sparseDocs);
+        collectFrontierCandidates(deduplicated, sparseDocs, plan, dualChannelIds, false, denseDocs, sparseDocs);
+
+        int maxTotal = selectiveClassOrMethod ? MAX_FRONTIER_SEEDS_SELECTIVE : MAX_FRONTIER_SEEDS_DEFAULT;
+        if (plan != null) {
+            for (QualifiedTarget target : plan.targets()) {
+                if (deduplicated.values().stream().anyMatch(c -> target.symbol().equals(c.seed().targetKey()))) continue;
+                double weight = com.shravan.jcode_intelligence.graph.WeightedGraphSeed.SeedOrigin.SYMBOL_FALLBACK.baseWeight();
+                if (target.owner() == null && target.member() != null) {
+                    int count = plan.declarationCounts().getOrDefault(target.member(), 1);
+                    if (count > 3) weight = Math.max(0.40, weight / (1.0 + 0.15 * Math.log(count)));
+                }
+                var seed = new com.shravan.jcode_intelligence.graph.WeightedGraphSeed(
+                        "sym:" + target.symbol(), null, target.symbol(), target.symbol(), target.owner(),
+                        com.shravan.jcode_intelligence.graph.WeightedGraphSeed.SeedOrigin.SYMBOL_FALLBACK,
+                        weight, target.owner() != null || plan.targets().size() == 1);
+                deduplicated.put(seed.seedKey(), new SeedCandidate(seed, null, false, false));
+            }
+        }
+        List<SeedCandidate> selected = allocateBoundedFrontier(deduplicated, plan, maxTotal);
+
+        List<com.shravan.jcode_intelligence.graph.WeightedGraphSeed> weightedSeeds = new ArrayList<>(selected.size());
+        List<Document> frontierDocs = new ArrayList<>(selected.size());
+        Set<String> anchorIds = new LinkedHashSet<>();
+
+        for (SeedCandidate sc : selected) {
+            weightedSeeds.add(sc.seed());
+            if (sc.doc() != null) {
+                frontierDocs.add(sc.doc());
+            }
+            if (sc.seed().explicitQueryAnchor() && sc.seed().nodeId() != null) {
+                anchorIds.add(sc.seed().nodeId());
+            }
+        }
+
+        return new WeightedSeedFrontier(List.copyOf(weightedSeeds), List.copyOf(frontierDocs), Set.copyOf(anchorIds));
+    }
+
+    private record SeedCandidate(
+            com.shravan.jcode_intelligence.graph.WeightedGraphSeed seed,
+            Document doc,
+            boolean supplementaryCallSite,
+            boolean supplementaryMetadata
+    ) {}
+
+    private static void collectFrontierCandidates(Map<String, SeedCandidate> dest,
+                                                  List<Document> source,
+                                                  StructuralQueryPlan plan,
+                                                  Set<String> dualChannelIds,
+                                                  boolean supplementary,
+                                                  List<Document> denseDocs,
+                                                  List<Document> sparseDocs) {
+        if (source == null || source.isEmpty()) {
+            return;
+        }
+        int rank = 0;
+        for (Document doc : source) {
+            rank++;
+            if (doc == null || isFieldChunk(doc) || isTestDocumentPath(doc)) {
+                continue;
+            }
+            Map<String, Object> meta = doc.getMetadata();
+            Set<String> routes = extractRoutes(meta);
+
+            // Never seed from unresolved call sites when not independently backed by text/metadata/qualified routes
+            boolean unresolvedCallSiteOnly = meta != null
+                    && Boolean.TRUE.equals(meta.get(RetrievalConstants.METADATA_CALL_SITE_UNRESOLVED_ONLY));
+            boolean hasNonCallSiteSupport = routes.contains(RetrievalConstants.ROUTE_VECTOR)
+                    || routes.contains(RetrievalConstants.ROUTE_SPARSE)
+                    || routes.contains(RetrievalConstants.ROUTE_METADATA);
+            if (unresolvedCallSiteOnly && !hasNonCallSiteSupport) {
+                continue;
+            }
+
+            String id = (doc.getId() != null && !doc.getId().isBlank()) ? doc.getId().trim() : null;
+            if (id == null) {
+                continue;
+            }
+
+            QualifiedTarget matchedTarget = findBestMatchingPlanTarget(meta, plan);
+            boolean exactQualifiedMatch = matchedTarget != null
+                    && matchedTarget.owner() != null
+                    && matchedTarget.matchesOwner(meta)
+                    && (matchedTarget.member() == null
+                            ? isTypeDeclarationMeta(meta)
+                            : matchedTarget.matchesMember(meta));
+            boolean dualConsensus = dualChannelIds.contains(id);
+            boolean verifiedCallSite = !unresolvedCallSiteOnly
+                    && GraphEvidenceMerger.extractCallSiteEvidence(meta).stream().anyMatch(ev -> ev.resolved() && ev.verified()
+                            && ev.answerClassification() == com.shravan.jcode_intelligence.model.calls.CallSiteEvidence.AnswerClassification.DIRECT_ANSWER);
+            boolean metadataSupplement = routes.contains(RetrievalConstants.ROUTE_METADATA);
+
+            com.shravan.jcode_intelligence.graph.WeightedGraphSeed.SeedOrigin origin;
+            double weight;
+            if (exactQualifiedMatch) {
+                origin = com.shravan.jcode_intelligence.graph.WeightedGraphSeed.SeedOrigin.EXACT_QUALIFIED_DECLARATION;
+                weight = origin.baseWeight();
+            } else if (dualConsensus) {
+                origin = com.shravan.jcode_intelligence.graph.WeightedGraphSeed.SeedOrigin.DENSE_SPARSE_CONSENSUS;
+                weight = Math.max(0.86, origin.baseWeight() - Math.min(0.05, (rank - 1) * 0.005));
+            } else if (verifiedCallSite && (!supplementary || !hasNonCallSiteSupport)) {
+                origin = com.shravan.jcode_intelligence.graph.WeightedGraphSeed.SeedOrigin.VERIFIED_CALL_SITE;
+                boolean directAns = meta != null && Boolean.TRUE.equals(meta.get(RetrievalConstants.METADATA_CALL_SITE_DIRECT_ANSWER));
+                weight = directAns ? origin.baseWeight() : 0.76;
+            } else if (metadataSupplement && supplementary) {
+                origin = com.shravan.jcode_intelligence.graph.WeightedGraphSeed.SeedOrigin.SUPPLEMENTARY_METADATA;
+                weight = origin.baseWeight();
+            } else {
+                origin = com.shravan.jcode_intelligence.graph.WeightedGraphSeed.SeedOrigin.SINGLE_BRANCH_TEXT_MATCH;
+                weight = Math.max(0.54, origin.baseWeight() - Math.min(0.16, (rank - 1) * 0.015));
+            }
+
+            // Attenuate ambiguous unqualified generic matches when frequency counts show broad overloading
+            if (!exactQualifiedMatch && matchedTarget != null && matchedTarget.owner() == null
+                    && matchedTarget.member() != null && plan != null) {
+                Integer declCount = plan.declarationCounts().get(matchedTarget.member());
+                if (declCount != null && declCount > 3) {
+                    weight = Math.max(0.42, weight / (1.0 + 0.15 * Math.log(declCount)));
+                }
+            }
+
+            String className = meta != null && meta.get("className") != null
+                    ? String.valueOf(meta.get("className")).trim() : null;
+            String ownerKey = (matchedTarget != null && matchedTarget.owner() != null)
+                    ? matchedTarget.owner()
+                    : (className != null && !className.isBlank() ? className : null);
+            String targetKey = matchedTarget != null ? matchedTarget.symbol() : null;
+            boolean explicitAnchor = matchedTarget != null && (matchedTarget.owner() != null
+                    || (isTypeDeclarationMeta(meta) && plan != null && plan.targets().stream()
+                            .anyMatch(t -> t.owner() != null && t.matchesOwner(meta))));
+
+            var seed = new com.shravan.jcode_intelligence.graph.WeightedGraphSeed(
+                    id, id, className, targetKey, ownerKey, origin, weight, explicitAnchor);
+            SeedCandidate cand = new SeedCandidate(
+                    seed,
+                    doc,
+                    verifiedCallSite && !hasNonCallSiteSupport,
+                    metadataSupplement && supplementary && !exactQualifiedMatch);
+            dest.merge(id, cand, RetrievalStrategySelector::pickBetterSeedCandidate);
+        }
+    }
+
+    private static SeedCandidate pickBetterSeedCandidate(SeedCandidate a, SeedCandidate b) {
+        int rankCmp = Integer.compare(a.seed().origin().rankOrder(), b.seed().origin().rankOrder());
+        if (rankCmp != 0) {
+            SeedCandidate winner = rankCmp < 0 ? a : b;
+            return mergeAnchorFlag(winner, a.seed().explicitQueryAnchor() || b.seed().explicitQueryAnchor());
+        }
+        int weightCmp = Double.compare(b.seed().weight(), a.seed().weight());
+        if (weightCmp != 0) {
+            SeedCandidate winner = weightCmp < 0 ? a : b;
+            return mergeAnchorFlag(winner, a.seed().explicitQueryAnchor() || b.seed().explicitQueryAnchor());
+        }
+        return a;
+    }
+
+    private static SeedCandidate mergeAnchorFlag(SeedCandidate cand, boolean anchor) {
+        if (cand.seed().explicitQueryAnchor() == anchor) {
+            return cand;
+        }
+        var oldSeed = cand.seed();
+        var updatedSeed = new com.shravan.jcode_intelligence.graph.WeightedGraphSeed(
+                oldSeed.seedKey(), oldSeed.nodeId(), oldSeed.symbol(), oldSeed.targetKey(),
+                oldSeed.ownerKey(), oldSeed.origin(), oldSeed.weight(), anchor);
+        return new SeedCandidate(updatedSeed, cand.doc(), cand.supplementaryCallSite(), cand.supplementaryMetadata());
+    }
+
+    private static List<SeedCandidate> allocateBoundedFrontier(Map<String, SeedCandidate> deduplicated,
+                                                               StructuralQueryPlan plan,
+                                                               int maxTotal) {
+        if (deduplicated.isEmpty() || maxTotal <= 0) {
+            return List.of();
+        }
+        Comparator<SeedCandidate> order = Comparator
+                .comparingDouble((SeedCandidate c) -> c.seed().weight()).reversed()
+                .thenComparingInt(c -> c.seed().origin().rankOrder())
+                .thenComparing(c -> c.seed().seedKey());
+        List<SeedCandidate> sorted = new ArrayList<>(deduplicated.values());
+        sorted.sort(order);
+
+        List<SeedCandidate> selected = new ArrayList<>(Math.min(maxTotal, sorted.size()));
+        Set<String> pickedIds = new HashSet<>();
+        Map<String, Integer> perTarget = new HashMap<>();
+        Map<String, Integer> perOwner = new HashMap<>();
+        int callSiteCount = 0;
+        int metadataCount = 0;
+
+        // Pass 1: Ensure every resolved plan target gets at least one strongest seed slot first
+        if (plan != null && !plan.targets().isEmpty()) {
+            for (QualifiedTarget target : plan.targets()) {
+                if (selected.size() >= maxTotal) {
+                    break;
+                }
+                for (SeedCandidate cand : sorted) {
+                    if (pickedIds.contains(cand.seed().seedKey())) {
+                        continue;
+                    }
+                    if (!target.symbol().equals(cand.seed().targetKey())) {
+                        continue;
+                    }
+                    if (cand.supplementaryCallSite() && callSiteCount >= MAX_SUPPLEMENTARY_ORIGIN_SEEDS) {
+                        continue;
+                    }
+                    if (cand.supplementaryMetadata() && metadataCount >= MAX_SUPPLEMENTARY_ORIGIN_SEEDS) {
+                        continue;
+                    }
+                    String tKey = cand.seed().targetKey();
+                    if (tKey != null && perTarget.getOrDefault(tKey, 0) >= MAX_FRONTIER_SEEDS_PER_TARGET) {
+                        continue;
+                    }
+                    String oKey = cand.seed().ownerKey();
+                    if (oKey != null && perOwner.getOrDefault(oKey, 0) >= MAX_FRONTIER_SEEDS_PER_OWNER) {
+                        continue;
+                    }
+                    selected.add(cand);
+                    pickedIds.add(cand.seed().seedKey());
+                    if (cand.supplementaryCallSite()) callSiteCount++;
+                    if (cand.supplementaryMetadata()) metadataCount++;
+                    if (tKey != null) perTarget.merge(tKey, 1, Integer::sum);
+                    if (oKey != null) perOwner.merge(oKey, 1, Integer::sum);
+                    break;
+                }
+            }
+        }
+
+        // Pass 2: Fill remaining capacity strictly by weight with deterministic tie-breaking and per-origin/target/owner caps
+        for (SeedCandidate cand : sorted) {
+            if (selected.size() >= maxTotal) {
+                break;
+            }
+            if (pickedIds.contains(cand.seed().seedKey())) {
+                continue;
+            }
+            if (cand.supplementaryCallSite() && callSiteCount >= MAX_SUPPLEMENTARY_ORIGIN_SEEDS) {
+                continue;
+            }
+            if (cand.supplementaryMetadata() && metadataCount >= MAX_SUPPLEMENTARY_ORIGIN_SEEDS) {
+                continue;
+            }
+            String tKey = cand.seed().targetKey();
+            if (tKey != null && perTarget.getOrDefault(tKey, 0) >= MAX_FRONTIER_SEEDS_PER_TARGET) {
+                continue;
+            }
+            String oKey = cand.seed().ownerKey();
+            if (oKey != null && perOwner.getOrDefault(oKey, 0) >= MAX_FRONTIER_SEEDS_PER_OWNER) {
+                continue;
+            }
+            selected.add(cand);
+            pickedIds.add(cand.seed().seedKey());
+            if (cand.supplementaryCallSite()) callSiteCount++;
+            if (cand.supplementaryMetadata()) metadataCount++;
+            if (tKey != null) perTarget.merge(tKey, 1, Integer::sum);
+            if (oKey != null) perOwner.merge(oKey, 1, Integer::sum);
+        }
+        return selected;
+    }
+
+    private static QualifiedTarget findBestMatchingPlanTarget(Map<String, Object> meta, StructuralQueryPlan plan) {
+        if (meta == null || plan == null || plan.targets().isEmpty()) {
+            return null;
+        }
+        for (QualifiedTarget qt : plan.targets()) {
+            if (qt.owner() != null && qt.member() != null
+                    && qt.matchesOwner(meta) && qt.matchesMember(meta) && qt.matchesSignature(meta)) {
+                return qt;
+            }
+        }
+        for (QualifiedTarget qt : plan.targets()) {
+            if (qt.owner() != null && qt.member() == null && qt.matchesOwner(meta) && isTypeDeclarationMeta(meta)) {
+                return qt;
+            }
+            if (qt.owner() == null && qt.member() != null && qt.matchesMember(meta) && qt.matchesSignature(meta)) {
+                return qt;
+            }
+        }
+        return null;
+    }
+
+    private static boolean isTypeDeclarationMeta(Map<String, Object> meta) {
+        if (meta == null || meta.get("type") == null) {
+            return false;
+        }
+        String t = String.valueOf(meta.get("type")).trim().toUpperCase(Locale.ROOT);
+        return "CLASS".equals(t) || "INTERFACE".equals(t) || "ENUM".equals(t)
+                || "RECORD".equals(t) || "ANNOTATION".equals(t);
+    }
+
     private static List<Document> combineGraphSeeds(QueryIntent intent,
                                                     List<Document> extraSeeds,
                                                     List<Document> denseDocs,
@@ -2212,25 +3247,22 @@ public class RetrievalStrategySelector {
         if (intent != QueryIntent.CLASS && intent != QueryIntent.METHOD) {
             return false;
         }
-        String normalized = (query != null) ? query.trim() : "";
-        if (!normalized.isEmpty() && PURE_DEFINITION_OR_LOCATION_PATTERN.matcher(normalized).matches()) {
-            return false;
-        }
-        if (!normalized.isEmpty() && RELATIONAL_OR_BEHAVIORAL_CUE_PATTERN.matcher(normalized).find()) {
+        StructuralQueryPlan plan = StructuralQueryPlanner.plan(query, intent);
+        if (plan.supportsSelectiveExpansion()) {
             return true;
         }
-        if (!seedsInterfaceOrAbstractType(seedDocs, querySymbols)) {
+        if (plan.isUncertain() || StructuralQueryPlanner.isPureDefinitionOrLocation(query)) {
             return false;
         }
-        if (!normalized.isEmpty() && HIERARCHY_OR_CALLER_CUE_PATTERN.matcher(normalized).find()) {
-            return true;
-        }
-        return hasExplicitQueryTypeMention(normalized, seedDocs, querySymbols);
+        return seedsInterfaceOrAbstractType(seedDocs, querySymbols)
+                && hasExplicitQueryTypeMention(query, seedDocs, querySymbols);
     }
 
     private GraphTraversalOptions buildGraphTraversalOptions(QueryIntent intent,
                                                              int maxCandidatesOverride,
                                                              EdgeTraversalProfile profile,
+                                                             EdgeTraversalProfile.TraversalRelationPolicy relationPolicy,
+                                                             WeightedSeedFrontier frontier,
                                                              boolean selectiveClassOrMethod) {
         int configuredMaxCandidates = retrievalConfig.getGraphMaxCandidates();
         int configuredMaxVisited = retrievalConfig.getGraphMaxVisitedNodes();
@@ -2245,9 +3277,10 @@ public class RetrievalStrategySelector {
             maxCand = Math.min(maxCand, RELATIONSHIP_GRAPH_CANDIDATE_CAP);
         }
         maxCand = Math.min(maxCand, configuredMaxVisited);
-        int maxHops = selectiveClassOrMethod
+        int rawMaxHops = selectiveClassOrMethod
                 ? SELECTIVE_CLASS_METHOD_MAX_HOPS
-                : retrievalConfig.getGraphMaxHops();
+                : Math.min(CodeGraphService.MAX_QUERY_TRAVERSAL_HOPS, retrievalConfig.getGraphMaxHops());
+        int maxHops = Math.max(1, rawMaxHops);
         int maxTier = selectiveClassOrMethod
                 ? Math.min(retrievalConfig.getGraphMaxTier(), SELECTIVE_CLASS_METHOD_MAX_TIER)
                 : (intent == QueryIntent.WORKFLOW
@@ -2261,28 +3294,21 @@ public class RetrievalStrategySelector {
                 retrievalConfig.getGraphMaxFanoutPerNode(),
                 configuredMaxVisited,
                 maxCand,
-                profile
+                profile,
+                relationPolicy,
+                frontier != null ? frontier.seeds() : List.of(),
+                frontier != null ? frontier.explicitAnchorIds() : Set.of()
         );
     }
 
-    private List<Document> fetchGraphCandidates(String query,
+    private List<Document> fetchGraphCandidates(StructuralQueryPlan plan,
                                                 QueryIntent intent,
-                                                List<Document> seedDocs,
-                                                String repositoryId,
-                                                int maxGraphDocs,
-                                                AtomicReference<CodeGraphService.GraphRetrievalOutcome> queryGraphOutcome) {
-        return fetchGraphCandidates(query, intent, seedDocs, repositoryId, maxGraphDocs, false, queryGraphOutcome);
-    }
-
-    private List<Document> fetchGraphCandidates(String query,
-                                                QueryIntent intent,
-                                                List<Document> seedDocs,
+                                                WeightedSeedFrontier frontier,
                                                 String repositoryId,
                                                 int maxGraphDocs,
                                                 boolean selectiveClassOrMethod,
                                                 AtomicReference<CodeGraphService.GraphRetrievalOutcome> queryGraphOutcome) {
-        if (!retrievalConfig.isGraphEnabled()
-                || codeGraphService == null
+        if (codeGraphService == null
                 || repositoryId == null
                 || repositoryId.isBlank()) {
             return List.of();
@@ -2298,16 +3324,20 @@ public class RetrievalStrategySelector {
             log.debug("[CODE-GRAPH SKIP] Repository '{}' is unenriched (ABSENT); serving 2-list HYBRID RRF", repositoryId);
             return List.of();
         }
+        List<Document> seedDocs = frontier != null ? frontier.frontierDocs() : List.of();
         List<String> seedNodeIds = extractSeedIds(seedDocs);
-        List<String> querySymbols = (symbolExtractor != null && query != null)
-                ? symbolExtractor.extractAll(query)
+        List<String> querySymbols = (symbolExtractor != null && plan.query() != null)
+                ? symbolExtractor.extractAll(plan.query())
                 : List.of();
         EdgeTraversalProfile profile = EdgeTraversalProfile.resolve(
-                query, intent, seedsInterfaceOrAbstractType(seedDocs, querySymbols));
+                plan, seedsInterfaceOrAbstractType(seedDocs, querySymbols));
+        EdgeTraversalProfile.TraversalRelationPolicy relationPolicy =
+                EdgeTraversalProfile.resolveRelationPolicy(plan);
 
-        CodeGraphService.GraphRetrievalOutcome outcome = codeGraphService.expandConnectedNodes(
-                repositoryId, seedNodeIds, querySymbols,
-                buildGraphTraversalOptions(intent, maxGraphDocs, profile, selectiveClassOrMethod));
+        GraphTraversalOptions options = buildGraphTraversalOptions(intent, maxGraphDocs, profile, relationPolicy,
+                frontier, selectiveClassOrMethod);
+        CodeGraphService.GraphRetrievalOutcome outcome = expandPlanRelations(
+                plan, repositoryId, seedNodeIds, querySymbols, options);
         if (outcome == null) {
             return List.of();
         }
@@ -2351,7 +3381,86 @@ public class RetrievalStrategySelector {
         }
         String genId = outcome.coherence() != null ? outcome.coherence().activeGenerationId() : null;
         String expGenId = outcome.coherence() != null ? outcome.coherence().expectedGenerationId() : null;
-        return hydrateGraphHits(repositoryId, genId, expGenId, hits, Set.of(), queryGraphOutcome);
+        List<Document> hydrated = hydrateGraphHits(repositoryId, genId, expGenId, hits, Set.of(), queryGraphOutcome);
+        if (queryGraphOutcome != null && queryGraphOutcome.get() != null && !queryGraphOutcome.get().isUsable()) {
+            return List.of();
+        }
+        return hydrated;
+    }
+
+    /**
+     * Split the existing candidate and visited-node budgets across distinct requested
+     * traversal policies. Each expansion retains its own direction throughout the path.
+     */
+    private CodeGraphService.GraphRetrievalOutcome expandPlanRelations(StructuralQueryPlan plan, String repositoryId,
+            List<String> seedNodeIds, List<String> querySymbols, GraphTraversalOptions options) {
+        List<EdgeTraversalProfile.TraversalRelationPolicy> policies = plan.clauses().stream()
+                .filter(c -> c.confidence() >= 0.8)
+                .map(c -> EdgeTraversalProfile.resolveRelationPolicy(plan, c))
+                .filter(p -> p != EdgeTraversalProfile.TraversalRelationPolicy.PROFILE_DEFAULT)
+                .distinct().limit(Math.min(options.maxCandidates(), options.maxVisitedNodes())).toList();
+        if (policies.size() <= 1) {
+            GraphTraversalOptions single = policies.isEmpty() ? options : options.withRelationPolicy(policies.getFirst());
+            return codeGraphService.expandConnectedNodes(repositoryId, seedNodeIds, querySymbols, single);
+        }
+        Map<String, GraphTraversalHit> combinedHits = new LinkedHashMap<>();
+        Set<String> combinedIds = new LinkedHashSet<>();
+        GraphCoherenceResult coherence = null;
+        int count = policies.size();
+        for (int i = 0; i < count; i++) {
+            var policy = policies.get(i);
+            int candidates = options.maxCandidates() / count + (i < options.maxCandidates() % count ? 1 : 0);
+            int visited = options.maxVisitedNodes() / count + (i < options.maxVisitedNodes() % count ? 1 : 0);
+            List<QualifiedTarget> anchors = plan.clauses().stream()
+                    .filter(c -> EdgeTraversalProfile.resolveRelationPolicy(plan, c) == policy)
+                    .flatMap(c -> c.anchors().stream()).distinct().toList();
+            Set<String> anchorKeys = anchors.stream().map(QualifiedTarget::symbol).collect(java.util.stream.Collectors.toSet());
+            var boundSeeds = options.weightedSeeds().stream()
+                    .filter(seed -> seed.targetKey() != null && anchorKeys.contains(seed.targetKey())).toList();
+            if (boundSeeds.isEmpty() && !anchors.isEmpty()) {
+                boundSeeds = anchors.stream().limit(Math.max(1, Math.min(MAX_FRONTIER_SEEDS_DEFAULT, options.weightedSeeds().size())))
+                        .map(anchor -> new com.shravan.jcode_intelligence.graph.WeightedGraphSeed(
+                                "sym:" + anchor.symbol(), null, anchor.symbol(), anchor.symbol(), anchor.owner(),
+                                com.shravan.jcode_intelligence.graph.WeightedGraphSeed.SeedOrigin.SYMBOL_FALLBACK,
+                                com.shravan.jcode_intelligence.graph.WeightedGraphSeed.SeedOrigin.SYMBOL_FALLBACK.baseWeight(),
+                                anchor.owner() != null)).toList();
+            }
+            List<String> boundIds = boundSeeds.stream().map(com.shravan.jcode_intelligence.graph.WeightedGraphSeed::nodeId)
+                    .filter(Objects::nonNull).distinct().toList();
+            Set<String> boundAnchorIds = new HashSet<>(options.explicitAnchorIds());
+            boundAnchorIds.retainAll(boundIds);
+            Set<String> boundSymbols = new LinkedHashSet<>();
+            for (QualifiedTarget anchor : anchors) {
+                if (anchor.member() != null) boundSymbols.add(anchor.member());
+                if (anchor.owner() != null) boundSymbols.add(anchor.owner());
+            }
+            boolean unboundRelation = anchors.isEmpty();
+            GraphTraversalOptions bounded = new GraphTraversalOptions(options.maxHops(), options.hopDecay(),
+                    options.minScoreThreshold(), options.maxTier(), options.maxFanoutPerNode(), visited, candidates,
+                    options.profile(), policy, unboundRelation ? options.weightedSeeds() : boundSeeds,
+                    unboundRelation ? options.explicitAnchorIds() : boundAnchorIds);
+            var result = codeGraphService.expandConnectedNodes(repositoryId,
+                    unboundRelation ? seedNodeIds : boundIds,
+                    unboundRelation ? querySymbols : List.copyOf(boundSymbols), bounded);
+            if (result == null || !result.isUsable()) return result;
+            if (coherence != null && !Objects.equals(coherence.activeGenerationId(), result.coherence().activeGenerationId())) {
+                return new CodeGraphService.GraphRetrievalOutcome(GraphCoherenceResult.mismatch(
+                        coherence.activeGenerationId(), result.coherence().activeGenerationId(),
+                        "Graph generation changed during relation expansion"), List.of(), List.of());
+            }
+            coherence = result.coherence();
+            combinedIds.addAll(result.neighborNodeIds());
+            for (GraphTraversalHit hit : result.hits()) {
+                combinedHits.merge(hit.nodeId(), hit, (left, right) -> {
+                    GraphTraversalHit best = left.score() >= right.score() ? left : right;
+                    List<GraphPath> paths = GraphEvidenceMerger.mergePaths(left.paths(), right.paths());
+                    return new GraphTraversalHit(best.nodeId(), best.score(), best.hops(), best.node(), best.triplets(),
+                            paths, Math.max(left.pathConfidence(), right.pathConfidence()), best.edgeTier(), best.generationId());
+                });
+            }
+        }
+        return new CodeGraphService.GraphRetrievalOutcome(coherence, List.copyOf(combinedIds),
+                List.copyOf(combinedHits.values()));
     }
 
     private boolean isUnenrichedForActiveSparseGeneration(String repositoryId) {
@@ -2420,6 +3529,7 @@ public class RetrievalStrategySelector {
         if (hitById.isEmpty()) {
             return List.of();
         }
+        String liveBefore = resolveLiveSparseGeneration(repositoryId);
         List<Document> fetched;
         try {
             String repo = repositoryId.trim();
@@ -2506,14 +3616,21 @@ public class RetrievalStrategySelector {
                 continue;
             }
             Map<String, Object> meta = new LinkedHashMap<>(doc.getMetadata() != null ? doc.getMetadata() : Map.of());
-            meta.put(RetrievalConstants.METADATA_GRAPH_STATUS, "coherent");
-            meta.put(RetrievalConstants.METADATA_GRAPH_SCORE, hit.score());
-            meta.put("graph_score", hit.score());
-            meta.put(RetrievalConstants.METADATA_GRAPH_HOP, hit.hops());
-            if (!hit.triplets().isEmpty()) {
-                meta.put(RetrievalConstants.METADATA_GRAPH_TRIPLETS, hit.triplets());
-            }
+            if (hit.node() != null && !repositoryId.equals(hit.node().repositoryId())) continue;
+            if (generationId != null && hit.generationId() != null && !generationId.equals(hit.generationId())) continue;
+            GraphEvidenceMerger.applyTraversalHit(meta, hit);
             ordered.add(doc.mutate().metadata(meta).score(null).build());
+        }
+        if (queryGraphOutcome != null && queryGraphOutcome.get() != null && queryGraphOutcome.get().isUsable()) {
+            String liveAfter = resolveLiveSparseGeneration(repositoryId);
+            if (liveBefore != null && liveAfter != null && !liveBefore.equals(liveAfter)) {
+                GraphCoherenceResult mismatch = GraphCoherenceResult.mismatch(
+                        generationId, liveAfter,
+                        "Sparse generation changed during graph hydration (was='" + liveBefore
+                                + "', now='" + liveAfter + "')");
+                recordGraphOutcome(queryGraphOutcome, new CodeGraphService.GraphRetrievalOutcome(mismatch, List.of(), List.of()));
+                return List.of();
+            }
         }
         List<Document> prodOnly = new ArrayList<>(ordered.size());
         for (Document d : ordered) {
@@ -2810,24 +3927,7 @@ public class RetrievalStrategySelector {
             }
         }
 
-        List<Document> parentDocuments = new ArrayList<>();
-        for (String parentId : candidateParentIds) {
-            List<Document> parents = parentsByChunkId.get(parentId);
-            if (parents != null) {
-                for (Document parent : parents) {
-                    String parentKey = getDeduplicationKey(parent);
-                    if (existingKeys.add(parentKey)) {
-                        Map<String, Object> taggedMeta = new LinkedHashMap<>(parent.getMetadata() != null ? parent.getMetadata() : Map.of());
-                        taggedMeta.put("is_parent_context", true);
-                        Set<String> routes = new LinkedHashSet<>(extractRoutes(taggedMeta));
-                        routes.add(RetrievalConstants.ROUTE_PARENT);
-                        taggedMeta.put(RetrievalConstants.METADATA_RETRIEVAL_ROUTES, routes);
-                        parentDocuments.add(parent.mutate().metadata(taggedMeta).build());
-                    }
-                }
-            }
-        }
-
+        List<Document> parentDocuments = collectStandaloneParents(candidateParentIds, parentsByChunkId, existingKeys, Integer.MAX_VALUE);
         if (!parentDocuments.isEmpty()) {
             int maxParentSlots = (config != null) ? config.getMaxParentSlots() : IntentRetrievalConfig.BASELINE_MAX_PARENT_SLOTS;
             String slotStrategy = (config != null) ? config.getParentSlotStrategy() : IntentRetrievalConfig.BASELINE_PARENT_SLOT_STRATEGY;
@@ -2845,6 +3945,505 @@ public class RetrievalStrategySelector {
         }
 
         return documents;
+    }
+
+    private static boolean isParentContextDocument(Document doc) {
+        if (doc == null || doc.getMetadata() == null) {
+            return false;
+        }
+        Map<String, Object> meta = doc.getMetadata();
+        if (Boolean.TRUE.equals(meta.get("is_parent_context"))) {
+            return true;
+        }
+        Object origin = meta.get(RetrievalConstants.METADATA_CANDIDATE_ORIGIN);
+        if (RetrievalConstants.ORIGIN_PARENT_CONTEXT.equals(String.valueOf(origin))) {
+            return true;
+        }
+        return extractRoutes(meta).contains(RetrievalConstants.ROUTE_PARENT);
+    }
+
+    private static List<Document> collectStandaloneParents(Set<String> candidateParentIds,
+                                                           Map<String, List<Document>> parentsByChunkId,
+                                                           Set<String> existingKeys,
+                                                           int maxCount) {
+        List<Document> parentDocuments = new ArrayList<>();
+        for (String parentId : candidateParentIds) {
+            List<Document> parents = parentsByChunkId.get(parentId);
+            if (parents == null) {
+                continue;
+            }
+            for (Document parent : parents) {
+                if (parentDocuments.size() >= maxCount) {
+                    return parentDocuments;
+                }
+                String parentKey = String.valueOf(parent.getMetadata() != null
+                        ? parent.getMetadata().getOrDefault("chunkId", parent.getId()) : parent.getId());
+                if (existingKeys.add(parentKey)) {
+                    Map<String, Object> taggedMeta = new LinkedHashMap<>(parent.getMetadata() != null ? parent.getMetadata() : Map.of());
+                    taggedMeta.put("is_parent_context", true);
+                    Set<String> routes = new LinkedHashSet<>(extractRoutes(taggedMeta));
+                    routes.add(RetrievalConstants.ROUTE_PARENT);
+                    taggedMeta.put(RetrievalConstants.METADATA_RETRIEVAL_ROUTES, routes);
+                    parentDocuments.add(parent.mutate().metadata(taggedMeta).build());
+                }
+            }
+        }
+        return parentDocuments;
+    }
+
+    private List<Document> computeTextReferenceList(List<Document> denseDocs,
+                                                    List<Document> sparseDocs,
+                                                    QueryIntent intent,
+                                                    int limit,
+                                                    boolean denseFailed,
+                                                    boolean sparseFailed) {
+        int effectiveLimit = Math.max(1, limit);
+        if (denseFailed && !sparseFailed) {
+            return sparseDocs.size() > effectiveLimit
+                    ? new ArrayList<>(sparseDocs.subList(0, effectiveLimit))
+                    : new ArrayList<>(sparseDocs);
+        }
+        if (sparseFailed && !denseFailed) {
+            return denseDocs.size() > effectiveLimit
+                    ? new ArrayList<>(denseDocs.subList(0, effectiveLimit))
+                    : new ArrayList<>(denseDocs);
+        }
+        if (denseFailed && sparseFailed) {
+            return List.of();
+        }
+        return rrf.fuse(denseDocs, sparseDocs, intent, effectiveLimit);
+    }
+
+    /**
+     * Performs ONE deterministic admission pass combining the complete graph-independent baseline
+     * (qualified targets, SQL/metadata, exact class/method, class members, 2-list text RRF, and
+     * baseline parents) with usable graph discoveries and categorized call-site discoveries under
+     * strict candidate-pool budgets.
+     */
+    private List<Document> admitStructuredEvidenceOnce(List<Document> referenceDocs,
+                                                     List<Document> graphDocs,
+                                                     List<Document> callSiteDocs,
+                                                     List<Document> qualifiedDocs,
+                                                     StructuralQueryPlan plan,
+                                                     RetrievalConfig.EffectiveRetrievalPolicy policy,
+                                                     String repositoryId) {
+        int poolCap = Math.max(1, policy.candidateInputCapacity());
+        List<Document> dedupRef = deduplicate(referenceDocs != null ? referenceDocs : List.of());
+        SymbolExtractor.ExtractedSymbols referenceSymbols = new SymbolExtractor().extractDetailed(plan.query());
+        dedupRef = new RetrievalReranker(config != null ? config : new IntentRetrievalConfig(), retrievalConfig)
+                .freezeHeuristicReference(dedupRef, plan, referenceSymbols.primarySymbol().orElse(null), referenceSymbols.allSymbols());
+
+        Set<String> qualifiedKeys = new HashSet<>();
+        if (qualifiedDocs != null) {
+            for (Document qd : qualifiedDocs) {
+                if (qd != null && plan.targets().stream().anyMatch(target -> target.owner() != null
+                        && target.member() != null && target.matchesOwner(qd.getMetadata())
+                        && target.matchesMember(qd.getMetadata()) && target.matchesSignature(qd.getMetadata()))) {
+                    qualifiedKeys.add(getDeduplicationKey(qd));
+                    qualifiedKeys.add(GraphEvidenceMerger.canonicalEntityId(qd));
+                }
+            }
+        }
+
+        // Compute normalized text bounds strictly over baseline text/RRF documents
+        double[] rawTextScores = new double[dedupRef.size()];
+        boolean[] hasTextScore = new boolean[dedupRef.size()];
+        double minText = Double.POSITIVE_INFINITY;
+        double maxText = Double.NEGATIVE_INFINITY;
+        for (int i = 0; i < dedupRef.size(); i++) {
+            Document d = dedupRef.get(i);
+            Set<String> routes = d != null ? extractRoutes(d.getMetadata()) : Set.of();
+            boolean isTextHit = routes.contains(RetrievalConstants.ROUTE_VECTOR)
+                    || routes.contains(RetrievalConstants.ROUTE_SPARSE)
+                    || (d != null && d.getMetadata() != null
+                        && (d.getMetadata().containsKey(RetrievalConstants.METADATA_RRF_SCORE)
+                            || d.getMetadata().containsKey("rrf_score")
+                            || d.getMetadata().containsKey(RetrievalConstants.METADATA_DENSE_SCORE)
+                            || d.getMetadata().containsKey("sparse_score")));
+            if (isTextHit) {
+                Double raw = extractFusedScore(d);
+                if (raw == null) raw = extractDenseScore(d);
+                if (raw == null) raw = extractSparseScore(d);
+                if (raw == null && d.getScore() != null && Double.isFinite(d.getScore())) {
+                    raw = d.getScore();
+                }
+                if (raw != null) {
+                    rawTextScores[i] = raw;
+                    hasTextScore[i] = true;
+                    if (raw < minText) minText = raw;
+                    if (raw > maxText) maxText = raw;
+                }
+            }
+        }
+        double textSpan = maxText - minText;
+
+        List<Document> nonParentBaseline = new ArrayList<>(dedupRef.size());
+        List<Document> baselineParents = new ArrayList<>();
+        Map<String, List<Document>> parentCacheByChunkId = new HashMap<>();
+
+        for (int i = 0; i < dedupRef.size(); i++) {
+            Document d = dedupRef.get(i);
+            if (d == null) {
+                continue;
+            }
+            Map<String, Object> meta = new LinkedHashMap<>(d.getMetadata() != null ? d.getMetadata() : Map.of());
+            String origin;
+            if (isParentContextDocument(d)) {
+                origin = RetrievalConstants.ORIGIN_PARENT_CONTEXT;
+            } else if (qualifiedKeys.contains(getDeduplicationKey(d))
+                    || qualifiedKeys.contains(GraphEvidenceMerger.canonicalEntityId(d))) {
+                origin = RetrievalConstants.ORIGIN_QUALIFIED_DECLARATION;
+            } else if (hasTextScore[i]) {
+                origin = RetrievalConstants.ORIGIN_BASELINE_TEXT;
+            } else {
+                origin = RetrievalConstants.ORIGIN_BASELINE_SQL_METADATA;
+            }
+            meta.put(RetrievalConstants.METADATA_CANDIDATE_ORIGIN, origin);
+
+            if (hasTextScore[i]) {
+                double norm = (textSpan <= 1e-9) ? 1.0 : (rawTextScores[i] - minText) / textSpan;
+                meta.put(RetrievalConstants.METADATA_FROZEN_TEXT_SCORE, rawTextScores[i]);
+                meta.put(RetrievalConstants.METADATA_FROZEN_TEXT_NORM, norm);
+                meta.putIfAbsent(RetrievalConstants.METADATA_TEXT_RRF_SCORE, rawTextScores[i]);
+            }
+            Document tagged = d.mutate().metadata(meta).build();
+            if (RetrievalConstants.ORIGIN_PARENT_CONTEXT.equals(origin)) {
+                baselineParents.add(tagged);
+                Object cid = meta.get("chunkId");
+                if (cid != null && !String.valueOf(cid).isBlank()) {
+                    parentCacheByChunkId.computeIfAbsent(String.valueOf(cid).trim(), k -> new ArrayList<>()).add(tagged);
+                }
+            } else {
+                nonParentBaseline.add(tagged);
+                String type = String.valueOf(meta.getOrDefault("type", ""));
+                if ("CLASS".equalsIgnoreCase(type) || "INTERFACE".equalsIgnoreCase(type)
+                        || "ENUM".equalsIgnoreCase(type) || "RECORD".equalsIgnoreCase(type)) {
+                    Object cid = meta.get("chunkId");
+                    if (cid != null && !String.valueOf(cid).isBlank()) {
+                        parentCacheByChunkId.computeIfAbsent(String.valueOf(cid).trim(), k -> new ArrayList<>()).add(tagged);
+                    }
+                }
+            }
+        }
+
+        // Index baseline items for 0-slot overlap merging
+        Map<String, Integer> baseIdxByKey = new HashMap<>(nonParentBaseline.size() * 2);
+        Map<String, Integer> baseIdxByEntity = new HashMap<>(nonParentBaseline.size() * 2);
+        for (int i = 0; i < nonParentBaseline.size(); i++) {
+            Document doc = nonParentBaseline.get(i);
+            baseIdxByKey.putIfAbsent(getDeduplicationKey(doc), i);
+            baseIdxByEntity.putIfAbsent(GraphEvidenceMerger.canonicalEntityId(doc), i);
+        }
+        Map<String, Integer> parentIdxByKey = new HashMap<>(baselineParents.size() * 2);
+        Map<String, Integer> parentIdxByEntity = new HashMap<>(baselineParents.size() * 2);
+        for (int i = 0; i < baselineParents.size(); i++) {
+            Document doc = baselineParents.get(i);
+            parentIdxByKey.putIfAbsent(getDeduplicationKey(doc), i);
+            parentIdxByEntity.putIfAbsent(GraphEvidenceMerger.canonicalEntityId(doc), i);
+        }
+
+        // Partition graph hits into overlaps (0 slots) vs unique verified graph discoveries
+        int verifiedTierCeiling = retrievalConfig != null
+                ? retrievalConfig.getStructuredVerifiedTierCeiling()
+                : RetrievalConfig.BASELINE_STRUCTURED_VERIFIED_TIER_CEILING;
+        Map<String, Document> callsByEntity = new HashMap<>();
+        if (callSiteDocs != null && policy.callSitesPermitted()) {
+            for (Document callDoc : deduplicate(callSiteDocs)) {
+                callsByEntity.put(GraphEvidenceMerger.canonicalEntityId(callDoc), callDoc);
+            }
+        }
+        List<Document> rawVerifiedGraphOnly = new ArrayList<>();
+        if (graphDocs != null && !graphDocs.isEmpty()) {
+            List<Document> dedupGraph = deduplicate(graphDocs);
+            for (int i = 0; i < dedupGraph.size(); i++) {
+                Document gDoc = dedupGraph.get(i);
+                if (gDoc == null || (gDoc.getMetadata().get("repositoryId") != null
+                        && !repositoryId.equals(gDoc.getMetadata().get("repositoryId")))) {
+                    continue;
+                }
+                Map<String, Object> gMeta = new LinkedHashMap<>(gDoc.getMetadata() != null ? gDoc.getMetadata() : Map.of());
+                gMeta.putIfAbsent(RetrievalConstants.METADATA_GRAPH_RANK, i + 1);
+                gMeta.putIfAbsent("graph_rank", i + 1);
+                Document taggedG = gDoc.mutate().metadata(gMeta).build();
+
+                String key = getDeduplicationKey(taggedG);
+                String ent = GraphEvidenceMerger.canonicalEntityId(taggedG);
+                Integer bIdx = baseIdxByKey.getOrDefault(key, baseIdxByEntity.get(ent));
+                if (bIdx != null) {
+                    nonParentBaseline.set(bIdx, mergeDuplicatePreservingFrozenRef(nonParentBaseline.get(bIdx), taggedG));
+                    continue;
+                }
+                Integer pIdx = parentIdxByKey.getOrDefault(key, parentIdxByEntity.get(ent));
+                if (pIdx != null) {
+                    baselineParents.set(pIdx, mergeDuplicatePreservingFrozenRef(baselineParents.get(pIdx), taggedG));
+                    continue;
+                }
+                Document matchingCall = callsByEntity.get(ent);
+                if (matchingCall != null) taggedG = mergeDuplicate(taggedG, matchingCall);
+                if (RetrievalReranker.assessStructuralEvidence(taggedG, plan, referenceSymbols.allSymbols(), verifiedTierCeiling,
+                        policy.graphTraversalPermitted(), policy.callSitesPermitted()).verified()) {
+                    Map<String, Object> discoveryMeta = new LinkedHashMap<>(taggedG.getMetadata());
+                    discoveryMeta.put(RetrievalConstants.METADATA_CANDIDATE_ORIGIN, RetrievalConstants.ORIGIN_UNIQUE_GRAPH_DISCOVERY);
+                    rawVerifiedGraphOnly.add(taggedG.mutate().metadata(discoveryMeta).build());
+                }
+            }
+        }
+        List<Document> eligibleGraphOnly = deduplicate(rawVerifiedGraphOnly);
+
+        Map<String, Integer> graphIdxByKey = new HashMap<>(eligibleGraphOnly.size() * 2);
+        Map<String, Integer> graphIdxByEntity = new HashMap<>(eligibleGraphOnly.size() * 2);
+        for (int i = 0; i < eligibleGraphOnly.size(); i++) {
+            Document doc = eligibleGraphOnly.get(i);
+            graphIdxByKey.putIfAbsent(getDeduplicationKey(doc), i);
+            graphIdxByEntity.putIfAbsent(GraphEvidenceMerger.canonicalEntityId(doc), i);
+        }
+
+        // Partition call-site hits into overlaps vs direct/supporting discoveries
+        List<Document> directCallSiteOnly = new ArrayList<>();
+        List<Document> supportingCallSiteOnly = new ArrayList<>();
+        if (callSiteDocs != null && !callSiteDocs.isEmpty() && policy.callSitesPermitted()) {
+            for (Document csDoc : deduplicate(callSiteDocs)) {
+                if (csDoc == null || (csDoc.getMetadata().get("repositoryId") != null
+                        && !repositoryId.equals(csDoc.getMetadata().get("repositoryId")))) {
+                    continue;
+                }
+                String key = getDeduplicationKey(csDoc);
+                String ent = GraphEvidenceMerger.canonicalEntityId(csDoc);
+                Integer bIdx = baseIdxByKey.getOrDefault(key, baseIdxByEntity.get(ent));
+                if (bIdx != null) {
+                    nonParentBaseline.set(bIdx, mergeDuplicatePreservingFrozenRef(nonParentBaseline.get(bIdx), csDoc));
+                    continue;
+                }
+                Integer gIdx = graphIdxByKey.getOrDefault(key, graphIdxByEntity.get(ent));
+                if (gIdx != null) {
+                    eligibleGraphOnly.set(gIdx, mergeDuplicatePreservingFrozenRef(eligibleGraphOnly.get(gIdx), csDoc));
+                    continue;
+                }
+                Integer pIdx = parentIdxByKey.getOrDefault(key, parentIdxByEntity.get(ent));
+                if (pIdx != null) {
+                    baselineParents.set(pIdx, mergeDuplicatePreservingFrozenRef(baselineParents.get(pIdx), csDoc));
+                    continue;
+                }
+                Map<String, Object> cMeta = new LinkedHashMap<>(csDoc.getMetadata() != null ? csDoc.getMetadata() : Map.of());
+                boolean unresolvedOnly = Boolean.TRUE.equals(cMeta.get(RetrievalConstants.METADATA_CALL_SITE_UNRESOLVED_ONLY));
+                if (unresolvedOnly) {
+                    continue; // Do not let unresolved-only candidates consume discovery slots
+                }
+                boolean directAnswer = RetrievalReranker.assessStructuralEvidence(csDoc, plan, referenceSymbols.allSymbols(), verifiedTierCeiling,
+                        policy.graphTraversalPermitted(), policy.callSitesPermitted()).verified();
+                if (directAnswer) {
+                    cMeta.put(RetrievalConstants.METADATA_CANDIDATE_ORIGIN, RetrievalConstants.ORIGIN_DIRECT_CALL_SITE_DISCOVERY);
+                    directCallSiteOnly.add(csDoc.mutate().metadata(cMeta).build());
+                } else if (StructuralEvidenceAssessment.hasBoundSupportingCallSite(csDoc, plan)) {
+                    cMeta.put(RetrievalConstants.METADATA_CANDIDATE_ORIGIN, RetrievalConstants.ORIGIN_SUPPORTING_CALL_SITE_DISCOVERY);
+                    supportingCallSiteOnly.add(csDoc.mutate().metadata(cMeta).build());
+                }
+            }
+        }
+        directCallSiteOnly = deduplicate(directCallSiteOnly);
+        supportingCallSiteOnly = deduplicate(supportingCallSiteOnly);
+
+        // Compute explicit slot budgets inside poolCap
+        double protectedShare = retrievalConfig != null
+                ? retrievalConfig.getStructuredProtectedBaselineShare()
+                : RetrievalConfig.BASELINE_STRUCTURED_PROTECTED_BASELINE_SHARE;
+        double reservedShare = retrievalConfig != null
+                ? retrievalConfig.getStructuredReservedGraphShare()
+                : RetrievalConfig.BASELINE_STRUCTURED_RESERVED_GRAPH_SHARE;
+        int maxGraphOnlySlots = retrievalConfig != null
+                ? retrievalConfig.getStructuredMaxGraphOnlySlots()
+                : RetrievalConfig.BASELINE_STRUCTURED_MAX_GRAPH_ONLY_SLOTS;
+
+        int protectedBaselineCount = Math.min(nonParentBaseline.size(),
+                Math.max(0, (int) Math.ceil(poolCap * protectedShare)));
+        boolean zeroDiscoveryCap = reservedShare <= 0.0 || maxGraphOnlySlots <= 0;
+        int hardMaxGraphOnly = zeroDiscoveryCap ? 0 : Math.min(maxGraphOnlySlots, poolCap);
+        int shareDiscoveryBudget = zeroDiscoveryCap
+                ? 0
+                : Math.min(maxGraphOnlySlots, Math.max(1, (int) Math.round(poolCap * reservedShare)));
+        int maxDisplaceableByDiscovery = Math.max(0, poolCap - protectedBaselineCount);
+
+        int reservedGraphCap = Math.min(Math.min(shareDiscoveryBudget, hardMaxGraphOnly), maxDisplaceableByDiscovery);
+        int reservedGraphCount = Math.min(reservedGraphCap, eligibleGraphOnly.size());
+
+        int remainingReservedDiscoveryBudget = Math.max(0, Math.min(shareDiscoveryBudget, maxDisplaceableByDiscovery) - reservedGraphCount);
+        int reservedCallSiteCount = (policy.callSitesPermitted() && !zeroDiscoveryCap)
+                ? Math.min(remainingReservedDiscoveryBudget, directCallSiteOnly.size())
+                : 0;
+        int totalReservedDiscoveries = reservedGraphCount + reservedCallSiteCount;
+
+        // Baseline core takes up to remaining capacity after only the ACTUALLY USED reserved discoveries
+        int baselineCoreTake = Math.min(nonParentBaseline.size(),
+                Math.max(protectedBaselineCount, poolCap - totalReservedDiscoveries));
+        int remainingFreeSlots = Math.max(0, poolCap - baselineCoreTake - totalReservedDiscoveries);
+
+        // Optional backfill strictly bounded by hardMaxGraphOnly (zero when disabled!)
+        int extraGraphBackfill = Math.min(
+                Math.max(0, eligibleGraphOnly.size() - reservedGraphCount),
+                Math.min(Math.max(0, hardMaxGraphOnly - reservedGraphCount), remainingFreeSlots));
+        int totalGraphAdmitted = reservedGraphCount + extraGraphBackfill;
+        remainingFreeSlots -= extraGraphBackfill;
+
+        int hardMaxCallSite = Math.max(maxGraphOnlySlots, shareDiscoveryBudget);
+        int extraCallSiteBackfill = policy.callSitesPermitted()
+                ? Math.min(Math.max(0, directCallSiteOnly.size() - reservedCallSiteCount),
+                        Math.min(Math.max(0, hardMaxCallSite - reservedCallSiteCount), remainingFreeSlots))
+                : 0;
+        int totalDirectCallSiteAdmitted = reservedCallSiteCount + extraCallSiteBackfill;
+        remainingFreeSlots -= extraCallSiteBackfill;
+
+        boolean parentEnrichmentActive = config == null
+                || (config.isParentEnrichmentEnabled() && !"DISABLED".equalsIgnoreCase(config.getParentSlotStrategy()));
+        int maxParentSlots = (config != null) ? config.getMaxParentSlots() : IntentRetrievalConfig.BASELINE_MAX_PARENT_SLOTS;
+        String slotStrategy = (config != null) ? config.getParentSlotStrategy() : IntentRetrievalConfig.BASELINE_PARENT_SLOT_STRATEGY;
+        int declaredParentBudget = !parentEnrichmentActive ? 0
+                : ("RESERVED_SLOT".equalsIgnoreCase(slotStrategy) && maxParentSlots > 0 ? maxParentSlots : Integer.MAX_VALUE);
+        int parentAdmittedCount = Math.min(baselineParents.size(), Math.min(remainingFreeSlots, declaredParentBudget));
+        remainingFreeSlots -= parentAdmittedCount;
+
+        int supportingTake = policy.callSitesPermitted()
+                ? Math.min(supportingCallSiteOnly.size(),
+                        Math.min(Math.max(0, hardMaxCallSite - totalDirectCallSiteAdmitted), remainingFreeSlots))
+                : 0;
+
+        List<Document> baselineCoreSlice = new ArrayList<>(nonParentBaseline.subList(0, baselineCoreTake));
+        List<Document> graphAdmittedSlice = new ArrayList<>(eligibleGraphOnly.subList(0, totalGraphAdmitted));
+        List<Document> callSiteDirectSlice = new ArrayList<>(directCallSiteOnly.subList(0, totalDirectCallSiteAdmitted));
+        List<Document> parentSlice = new ArrayList<>(baselineParents.subList(0, parentAdmittedCount));
+        List<Document> callSiteSupportingSlice = new ArrayList<>(supportingCallSiteOnly.subList(0, supportingTake));
+
+        if (parentEnrichmentActive && (!graphAdmittedSlice.isEmpty() || !callSiteDirectSlice.isEmpty())) {
+            List<Document> alreadyPresent = new ArrayList<>(baselineCoreSlice.size() + parentSlice.size());
+            alreadyPresent.addAll(baselineCoreSlice);
+            alreadyPresent.addAll(parentSlice);
+            graphAdmittedSlice = attachInlineOwnerContextWithCache(graphAdmittedSlice, alreadyPresent, parentCacheByChunkId, repositoryId);
+            callSiteDirectSlice = attachInlineOwnerContextWithCache(callSiteDirectSlice, alreadyPresent, parentCacheByChunkId, repositoryId);
+        }
+
+        List<Document> assembled = new ArrayList<>(poolCap);
+        assembled.addAll(baselineCoreSlice);
+        assembled.addAll(graphAdmittedSlice);
+        assembled.addAll(callSiteDirectSlice);
+        assembled.addAll(parentSlice);
+        assembled.addAll(callSiteSupportingSlice);
+
+        List<Document> finalPool = deduplicate(assembled);
+        return finalPool.size() > poolCap ? new ArrayList<>(finalPool.subList(0, poolCap)) : finalPool;
+    }
+
+    private List<Document> attachInlineOwnerContextWithCache(List<Document> targetDocs,
+                                                             List<Document> existingDocs,
+                                                             Map<String, List<Document>> parentCacheByChunkId,
+                                                             String repositoryId) {
+        if (targetDocs.isEmpty()) {
+            return targetDocs;
+        }
+        Set<String> presentChunkIds = new HashSet<>();
+        for (Document doc : existingDocs) {
+            collectChunkId(doc, presentChunkIds);
+        }
+        for (Document doc : targetDocs) {
+            collectChunkId(doc, presentChunkIds);
+        }
+        Set<String> uncachedMissingParentIds = new LinkedHashSet<>();
+        for (Document doc : targetDocs) {
+            Map<String, Object> meta = doc.getMetadata();
+            if (meta == null || isTestDocumentPath(doc)) {
+                continue;
+            }
+            String type = String.valueOf(meta.getOrDefault("type", ""));
+            Object pIdObj = meta.get("parentChunkId");
+            if (pIdObj != null && isMemberType(type)) {
+                String pId = String.valueOf(pIdObj).trim();
+                if (!pId.isEmpty() && !presentChunkIds.contains(pId) && !parentCacheByChunkId.containsKey(pId)) {
+                    uncachedMissingParentIds.add(pId);
+                }
+            }
+        }
+        if (!uncachedMissingParentIds.isEmpty() && jdbcTemplate != null) {
+            List<Document> fetchedParents = lookupByChunkIds(uncachedMissingParentIds, repositoryId);
+            for (Document parent : fetchedParents) {
+                Object cId = parent.getMetadata() != null ? parent.getMetadata().get("chunkId") : null;
+                if (cId != null) {
+                    parentCacheByChunkId.computeIfAbsent(String.valueOf(cId).trim(), k -> new ArrayList<>()).add(parent);
+                }
+            }
+        }
+        return attachInlineOwnerContext(targetDocs, parentCacheByChunkId);
+    }
+
+    private static void collectChunkId(Document doc, Set<String> out) {
+        if (doc != null && doc.getMetadata() != null) {
+            Object cId = doc.getMetadata().get("chunkId");
+            if (cId != null && !String.valueOf(cId).isBlank()) {
+                out.add(String.valueOf(cId).trim());
+            }
+        }
+    }
+
+    private List<Document> attachInlineOwnerContext(List<Document> docs,
+                                                    Map<String, List<Document>> parentsByChunkId) {
+        List<Document> out = new ArrayList<>(docs.size());
+        for (Document doc : docs) {
+            if (doc == null || doc.getMetadata() == null || !isMemberType(String.valueOf(doc.getMetadata().getOrDefault("type", "")))) {
+                out.add(doc);
+                continue;
+            }
+            Map<String, Object> meta = doc.getMetadata();
+            if (meta.containsKey(RetrievalConstants.METADATA_OWNER_CONTEXT)) {
+                out.add(doc);
+                continue;
+            }
+            Object pIdObj = meta.get("parentChunkId");
+            List<Document> parents = pIdObj != null ? parentsByChunkId.get(String.valueOf(pIdObj).trim()) : null;
+            if (parents == null || parents.isEmpty()) {
+                out.add(doc);
+                continue;
+            }
+            Document owner = parents.get(0);
+            Map<String, Object> ownerMeta = owner.getMetadata() != null ? owner.getMetadata() : Map.of();
+            String pkg = String.valueOf(ownerMeta.getOrDefault("packageName", ""));
+            String cls = String.valueOf(ownerMeta.getOrDefault("className", ""));
+            String sig = String.valueOf(ownerMeta.getOrDefault("signature", ""));
+            String fqn = !pkg.isBlank() && !cls.isBlank() ? pkg + "." + cls : cls;
+            StringBuilder ctx = new StringBuilder();
+            if (!fqn.isBlank()) {
+                ctx.append(fqn);
+            }
+            if (!sig.isBlank()) {
+                if (!ctx.isEmpty()) ctx.append(" | ");
+                ctx.append(sig);
+            }
+            if (ctx.isEmpty()) {
+                out.add(doc);
+                continue;
+            }
+            Map<String, Object> updatedMeta = new LinkedHashMap<>(meta);
+            updatedMeta.put(RetrievalConstants.METADATA_OWNER_CONTEXT, ctx.toString());
+            out.add(doc.mutate().metadata(updatedMeta).build());
+        }
+        return out;
+    }
+
+    private Document mergeDuplicatePreservingFrozenRef(Document target, Document incoming) {
+        Object heuristicScore = target.getMetadata().get(RetrievalConstants.METADATA_FROZEN_HEURISTIC_SCORE);
+        Object frozenScore = target.getMetadata() != null ? target.getMetadata().get(RetrievalConstants.METADATA_FROZEN_TEXT_SCORE) : null;
+        Object frozenNorm = target.getMetadata() != null ? target.getMetadata().get(RetrievalConstants.METADATA_FROZEN_TEXT_NORM) : null;
+        Object frozenRank = target.getMetadata() != null ? target.getMetadata().get(RetrievalConstants.METADATA_FROZEN_REF_RANK) : null;
+        Object frozenOrder = target.getMetadata() != null ? target.getMetadata().get(RetrievalConstants.METADATA_FROZEN_HYBRID_ORDER) : null;
+        Object origin = target.getMetadata() != null ? target.getMetadata().get(RetrievalConstants.METADATA_CANDIDATE_ORIGIN) : null;
+        Document merged = mergeDuplicate(target, incoming);
+        if (frozenScore == null && frozenNorm == null && frozenRank == null && frozenOrder == null && origin == null) {
+            return merged;
+        }
+        Map<String, Object> meta = new LinkedHashMap<>(merged.getMetadata() != null ? merged.getMetadata() : Map.of());
+        if (heuristicScore != null) meta.put(RetrievalConstants.METADATA_FROZEN_HEURISTIC_SCORE, heuristicScore);
+        if (frozenScore != null) meta.put(RetrievalConstants.METADATA_FROZEN_TEXT_SCORE, frozenScore);
+        if (frozenNorm != null) meta.put(RetrievalConstants.METADATA_FROZEN_TEXT_NORM, frozenNorm);
+        if (frozenRank != null) meta.put(RetrievalConstants.METADATA_FROZEN_REF_RANK, frozenRank);
+        if (frozenOrder != null) meta.put(RetrievalConstants.METADATA_FROZEN_HYBRID_ORDER, frozenOrder);
+        if (origin != null) meta.put(RetrievalConstants.METADATA_CANDIDATE_ORIGIN, origin);
+        return merged.mutate().metadata(meta).build();
     }
 
     // ── Helpers ───────────────────────────────────────────────
@@ -2881,7 +4480,9 @@ public class RetrievalStrategySelector {
             if (doc == null) {
                 continue;
             }
-            String uniqueKey = getDeduplicationKey(doc);
+            var identity = GraphEvidenceMerger.keyForDocument(null, null, doc);
+            String uniqueKey = identity.generationId().isBlank() ? getDeduplicationKey(doc)
+                    : GraphEvidenceMerger.fusionIdentity(doc);
             Integer existingIndex = seenKeyToIndex.get(uniqueKey);
 
             if (existingIndex == null) {
@@ -2890,8 +4491,12 @@ public class RetrievalStrategySelector {
                 deduplicated.add(survivorCopy);
             } else {
                 Document survivor = deduplicated.get(existingIndex);
-                Document updatedSurvivor = mergeDuplicate(survivor, doc);
-                deduplicated.set(existingIndex, updatedSurvivor);
+                if (!identity.generationId().isBlank() && !GraphEvidenceMerger.sameLogicalEntity(survivor, doc)) {
+                    deduplicated.add(createSurvivorCopy(doc));
+                } else {
+                    Document updatedSurvivor = mergeDuplicate(survivor, doc);
+                    deduplicated.set(existingIndex, updatedSurvivor);
+                }
             }
         }
 
@@ -2986,6 +4591,11 @@ public class RetrievalStrategySelector {
      * Prefers production document over test fixture document when merging duplicates.
      */
     private Document mergeDuplicate(Document survivor, Document duplicate) {
+        if (!GraphEvidenceMerger.compatibleScope(survivor, duplicate)) return survivor;
+        boolean sameEntity = GraphEvidenceMerger.sameLogicalEntity(survivor, duplicate);
+        var survivorIdentity = GraphEvidenceMerger.keyForDocument(null, null, survivor);
+        var duplicateIdentity = GraphEvidenceMerger.keyForDocument(null, null, duplicate);
+        if (!sameEntity && (!survivorIdentity.generationId().isBlank() || !duplicateIdentity.generationId().isBlank())) return survivor;
         Document base = survivor;
         if (!isProductionDocument(survivor) && isProductionDocument(duplicate)) {
             base = duplicate;
@@ -3075,13 +4685,9 @@ public class RetrievalStrategySelector {
             }
         }
 
-        boolean sameDocId = survivor.getId() != null && survivor.getId().equals(duplicate.getId());
-        if (sameDocId) {
-            Set<String> unionTriplets = new LinkedHashSet<>(extractGraphTriplets(survivor.getMetadata()));
-            unionTriplets.addAll(extractGraphTriplets(duplicate.getMetadata()));
-            if (!unionTriplets.isEmpty()) {
-                mergedMeta.put(RetrievalConstants.METADATA_GRAPH_TRIPLETS, List.copyOf(unionTriplets));
-            }
+        if (sameEntity) {
+            GraphEvidenceMerger.mergeEvidence(mergedMeta, survivor.getMetadata());
+            GraphEvidenceMerger.mergeEvidence(mergedMeta, duplicate.getMetadata());
         }
 
         Double effectiveScore = (maxFused != null) ? maxFused :
@@ -3166,7 +4772,7 @@ public class RetrievalStrategySelector {
      * Extracts retrieval routes from metadata safely without throwing on non-collections or nulls.
      */
     @SuppressWarnings("unchecked")
-    private Set<String> extractRoutes(Map<String, Object> metadata) {
+    private static Set<String> extractRoutes(Map<String, Object> metadata) {
         if (metadata == null) {
             return new LinkedHashSet<>();
         }

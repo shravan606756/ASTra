@@ -1,11 +1,16 @@
 package com.shravan.jcode_intelligence.service;
 
 import com.shravan.jcode_intelligence.config.IntentRetrievalConfig;
+import com.shravan.jcode_intelligence.config.RetrievalConfig;
+import com.shravan.jcode_intelligence.model.QualifiedTarget;
 import com.shravan.jcode_intelligence.model.QueryIntent;
+import com.shravan.jcode_intelligence.model.StructuralQueryPlan;
+import com.shravan.jcode_intelligence.model.calls.CallSiteEvidence;
 import com.shravan.jcode_intelligence.service.reranking.RerankingStrategy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.ai.document.Document;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 import java.util.*;
@@ -44,6 +49,10 @@ public class RetrievalReranker implements RerankingStrategy {
             "\\b(fields?|attributes?|properties|property|constants?)\\b",
             Pattern.CASE_INSENSITIVE
     );
+    private static final Pattern TEST_INTENT_QUERY_PATTERN = Pattern.compile(
+            "\\b(tests?|testing|junit|spec)\\b|src/test",
+            Pattern.CASE_INSENSITIVE
+    );
     private static final Pattern NON_ALNUM_TOKEN_SPLIT = Pattern.compile("[^a-zA-Z0-9_]+");
     private static final Set<String> QUERY_MEMBER_STOPWORDS = Set.of(
             "the", "and", "for", "with", "from", "into", "what", "which", "where", "when", "why", "who",
@@ -55,9 +64,55 @@ public class RetrievalReranker implements RerankingStrategy {
     );
 
     private final IntentRetrievalConfig config;
+    private final RetrievalConfig retrievalConfig;
 
     public RetrievalReranker(IntentRetrievalConfig config) {
+        this(config, null);
+    }
+
+    @Autowired
+    public RetrievalReranker(IntentRetrievalConfig config,
+                             @Autowired(required = false) RetrievalConfig retrievalConfig) {
         this.config = config;
+        this.retrievalConfig = retrievalConfig;
+    }
+
+    private boolean isStructuredRankingMode(StructuralQueryPlan plan, List<Document> documents) {
+        RetrievalConfig.EffectiveRetrievalPolicy policy = RetrievalConfig.resolveEffectivePolicy(
+                retrievalConfig, plan, null, documents != null ? documents.size() : 0, 0);
+        if (!policy.structuredAdjustmentsApplicable()) {
+            return false;
+        }
+        return hasUsableStructuralEvidence(documents, policy.callSitesPermitted());
+    }
+
+    private static boolean hasUsableStructuralEvidence(List<Document> documents, boolean callSitesPermitted) {
+        if (documents == null || documents.isEmpty()) {
+            return false;
+        }
+        for (Document doc : documents) {
+            if (doc == null || doc.getMetadata() == null) {
+                continue;
+            }
+            Map<String, Object> meta = doc.getMetadata();
+            if (Boolean.TRUE.equals(meta.get(RetrievalConstants.METADATA_GRAPH_STRUCTURED_EVIDENCE))
+                    || meta.containsKey(RetrievalConstants.METADATA_GRAPH_PATHS)
+                    || meta.containsKey(RetrievalConstants.METADATA_EDGE_TIER)
+                    || meta.containsKey("edgeTier")) {
+                return true;
+            }
+            Set<String> routes = extractRouteSet(meta);
+            if (routes.contains(RetrievalConstants.ROUTE_GRAPH)) {
+                return true;
+            }
+            if (callSitesPermitted
+                    && (routes.contains(RetrievalConstants.ROUTE_CALL_SITE)
+                        || meta.containsKey(RetrievalConstants.METADATA_CALL_SITE_EVIDENCE)
+                        || Boolean.TRUE.equals(meta.get(RetrievalConstants.METADATA_CALL_SITE_DIRECT_ANSWER)))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     @Override
@@ -122,14 +177,49 @@ public class RetrievalReranker implements RerankingStrategy {
         return rerankWithSymbols(documents, null, intent, primarySymbol, targetSymbols, finalTopK);
     }
 
+    public List<Document> rerank(List<Document> documents, StructuralQueryPlan plan, int finalTopK) {
+        List<String> symbols = extractSymbolsFromPlan(plan);
+        String primary = symbols.isEmpty() ? null : symbols.get(0);
+        return rerankWithPlan(documents, plan, primary, symbols, finalTopK);
+    }
+
+    public List<Document> rerank(List<Document> documents, StructuralQueryPlan plan,
+                                 String targetSymbol, List<String> targetSymbols, int finalTopK) {
+        return rerankWithPlan(documents, plan, targetSymbol, targetSymbols, finalTopK);
+    }
+
     /**
      * Query-aware overload preserving query lexical tokens for member exemption and field suppression.
      */
     public List<Document> rerankWithSymbols(List<Document> documents, String query, QueryIntent intent,
                                             String primarySymbol, List<String> targetSymbols, int finalTopK) {
+        StructuralQueryPlan plan = (query != null && !query.isBlank())
+                ? StructuralQueryPlanner.plan(query, intent)
+                : new StructuralQueryPlan("", intent, List.of(), List.of());
+        return rerankWithPlan(documents, plan, primarySymbol, targetSymbols, finalTopK);
+    }
+
+    public List<Document> rerankWithPlan(List<Document> documents, StructuralQueryPlan plan,
+                                         String primarySymbol, List<String> targetSymbols, int finalTopK) {
         if (documents == null || documents.isEmpty() || finalTopK <= 0) {
             return List.of();
         }
+        StructuralQueryPlan effectivePlan = (plan != null)
+                ? plan
+                : new StructuralQueryPlan("", QueryIntent.UNKNOWN, List.of(), List.of());
+        if (isStructuredRankingMode(effectivePlan, documents)) {
+            return rerankStructuredWithPlan(documents, effectivePlan, primarySymbol, targetSymbols, finalTopK);
+        }
+        return rankHeuristic(documents, effectivePlan, primarySymbol, targetSymbols, finalTopK, false).ordered();
+    }
+
+    private record HeuristicReference(List<Document> ordered, Map<String, Double> scores) {}
+
+    private HeuristicReference rankHeuristic(List<Document> documents, StructuralQueryPlan effectivePlan,
+                                             String primarySymbol, List<String> targetSymbols,
+                                             int finalTopK, boolean deterministicTies) {
+        QueryIntent intent = effectivePlan.intent();
+        String query = effectivePlan.query();
 
         Map<String, Double> weights = config.getChunkTypeWeights(intent);
 
@@ -149,14 +239,15 @@ public class RetrievalReranker implements RerankingStrategy {
             }
         }
 
+        List<String> mergedSymbols = mergeTargetSymbols(effectivePlan, primarySymbol, targetSymbols);
         Set<String> queryMemberTokens = extractQueryMemberTokens(query);
-        boolean fieldLevelQuery = isFieldLevelQuery(query);
+        boolean fieldLevelQuery = isFieldLevelQuery(query) || hasExplicitFieldTarget(effectivePlan);
         boolean hasMatchedTypeDeclaration = (intent == QueryIntent.CLASS)
-                && hasMatchedTypeDeclaration(documents, primarySymbol, targetSymbols);
+                && hasMatchedTypeDeclaration(documents, effectivePlan, primarySymbol, mergedSymbols);
         boolean suppressFieldCollisions = !fieldLevelQuery
                 && (hasMatchedTypeDeclaration
                     || (supportsFieldCollisionSuppression(intent)
-                        && hasMatchedDeclarationCandidate(documents, primarySymbol, targetSymbols)));
+                        && hasMatchedDeclarationCandidate(documents, effectivePlan, primarySymbol, mergedSymbols)));
 
         List<ScoredDocument> scored = new ArrayList<>(documents.size());
         for (int i = 0; i < documents.size(); i++) {
@@ -166,12 +257,12 @@ public class RetrievalReranker implements RerankingStrategy {
             }
             Map<String, Object> meta = doc.getMetadata();
             String type = (meta != null) ? String.valueOf(meta.getOrDefault("type", "")) : "";
-            if (intent == QueryIntent.ARCHITECTURE && "FIELD".equalsIgnoreCase(type)) {
-                continue; // Zero FIELD chunks for ARCHITECTURE!
+            if (intent == QueryIntent.ARCHITECTURE && "FIELD".equalsIgnoreCase(type) && !fieldLevelQuery) {
+                continue; // Zero FIELD chunks for ARCHITECTURE unless explicitly requested!
             }
             double score = calculateScore(
-                    doc, extractions.get(i), intent, primarySymbol, targetSymbols,
-                    weights, hasAnyScoredCandidate, boundsByChannel, suppressFieldCollisions);
+                    doc, extractions.get(i), effectivePlan, intent, primarySymbol, mergedSymbols,
+                    weights, hasAnyScoredCandidate, boundsByChannel, suppressFieldCollisions, fieldLevelQuery);
             scored.add(new ScoredDocument(doc, score, i));
         }
 
@@ -181,25 +272,234 @@ public class RetrievalReranker implements RerankingStrategy {
             if (cmp != 0) {
                 return cmp;
             }
-            return Integer.compare(a.originalIndex, b.originalIndex);
+            return deterministicTies ? a.document.getId().compareTo(b.document.getId())
+                    : Integer.compare(a.originalIndex, b.originalIndex);
         });
 
         List<Document> result = applyDiversityAndSlotPolicy(
-                scored, intent, targetSymbols, queryMemberTokens, finalTopK, suppressFieldCollisions);
+                scored, effectivePlan, intent, mergedSymbols, queryMemberTokens, finalTopK,
+                suppressFieldCollisions, fieldLevelQuery);
 
         if (log.isDebugEnabled()) {
             logRankingDetails(scored, intent, finalTopK);
         }
 
-        return result;
+        Map<String, Double> scores = new HashMap<>();
+        for (ScoredDocument candidate : scored) {
+            scores.put(candidate.document.getId(), candidate.score);
+        }
+        return new HeuristicReference(result, scores);
+    }
+
+    /**
+     * Freeze the complete graph-independent reference before admission. A suffix maximum
+     * preserves the reference's diversity/slot order when policy selects a lower raw score
+     * ahead of a higher one. Blend the normalized quality with reference percentile to
+     * preserve meaningful separation in tied or zero-span runs. All bounds are baseline-only.
+     */
+    List<Document> freezeHeuristicReference(List<Document> documents, StructuralQueryPlan plan,
+                                            String primarySymbol, List<String> targetSymbols) {
+        if (documents.isEmpty()) {
+            return List.of();
+        }
+        HeuristicReference reference = rankHeuristic(documents, plan, primarySymbol, targetSymbols,
+                documents.size(), true);
+        ChannelBounds bounds = new ChannelBounds();
+        reference.scores().values().forEach(bounds::include);
+        List<Document> ordered = new ArrayList<>(reference.ordered());
+        List<String> symbols = mergeTargetSymbols(plan, primarySymbol, targetSymbols);
+        ordered.sort(Comparator.comparing(d -> isTestDocumentPath(d) && !isExplicitlyRequestedTest(d, plan, symbols)));
+        double suffixQuality = 0.0;
+        for (int i = ordered.size() - 1; i >= 0; i--) {
+            Document doc = ordered.get(i);
+            double raw = reference.scores().get(doc.getId());
+            double normalized = bounds.hasSpan() ? clamp01((raw - bounds.min) / (bounds.max - bounds.min)) : 1.0;
+            suffixQuality = Math.max(suffixQuality, normalized);
+            double percentile = ordered.size() == 1 ? 1.0 : 1.0 - (double) i / (ordered.size() - 1);
+            Map<String, Object> meta = new LinkedHashMap<>(doc.getMetadata());
+            meta.put(RetrievalConstants.METADATA_FROZEN_HEURISTIC_SCORE, raw);
+            meta.put(RetrievalConstants.METADATA_FROZEN_HYBRID_ORDER, 0.5 * (suffixQuality + percentile));
+            meta.put(RetrievalConstants.METADATA_FROZEN_REF_RANK, i + 1);
+            ordered.set(i, doc.mutate().metadata(meta).build());
+        }
+        return ordered;
+    }
+
+    private List<Document> rerankStructuredWithPlan(List<Document> documents, StructuralQueryPlan plan,
+                                                    String primarySymbol, List<String> targetSymbols, int finalTopK) {
+        List<Document> baseline = documents.stream().filter(Objects::nonNull)
+                .filter(d -> !isStructuralDiscovery(d)).toList();
+        Map<String, Document> reference = new HashMap<>();
+        if (baseline.stream().allMatch(d -> finiteDouble(d.getMetadata().get(RetrievalConstants.METADATA_FROZEN_HEURISTIC_SCORE)) != null
+                && finiteDouble(d.getMetadata().get(RetrievalConstants.METADATA_FROZEN_HYBRID_ORDER)) != null
+                && firstInteger(d.getMetadata(), RetrievalConstants.METADATA_FROZEN_REF_RANK, "frozen_ref_rank") != null)) {
+            baseline.forEach(d -> reference.put(d.getId(), d));
+        } else {
+            // Direct callers without admission metadata still use the complete heuristic reference.
+            List<Document> clean = baseline.stream().map(RetrievalReranker::withoutStructuralEvidence).toList();
+            freezeHeuristicReference(clean, plan, primarySymbol, targetSymbols)
+                    .forEach(d -> reference.put(d.getId(), d));
+        }
+        List<String> symbols = mergeTargetSymbols(plan, primarySymbol, targetSymbols);
+        int ceiling = retrievalConfig != null ? retrievalConfig.getStructuredVerifiedTierCeiling()
+                : RetrievalConfig.BASELINE_STRUCTURED_VERIFIED_TIER_CEILING;
+        var policy = RetrievalConfig.resolveEffectivePolicy(retrievalConfig, plan, null, documents.size(), 0);
+        List<StructuredCandidate> candidates = new ArrayList<>();
+        for (Document doc : documents) {
+            if (doc == null) continue;
+            Document ref = reference.get(doc.getId());
+            boolean discovery = isStructuralDiscovery(doc);
+            if (ref == null && !discovery) continue; // excluded by the baseline field policy
+            StructuralEvidenceAssessment evidence = assessStructuralEvidence(doc, plan, symbols, ceiling,
+                    policy.graphTraversalPermitted(), policy.callSitesPermitted());
+            if (discovery && !evidence.verified()) {
+                // A bound supporting call-site may fill unused output capacity at score zero.
+                // No scalar graph evidence or unresolved call-site can acquire a promotion score.
+                if (!policy.callSitesPermitted() || !permitsStructuralPromotion(doc, plan, symbols)
+                        || !RetrievalConstants.ORIGIN_SUPPORTING_CALL_SITE_DISCOVERY.equals(doc.getMetadata().get(RetrievalConstants.METADATA_CANDIDATE_ORIGIN))
+                        || !StructuralEvidenceAssessment.hasBoundSupportingCallSite(doc, plan)) continue;
+            }
+            double hybrid = ref == null ? 0.0 : finiteDouble(ref.getMetadata().get(RetrievalConstants.METADATA_FROZEN_HYBRID_ORDER));
+            int rank = ref == null ? Integer.MAX_VALUE : firstInteger(ref.getMetadata(), RetrievalConstants.METADATA_FROZEN_REF_RANK, "frozen_ref_rank");
+            candidates.add(new StructuredCandidate(doc, hybrid, rank, discovery, evidence));
+        }
+
+        if (candidates.stream().anyMatch(c -> c.evidence().verified())) {
+            candidates.replaceAll(candidate -> {
+                if (candidate.discovery() || candidate.evidence().verified()
+                        || !permitsStructuralPromotion(candidate.document(), plan, symbols)) return candidate;
+                return new StructuredCandidate(candidate.document(), candidate.hybrid(), candidate.referenceRank(),
+                        false, StructuralEvidenceAssessment.workflowDeclaration(candidate.document(), plan));
+            });
+        }
+
+        // Greedy marginal redundancy over already selected evidence. Selection is independent of
+        // finalTopK, so every output is a prefix of the same fixed-input ranking.
+        List<Document> selected = new ArrayList<>();
+        Set<String> entities = new HashSet<>();
+        Set<String> paths = new HashSet<>();
+        Set<String> edges = new HashSet<>();
+        Map<String, Integer> ownerCounts = new HashMap<>();
+        Set<String> coverage = new HashSet<>();
+        while (!candidates.isEmpty() && selected.size() < finalTopK) {
+            StructuredCandidate best = null;
+            double bestScore = Double.NEGATIVE_INFINITY;
+            for (StructuredCandidate candidate : candidates) {
+                double redundancy = redundancy(candidate, entities, paths, edges, coverage, ownerCounts);
+                double score = structuredScore(candidate.hybrid(), candidate.evidence(), redundancy);
+                if (best == null || score > bestScore || (Double.compare(score, bestScore) == 0
+                        && StructuredCandidate.TIE_ORDER.compare(candidate, best) < 0)) {
+                    best = candidate;
+                    bestScore = score;
+                }
+            }
+            candidates.remove(best);
+            selected.add(best.document());
+            entities.add(GraphEvidenceMerger.keyForDocument(null, null, best.document()).toString());
+            paths.addAll(best.evidence().pathKeys());
+            best.evidence().pathKeys().forEach(path -> edges.addAll(Arrays.asList(path.split("\\|"))));
+            coverage.addAll(best.evidence().coverage());
+            ownerCounts.merge(extractOwnerBucketKey(best.document()), 1, Integer::sum);
+        }
+        return selected;
+    }
+
+    static StructuralEvidenceAssessment assessStructuralEvidence(Document doc, StructuralQueryPlan plan,
+                                                                 List<String> symbols, int tierCeiling,
+                                                                 boolean graphPermitted, boolean callSitesPermitted) {
+        return permitsStructuralPromotion(doc, plan, symbols)
+                ? StructuralEvidenceAssessment.assess(doc, plan, tierCeiling, graphPermitted, callSitesPermitted) : StructuralEvidenceAssessment.EMPTY;
+    }
+
+    private static boolean permitsStructuralPromotion(Document doc, StructuralQueryPlan plan, List<String> symbols) {
+        return plan.supportsSelectiveExpansion()
+                && (!isTestDocumentPath(doc) || isExplicitlyRequestedTest(doc, plan, symbols))
+                && (!isDemotedFieldChunk(doc, plan.intent(), false)
+                    || isFieldLevelQuery(plan.query()) || hasExplicitFieldTarget(plan));
+    }
+
+    double structuredScore(double hybrid, StructuralEvidenceAssessment evidence, double redundancy) {
+        return hybrid + config.getWStructuralRelation() * evidence.relation()
+                + config.getWStructuralPath() * evidence.confidence()
+                + config.getWStructuralSeedSupport() * evidence.seedSupport()
+                + config.getWStructuralRole() * evidence.role()
+                - config.getWStructuralRedundancy() * redundancy;
+    }
+
+    private double redundancy(StructuredCandidate candidate, Set<String> entities, Set<String> paths,
+                              Set<String> edges, Set<String> coverage, Map<String, Integer> ownerCounts) {
+        if (!candidate.discovery()) return 0.0;
+        if (entities.contains(GraphEvidenceMerger.keyForDocument(null, null, candidate.document()).toString())) return 1.0;
+        Set<String> evidencePaths = candidate.evidence().pathKeys();
+        if (!evidencePaths.isEmpty() && paths.containsAll(evidencePaths)) return 1.0;
+        boolean repeatedCoverage = coverage.containsAll(candidate.evidence().coverage());
+        if (repeatedCoverage && !evidencePaths.isEmpty()
+                && evidencePaths.stream().allMatch(path -> edges.containsAll(Arrays.asList(path.split("\\|"))))) {
+            return 0.5; // same evidence transitions in a different retained path
+        }
+        String owner = extractOwnerBucketKey(candidate.document());
+        if (!owner.isBlank() && ownerCounts.getOrDefault(owner, 0) >= config.getMaxClassHelperChunks()
+                && repeatedCoverage) {
+            return 0.25;
+        }
+        return 0.0;
+    }
+
+    private static Document withoutStructuralEvidence(Document doc) {
+        Map<String, Object> meta = new LinkedHashMap<>(GraphEvidenceMerger.stripGraphEvidence(doc).getMetadata());
+        meta.remove(RetrievalConstants.METADATA_CALL_SITE_EVIDENCE);
+        meta.remove(RetrievalConstants.METADATA_CALL_SITE_DIRECT_ANSWER);
+        meta.remove(RetrievalConstants.METADATA_CALL_SITE_UNRESOLVED_ONLY);
+        Set<String> routes = new LinkedHashSet<>(extractRouteSet(meta));
+        routes.removeIf(r -> r.startsWith(RetrievalConstants.ROUTE_CALL_SITE));
+        meta.put(RetrievalConstants.METADATA_RETRIEVAL_ROUTES, routes);
+        Double textRrf = firstFiniteDouble(meta, RetrievalConstants.METADATA_TEXT_RRF_SCORE, "text_rrf_score");
+        if (textRrf != null) {
+            meta.put(RetrievalConstants.METADATA_RRF_SCORE, textRrf);
+        }
+        return doc.mutate().metadata(meta).build();
+    }
+
+    private static boolean isStructuralDiscovery(Document doc) {
+        Map<String, Object> meta = doc.getMetadata();
+        String origin = String.valueOf(meta.get(RetrievalConstants.METADATA_CANDIDATE_ORIGIN));
+        if (Set.of(RetrievalConstants.ORIGIN_UNIQUE_GRAPH_DISCOVERY, RetrievalConstants.ORIGIN_DIRECT_CALL_SITE_DISCOVERY,
+                RetrievalConstants.ORIGIN_SUPPORTING_CALL_SITE_DISCOVERY, RetrievalConstants.ORIGIN_UNRESOLVED_CALL_SITE).contains(origin)) {
+            return true;
+        }
+        if (meta.containsKey(RetrievalConstants.METADATA_FROZEN_REF_RANK)
+                || Set.of(RetrievalConstants.ORIGIN_BASELINE_TEXT, RetrievalConstants.ORIGIN_BASELINE_SQL_METADATA,
+                        RetrievalConstants.ORIGIN_QUALIFIED_DECLARATION, RetrievalConstants.ORIGIN_PARENT_CONTEXT).contains(origin)) {
+            return false;
+        }
+        Set<String> routes = extractRouteSet(meta);
+        return !routes.contains(RetrievalConstants.ROUTE_VECTOR) && !routes.contains(RetrievalConstants.ROUTE_SPARSE)
+                && !routes.contains(RetrievalConstants.ROUTE_METADATA)
+                && (routes.contains(RetrievalConstants.ROUTE_GRAPH) || routes.contains(RetrievalConstants.ROUTE_CALL_SITE)
+                || RetrievalConstants.PROVENANCE_GRAPH_ONLY.equals(meta.get(RetrievalConstants.METADATA_FUSION_PROVENANCE)));
+    }
+
+    private static String extractOwnerBucketKey(Document doc) {
+        Map<String, Object> meta = doc.getMetadata();
+        String owner = String.valueOf(meta.getOrDefault("className", ""));
+        return owner.isBlank() ? "" : meta.getOrDefault("packageName", "") + "." + owner;
+    }
+
+    private record StructuredCandidate(Document document, double hybrid, int referenceRank, boolean discovery,
+                                       StructuralEvidenceAssessment evidence) {
+        static final Comparator<StructuredCandidate> TIE_ORDER = Comparator
+                .comparingInt(StructuredCandidate::referenceRank)
+                .thenComparing(c -> c.document().getId());
     }
 
     private List<Document> applyDiversityAndSlotPolicy(List<ScoredDocument> scored,
+                                                       StructuralQueryPlan plan,
                                                        QueryIntent intent,
                                                        List<String> targetSymbols,
                                                        Set<String> queryMemberTokens,
                                                        int finalTopK,
-                                                       boolean suppressFieldCollisions) {
+                                                       boolean suppressFieldCollisions,
+                                                       boolean fieldLevelQuery) {
         String slotStrategy = (config != null) ? config.getParentSlotStrategy() : IntentRetrievalConfig.BASELINE_PARENT_SLOT_STRATEGY;
         boolean reservedParentSlot = "RESERVED_SLOT".equalsIgnoreCase(slotStrategy);
         int maxParentSlots = (config != null) ? config.getMaxParentSlots() : IntentRetrievalConfig.BASELINE_MAX_PARENT_SLOTS;
@@ -261,7 +561,7 @@ public class RetrievalReranker implements RerankingStrategy {
                 }
                 continue;
             }
-            if (isPeripheralGraphOnly(sd.document, targetSymbols)) {
+            if (isPeripheralGraphOnly(sd.document, plan, targetSymbols)) {
                 if ((multiHopGraphIntent && isStrongGraphDiscovery(sd.document, finalTopK))
                         || (singleEntitySelective && isSelectiveOneHopGraphDiscovery(sd.document))) {
                     strongGraphCandidates.add(sd);
@@ -270,7 +570,7 @@ public class RetrievalReranker implements RerankingStrategy {
                 }
                 continue;
             }
-            if (isDemotedFieldChunk(sd.document, intent, suppressFieldCollisions)) {
+            if (!fieldLevelQuery && isDemotedFieldChunk(sd.document, intent, suppressFieldCollisions)) {
                 deferredDemotedFields.add(sd);
                 continue;
             }
@@ -281,8 +581,8 @@ public class RetrievalReranker implements RerankingStrategy {
             String classKey = applyClassHelperCap ? buildClassKey(sd.document) : null;
             boolean declarationExempt = applyClassHelperCap && isTypeDeclaration(sd.document);
             boolean directMemberMatch = applyClassHelperCap
-                    && (matchesExtractedMemberSymbol(sd.document, targetSymbols)
-                        || matchesQueryMemberToken(sd.document, queryMemberTokens));
+                    && (matchesExtractedMemberSymbol(sd.document, plan, targetSymbols)
+                        || matchesQueryMemberToken(sd.document, plan, queryMemberTokens));
             boolean exemptFromClassCap = !applyClassHelperCap
                     || classKey == null
                     || declarationExempt
@@ -338,7 +638,7 @@ public class RetrievalReranker implements RerankingStrategy {
             int targetAnchorsAdmitted = 0;
             for (ScoredDocument pd : primaryPool) {
                 if (result.size() < finalTopK
-                        && matchesAnyTargetSymbol(pd.document, targetSymbols)
+                        && matchesAnyTargetSymbol(pd.document, plan, targetSymbols)
                         && targetAnchorsAdmitted < singleEntityAnchorCap) {
                     result.add(pd.document);
                     targetAnchorsAdmitted++;
@@ -397,7 +697,7 @@ public class RetrievalReranker implements RerankingStrategy {
                 }
             }
             for (ScoredDocument ds : deferredPrimarySiblings) {
-                if (result.size() < finalTopK && matchesAnyTargetSymbol(ds.document, targetSymbols)) {
+                if (result.size() < finalTopK && matchesAnyTargetSymbol(ds.document, plan, targetSymbols)) {
                     result.add(ds.document);
                 } else {
                     remainingDeferredSiblings.add(ds);
@@ -418,7 +718,7 @@ public class RetrievalReranker implements RerankingStrategy {
                 while (pIdx < primaryPool.size() && result.size() < finalTopK) {
                     Document nextPrimary = primaryPool.get(pIdx).document;
                     boolean protectedConsensus = pIdx < maxConsensusBeforeGraph
-                            && (hasDualBranchConsensus(nextPrimary) || matchesAnyTargetSymbol(nextPrimary, targetSymbols));
+                            && (hasDualBranchConsensus(nextPrimary) || matchesAnyTargetSymbol(nextPrimary, plan, targetSymbols));
                     if (pIdx < anchorFloor || protectedConsensus) {
                         result.add(nextPrimary);
                         pIdx++;
@@ -550,7 +850,7 @@ public class RetrievalReranker implements RerankingStrategy {
         }
         Set<String> seenKeys = new HashSet<>();
         for (ScoredDocument sd : scored) {
-            if (!isPeripheralGraphOnly(sd.document, targetSymbols)) {
+            if (!isPeripheralGraphOnly(sd.document, null, targetSymbols)) {
                 continue;
             }
             boolean qualifies = oneHopOnly
@@ -574,18 +874,27 @@ public class RetrievalReranker implements RerankingStrategy {
             return false;
         }
         Map<String, Object> meta = doc.getMetadata();
+        Integer edgeTier = firstInteger(meta, RetrievalConstants.METADATA_EDGE_TIER, "edgeTier");
+        if (edgeTier != null && edgeTier != 1) {
+            return false;
+        }
+        if (edgeTier == null && hasStructuredGraphEvidence(meta)) {
+            return false;
+        }
         Integer hop = firstInteger(meta, RetrievalConstants.METADATA_GRAPH_HOP, "graph_hop");
         Double graphScore = firstFiniteDouble(meta, RetrievalConstants.METADATA_GRAPH_SCORE, "graphScore");
         return hop != null && hop == 1 && graphScore != null && graphScore >= 0.50;
     }
 
-    private boolean matchesAnyTargetSymbol(Document doc, List<String> targetSymbols) {
-        if (doc == null || targetSymbols == null || targetSymbols.isEmpty()) {
+    private boolean matchesAnyTargetSymbol(Document doc, StructuralQueryPlan plan, List<String> targetSymbols) {
+        if (doc == null) {
             return false;
         }
-        for (String symbol : targetSymbols) {
-            if (computeSymbolBonus(doc, symbol) > 0.0) {
-                return true;
+        if (targetSymbols != null) {
+            for (String symbol : targetSymbols) {
+                if (computeSymbolBonus(doc, symbol, plan, false) > 0.0) {
+                    return true;
+                }
             }
         }
         return false;
@@ -613,10 +922,24 @@ public class RetrievalReranker implements RerankingStrategy {
             return false;
         }
 
-        Integer edgeTier = firstInteger(meta, "edge_tier", "edgeTier");
+        Integer edgeTier = firstInteger(meta, RetrievalConstants.METADATA_EDGE_TIER, "edgeTier");
+        if (edgeTier != null) {
+            return edgeTier == 1;
+        }
+        if (hasStructuredGraphEvidence(meta)) {
+            return false;
+        }
         Integer graphRank = firstInteger(meta, RetrievalConstants.METADATA_GRAPH_RANK, "graphRank");
-        return (edgeTier != null && edgeTier == 1)
-                || (graphRank != null && graphRank > 0 && graphRank <= 5);
+        return graphRank != null && graphRank > 0 && graphRank <= 5;
+    }
+
+    private static boolean hasStructuredGraphEvidence(Map<String, Object> meta) {
+        if (meta == null) {
+            return false;
+        }
+        return Boolean.TRUE.equals(meta.get(RetrievalConstants.METADATA_GRAPH_STRUCTURED_EVIDENCE))
+                || meta.containsKey(RetrievalConstants.METADATA_GRAPH_PATHS)
+                || meta.containsKey(RetrievalConstants.METADATA_GRAPH_PATH_CONFIDENCE);
     }
 
     private static boolean isTypeDeclaration(Document doc) {
@@ -631,7 +954,7 @@ public class RetrievalReranker implements RerankingStrategy {
         return "CLASS".equals(t) || "INTERFACE".equals(t) || "RECORD".equals(t) || "ENUM".equals(t);
     }
 
-    private static boolean matchesQueryMemberToken(Document doc, Set<String> queryMemberTokens) {
+    private static boolean matchesQueryMemberToken(Document doc, StructuralQueryPlan plan, Set<String> queryMemberTokens) {
         if (doc == null || doc.getMetadata() == null || queryMemberTokens == null || queryMemberTokens.isEmpty()) {
             return false;
         }
@@ -646,9 +969,18 @@ public class RetrievalReranker implements RerankingStrategy {
         int hashIdx = elemLower.indexOf('#');
         String elemBaseLower = (hashIdx >= 0) ? elemLower.substring(0, hashIdx) : elemLower;
         String methodLower = methodName.toLowerCase(Locale.ROOT);
-        return (!elemLower.isEmpty() && queryMemberTokens.contains(elemLower))
-                || (!elemBaseLower.isEmpty() && queryMemberTokens.contains(elemBaseLower))
-                || (!methodLower.isEmpty() && queryMemberTokens.contains(methodLower));
+        String matchedToken = null;
+        if (!elemLower.isEmpty() && queryMemberTokens.contains(elemLower)) {
+            matchedToken = elemLower;
+        } else if (!elemBaseLower.isEmpty() && queryMemberTokens.contains(elemBaseLower)) {
+            matchedToken = elemBaseLower;
+        } else if (!methodLower.isEmpty() && queryMemberTokens.contains(methodLower)) {
+            matchedToken = methodLower;
+        }
+        if (matchedToken == null) {
+            return false;
+        }
+        return !hasConflictingQualifiedTarget(meta, matchedToken, plan);
     }
 
     private static Set<String> extractQueryMemberTokens(String query) {
@@ -727,7 +1059,7 @@ public class RetrievalReranker implements RerankingStrategy {
                 || (suppressFieldCollisions && supportsFieldCollisionSuppression(intent));
     }
 
-    private static boolean matchesExtractedMemberSymbol(Document doc, List<String> targetSymbols) {
+    private static boolean matchesExtractedMemberSymbol(Document doc, StructuralQueryPlan plan, List<String> targetSymbols) {
         if (doc == null || doc.getMetadata() == null || targetSymbols == null || targetSymbols.isEmpty()) {
             return false;
         }
@@ -738,9 +1070,10 @@ public class RetrievalReranker implements RerankingStrategy {
             if (symbol == null || symbol.isBlank()) {
                 continue;
             }
-            if (symbol.equalsIgnoreCase(elementName)
+            if ((symbol.equalsIgnoreCase(elementName)
                     || symbol.equalsIgnoreCase(methodName)
-                    || elementName.startsWith(symbol + "#")) {
+                    || elementName.startsWith(symbol + "#"))
+                    && !hasConflictingQualifiedTarget(meta, symbol, plan)) {
                 return true;
             }
         }
@@ -792,13 +1125,13 @@ public class RetrievalReranker implements RerankingStrategy {
         return scope + "::" + className + "::" + type + "::" + elementName;
     }
 
-    private boolean isPeripheralGraphOnly(Document doc, List<String> targetSymbols) {
+    private boolean isPeripheralGraphOnly(Document doc, StructuralQueryPlan plan, List<String> targetSymbols) {
         if (doc == null) {
             return false;
         }
         if (targetSymbols != null && !targetSymbols.isEmpty()) {
             for (String symbol : targetSymbols) {
-                if (computeSymbolBonus(doc, symbol) > 0.0) {
+                if (computeSymbolBonus(doc, symbol, plan, false) > 0.0) {
                     return false;
                 }
             }
@@ -825,10 +1158,11 @@ public class RetrievalReranker implements RerankingStrategy {
     /**
      * Calculates the composite reranking score for a document.
      */
-    private double calculateScore(Document doc, ScoreExtraction extraction, QueryIntent intent,
-                                   String primarySymbol, List<String> targetSymbols, Map<String, Double> weights,
-                                   boolean hasAnyScoredCandidate, EnumMap<ScoreChannel, ChannelBounds> boundsByChannel,
-                                   boolean suppressFieldCollisions) {
+    private double calculateScore(Document doc, ScoreExtraction extraction, StructuralQueryPlan plan,
+                                   QueryIntent intent, String primarySymbol, List<String> targetSymbols,
+                                   Map<String, Double> weights, boolean hasAnyScoredCandidate,
+                                   EnumMap<ScoreChannel, ChannelBounds> boundsByChannel,
+                                   boolean suppressFieldCollisions, boolean fieldLevelQuery) {
         Map<String, Object> meta = doc.getMetadata();
         String type = (meta != null) ? String.valueOf(meta.getOrDefault("type", "")) : "";
 
@@ -862,19 +1196,21 @@ public class RetrievalReranker implements RerankingStrategy {
             score += config.getWRetrieval() * retrievalFactor;
         }
 
-        // Factor 2b: Direct indexed call-site provenance bonus for RELATIONSHIP queries
+        // Factor 2b: Categorized indexed call-site provenance bonus for RELATIONSHIP queries
         if (intent == QueryIntent.RELATIONSHIP && hasCallSiteRoute(doc)) {
-            score += 25.0;
+            score += computeCallSiteProvenanceBonus(meta);
         }
 
-        // Factor 3: Exact symbol match (distinguishing primary target vs secondary supporting symbols)
-        boolean suppressFieldElementMatch = suppressFieldCollisions && "FIELD".equalsIgnoreCase(type);
+        // Factor 3: Exact symbol match (distinguishing primary target vs secondary supporting symbols,
+        //           with qualified Owner.member owner-conflict exclusion, overload priority, and
+        //           inverse-frequency attenuation for generic unqualified member matches)
+        boolean suppressFieldElementMatch = !fieldLevelQuery && suppressFieldCollisions && "FIELD".equalsIgnoreCase(type);
         if (targetSymbols != null && !targetSymbols.isEmpty()) {
             String effectivePrimary = (primarySymbol != null && !primarySymbol.isBlank())
                     ? primarySymbol
                     : targetSymbols.get(0);
 
-            double primaryBonus = computeSymbolBonus(doc, effectivePrimary, suppressFieldElementMatch);
+            double primaryBonus = computeSymbolBonus(doc, effectivePrimary, plan, suppressFieldElementMatch);
             boolean matchesPrimary = primaryBonus > 0.0;
 
             double secondaryBonusTotal = 0.0;
@@ -883,7 +1219,7 @@ public class RetrievalReranker implements RerankingStrategy {
                 if (targetSymbol == null || targetSymbol.isBlank() || targetSymbol.equalsIgnoreCase(effectivePrimary)) {
                     continue;
                 }
-                double secBonus = computeSymbolBonus(doc, targetSymbol, suppressFieldElementMatch);
+                double secBonus = computeSymbolBonus(doc, targetSymbol, plan, suppressFieldElementMatch);
                 if (secBonus > 0.0) {
                     secondaryBonusTotal += secBonus;
                     matchedSecondaryCount++;
@@ -928,8 +1264,8 @@ public class RetrievalReranker implements RerankingStrategy {
         double effectiveWCompleteness = Math.min(config.getWCompleteness(), maxAllowedCompleteness);
         score += effectiveWCompleteness * normalizedCompleteness;
 
-        // Factor 5: FIELD demotion for architectural intents and declarations with symbol collisions
-        if ("FIELD".equalsIgnoreCase(type) &&
+        // Factor 5: FIELD demotion for architectural intents and declarations with symbol collisions (preserving explicit fields)
+        if ("FIELD".equalsIgnoreCase(type) && !fieldLevelQuery &&
                 (intent == QueryIntent.ARCHITECTURE
                         || intent == QueryIntent.DESIGN
                         || intent == QueryIntent.PACKAGE
@@ -937,18 +1273,19 @@ public class RetrievalReranker implements RerankingStrategy {
             score -= 30.0;
         }
 
-        // Factor 6: Production preference / test demotion
-        if (meta != null) {
-            String filePath = String.valueOf(meta.getOrDefault("filePath", "")).toLowerCase(Locale.ROOT).replace('\\', '/');
-            if (filePath.contains("src/test/") || filePath.contains("/test/") || filePath.contains("test_sourcecode") || filePath.contains("-testing/")) {
-                score -= (config != null ? config.getTestDemotion() : IntentRetrievalConfig.BASELINE_TEST_DEMOTION);
-            }
+        // Factor 6: Production preference / strong unrelated test demotion (preserving explicitly requested tests)
+        if (isTestDocumentPath(doc) && !isExplicitlyRequestedTest(doc, plan, targetSymbols)) {
+            double elemBonus = (config != null) ? config.getSymbolBonusElement() : IntentRetrievalConfig.BASELINE_SYMBOL_BONUS_ELEMENT;
+            double cfgDemotion = (config != null) ? config.getTestDemotion() : IntentRetrievalConfig.BASELINE_TEST_DEMOTION;
+            double wSym = (config != null) ? Math.max(1.0, config.getWSymbol()) : 1.0;
+            score -= Math.max(cfgDemotion, wSym * elemBonus + 40.0);
         }
 
         return score;
     }
 
     private boolean hasMatchedTypeDeclaration(List<Document> documents,
+                                              StructuralQueryPlan plan,
                                               String primarySymbol,
                                               List<String> targetSymbols) {
         if (documents == null || documents.isEmpty()) {
@@ -976,7 +1313,7 @@ public class RetrievalReranker implements RerankingStrategy {
                 return true;
             }
             for (String sym : checkSymbols) {
-                if (computeSymbolBonus(doc, sym, false) > 0.0) {
+                if (computeSymbolBonus(doc, sym, plan, false) > 0.0) {
                     return true;
                 }
             }
@@ -985,6 +1322,7 @@ public class RetrievalReranker implements RerankingStrategy {
     }
 
     private boolean hasMatchedDeclarationCandidate(List<Document> documents,
+                                                   StructuralQueryPlan plan,
                                                    String primarySymbol,
                                                    List<String> targetSymbols) {
         if (documents == null || documents.isEmpty()) {
@@ -1011,7 +1349,7 @@ public class RetrievalReranker implements RerankingStrategy {
                 continue;
             }
             for (String sym : checkSymbols) {
-                if (computeSymbolBonus(doc, sym, false) > 0.0) {
+                if (computeSymbolBonus(doc, sym, plan, false) > 0.0) {
                     return true;
                 }
             }
@@ -1023,17 +1361,19 @@ public class RetrievalReranker implements RerankingStrategy {
      * Computes the raw symbol match bonus of a candidate document against an individual symbol.
      */
     private double computeSymbolBonus(Document doc, String symbol) {
-        return computeSymbolBonus(doc, symbol, false);
+        return computeSymbolBonus(doc, symbol, null, false);
     }
 
-    private double computeSymbolBonus(Document doc, String symbol, boolean suppressFieldElementMatch) {
+    private double computeSymbolBonus(Document doc, String symbol,
+                                      StructuralQueryPlan plan,
+                                      boolean suppressFieldElementMatch) {
         if (symbol == null || symbol.isBlank() || doc == null) {
             return 0.0;
         }
         Map<String, Object> meta = doc.getMetadata();
-        String elementName = (meta != null) ? String.valueOf(meta.getOrDefault("elementName", "")) : "";
-        String methodName = (meta != null) ? String.valueOf(meta.getOrDefault("methodName", "")) : "";
-        String className = (meta != null) ? String.valueOf(meta.getOrDefault("className", "")) : "";
+        String elementName = (meta != null && meta.get("elementName") != null) ? String.valueOf(meta.get("elementName")) : "";
+        String methodName = (meta != null && meta.get("methodName") != null) ? String.valueOf(meta.get("methodName")) : "";
+        String className = (meta != null && meta.get("className") != null) ? String.valueOf(meta.get("className")) : "";
 
         double elemBonus = (config != null) ? config.getSymbolBonusElement() : IntentRetrievalConfig.BASELINE_SYMBOL_BONUS_ELEMENT;
         double fragBonus = (config != null) ? config.getSymbolBonusFragment() : IntentRetrievalConfig.BASELINE_SYMBOL_BONUS_FRAGMENT;
@@ -1041,18 +1381,226 @@ public class RetrievalReranker implements RerankingStrategy {
 
         double bonus = 0.0;
         boolean elementMatched = false;
-        if (!suppressFieldElementMatch
-                && (symbol.equalsIgnoreCase(elementName) || symbol.equalsIgnoreCase(methodName))) {
-            bonus += elemBonus;
-            elementMatched = true;
+        boolean nameMatchesElement = !suppressFieldElementMatch
+                && (symbol.equalsIgnoreCase(elementName) || symbol.equalsIgnoreCase(methodName));
+        boolean nameMatchesFragment = !suppressFieldElementMatch
+                && !nameMatchesElement && elementName.startsWith(symbol + "#");
+
+        if (nameMatchesElement || nameMatchesFragment) {
+            List<QualifiedTarget> qualifiedTargetsForMember = new ArrayList<>();
+            List<QualifiedTarget> unqualifiedTargetsForMember = new ArrayList<>();
+            if (plan != null) {
+                for (QualifiedTarget qt : plan.targets()) {
+                    if (qt.member() != null && symbol.equalsIgnoreCase(qt.member())) {
+                        if (qt.owner() != null) {
+                            qualifiedTargetsForMember.add(qt);
+                        } else {
+                            unqualifiedTargetsForMember.add(qt);
+                        }
+                    }
+                }
+            }
+
+            if (!qualifiedTargetsForMember.isEmpty()) {
+                // Qualified target(s) bind this member name to explicit owner(s):
+                // conflicting owners MUST NOT receive exact-match bonus!
+                double bestQualifiedBonus = 0.0;
+                for (QualifiedTarget qt : qualifiedTargetsForMember) {
+                    if (!qt.matchesOwner(meta)) {
+                        continue;
+                    }
+                    double base = nameMatchesElement ? elemBonus : fragBonus;
+                    if (qt.erasedSignature() != null) {
+                        base = qt.matchesSignature(meta) ? (base + 20.0) : (base * 0.40);
+                    }
+                    if (base > bestQualifiedBonus) {
+                        bestQualifiedBonus = base;
+                    }
+                }
+                if (bestQualifiedBonus > 0.0) {
+                    bonus += bestQualifiedBonus;
+                    elementMatched = true;
+                } else if (!unqualifiedTargetsForMember.isEmpty()) {
+                    double base = computeUnqualifiedMemberBonus(symbol, plan, meta,
+                            nameMatchesElement ? elemBonus : fragBonus, unqualifiedTargetsForMember);
+                    bonus += base;
+                    elementMatched = base > 0.0;
+                }
+            } else {
+                double base = computeUnqualifiedMemberBonus(symbol, plan, meta,
+                        nameMatchesElement ? elemBonus : fragBonus, unqualifiedTargetsForMember);
+                bonus += base;
+                elementMatched = base > 0.0;
+            }
         }
-        if (!suppressFieldElementMatch && symbol.equalsIgnoreCase(className)) {
+
+        if (!suppressFieldElementMatch && matchesOwnerClassSymbol(doc, symbol, plan)) {
             bonus += classBonus;
         }
-        if (!suppressFieldElementMatch && !elementMatched && elementName.startsWith(symbol + "#")) {
-            bonus += fragBonus;
-        }
         return bonus;
+    }
+
+    private static double computeUnqualifiedMemberBonus(String symbol,
+                                                        StructuralQueryPlan plan,
+                                                        Map<String, Object> meta,
+                                                        double baseBonus,
+                                                        List<QualifiedTarget> unqualifiedTargets) {
+        double scaled = baseBonus;
+        if (plan != null) {
+            Integer declCount = plan.declarationCounts().get(symbol);
+            if (declCount != null && declCount > 1) {
+                scaled = baseBonus / Math.pow(declCount, 0.75);
+            }
+        }
+        if (unqualifiedTargets != null && !unqualifiedTargets.isEmpty()) {
+            boolean anyHasSignature = unqualifiedTargets.stream().anyMatch(t -> t.erasedSignature() != null);
+            if (anyHasSignature) {
+                boolean sigMatched = unqualifiedTargets.stream().anyMatch(t -> t.erasedSignature() != null && t.matchesSignature(meta));
+                scaled = sigMatched ? (scaled + 20.0) : (scaled * 0.40);
+            }
+        }
+        return scaled;
+    }
+
+    private static boolean matchesOwnerClassSymbol(Document doc, String symbol, StructuralQueryPlan plan) {
+        Map<String, Object> meta = doc.getMetadata();
+        if (meta == null) {
+            return false;
+        }
+        String className = meta.get("className") != null ? String.valueOf(meta.get("className")) : "";
+        if (!symbol.equalsIgnoreCase(className)) {
+            return false;
+        }
+        if (plan != null) {
+            for (QualifiedTarget qt : plan.targets()) {
+                if (qt.owner() != null && qt.owner().contains(".")) {
+                    String simple = qt.owner().substring(qt.owner().lastIndexOf('.') + 1);
+                    if (symbol.equalsIgnoreCase(simple) && qt.conflictsWithOwner(meta)) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    private static boolean hasConflictingQualifiedTarget(Map<String, Object> meta, String symbol, StructuralQueryPlan plan) {
+        if (plan == null || symbol == null || symbol.isBlank()) {
+            return false;
+        }
+        boolean hasQualified = false;
+        boolean matchesAnyQualifiedOwner = false;
+        boolean hasUnqualified = false;
+        for (QualifiedTarget qt : plan.targets()) {
+            if (qt.member() != null && symbol.equalsIgnoreCase(qt.member())) {
+                if (qt.owner() != null) {
+                    hasQualified = true;
+                    if (qt.matchesOwner(meta)) {
+                        matchesAnyQualifiedOwner = true;
+                    }
+                } else {
+                    hasUnqualified = true;
+                }
+            }
+        }
+        return hasQualified && !matchesAnyQualifiedOwner && !hasUnqualified;
+    }
+
+    private static List<String> extractSymbolsFromPlan(StructuralQueryPlan plan) {
+        if (plan == null || plan.targets().isEmpty()) {
+            return List.of();
+        }
+        Set<String> symbols = new LinkedHashSet<>();
+        for (QualifiedTarget target : plan.targets()) {
+            if (target.member() != null) {
+                symbols.add(target.member());
+            } else if (target.owner() != null) {
+                symbols.add(target.owner());
+            }
+        }
+        for (QualifiedTarget target : plan.targets()) {
+            if (target.owner() != null) {
+                symbols.add(target.owner());
+            }
+        }
+        return List.copyOf(symbols);
+    }
+
+    private static List<String> mergeTargetSymbols(StructuralQueryPlan plan,
+                                                     String primarySymbol,
+                                                     List<String> targetSymbols) {
+        Set<String> merged = new LinkedHashSet<>();
+        if (targetSymbols != null) {
+            for (String s : targetSymbols) {
+                if (s != null && !s.isBlank()) {
+                    merged.add(s);
+                }
+            }
+        }
+        if (primarySymbol != null && !primarySymbol.isBlank()) {
+            merged.add(primarySymbol);
+        }
+        if (plan != null) {
+            for (QualifiedTarget target : plan.targets()) {
+                if (target.member() != null) {
+                    merged.add(target.member());
+                }
+                if (target.owner() != null) {
+                    merged.add(target.owner());
+                }
+            }
+        }
+        return List.copyOf(merged);
+    }
+
+    private static boolean hasExplicitFieldTarget(StructuralQueryPlan plan) {
+        if (plan == null) {
+            return false;
+        }
+        return plan.targets().stream().anyMatch(t -> t.kind() == QualifiedTarget.EntityKind.FIELD);
+    }
+
+    private static boolean isTestDocumentPath(Document doc) {
+        if (doc == null || doc.getMetadata() == null) {
+            return false;
+        }
+        Object rawPath = doc.getMetadata().get("filePath");
+        if (rawPath == null) {
+            return false;
+        }
+        String filePath = String.valueOf(rawPath).toLowerCase(Locale.ROOT).replace('\\', '/');
+        return filePath.contains("src/test/")
+                || filePath.contains("/test/")
+                || filePath.contains("test_sourcecode")
+                || filePath.contains("-testing/");
+    }
+
+    private static boolean isExplicitlyRequestedTest(Document doc, StructuralQueryPlan plan, List<String> targetSymbols) {
+        String query = (plan != null) ? plan.query() : null;
+        if (query != null && !query.isBlank() && TEST_INTENT_QUERY_PATTERN.matcher(query).find()) {
+            return true;
+        }
+        Map<String, Object> meta = doc.getMetadata();
+        if (meta == null) {
+            return false;
+        }
+        String className = meta.get("className") != null ? String.valueOf(meta.get("className")) : "";
+        String elementName = meta.get("elementName") != null ? String.valueOf(meta.get("elementName")) : "";
+        if (!className.isBlank() && className.toLowerCase(Locale.ROOT).contains("test")) {
+            if (targetSymbols != null && targetSymbols.stream().anyMatch(s -> className.equalsIgnoreCase(s))) {
+                return true;
+            }
+            if (plan != null && plan.targets().stream().anyMatch(t -> t.owner() != null && t.matchesOwner(meta))) {
+                return true;
+            }
+        }
+        if (!elementName.isBlank() && elementName.toLowerCase(Locale.ROOT).startsWith("test")) {
+            if (targetSymbols != null && targetSymbols.stream().anyMatch(s -> elementName.equalsIgnoreCase(s))) {
+                return true;
+            }
+            return plan != null && plan.targets().stream().anyMatch(t -> t.member() != null && t.matchesMember(meta));
+        }
+        return false;
     }
 
     /**
@@ -1171,16 +1719,43 @@ public class RetrievalReranker implements RerankingStrategy {
             return 0.0;
         }
         Double graphScore = firstFiniteDouble(meta, RetrievalConstants.METADATA_GRAPH_SCORE, "graphScore");
-        Integer edgeTier = firstInteger(meta, "edge_tier", "edgeTier");
+        Integer edgeTier = firstInteger(meta, RetrievalConstants.METADATA_EDGE_TIER, "edgeTier");
         Integer hop = firstInteger(meta, RetrievalConstants.METADATA_GRAPH_HOP, "graph_hop");
         boolean highTierOne = (edgeTier != null)
                 ? (edgeTier == 1)
-                : (hop != null && hop == 1 && graphScore != null && graphScore >= 0.60);
+                : (!hasStructuredGraphEvidence(meta) && hop != null && hop == 1 && graphScore != null && graphScore >= 0.60);
         if (highTierOne && graphScore != null && graphScore > 0.0) {
             return CONSENSUS_PARTIAL_BASE_RATIO
                     + (CONSENSUS_PARTIAL_BONUS_RATIO - CONSENSUS_PARTIAL_BASE_RATIO) * clamp01(graphScore);
         }
         return CONSENSUS_PARTIAL_BASE_RATIO;
+    }
+
+    private static double computeCallSiteProvenanceBonus(Map<String, Object> meta) {
+        if (meta == null) {
+            return 25.0;
+        }
+        var evidence = GraphEvidenceMerger.extractCallSiteEvidence(meta);
+        if (evidence.isEmpty()) {
+            // Backward compatibility for flat ROUTE_CALL_SITE fixtures
+            return 25.0;
+        }
+        if (Boolean.TRUE.equals(meta.get(RetrievalConstants.METADATA_CALL_SITE_DIRECT_ANSWER))
+                || evidence.stream().anyMatch(e -> e.answerClassification()
+                        == com.shravan.jcode_intelligence.model.calls.CallSiteEvidence.AnswerClassification.DIRECT_ANSWER)) {
+            return 25.0;
+        }
+        int bestRank = Integer.MAX_VALUE;
+        for (var ev : evidence) {
+            if (ev.category().rankOrder() < bestRank) {
+                bestRank = ev.category().rankOrder();
+            }
+        }
+        return switch (bestRank) {
+            case 2, 3 -> 12.0; // Unverified INTERFACE_DISPATCH or METHOD_REFERENCE
+            case 4 -> 10.0;    // SPRING_USAGE framework wiring
+            default -> 3.0;    // UNRESOLVED_CANDIDATE supporting hint only
+        };
     }
 
     private static boolean hasOnlyWeakTextBranchRanks(Integer denseRank, Integer sparseRank) {

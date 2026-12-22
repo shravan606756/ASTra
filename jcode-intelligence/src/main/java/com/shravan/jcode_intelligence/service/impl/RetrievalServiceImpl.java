@@ -5,11 +5,13 @@ import com.shravan.jcode_intelligence.config.RetrievalConfig;
 import com.shravan.jcode_intelligence.dto.request.ChatMode;
 import com.shravan.jcode_intelligence.model.QueryIntent;
 import com.shravan.jcode_intelligence.model.RetrievalStrategy;
+import com.shravan.jcode_intelligence.model.StructuralQueryPlan;
 import com.shravan.jcode_intelligence.service.QueryIntentClassifier;
 import com.shravan.jcode_intelligence.service.RetrievalConstants;
 import com.shravan.jcode_intelligence.service.RetrievalReranker;
 import com.shravan.jcode_intelligence.service.RetrievalService;
 import com.shravan.jcode_intelligence.service.RetrievalStrategySelector;
+import com.shravan.jcode_intelligence.service.StructuralQueryPlanner;
 import com.shravan.jcode_intelligence.service.SymbolExtractor;
 import com.shravan.jcode_intelligence.service.reranking.CrossEncoderReranker;
 import com.shravan.jcode_intelligence.service.reranking.RerankingStrategy;
@@ -148,16 +150,32 @@ public class RetrievalServiceImpl implements RetrievalService {
                 ? resolveReranker(rerankingStrategyName)
                 : reranker;
 
+        // Step 1.7: Build immutable StructuralQueryPlan once at request entry
+        StructuralQueryPlan plan = (strategySelector != null)
+                ? strategySelector.preparePlan(query, intent, repositoryId)
+                : null;
+        if (plan == null) {
+            plan = StructuralQueryPlanner.plan(query, intent);
+        }
+
         // Step 2: Execute intent-specific retrieval strategy
         long candidateStartTime = System.currentTimeMillis();
         List<Document> rawDocuments;
         com.shravan.jcode_intelligence.graph.CodeGraphService.GraphRetrievalOutcome graphOutcome = null;
         if (strategySelector != null) {
+            int selectorTopK = candidateInputCap > 0 ? candidateInputCap : topK;
             strategySelector.clearLastGraphOutcome();
-            strategySelector.setRequestedTopKOverride(candidateInputCap > 0 ? candidateInputCap : topK);
+            strategySelector.setRequestedTopKOverride(selectorTopK);
             try {
-                rawDocuments = strategySelector.retrieve(query, intent, repositoryId, effectiveStrategy);
-                graphOutcome = strategySelector.consumeLastGraphOutcome();
+                RetrievalStrategySelector.RetrievalOutcome outcome =
+                        strategySelector.retrieveWithOutcome(plan, repositoryId, effectiveStrategy, selectorTopK);
+                if (outcome != null) {
+                    rawDocuments = outcome.documents();
+                    graphOutcome = outcome.graphOutcome();
+                } else {
+                    rawDocuments = strategySelector.retrieve(query, intent, repositoryId, effectiveStrategy);
+                    graphOutcome = strategySelector.consumeLastGraphOutcome();
+                }
             } finally {
                 strategySelector.clearRequestedTopKOverride();
                 strategySelector.clearLastGraphOutcome();
@@ -215,6 +233,22 @@ public class RetrievalServiceImpl implements RetrievalService {
                     modelInputTokenLimit = ce.getSequenceLength();
                     rerankedPrefix = Math.min(rawDocuments.size(), ce.getMaxCandidates());
                 }
+            } else if (selectedReranker instanceof RetrievalReranker rr) {
+                RetrievalStrategy prevStratOverride = (retrievalConfig != null)
+                        ? retrievalConfig.getEffectiveStrategyOverride()
+                        : null;
+                if (retrievalConfig != null) {
+                    retrievalConfig.setEffectiveStrategyOverride(effectiveStrategy);
+                }
+                try {
+                    ranked = rr.rerank(rawDocuments, plan, targetSymbol, targetSymbols, finalTopK);
+                } finally {
+                    if (retrievalConfig != null) {
+                        retrievalConfig.setEffectiveStrategyOverride(prevStratOverride);
+                    }
+                }
+                actualRerankerName = selectedReranker.name();
+                rerankedPrefix = rawDocuments.size();
             } else {
                 ranked = selectedReranker.rerank(rawDocuments, query, intent, targetSymbol, targetSymbols, finalTopK);
                 actualRerankerName = selectedReranker.name();

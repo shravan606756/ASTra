@@ -7,6 +7,7 @@ import com.shravan.jcode_intelligence.config.RetrievalConfig;
 import com.shravan.jcode_intelligence.config.VectorStoreConfig;
 import com.shravan.jcode_intelligence.model.QueryIntent;
 import com.shravan.jcode_intelligence.model.RetrievalStrategy;
+import com.shravan.jcode_intelligence.model.StructuralQueryPlan;
 import com.shravan.jcode_intelligence.sparse.fusion.ReciprocalRankFusion;
 import com.shravan.jcode_intelligence.sparse.mapper.LuceneDocumentMapper;
 import com.shravan.jcode_intelligence.sparse.query.LuceneQueryBuilder;
@@ -65,6 +66,51 @@ class RetrievalStrategySelectorTest {
                 archBuilder,
                 new ObjectMapper()
         );
+    }
+
+    @Test
+    void scopedAliasMergingPreservesFrozenReferenceAndRejectsIncompatibleGeneration() throws Exception {
+        Map<String, Object> baselineMeta = new LinkedHashMap<>(Map.of(
+                "repositoryId", "repo", "generationId", "gen", "chunkId", "logical",
+                "filePath", "src/main/java/Service.java", "type", "METHOD", "className", "Service",
+                "elementName", "run", "identityKey", "run()"));
+        baselineMeta.put(RetrievalConstants.METADATA_FROZEN_HYBRID_ORDER, 0.75);
+        baselineMeta.put(RetrievalConstants.METADATA_FROZEN_REF_RANK, 2);
+        baselineMeta.put(RetrievalConstants.METADATA_FROZEN_HEURISTIC_SCORE, 85.0);
+        baselineMeta.put(RetrievalConstants.METADATA_OWNER_CONTEXT, "Service context");
+        baselineMeta.put(RetrievalConstants.METADATA_DENSE_SCORE, 0.7);
+        Document baseline = new Document("physical-baseline", "void run() {}", baselineMeta);
+        Map<String, Object> incomingMeta = new LinkedHashMap<>(baselineMeta);
+        incomingMeta.remove(RetrievalConstants.METADATA_OWNER_CONTEXT);
+        incomingMeta.put(RetrievalConstants.METADATA_FROZEN_REF_RANK, 99);
+        incomingMeta.put(RetrievalConstants.METADATA_DENSE_SCORE, 0.99);
+        incomingMeta.put(RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_GRAPH));
+        var path = com.shravan.jcode_intelligence.graph.GraphPath.of("seed", "EXPLICIT", 1, "gen",
+                List.of(new com.shravan.jcode_intelligence.graph.GraphPathStep("edge",
+                        com.shravan.jcode_intelligence.graph.GraphEdgeKind.CALLS, "OUTGOING", "DIRECT", 1, 0.9,
+                        "seed", "physical-graph", "Anchor.entry", "Service.run")), 0.8, 0.85);
+        GraphEvidenceMerger.applyTraversalHit(incomingMeta, new com.shravan.jcode_intelligence.graph.GraphTraversalHit(
+                "physical-graph", 0.8, 1, null, null, List.of(path), path.pathConfidence(), 1, "gen"));
+        Document alias = new Document("physical-graph", "void run() {}", incomingMeta);
+        Method merge = RetrievalStrategySelector.class.getDeclaredMethod("mergeDuplicatePreservingFrozenRef", Document.class, Document.class);
+        merge.setAccessible(true);
+        Document merged = (Document) merge.invoke(selector, baseline, alias);
+        assertEquals("physical-baseline", merged.getId());
+        assertEquals(2, merged.getMetadata().get(RetrievalConstants.METADATA_FROZEN_REF_RANK));
+        assertEquals(0.75, merged.getMetadata().get(RetrievalConstants.METADATA_FROZEN_HYBRID_ORDER));
+        assertEquals("Service context", merged.getMetadata().get(RetrievalConstants.METADATA_OWNER_CONTEXT));
+        assertEquals(List.of(path), GraphEvidenceMerger.extractPaths(merged.getMetadata()));
+        assertEquals(1, merged.getMetadata().get(RetrievalConstants.METADATA_EDGE_TIER));
+        incomingMeta.put("generationId", "different");
+        Document rejected = (Document) merge.invoke(selector, baseline, alias.mutate().metadata(incomingMeta).build());
+        assertEquals(0.7, rejected.getMetadata().get(RetrievalConstants.METADATA_DENSE_SCORE));
+        assertTrue(GraphEvidenceMerger.extractPaths(rejected.getMetadata()).isEmpty());
+        assertFalse(rejected.getMetadata().containsKey(RetrievalConstants.METADATA_RETRIEVAL_ROUTES));
+        incomingMeta.remove("generationId");
+        Document unscoped = (Document) merge.invoke(selector, baseline, alias.mutate().metadata(incomingMeta).build());
+        assertEquals(0.7, unscoped.getMetadata().get(RetrievalConstants.METADATA_DENSE_SCORE));
+        assertTrue(GraphEvidenceMerger.extractPaths(unscoped.getMetadata()).isEmpty());
+        assertFalse(unscoped.getMetadata().containsKey(RetrievalConstants.METADATA_RETRIEVAL_ROUTES));
     }
 
     @Test
@@ -2897,6 +2943,1012 @@ class RetrievalStrategySelectorTest {
             org.mockito.Mockito.verifyNoInteractions(emptyGraphStore);
         } finally {
             emptyCallSites.close();
+        }
+    }
+
+    @Test
+    @DisplayName("preparePlan binds lowercase members only when named owner declarations support them, counts distinct declarations, and ranks exact overloads first")
+    void testPreparePlanLowercaseMembersDistinctCountsAndQualifiedOverloadLookup() {
+        String repoId = "plan-repo";
+        Document lppSetup = new Document("lpp-setup", "void setup(Node n) {}", Map.of(
+                "repositoryId", repoId, "type", "METHOD",
+                "packageName", "com.github.javaparser.printer.lexicalpreservation",
+                "className", "LexicalPreservingPrinter", "elementName", "setup", "methodName", "setup",
+                "identityKey", "setup(com.github.javaparser.ast.Node)",
+                "filePath", "src/main/java/com/github/javaparser/printer/lexicalpreservation/LexicalPreservingPrinter.java"));
+        Document lppPrint = new Document("lpp-print", "String print(Node n) {}", Map.of(
+                "repositoryId", repoId, "type", "METHOD",
+                "packageName", "com.github.javaparser.printer.lexicalpreservation",
+                "className", "LexicalPreservingPrinter", "elementName", "print", "methodName", "print",
+                "identityKey", "print(com.github.javaparser.ast.Node)",
+                "filePath", "src/main/java/com/github/javaparser/printer/lexicalpreservation/LexicalPreservingPrinter.java"));
+        Document parseString = new Document("jp-parse-str", "ParseResult parse(String code) {}", Map.of(
+                "repositoryId", repoId, "type", "METHOD",
+                "className", "JavaParser", "elementName", "parse", "methodName", "parse",
+                "identityKey", "parse(java.lang.String)",
+                "filePath", "src/main/java/com/github/javaparser/JavaParser.java"));
+        Document parseReader = new Document("jp-parse-reader", "ParseResult parse(Reader r) {}", Map.of(
+                "repositoryId", repoId, "type", "METHOD",
+                "className", "JavaParser", "elementName", "parse", "methodName", "parse",
+                "identityKey", "parse(java.io.Reader)",
+                "filePath", "src/main/java/com/github/javaparser/JavaParser.java"));
+
+        TestJdbcTemplate planJdbc = new TestJdbcTemplate() {
+            @Override
+            @SuppressWarnings("unchecked")
+            public <T> List<T> query(String sql, Object[] args, RowMapper<T> rowMapper) {
+                if (sql.contains("LexicalPreservingPrinter") || (args != null && args.length > 1
+                        && ("LexicalPreservingPrinter".equals(args[0]) || "LexicalPreservingPrinter".equals(args[1])))) {
+                    return (List<T>) List.of(lppSetup, lppPrint);
+                }
+                if (args != null && args.length > 2 && "JavaParser".equals(args[1])) {
+                    // Return wrong overload first to verify in-memory overload ranking
+                    return (List<T>) List.of(parseReader, parseString);
+                }
+                return List.of();
+            }
+
+            @Override
+            public <T> T queryForObject(String sql, Class<T> requiredType, Object... args) {
+                if (sql.contains("DISTINCT metadata->>'className'") && requiredType == Integer.class
+                        && args != null && args.length >= 2 && "get".equals(args[1])) {
+                    return requiredType.cast(42);
+                }
+                return null;
+            }
+        };
+
+        RetrievalConfig rc = new RetrievalConfig();
+        rc.setGraphEnabled(true);
+        rc.setCallSitesEnabled(true);
+        // Explicit 0.0 for RELATIONSHIP must keep activation OFF without breaking call-site lookups
+        rc.setRelationshipGraphWeight(0.0);
+
+        com.shravan.jcode_intelligence.sparse.store.CallSiteIndexStore mockCallSites =
+                mock(com.shravan.jcode_intelligence.sparse.store.CallSiteIndexStore.class);
+        when(mockCallSites.inspectRepository(repoId)).thenReturn(
+                new com.shravan.jcode_intelligence.sparse.store.CallSiteIndexStore.IndexInspection(
+                        com.shravan.jcode_intelligence.sparse.store.CallSiteIndexStore.IndexStatus.READY,
+                        repoId, "g1", "cs1", 1, "rev", 1, "ready"));
+        when(mockCallSites.search(org.mockito.ArgumentMatchers.eq(repoId), any(), org.mockito.ArgumentMatchers.anyInt()))
+                .thenReturn(com.shravan.jcode_intelligence.sparse.store.CallSiteIndexStore.SearchResult.unavailable(
+                        null,
+                        new com.shravan.jcode_intelligence.sparse.store.CallSiteIndexStore.IndexInspection(
+                                com.shravan.jcode_intelligence.sparse.store.CallSiteIndexStore.IndexStatus.READY,
+                                repoId, "g1", "cs1", 1, "rev", 1, "ready")));
+        com.shravan.jcode_intelligence.graph.CodeGraphService mockGraph =
+                mock(com.shravan.jcode_intelligence.graph.CodeGraphService.class);
+
+        RetrievalStrategySelector sel = new RetrievalStrategySelector(
+                testVectorStore, planJdbc, symbolExtractor, config, archBuilder,
+                new ObjectMapper(), Runnable::run, null, new ReciprocalRankFusion(rc),
+                rc, null, null, mockCallSites, mockGraph);
+
+        // 1. Lowercase operations (setup, print) bound to named owner LexicalPreservingPrinter; unrelated lowercase words ignored
+        var boundPlan = sel.preparePlan(
+                "How do LexicalPreservingPrinter setup and print modify formatting?",
+                QueryIntent.RELATIONSHIP, repoId);
+        assertTrue(boundPlan.targets().stream().anyMatch(t ->
+                "LexicalPreservingPrinter".equals(t.owner()) && "setup".equals(t.member())));
+        assertTrue(boundPlan.targets().stream().anyMatch(t ->
+                "LexicalPreservingPrinter".equals(t.owner()) && "print".equals(t.member())));
+        assertFalse(boundPlan.targets().stream().anyMatch(t -> "modify".equals(t.member())));
+
+        // 2. Unqualified generic member frequency query counts distinct declarations
+        var freqPlan = sel.preparePlan("Who calls get()?", QueryIntent.RELATIONSHIP, repoId);
+        assertEquals(42, freqPlan.declarationCounts().get("get"));
+
+        // 3. OFF activation via explicit 0.0 weight preserves call-site lookups and skips graph expansion
+        sel.retrieveWithOutcome("Who calls JavaParser.parse(String)?", QueryIntent.RELATIONSHIP, repoId, RetrievalStrategy.HYBRID);
+        org.mockito.Mockito.verify(mockCallSites, org.mockito.Mockito.times(1)).inspectRepository(repoId);
+        org.mockito.Mockito.verify(mockGraph, org.mockito.Mockito.never()).expandConnectedNodes(any(), any(), any(), any());
+
+        // 4. Qualified lookup keeps other overloads as ordinary alternatives, with the matching signature first.
+        var overloadPlan = sel.preparePlan("How does JavaParser.parse(String) work?", QueryIntent.METHOD, repoId);
+        var branchMetrics = sel.retrieveWithBranchMetrics(overloadPlan, repoId, RetrievalStrategy.DENSE, -1.0, 10);
+        assertEquals(2, branchMetrics.sqlCandidates().size());
+        assertEquals("jp-parse-str", branchMetrics.sqlCandidates().get(0).getId());
+        assertEquals("jp-parse-reader", branchMetrics.sqlCandidates().get(1).getId());
+        var overloadFrontier = RetrievalStrategySelector.buildWeightedSeedFrontier(overloadPlan,
+                List.of(parseReader, parseString), List.of(), List.of(), false);
+        var missingFrontier = RetrievalStrategySelector.buildWeightedSeedFrontier(overloadPlan,
+                List.of(parseReader), java.util.stream.IntStream.range(0, 20)
+                        .mapToObj(i -> new Document("noise-" + i, "noise", Map.of("className", "Noise" + i, "type", "METHOD", "elementName", "noise"))).toList(),
+                List.of(), true);
+        assertTrue(missingFrontier.seeds().size() <= 8);
+        assertTrue(missingFrontier.seeds().stream().anyMatch(seed -> "JavaParser.parse(String)".equals(seed.symbol())
+                && seed.nodeId() == null));
+        var exact = overloadFrontier.seeds().stream().filter(seed -> seed.nodeId().equals("jp-parse-str")).findFirst().orElseThrow();
+        assertEquals(com.shravan.jcode_intelligence.graph.WeightedGraphSeed.SeedOrigin.EXACT_QUALIFIED_DECLARATION, exact.origin());
+        assertTrue(overloadFrontier.seeds().stream().filter(seed -> seed.nodeId().equals("jp-parse-reader"))
+                .noneMatch(seed -> seed.origin() == com.shravan.jcode_intelligence.graph.WeightedGraphSeed.SeedOrigin.EXACT_QUALIFIED_DECLARATION));
+    }
+
+    @Test
+    @DisplayName("preparePlan skips DB queries for plain prose, owner-only localization, and already-qualified Owner.member queries and deduplicates repeated unqualified counts")
+    void testPreparePlanDbQueryGuardsAndDeduplication() {
+        String repoId = "plan-guard-repo";
+        java.util.concurrent.atomic.AtomicInteger queryListCalls = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.atomic.AtomicInteger queryObjectCalls = new java.util.concurrent.atomic.AtomicInteger();
+
+        TestJdbcTemplate countingJdbc = new TestJdbcTemplate() {
+            @Override
+            public <T> List<T> query(String sql, Object[] args, RowMapper<T> rowMapper) {
+                queryListCalls.incrementAndGet();
+                return List.of();
+            }
+
+            @Override
+            public <T> T queryForObject(String sql, Class<T> requiredType, Object... args) {
+                queryObjectCalls.incrementAndGet();
+                return requiredType == Integer.class ? requiredType.cast(7) : null;
+            }
+        };
+
+        RetrievalConfig rc = new RetrievalConfig();
+        RetrievalStrategySelector sel = new RetrievalStrategySelector(
+                testVectorStore, countingJdbc, symbolExtractor, config, archBuilder,
+                new ObjectMapper(), Runnable::run, null, new ReciprocalRankFusion(rc), rc);
+
+        // 1. Plain prose query -> 0 DB queries
+        sel.preparePlan("How does dependency injection work?", QueryIntent.UNKNOWN, repoId);
+        assertEquals(0, queryListCalls.get(), "Plain prose must not trigger owner declaration query");
+        assertEquals(0, queryObjectCalls.get(), "Plain prose must not trigger unqualified count query");
+
+        // 2. Owner-only type localization / package-qualified owner -> 0 DB queries
+        sel.preparePlan("Explain com.github.javaparser.JavaParser class responsibilities", QueryIntent.CLASS, repoId);
+        assertEquals(0, queryListCalls.get(), "Owner-only type localization must not trigger owner declaration query");
+        assertEquals(0, queryObjectCalls.get(), "Owner-only type localization must not trigger count query");
+
+        // 3. Already-qualified Owner.member query -> 0 DB queries in preparePlan
+        sel.preparePlan("Who calls JavaParser.parse(String) and LexicalPreservingPrinter.setup?", QueryIntent.RELATIONSHIP, repoId);
+        assertEquals(0, queryListCalls.get(), "Already-qualified Owner.member must not re-query owner declarations");
+        assertEquals(0, queryObjectCalls.get(), "Already-qualified Owner.member must not trigger unqualified count query");
+
+        // 4. Repeated unqualified member overloads (foo(int), foo(long)) -> deduplicated to 1 count query
+        var repeatedPlan = sel.preparePlan("Who calls foo(int) and foo(long)?", QueryIntent.RELATIONSHIP, repoId);
+        assertEquals(0, queryListCalls.get(), "Unqualified members with no named owner must not trigger owner lookup");
+        assertEquals(1, queryObjectCalls.get(), "Repeated unqualified member 'foo' must issue exactly one count query");
+        assertEquals(7, repeatedPlan.declarationCounts().get("foo"));
+    }
+
+    @Test
+    @DisplayName("Pass 2: Weighted seed frontier orders origins, deduplicates before budgeting, reserves target coverage, and never seeds unresolved call sites")
+    void testPass2WeightedSeedFrontierOrderingCapsAndUnresolvedRejection() {
+        var plan = new com.shravan.jcode_intelligence.model.StructuralQueryPlan(
+                "How do LexicalPreservingPrinter.setup and ConcreteSyntaxModel.output interact?",
+                QueryIntent.WORKFLOW,
+                List.of(
+                        new com.shravan.jcode_intelligence.model.QualifiedTarget(
+                                "LexicalPreservingPrinter", "setup", com.shravan.jcode_intelligence.model.QualifiedTarget.EntityKind.METHOD, null),
+                        new com.shravan.jcode_intelligence.model.QualifiedTarget(
+                                "ConcreteSyntaxModel", "output", com.shravan.jcode_intelligence.model.QualifiedTarget.EntityKind.METHOD, null)),
+                List.of(),
+                Map.of());
+
+        Document exactA = Document.builder().id("exact-a").text("void setup() {}").metadata(Map.of(
+                "className", "LexicalPreservingPrinter", "elementName", "setup", "type", "METHOD",
+                RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_METADATA))).build();
+        Document consensusDoc = Document.builder().id("consensus-b").text("void assist() {}").metadata(Map.of(
+                "className", "ConsensusHelper", "elementName", "assist", "type", "METHOD",
+                RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_VECTOR))).build();
+        Document verifiedCallSite = Document.builder().id("cs-verified").text("void caller() {}").metadata(Map.of(
+                "className", "Client", "elementName", "caller", "type", "METHOD",
+                RetrievalConstants.METADATA_CALL_SITE_DIRECT_ANSWER, Boolean.TRUE,
+                RetrievalConstants.METADATA_CALL_SITE_UNRESOLVED_ONLY, Boolean.FALSE,
+                RetrievalConstants.METADATA_CALL_SITE_EVIDENCE, List.of(new com.shravan.jcode_intelligence.model.calls.CallSiteEvidence(
+                        com.shravan.jcode_intelligence.model.calls.CallSiteEvidence.CallSiteCategory.CONFIRMED_CALL,
+                        com.shravan.jcode_intelligence.model.calls.CallSiteEvidence.AnswerClassification.DIRECT_ANSWER,
+                        "LexicalPreservingPrinter.setup", "LexicalPreservingPrinter", "setup", "cs-verified",
+                        "Client", "caller", "Client.java", 1, true, true, "DIRECT")),
+                RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_CALL_SITE))).build();
+        Document unresolvedCallSite = Document.builder().id("cs-unresolved-only").text("void guess() {}").metadata(Map.of(
+                "className", "Noise", "elementName", "guess", "type", "METHOD",
+                RetrievalConstants.METADATA_CALL_SITE_UNRESOLVED_ONLY, Boolean.TRUE,
+                RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_CALL_SITE))).build();
+        Document singleBranch = Document.builder().id("single-text").text("void other() {}").metadata(Map.of(
+                "className", "Other", "elementName", "other", "type", "METHOD",
+                RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_SPARSE))).build();
+
+        // Duplicate exact-a in extraSeeds and denseDocs must be deduplicated BEFORE budget counting
+        var frontier = RetrievalStrategySelector.buildWeightedSeedFrontier(
+                plan,
+                List.of(exactA, unresolvedCallSite, verifiedCallSite),
+                List.of(exactA, consensusDoc, singleBranch),
+                List.of(consensusDoc),
+                false);
+
+        List<String> seedIds = frontier.seeds().stream().map(com.shravan.jcode_intelligence.graph.WeightedGraphSeed::seedKey).toList();
+        assertFalse(seedIds.contains("cs-unresolved-only"),
+                "Unresolved-only call-site candidate must NEVER seed graph expansion: " + seedIds);
+        assertEquals(1, seedIds.stream().filter("exact-a"::equals).count(), "Duplicate canonical seed must be deduplicated");
+        assertTrue(frontier.explicitAnchorIds().contains("exact-a"));
+
+        var exactSeed = frontier.seeds().stream().filter(s -> "exact-a".equals(s.seedKey())).findFirst().orElseThrow();
+        var consensusSeed = frontier.seeds().stream().filter(s -> "consensus-b".equals(s.seedKey())).findFirst().orElseThrow();
+        var callSiteSeed = frontier.seeds().stream().filter(s -> "cs-verified".equals(s.seedKey())).findFirst().orElseThrow();
+        var singleSeed = frontier.seeds().stream().filter(s -> "single-text".equals(s.seedKey())).findFirst().orElseThrow();
+
+        assertEquals(com.shravan.jcode_intelligence.graph.WeightedGraphSeed.SeedOrigin.EXACT_QUALIFIED_DECLARATION, exactSeed.origin());
+        assertEquals(com.shravan.jcode_intelligence.graph.WeightedGraphSeed.SeedOrigin.DENSE_SPARSE_CONSENSUS, consensusSeed.origin());
+        assertTrue(exactSeed.weight() > consensusSeed.weight());
+        assertTrue(consensusSeed.weight() > callSiteSeed.weight());
+        assertTrue(callSiteSeed.weight() > singleSeed.weight());
+    }
+
+    @Test
+    @DisplayName("Pass 2: Categorized call-site admission protects qualified multi-target quota, merges chunk+parent occurrences, and preserves OFF graph isolation")
+    void testPass2CategorizedCallSiteQuotaFairnessAndGraphOff() throws Exception {
+        java.nio.file.Path csDir = java.nio.file.Files.createTempDirectory("cs-quota-test");
+        String repoId = "cs-fair-repo";
+        LuceneGenerationStore lucene = mock(LuceneGenerationStore.class);
+        when(lucene.getCurrentGeneration(repoId)).thenReturn(Optional.of("sg1"));
+        when(lucene.isGenerationReady(repoId)).thenReturn(true);
+
+        com.shravan.jcode_intelligence.sparse.store.CallSiteIndexStore store =
+                new com.shravan.jcode_intelligence.sparse.store.CallSiteIndexStore(csDir, lucene);
+        var staging = store.stageGeneration(repoId, "csg1", "sg1", "rev1");
+        List<com.shravan.jcode_intelligence.model.calls.CallSiteRecord> records = new ArrayList<>();
+        // Target 1: A.alpha(String) -> 15 confirmed callers
+        for (int i = 1; i <= 15; i++) {
+            records.add(new com.shravan.jcode_intelligence.model.calls.CallSiteRecord(
+                    com.shravan.jcode_intelligence.model.calls.CallSiteRecord.ENTRY_CALL_SITE,
+                    com.shravan.jcode_intelligence.model.calls.CallKind.METHOD_CALL,
+                    repoId, staging.getGenerationId(), "rev1", "CallerA" + i + ".java", i, 1, 20,
+                    "com.acme", "CallerA" + i, "run", "run()", "chunk-A-" + i,
+                    false, false, "a.alpha(s)", "alpha", "com.acme.A", "A", "alpha(java.lang.String)",
+                    List.of("String"), List.of("java.lang.String"), 1, false, true, "DIRECT",
+                    "a", "A", "com.acme.A", null, null, false, List.of(), List.of()));
+        }
+        // Target 2: B.beta(int) -> 15 confirmed callers
+        for (int i = 1; i <= 15; i++) {
+            records.add(new com.shravan.jcode_intelligence.model.calls.CallSiteRecord(
+                    com.shravan.jcode_intelligence.model.calls.CallSiteRecord.ENTRY_CALL_SITE,
+                    com.shravan.jcode_intelligence.model.calls.CallKind.METHOD_CALL,
+                    repoId, staging.getGenerationId(), "rev1", "CallerB" + i + ".java", i, 1, 20,
+                    "com.acme", "CallerB" + i, "exec", "exec()", "chunk-B-" + i,
+                    false, false, "b.beta(1)", "beta", "com.acme.B", "B", "beta(int)",
+                    List.of("int"), List.of("int"), 1, false, true, "DIRECT",
+                    "b", "B", "com.acme.B", null, null, false, List.of(), List.of()));
+        }
+        // Also emit a fragment + parent callable occurrence on chunk-A-1 via UNRESOLVED fallback method "generic()"
+        records.add(new com.shravan.jcode_intelligence.model.calls.CallSiteRecord(
+                com.shravan.jcode_intelligence.model.calls.CallSiteRecord.ENTRY_CALL_SITE,
+                com.shravan.jcode_intelligence.model.calls.CallKind.UNRESOLVED_CALL,
+                repoId, staging.getGenerationId(), "rev1", "GenericFallback.java", 99, 90, 110,
+                "com.acme", "GenericFallback", "doWork", "doWork()", "chunk-unresolved-fallback",
+                false, false, "generic()", "generic", null, null, null,
+                List.of(), List.of(), 0, false, false, "UNRESOLVED",
+                null, null, null, null, null, false, List.of(), List.of()));
+        store.addRecords(staging, records);
+        store.publishGeneration(staging);
+
+        try {
+            when(lucene.lookupByChunkIds(org.mockito.ArgumentMatchers.eq(repoId), any())).thenAnswer(inv -> {
+                List<String> chunkIds = inv.getArgument(1);
+                List<Document> docs = new ArrayList<>();
+                for (String cid : chunkIds) {
+                    docs.add(Document.builder().id("doc-" + cid).text("void call() {}").metadata(Map.of(
+                            "repositoryId", repoId, "type", "METHOD", "chunkId", cid,
+                            "parentCallableId", "chunk-A-1".equals(cid) ? "chunk-B-1" : cid,
+                            "filePath", "src/main/java/com/acme/" + cid + ".java",
+                            "startLine", 1, "endLine", 20,
+                            "className", cid, "elementName", "call_" + cid)).build());
+                }
+                return docs;
+            });
+
+            RetrievalConfig rc = new RetrievalConfig();
+            rc.setGraphEnabled(true);
+            rc.setCallSitesEnabled(true);
+            rc.setRelationshipGraphWeight(0.0); // GraphActivation.OFF while keeping CallSites enabled
+
+            com.shravan.jcode_intelligence.graph.CodeGraphService mockGraph =
+                    mock(com.shravan.jcode_intelligence.graph.CodeGraphService.class);
+
+            RetrievalStrategySelector sel = new RetrievalStrategySelector(
+                    testVectorStore, testJdbcTemplate, symbolExtractor, config, archBuilder,
+                    new ObjectMapper(), Runnable::run, lucene, new ReciprocalRankFusion(rc),
+                    rc, null, null, store, mockGraph);
+
+            var outcome = sel.retrieveWithOutcome(
+                    "Who calls A.alpha(String) and B.beta(int)?",
+                    QueryIntent.RELATIONSHIP, repoId, RetrievalStrategy.HYBRID, 10);
+
+            org.mockito.Mockito.verify(mockGraph, org.mockito.Mockito.never()).expandConnectedNodes(any(), any(), any(), any());
+            org.mockito.Mockito.verify(mockGraph, org.mockito.Mockito.never()).expandConnectedNodesWithFrontier(any(), any(), any(), any());
+            List<String> docIds = outcome.documents().stream().map(Document::getId).toList();
+            long countA = docIds.stream().filter(id -> id.startsWith("doc-chunk-A-")).count();
+            long countB = docIds.stream().filter(id -> id.startsWith("doc-chunk-B-")).count();
+            assertTrue(countA >= 10 && countB >= 10,
+                    "Fair quota distribution must protect both A.alpha and B.beta without starvation: A=" + countA + ", B=" + countB);
+            assertFalse(docIds.contains("doc-chunk-unresolved-fallback"),
+                    "Unresolved generic fallback must not steal reserved qualified quota");
+
+            Document docA1 = outcome.documents().stream().filter(d -> "doc-chunk-A-1".equals(d.getId())).findFirst().orElseThrow();
+            var evidence = GraphEvidenceMerger.extractCallSiteEvidence(docA1.getMetadata());
+            assertTrue(evidence.size() >= 2,
+                    "Caller chunk linked via parentCallableId must merge distinct CallSiteEvidence occurrences: " + evidence);
+            assertEquals(Boolean.TRUE, docA1.getMetadata().get(RetrievalConstants.METADATA_CALL_SITE_DIRECT_ANSWER));
+        } finally {
+            store.close();
+            java.nio.file.Files.walk(csDir)
+                    .sorted(Comparator.reverseOrder())
+                    .forEach(p -> p.toFile().delete());
+        }
+    }
+
+    @Test
+    @DisplayName("STRUCTURED joint pool freezes 2-list text reference bounds, protects baseline hits, reserves bounded graph slots, and inlines owner context")
+    void testStructuredJointPoolFreezesReferenceAndReservesBoundedSlots() {
+        TestLuceneStore lucene = new TestLuceneStore(new RetrievalConfig());
+        List<Document> dense = new ArrayList<>();
+        List<Document> sparse = new ArrayList<>();
+        for (int i = 1; i <= 8; i++) {
+            String docId = UUID.nameUUIDFromBytes(("doc-" + i).getBytes()).toString();
+            Document d = new Document(docId, "void method" + i + "() {}", Map.of(
+                    "chunkId", "chunk-" + i,
+                    "type", "METHOD",
+                    "className", "Cls" + i,
+                    "elementName", "method" + i,
+                    "filePath", "src/main/java/com/acme/Cls" + i + ".java"));
+            dense.add(d.mutate().score(0.95 - i * 0.05).build());
+            sparse.add(d);
+        }
+        testVectorStore.defaultSearchResults = dense;
+        lucene.defaultSearchResults = sparse;
+
+        // Owner parent chunk returned when looking up missing parentChunkId for graph-only method
+        String ownerChunkId = "owner-cls-99";
+        testJdbcTemplate.parentResponses.put(ownerChunkId, new Document("owner-doc-99", "class GraphOwner {}", Map.of(
+                "chunkId", ownerChunkId,
+                "type", "CLASS",
+                "packageName", "com.acme",
+                "className", "GraphOwner",
+                "signature", "public class GraphOwner")));
+
+        // Verified graph-only node + unverified missing-tier graph-only node
+        String verifiedGraphId = UUID.nameUUIDFromBytes("graph-verified-1".getBytes()).toString();
+        String unverifiedGraphId = UUID.nameUUIDFromBytes("graph-unverified-2".getBytes()).toString();
+        testJdbcTemplate.defaultTypeResponse = List.of();
+        com.shravan.jcode_intelligence.graph.GraphPath pVerified = com.shravan.jcode_intelligence.graph.GraphPath.of(
+                dense.get(0).getId(), "EXPLICIT", 1.0, "test_gen",
+                List.of(new com.shravan.jcode_intelligence.graph.GraphPathStep(
+                        "e-1", com.shravan.jcode_intelligence.graph.GraphEdgeKind.CALLS, "INCOMING", "SYMBOL",
+                        1, 0.90, verifiedGraphId, dense.get(0).getId(), "GraphOwner.discovered", "Cls1.method1")),
+                0.85, 0.85);
+        com.shravan.jcode_intelligence.graph.GraphPath pUnverified = com.shravan.jcode_intelligence.graph.GraphPath.of(
+                dense.get(0).getId(), "EXPLICIT", 1.0, "test_gen",
+                List.of(new com.shravan.jcode_intelligence.graph.GraphPathStep(
+                        "e-2", com.shravan.jcode_intelligence.graph.GraphEdgeKind.CALLS, "INCOMING", "HEURISTIC",
+                        null, 0.95, unverifiedGraphId, dense.get(0).getId(), "Bad.guess", "Cls1.method1")),
+                0.95, 0.85);
+
+        com.shravan.jcode_intelligence.graph.CodeGraphService mockGraph =
+                mock(com.shravan.jcode_intelligence.graph.CodeGraphService.class);
+        when(mockGraph.expandConnectedNodes(any(), any(), any(), any())).thenReturn(
+                new com.shravan.jcode_intelligence.graph.CodeGraphService.GraphRetrievalOutcome(
+                        com.shravan.jcode_intelligence.graph.GraphCoherenceResult.coherent("test_gen", "test_gen"),
+                        List.of(verifiedGraphId, unverifiedGraphId),
+                        List.of(
+                                new com.shravan.jcode_intelligence.graph.GraphTraversalHit(
+                                        verifiedGraphId, 0.85, 1, null, null, List.of(pVerified), pVerified.pathConfidence(), 1, "test_gen"),
+                                new com.shravan.jcode_intelligence.graph.GraphTraversalHit(
+                                        unverifiedGraphId, 0.95, 1, null, null, List.of(pUnverified), pUnverified.pathConfidence(), null, "test_gen"))));
+
+        JdbcTemplate graphJdbc = new TestJdbcTemplate() {
+            {
+                parentResponses.put(ownerChunkId, testJdbcTemplate.parentResponses.get(ownerChunkId));
+            }
+            @Override
+            @SuppressWarnings("unchecked")
+            public <T> List<T> query(String sql, Object[] args, RowMapper<T> rowMapper) {
+                if (sql.contains("id = ANY (?::uuid[])")) {
+                    Document gDocVerified = new Document(verifiedGraphId, "void discovered() {}", Map.of(
+                            "chunkId", "chunk-g1",
+                            "parentChunkId", ownerChunkId,
+                            "type", "METHOD",
+                            "className", "GraphOwner",
+                            "elementName", "discovered",
+                            "filePath", "src/main/java/com/acme/GraphOwner.java"));
+                    Document gDocUnverified = new Document(unverifiedGraphId, "void guess() {}", Map.of(
+                            "chunkId", "chunk-g2",
+                            "type", "METHOD",
+                            "className", "Bad",
+                            "elementName", "guess",
+                            "filePath", "src/main/java/com/acme/Bad.java"));
+                    return (List<T>) List.of(gDocVerified, gDocUnverified);
+                }
+                return super.query(sql, args, rowMapper);
+            }
+        };
+
+        RetrievalConfig rc = new RetrievalConfig();
+        rc.setGraphEnabled(true);
+        rc.setHeuristicRankingMode(RetrievalConfig.HeuristicRankingMode.STRUCTURED);
+        IntentRetrievalConfig localConfig = new IntentRetrievalConfig();
+        localConfig.setRelationshipTopK(4); // rawTopK = 4 * 2 = 8
+
+        RetrievalStrategySelector sel = new RetrievalStrategySelector(
+                testVectorStore, graphJdbc, new SymbolExtractor(), localConfig, archBuilder,
+                new ObjectMapper(), Runnable::run, lucene, new ReciprocalRankFusion(rc),
+                rc, null, null, null, mockGraph);
+
+        var outcome = sel.retrieveWithOutcome(
+                "Who calls Cls1.method1()?", QueryIntent.RELATIONSHIP, "repo-struct", RetrievalStrategy.HYBRID, 8);
+        List<Document> docs = outcome.documents();
+        assertTrue(docs.size() <= 8, "Joint pool must strictly stay within poolCap=8, got " + docs.size());
+        List<String> docIds = docs.stream().map(Document::getId).toList();
+        assertTrue(docIds.contains(dense.get(0).getId()), "Leading baseline hit must be protected");
+        assertTrue(docIds.contains(dense.get(3).getId()), "First half of baseline hits must be protected");
+        assertTrue(docIds.contains(verifiedGraphId), "Verified tier-1 graph hit must occupy reserved slot");
+        assertFalse(docIds.contains(unverifiedGraphId), "Missing-tier graph hit must be excluded from reserved slots");
+        assertNotNull(docs.get(0).getMetadata().get(RetrievalConstants.METADATA_FROZEN_TEXT_NORM));
+        assertEquals(1, docs.get(0).getMetadata().get(RetrievalConstants.METADATA_FROZEN_REF_RANK));
+
+        Document verifiedDoc = docs.stream().filter(d -> verifiedGraphId.equals(d.getId())).findFirst().orElseThrow();
+        String ownerCtx = String.valueOf(verifiedDoc.getMetadata().get(RetrievalConstants.METADATA_OWNER_CONTEXT));
+        assertTrue(ownerCtx.contains("com.acme.GraphOwner"),
+                "Graph-only method must carry inline ownerContext instead of adding a parent doc slot: " + ownerCtx);
+        assertFalse(docIds.contains("owner-doc-99"),
+                "Standalone parent document must not consume a ranked slot when inlined as ownerContext");
+
+        // Distinct clauses execute distinct traversal policies under the original joint budget.
+        var singleCaptor = org.mockito.ArgumentCaptor.forClass(com.shravan.jcode_intelligence.graph.GraphTraversalOptions.class);
+        org.mockito.Mockito.verify(mockGraph).expandConnectedNodes(any(), any(), any(), singleCaptor.capture());
+        org.mockito.Mockito.clearInvocations(mockGraph);
+        sel.retrieveWithOutcome("Who calls Cls1.method1() and which classes implement Worker?",
+                QueryIntent.RELATIONSHIP, "repo-struct", RetrievalStrategy.HYBRID, 8);
+        var optionsCaptor = org.mockito.ArgumentCaptor.forClass(com.shravan.jcode_intelligence.graph.GraphTraversalOptions.class);
+        org.mockito.Mockito.verify(mockGraph, org.mockito.Mockito.times(2))
+                .expandConnectedNodes(any(), any(), any(), optionsCaptor.capture());
+        var options = optionsCaptor.getAllValues();
+        assertEquals(Set.of(com.shravan.jcode_intelligence.graph.EdgeTraversalProfile.TraversalRelationPolicy.CALLERS_INCOMING,
+                        com.shravan.jcode_intelligence.graph.EdgeTraversalProfile.TraversalRelationPolicy.IMPLEMENTATIONS_INCOMING),
+                options.stream().map(com.shravan.jcode_intelligence.graph.GraphTraversalOptions::relationPolicy).collect(java.util.stream.Collectors.toSet()));
+        assertTrue(options.stream().mapToInt(com.shravan.jcode_intelligence.graph.GraphTraversalOptions::maxCandidates).sum() <= singleCaptor.getValue().maxCandidates());
+        assertTrue(options.stream().mapToInt(com.shravan.jcode_intelligence.graph.GraphTraversalOptions::maxVisitedNodes).sum() <= rc.getGraphMaxVisitedNodes());
+    }
+
+    @Test
+    @DisplayName("Graph-disabled parity across all nine intents and unavailable/degraded graph fallback between LEGACY and STRUCTURED")
+    void testGraphDisabledAndUnavailableFallbackParityAcrossAllIntents() {
+        TestLuceneStore lucene = new TestLuceneStore(new RetrievalConfig());
+        List<Document> dense = new ArrayList<>();
+        List<Document> sparse = new ArrayList<>();
+        for (int i = 1; i <= 12; i++) {
+            String docId = UUID.nameUUIDFromBytes(("parity-" + i).getBytes()).toString();
+            Document d = new Document(docId, "void work" + i + "() {}", Map.of(
+                    "chunkId", "p-chunk-" + i,
+                    "parentChunkId", "p-owner-1",
+                    "type", "METHOD",
+                    "className", "Service" + i,
+                    "elementName", "work" + i,
+                    "filePath", "src/main/java/com/acme/Service" + i + ".java"));
+            dense.add(d.mutate().score(0.95 - i * 0.03).build());
+            sparse.add(d);
+        }
+        testVectorStore.defaultSearchResults = dense;
+        lucene.defaultSearchResults = sparse;
+
+        testJdbcTemplate.parentResponses.put("p-owner-1", new Document("owner-p-1", "class Service1 {}", Map.of(
+                "chunkId", "p-owner-1", "type", "CLASS", "packageName", "com.acme", "className", "Service1",
+                "filePath", "src/main/java/com/acme/Service1.java")));
+        testJdbcTemplate.defaultClassResponse = List.of(new Document("cls-exact", "class Service1 {}", Map.of(
+                "chunkId", "cls-exact", "type", "CLASS", "packageName", "com.acme", "className", "Service1",
+                "filePath", "src/main/java/com/acme/Service1.java")));
+        testJdbcTemplate.defaultMethodResponse = List.of(new Document("meth-exact", "void work1() {}", Map.of(
+                "chunkId", "meth-exact", "type", "METHOD", "className", "Service1", "elementName", "work1",
+                "filePath", "src/main/java/com/acme/Service1.java")));
+        testJdbcTemplate.defaultPackageResponse = List.of(new Document("pkg-exact", "package com.acme", Map.of(
+                "chunkId", "pkg-exact", "type", "PACKAGE", "packageName", "com.acme",
+                "filePath", "src/main/java/com/acme/package-info.java")));
+        testJdbcTemplate.defaultTypeResponse = List.of(new Document("iface-exact", "interface Worker {}", Map.of(
+                "chunkId", "iface-exact", "type", "INTERFACE", "packageName", "com.acme", "className", "Worker",
+                "filePath", "src/main/java/com/acme/Worker.java")));
+
+        RetrievalConfig legacyCfg = new RetrievalConfig();
+        legacyCfg.setGraphEnabled(false);
+        legacyCfg.setCallSitesEnabled(true);
+        legacyCfg.setHeuristicRankingMode(RetrievalConfig.HeuristicRankingMode.LEGACY);
+
+        RetrievalConfig structuredCfg = new RetrievalConfig();
+        structuredCfg.setGraphEnabled(false);
+        structuredCfg.setCallSitesEnabled(true);
+        structuredCfg.setHeuristicRankingMode(RetrievalConfig.HeuristicRankingMode.STRUCTURED);
+
+        IntentRetrievalConfig localConfig = new IntentRetrievalConfig();
+        RetrievalReranker legacyReranker = new RetrievalReranker(localConfig, legacyCfg);
+        RetrievalReranker structuredReranker = new RetrievalReranker(localConfig, structuredCfg);
+
+        RetrievalStrategySelector legacySel = new RetrievalStrategySelector(
+                testVectorStore, testJdbcTemplate, symbolExtractor, localConfig, archBuilder,
+                new ObjectMapper(), Runnable::run, lucene, new ReciprocalRankFusion(legacyCfg),
+                legacyCfg, null, null, null, null);
+        RetrievalStrategySelector structuredSel = new RetrievalStrategySelector(
+                testVectorStore, testJdbcTemplate, symbolExtractor, localConfig, archBuilder,
+                new ObjectMapper(), Runnable::run, lucene, new ReciprocalRankFusion(structuredCfg),
+                structuredCfg, null, null, null, null);
+
+        Map<QueryIntent, String> queriesByIntent = new EnumMap<>(QueryIntent.class);
+        queriesByIntent.put(QueryIntent.METHOD, "Explain Service1.work1 method");
+        queriesByIntent.put(QueryIntent.CLASS, "Explain Service1 class");
+        queriesByIntent.put(QueryIntent.SEARCH, "find work1 references");
+        queriesByIntent.put(QueryIntent.RELATIONSHIP, "Who calls Service1.work1?");
+        queriesByIntent.put(QueryIntent.WORKFLOW, "Trace Service1 workflow");
+        queriesByIntent.put(QueryIntent.ARCHITECTURE, "Explain overall architecture");
+        queriesByIntent.put(QueryIntent.DESIGN, "Design of Worker abstractions");
+        queriesByIntent.put(QueryIntent.PACKAGE, "Packages in com.acme");
+        queriesByIntent.put(QueryIntent.UNKNOWN, "general overview");
+
+        for (QueryIntent intent : QueryIntent.values()) {
+            String q = queriesByIntent.get(intent);
+            StructuralQueryPlan plan = StructuralQueryPlanner.plan(q, intent);
+            var legOut = legacySel.retrieveWithOutcome(plan, "repo-parity", RetrievalStrategy.HYBRID, 20);
+            var strOut = structuredSel.retrieveWithOutcome(plan, "repo-parity", RetrievalStrategy.HYBRID, 20);
+
+            List<String> legPoolIds = legOut.documents().stream().map(Document::getId).toList();
+            List<String> strPoolIds = strOut.documents().stream().map(Document::getId).toList();
+            assertEquals(legPoolIds, strPoolIds,
+                    "Graph-disabled STRUCTURED selector pool must match LEGACY identically for " + intent);
+
+            List<String> legRankedIds = legacyReranker.rerank(
+                    legOut.documents(), plan, "work1", List.of("Service1", "work1"), 10)
+                    .stream().map(Document::getId).toList();
+            List<String> strRankedIds = structuredReranker.rerank(
+                    strOut.documents(), plan, "work1", List.of("Service1", "work1"), 10)
+                    .stream().map(Document::getId).toList();
+            assertEquals(legRankedIds, strRankedIds,
+                    "Graph-disabled STRUCTURED reranked IDs must match LEGACY identically for " + intent);
+        }
+
+        // Graph unavailable / empty fallback with graphEnabled=true must also match LEGACY fallback cleanly
+        legacyCfg.setGraphEnabled(true);
+        structuredCfg.setGraphEnabled(true);
+        com.shravan.jcode_intelligence.graph.CodeGraphService emptyGraph =
+                mock(com.shravan.jcode_intelligence.graph.CodeGraphService.class);
+        when(emptyGraph.expandConnectedNodes(any(), any(), any(), any())).thenReturn(
+                new com.shravan.jcode_intelligence.graph.CodeGraphService.GraphRetrievalOutcome(
+                        com.shravan.jcode_intelligence.graph.GraphCoherenceResult.unavailable("No graph available"),
+                        List.of(), List.of()));
+        RetrievalStrategySelector legFallbackSel = new RetrievalStrategySelector(
+                testVectorStore, testJdbcTemplate, symbolExtractor, localConfig, archBuilder,
+                new ObjectMapper(), Runnable::run, lucene, new ReciprocalRankFusion(legacyCfg),
+                legacyCfg, null, null, null, emptyGraph);
+        RetrievalStrategySelector strFallbackSel = new RetrievalStrategySelector(
+                testVectorStore, testJdbcTemplate, symbolExtractor, localConfig, archBuilder,
+                new ObjectMapper(), Runnable::run, lucene, new ReciprocalRankFusion(structuredCfg),
+                structuredCfg, null, null, null, emptyGraph);
+
+        var relPlan = StructuralQueryPlanner.plan("Which classes implement GenericVisitor?", QueryIntent.RELATIONSHIP);
+        assertEquals(
+                legFallbackSel.retrieveWithOutcome(relPlan, "repo-parity", RetrievalStrategy.HYBRID, 20)
+                        .documents().stream().map(Document::getId).toList(),
+                strFallbackSel.retrieveWithOutcome(relPlan, "repo-parity", RetrievalStrategy.HYBRID, 20)
+                        .documents().stream().map(Document::getId).toList(),
+                "Graph-unavailable fallback in STRUCTURED must equal LEGACY");
+
+        // Degraded sparse-failure fallback preserves parity
+        lucene.throwError = true;
+        assertEquals(
+                legFallbackSel.retrieveWithOutcome(relPlan, "repo-parity", RetrievalStrategy.HYBRID, 20)
+                        .documents().stream().map(Document::getId).toList(),
+                strFallbackSel.retrieveWithOutcome(relPlan, "repo-parity", RetrievalStrategy.HYBRID, 20)
+                        .documents().stream().map(Document::getId).toList(),
+                "Degraded sparse-unavailable fallback in STRUCTURED must equal LEGACY");
+    }
+
+    @Test
+    @DisplayName("Relation-aware call-site gating prevents S06/S07 broad TYPE flooding while separating caller cap from occurrence aggregation")
+    void testRelationAwareCallSiteGatingAndOccurrenceAggregation() throws Exception {
+        Path csDir = tempDir.resolve("call-sites-relation-gating");
+        String repoId = "repo-rel-gate";
+        LuceneGenerationStore lucene = mock(LuceneGenerationStore.class);
+        when(lucene.getCurrentGeneration(repoId)).thenReturn(Optional.of("sg1"));
+        when(lucene.isGenerationReady(repoId)).thenReturn(true);
+
+        com.shravan.jcode_intelligence.sparse.store.CallSiteIndexStore store =
+                new com.shravan.jcode_intelligence.sparse.store.CallSiteIndexStore(csDir, lucene);
+        var staging = store.stageGeneration(repoId, "csg1", "sg1", "rev1");
+        List<com.shravan.jcode_intelligence.model.calls.CallSiteRecord> records = new ArrayList<>();
+        // 40 noisy usages touching GenericVisitor / VoidVisitor types (like S06 / S07)
+        for (int i = 1; i <= 40; i++) {
+            records.add(new com.shravan.jcode_intelligence.model.calls.CallSiteRecord(
+                    com.shravan.jcode_intelligence.model.calls.CallSiteRecord.ENTRY_CALL_SITE,
+                    com.shravan.jcode_intelligence.model.calls.CallKind.METHOD_CALL,
+                    repoId, staging.getGenerationId(), "rev1", "VisitorUsage" + i + ".java", i, 1, 20,
+                    "com.acme", "VisitorUsage" + i, "use", "use()", "chunk-usage-" + i,
+                    false, false, "visitor.visit(n)", "visit", "com.acme.GenericVisitor", "GenericVisitor", "visit(Node)",
+                    List.of("Node"), List.of("Node"), 1, false, true, "DIRECT",
+                    "visitor", "GenericVisitor", "com.acme.GenericVisitor", null, null, false, List.of(), List.of()));
+            records.add(new com.shravan.jcode_intelligence.model.calls.CallSiteRecord(
+                    com.shravan.jcode_intelligence.model.calls.CallSiteRecord.ENTRY_CALL_SITE,
+                    com.shravan.jcode_intelligence.model.calls.CallKind.METHOD_CALL,
+                    repoId, staging.getGenerationId(), "rev1", "VoidUsage" + i + ".java", i, 1, 20,
+                    "com.acme", "VoidUsage" + i, "useVoid", "useVoid()", "chunk-void-" + i,
+                    false, false, "vv.visit(n)", "visit", "com.acme.VoidVisitor", "VoidVisitor", "visit(Node)",
+                    List.of("Node"), List.of("Node"), 1, false, true, "DIRECT",
+                    "vv", "VoidVisitor", "com.acme.VoidVisitor", null, null, false, List.of(), List.of()));
+        }
+        // Plus two qualified methods sharing caller chunk-shared-1 across target A.one and B.two beyond fair per-target slice
+        for (int i = 1; i <= 20; i++) {
+            String cid = (i == 1) ? "chunk-shared-1" : "chunk-one-" + i;
+            records.add(new com.shravan.jcode_intelligence.model.calls.CallSiteRecord(
+                    com.shravan.jcode_intelligence.model.calls.CallSiteRecord.ENTRY_CALL_SITE,
+                    com.shravan.jcode_intelligence.model.calls.CallKind.METHOD_CALL,
+                    repoId, staging.getGenerationId(), "rev1", "OneCaller" + i + ".java", i, 1, 20,
+                    "com.acme", "OneCaller" + i, "run", "run()", cid,
+                    false, false, "a.one()", "one", "com.acme.A", "A", "one()",
+                    List.of(), List.of(), 0, false, true, "DIRECT",
+                    "a", "A", "com.acme.A", null, null, false, List.of(), List.of()));
+        }
+        // Second target B.two ALSO called from chunk-shared-1 at index #21 (beyond B's ~12 round-robin slice)
+        for (int i = 1; i <= 20; i++) {
+            records.add(new com.shravan.jcode_intelligence.model.calls.CallSiteRecord(
+                    com.shravan.jcode_intelligence.model.calls.CallSiteRecord.ENTRY_CALL_SITE,
+                    com.shravan.jcode_intelligence.model.calls.CallKind.METHOD_CALL,
+                    repoId, staging.getGenerationId(), "rev1", "TwoCaller" + i + ".java", i, 1, 20,
+                    "com.acme", "TwoCaller" + i, "exec", "exec()", "chunk-two-" + i,
+                    false, false, "b.two()", "two", "com.acme.B", "B", "two()",
+                    List.of(), List.of(), 0, false, true, "DIRECT",
+                    "b", "B", "com.acme.B", null, null, false, List.of(), List.of()));
+        }
+        records.add(new com.shravan.jcode_intelligence.model.calls.CallSiteRecord(
+                com.shravan.jcode_intelligence.model.calls.CallSiteRecord.ENTRY_CALL_SITE,
+                com.shravan.jcode_intelligence.model.calls.CallKind.METHOD_CALL,
+                repoId, staging.getGenerationId(), "rev1", "OneCaller1.java", 55, 1, 80,
+                "com.acme", "OneCaller1", "run", "run()", "chunk-shared-1",
+                false, false, "b.two()", "two", "com.acme.B", "B", "two()",
+                List.of(), List.of(), 0, false, true, "DIRECT",
+                "b", "B", "com.acme.B", null, null, false, List.of(), List.of()));
+
+        store.addRecords(staging, records);
+        store.publishGeneration(staging);
+
+        try {
+            when(lucene.lookupByChunkIds(org.mockito.ArgumentMatchers.eq(repoId), any())).thenAnswer(inv -> {
+                List<String> cids = inv.getArgument(1);
+                List<Document> out = new ArrayList<>();
+                for (String cid : cids) {
+                    out.add(Document.builder().id("cs-doc-" + cid).text("void call() {}").metadata(Map.of(
+                            "repositoryId", repoId, "type", "METHOD", "chunkId", cid,
+                            "className", "CallerCls", "elementName", "call_" + cid,
+                            "filePath", "src/main/java/com/acme/" + cid + ".java")).build());
+                }
+                return out;
+            });
+
+            Document implDoc = new Document("impl-generic-visitor", "class CloneVisitor implements GenericVisitor {}", Map.of(
+                    "chunkId", "impl-gv-1", "type", "CLASS", "className", "CloneVisitor",
+                    "elementName", "CloneVisitor", "filePath", "src/main/java/com/acme/CloneVisitor.java"));
+            testVectorStore.defaultSearchResults = List.of(implDoc.mutate().score(0.92).build());
+            when(lucene.search(org.mockito.ArgumentMatchers.eq(repoId), any(), org.mockito.ArgumentMatchers.anyInt()))
+                    .thenReturn(List.of(implDoc));
+
+            RetrievalConfig rc = new RetrievalConfig();
+            rc.setGraphEnabled(true);
+            rc.setCallSitesEnabled(true);
+            RetrievalStrategySelector sel = new RetrievalStrategySelector(
+                    testVectorStore, testJdbcTemplate, symbolExtractor, config, archBuilder,
+                    new ObjectMapper(), Runnable::run, lucene, new ReciprocalRankFusion(rc),
+                    rc, null, null, store, null);
+
+            // 1. S06-style IMPLEMENTATIONS and S07-style INHERITANCE must NOT inject broad TYPE call-site usages
+            for (String implQuery : List.of(
+                    "Which classes implement GenericVisitor across core AST utilities and symbol solver adapters?",
+                    "Which classes implement or extend VoidVisitor and VoidVisitorAdapter?",
+                    "What are the callees of A.one()?")) {
+                var res = sel.retrieveWithOutcome(implQuery, QueryIntent.RELATIONSHIP, repoId, RetrievalStrategy.HYBRID, 20);
+                List<String> ids = res.documents().stream().map(Document::getId).toList();
+                assertTrue(ids.contains("impl-generic-visitor"),
+                        "Implementation declaration must never be displaced by type usage flooding for: " + implQuery);
+                assertTrue(ids.stream().noneMatch(id -> id.startsWith("cs-doc-chunk-usage-") || id.startsWith("cs-doc-chunk-void-")),
+                        "Pure IMPLEMENTATIONS/INHERITANCE/CALLEES must not inject broad TYPE call-site callers: " + ids);
+            }
+
+            // 2. Genuine CALLERS query admits bounded unique callers AND aggregates ALL multi-target occurrences on chunk-shared-1
+            var callersRes = sel.retrieveWithOutcome(
+                    "Who calls A.one() and B.two()?", QueryIntent.RELATIONSHIP, repoId, RetrievalStrategy.HYBRID, 25);
+            Document sharedCaller = callersRes.documents().stream()
+                    .filter(d -> "cs-doc-chunk-shared-1".equals(d.getId()))
+                    .findFirst().orElseThrow();
+            var sharedEv = GraphEvidenceMerger.extractCallSiteEvidence(sharedCaller.getMetadata());
+            assertTrue(sharedEv.stream().anyMatch(e -> "A".equals(e.canonicalTargetOwner()) || e.canonicalTargetOwner().endsWith(".A"))
+                            && sharedEv.stream().anyMatch(e -> "B".equals(e.canonicalTargetOwner()) || e.canonicalTargetOwner().endsWith(".B")),
+                    "Admitted caller must retain multi-target CallSiteEvidence across both A.one and B.two: " + sharedEv);
+
+            // A CLASS-classified caller query must use exactly the same relationship source.
+            var classCallers = sel.retrieveWithOutcome("Who calls A.one()?", QueryIntent.CLASS,
+                    repoId, RetrievalStrategy.HYBRID, 25);
+            assertTrue(classCallers.documents().stream().anyMatch(d -> d.getId().equals("cs-doc-chunk-shared-1")));
+        } finally {
+            store.close();
+            java.nio.file.Files.walk(csDir)
+                    .sorted(Comparator.reverseOrder())
+                    .forEach(p -> p.toFile().delete());
+        }
+    }
+
+    @Test
+    @DisplayName("Enforces structured pool budgets across capacities 1..100, zero caps, underfilled hard cap, 0-slot overlap, single-pass qualified preservation, dedup refill, parent reuse, and branch metrics parity")
+    void testStructuredBudgetsUnderfilledHardCapsOverlapAndBranchMetricsParity() {
+        List<Document> dense = new ArrayList<>();
+        List<Document> sparse = new ArrayList<>();
+        for (int i = 1; i <= 90; i++) {
+            String docId = UUID.nameUUIDFromBytes(("budget-base-" + i).getBytes()).toString();
+            Document d = new Document(docId, "void m" + i + "() {}", Map.of(
+                    "chunkId", "b-chunk-" + i,
+                    "type", "METHOD",
+                    "className", "BaseCls",
+                    "elementName", "m" + i,
+                    "filePath", "src/main/java/com/acme/BaseCls.java"));
+            dense.add(d.mutate().score(0.99 - i * 0.005).build());
+            sparse.add(d);
+        }
+        String qualifiedId = UUID.nameUUIDFromBytes("qualified-target-1".getBytes()).toString();
+        Document qualifiedDoc = new Document(qualifiedId, "void targetOp() {}", Map.of(
+                "chunkId", "q-chunk-1", "type", "METHOD", "className", "TargetOwner", "elementName", "targetOp",
+                "filePath", "src/main/java/com/acme/TargetOwner.java"));
+
+        TestLuceneStore lucene = new TestLuceneStore(new RetrievalConfig());
+        List<Document> graphOnlyBatch = new ArrayList<>();
+        List<com.shravan.jcode_intelligence.graph.GraphTraversalHit> graphHits = new ArrayList<>();
+        List<String> graphNodeIds = new ArrayList<>();
+
+        // Overlap with baseline doc #1 (consumes 0 discovery slots!)
+        String overlapId = dense.get(0).getId();
+        var overlapPath = com.shravan.jcode_intelligence.graph.GraphPath.of(
+                qualifiedId, "EXPLICIT", 1.0, "test_gen",
+                List.of(new com.shravan.jcode_intelligence.graph.GraphPathStep(
+                        "e-ov", com.shravan.jcode_intelligence.graph.GraphEdgeKind.CALLS, "INCOMING", "SYMBOL",
+                        1, 0.90, overlapId, qualifiedId, "BaseCls.m1", "TargetOwner.targetOp")),
+                0.88, 0.85);
+        graphNodeIds.add(overlapId);
+        graphHits.add(new com.shravan.jcode_intelligence.graph.GraphTraversalHit(
+                overlapId, 0.88, 1, null, null, List.of(overlapPath), overlapPath.pathConfidence(), 1, "test_gen"));
+
+        String ownerChunkId = "shared-parent-owner";
+        Map<String, Document> graphDocMap = new LinkedHashMap<>();
+        graphDocMap.put(overlapId, dense.get(0));
+        for (int g = 1; g <= 12; g++) {
+            String gid = UUID.nameUUIDFromBytes(("graph-only-" + g).getBytes()).toString();
+            graphNodeIds.add(gid);
+            var gp = com.shravan.jcode_intelligence.graph.GraphPath.of(
+                    qualifiedId, "EXPLICIT", 1.0, "test_gen",
+                    List.of(new com.shravan.jcode_intelligence.graph.GraphPathStep(
+                            "eg-" + g, com.shravan.jcode_intelligence.graph.GraphEdgeKind.CALLS, "INCOMING", "SYMBOL",
+                            1, 0.90 - g * 0.01, gid, qualifiedId, "G" + g + ".call", "TargetOwner.targetOp")),
+                    0.85 - g * 0.01, 0.85);
+            graphHits.add(new com.shravan.jcode_intelligence.graph.GraphTraversalHit(
+                    gid, 0.85 - g * 0.01, 1, null, null, List.of(gp), gp.pathConfidence(), 1, "test_gen"));
+            Document gd = new Document(gid, "void call" + g + "() {}", Map.of(
+                    "chunkId", "g-chunk-" + g,
+                    "parentChunkId", ownerChunkId,
+                    "type", "METHOD",
+                    "className", "G" + g,
+                    "elementName", "call" + g,
+                    "filePath", "src/main/java/com/acme/G" + g + ".java"));
+            graphDocMap.put(gid, gd);
+            graphOnlyBatch.add(gd);
+        }
+
+        com.shravan.jcode_intelligence.graph.CodeGraphService mockGraph =
+                mock(com.shravan.jcode_intelligence.graph.CodeGraphService.class);
+        when(mockGraph.expandConnectedNodes(any(), any(), any(), any())).thenReturn(
+                new com.shravan.jcode_intelligence.graph.CodeGraphService.GraphRetrievalOutcome(
+                        com.shravan.jcode_intelligence.graph.GraphCoherenceResult.coherent("test_gen", "test_gen"),
+                        graphNodeIds, graphHits));
+
+        java.util.concurrent.atomic.AtomicInteger parentSqlCount = new java.util.concurrent.atomic.AtomicInteger();
+        JdbcTemplate budgetJdbc = new TestJdbcTemplate() {
+            @Override
+            @SuppressWarnings("unchecked")
+            public <T> List<T> query(String sql, Object[] args, RowMapper<T> rowMapper) {
+                if (sql.contains("id = ANY (?::uuid[])")) {
+                    List<Document> found = new ArrayList<>();
+                    String[] ids = (String[]) args[0];
+                    for (String id : ids) {
+                        Document doc = graphDocMap.get(id);
+                        if (doc != null) found.add(doc);
+                    }
+                    // Duplicate one entry to verify pre-allocation deduplication refills freed capacity
+                    if (!found.isEmpty()) found.add(found.get(0));
+                    return (List<T>) found;
+                }
+                if (sql.contains("metadata->>'elementName' = ?") && sql.contains("className")) {
+                    return (List<T>) List.of(qualifiedDoc);
+                }
+                if (sql.contains("metadata->>'chunkId' = ANY (?)")) {
+                    parentSqlCount.incrementAndGet();
+                    return (List<T>) List.of(new Document("parent-doc-shared", "class SharedOwner {}", Map.of(
+                            "chunkId", ownerChunkId, "type", "CLASS", "packageName", "com.acme",
+                            "className", "SharedOwner", "signature", "public class SharedOwner")));
+                }
+                return List.of();
+            }
+        };
+
+        RetrievalConfig rc = new RetrievalConfig();
+        rc.setGraphEnabled(true);
+        rc.setHeuristicRankingMode(RetrievalConfig.HeuristicRankingMode.STRUCTURED);
+
+        // 1. Worked example: poolCap=100, baselineText=80 (underfilled), eligibleGraphOnly=12, maxGraphOnlySlots=8 -> 8 max!
+        testVectorStore.defaultSearchResults = new ArrayList<>(dense.subList(0, 80));
+        lucene.defaultSearchResults = new ArrayList<>(sparse.subList(0, 80));
+        IntentRetrievalConfig cfg = new IntentRetrievalConfig();
+        cfg.setRawFetchMultiplier(1);
+        RetrievalStrategySelector sel = new RetrievalStrategySelector(
+                testVectorStore, budgetJdbc, symbolExtractor, cfg, archBuilder,
+                new ObjectMapper(), Runnable::run, lucene, new ReciprocalRankFusion(rc),
+                rc, null, null, null, mockGraph);
+
+        cfg.setRelationshipTopK(100);
+        var res100 = sel.retrieveWithOutcome(
+                "Who calls TargetOwner.targetOp()?", QueryIntent.RELATIONSHIP, "repo-budget", RetrievalStrategy.HYBRID, 100);
+        List<Document> docs100 = res100.documents();
+        long graphOnly100 = docs100.stream()
+                .filter(d -> RetrievalConstants.ORIGIN_UNIQUE_GRAPH_DISCOVERY.equals(
+                        d.getMetadata().get(RetrievalConstants.METADATA_CANDIDATE_ORIGIN)))
+                .count();
+        assertEquals(8, graphOnly100,
+                "Hard maxGraphOnlySlots=8 must strictly hold even when baseline (80) is under poolCap (100)");
+        assertTrue(docs100.stream().anyMatch(d -> qualifiedId.equals(d.getId())),
+                "Qualified TargetOwner.targetOp declaration must stay preserved at front of single-pass pool");
+        // Overlapping baseline #1 gained ROUTE_GRAPH without counting toward the 8 graph-only slots
+        Document overlappedBase1 = docs100.stream().filter(d -> overlapId.equals(d.getId())).findFirst().orElseThrow();
+        assertNotEquals(RetrievalConstants.ORIGIN_UNIQUE_GRAPH_DISCOVERY,
+                overlappedBase1.getMetadata().get(RetrievalConstants.METADATA_CANDIDATE_ORIGIN));
+        assertNotNull(overlappedBase1.getMetadata().get(RetrievalConstants.METADATA_GRAPH_SCORE));
+        assertEquals(1, parentSqlCount.get(), "Inline parent lookup must execute at most one deduplicated SQL query");
+
+        // 2. Test capacities {1, 5, 8, 10, 16, 20, 24, 50, 100} on full pools
+        testVectorStore.defaultSearchResults = dense;
+        lucene.defaultSearchResults = sparse;
+        for (int cap : new int[]{1, 5, 8, 10, 16, 20, 24, 50, 100}) {
+            cfg.setRelationshipTopK(cap);
+            var out = sel.retrieveWithOutcome(
+                    "Who calls TargetOwner.targetOp()?", QueryIntent.RELATIONSHIP, "repo-budget", RetrievalStrategy.HYBRID, cap);
+            List<Document> pool = out.documents();
+            assertTrue(pool.size() <= cap, "Pool must never exceed cap=" + cap + ", got " + pool.size());
+            long graphCnt = pool.stream()
+                    .filter(d -> RetrievalConstants.ORIGIN_UNIQUE_GRAPH_DISCOVERY.equals(
+                            d.getMetadata().get(RetrievalConstants.METADATA_CANDIDATE_ORIGIN)))
+                    .count();
+            int expectedMaxGraph = cap == 1 ? 0 : Math.min(8, cap);
+            assertTrue(graphCnt <= expectedMaxGraph,
+                    "Unique graph count exceeded bound at cap=" + cap + ": got " + graphCnt);
+            long baseCnt = pool.stream()
+                    .filter(d -> RetrievalConstants.ORIGIN_BASELINE_TEXT.equals(
+                            d.getMetadata().get(RetrievalConstants.METADATA_CANDIDATE_ORIGIN))
+                            || RetrievalConstants.ORIGIN_QUALIFIED_DECLARATION.equals(
+                            d.getMetadata().get(RetrievalConstants.METADATA_CANDIDATE_ORIGIN)))
+                    .count();
+            int expectedMinProtected = (int) Math.ceil(cap * 0.50);
+            assertTrue(baseCnt >= expectedMinProtected,
+                    "Protected baseline share >=50% violated at cap=" + cap + ": got " + baseCnt);
+        }
+
+        // 3. Zero maxGraphOnlySlots & zero reservedGraphShare admit 0 graph-only hits while preserving overlap
+        rc.setStructuredMaxGraphOnlySlots(0);
+        cfg.setRelationshipTopK(20);
+        var zeroMaxRes = sel.retrieveWithOutcome(
+                "Who calls TargetOwner.targetOp()?", QueryIntent.RELATIONSHIP, "repo-budget", RetrievalStrategy.HYBRID, 20);
+        assertEquals(0, zeroMaxRes.documents().stream()
+                .filter(d -> RetrievalConstants.ORIGIN_UNIQUE_GRAPH_DISCOVERY.equals(
+                        d.getMetadata().get(RetrievalConstants.METADATA_CANDIDATE_ORIGIN)))
+                .count(), "Zero maxGraphOnlySlots must admit zero unique graph discoveries");
+        rc.setStructuredMaxGraphOnlySlots(RetrievalConfig.BASELINE_STRUCTURED_MAX_GRAPH_ONLY_SLOTS);
+        rc.setStructuredReservedGraphShare(0.0);
+        var zeroShareRes = sel.retrieveWithOutcome(
+                "Who calls TargetOwner.targetOp()?", QueryIntent.RELATIONSHIP, "repo-budget", RetrievalStrategy.HYBRID, 20);
+        assertEquals(0, zeroShareRes.documents().stream()
+                .filter(d -> RetrievalConstants.ORIGIN_UNIQUE_GRAPH_DISCOVERY.equals(
+                        d.getMetadata().get(RetrievalConstants.METADATA_CANDIDATE_ORIGIN)))
+                .count(), "Zero reservedGraphShare must admit zero unique graph discoveries");
+        rc.setStructuredReservedGraphShare(RetrievalConfig.BASELINE_STRUCTURED_RESERVED_GRAPH_SHARE);
+
+        // 4. Parent enrichment disabled skips parent lookup SQL cleanly
+        parentSqlCount.set(0);
+        cfg.setParentEnrichmentEnabled(false);
+        var noParentOut = sel.retrieveWithOutcome(
+                "Who calls TargetOwner.targetOp()?", QueryIntent.RELATIONSHIP, "repo-budget", RetrievalStrategy.HYBRID, 20);
+        assertEquals(0, parentSqlCount.get(), "Disabling parent enrichment must execute 0 parent SQL queries");
+        assertTrue(noParentOut.documents().stream().noneMatch(d ->
+                d.getMetadata().containsKey(RetrievalConstants.METADATA_OWNER_CONTEXT)));
+
+        // 5. retrieveWithBranchMetrics matches retrieveWithOutcome and reports accurate parentDocs count
+        cfg.setParentEnrichmentEnabled(true);
+        cfg.setRelationshipTopK(20);
+        var plan = StructuralQueryPlanner.plan("Who calls TargetOwner.targetOp()?", QueryIntent.RELATIONSHIP);
+        var outcomeDocs = sel.retrieveWithOutcome(plan, "repo-budget", RetrievalStrategy.HYBRID, 20).documents();
+        var branchMetrics = sel.retrieveWithBranchMetrics(plan, "repo-budget", RetrievalStrategy.HYBRID, -1.0, 20);
+        assertEquals(
+                outcomeDocs.stream().map(Document::getId).toList(),
+                branchMetrics.finalDocuments().stream().map(Document::getId).toList(),
+                "retrieveWithBranchMetrics and retrieveWithOutcome must produce identical structured pools");
+        assertEquals(branchMetrics.parentDocuments().size(), branchMetrics.parentEnrichmentCount());
+    }
+
+    @Test
+    @DisplayName("Concurrent LEGACY and STRUCTURED requests remain isolated across worker threads")
+    void testConcurrentLegacyAndStructuredIsolation() throws Exception {
+        TestLuceneStore lucene = new TestLuceneStore(new RetrievalConfig());
+        List<Document> dense = List.of(
+                new Document(UUID.nameUUIDFromBytes("conc-1".getBytes()).toString(), "void a() {}", Map.of(
+                        "chunkId", "c-1", "type", "METHOD", "className", "Conc", "elementName", "a",
+                        "filePath", "src/main/java/com/acme/Conc.java")));
+        testVectorStore.defaultSearchResults = dense;
+        lucene.defaultSearchResults = dense;
+
+        String graphExtraId = UUID.nameUUIDFromBytes("conc-g-extra".getBytes()).toString();
+        com.shravan.jcode_intelligence.graph.CodeGraphService mockGraph =
+                mock(com.shravan.jcode_intelligence.graph.CodeGraphService.class);
+        var gp = com.shravan.jcode_intelligence.graph.GraphPath.of(
+                dense.get(0).getId(), "EXPLICIT", 1.0, "test_gen",
+                List.of(new com.shravan.jcode_intelligence.graph.GraphPathStep(
+                        "ec-1", com.shravan.jcode_intelligence.graph.GraphEdgeKind.CALLS, "INCOMING", "SYMBOL",
+                        1, 0.9, graphExtraId, dense.get(0).getId(), "Caller.x", "Conc.a")),
+                0.85, 0.85);
+        when(mockGraph.expandConnectedNodes(any(), any(), any(), any())).thenReturn(
+                new com.shravan.jcode_intelligence.graph.CodeGraphService.GraphRetrievalOutcome(
+                        com.shravan.jcode_intelligence.graph.GraphCoherenceResult.coherent("test_gen", "test_gen"),
+                        List.of(graphExtraId),
+                        List.of(new com.shravan.jcode_intelligence.graph.GraphTraversalHit(
+                                graphExtraId, 0.85, 1, null, null, List.of(gp), gp.pathConfidence(), 1, "test_gen"))));
+
+        JdbcTemplate concJdbc = new TestJdbcTemplate() {
+            @Override
+            @SuppressWarnings("unchecked")
+            public <T> List<T> query(String sql, Object[] args, RowMapper<T> rowMapper) {
+                if (sql.contains("id = ANY (?::uuid[])")) {
+                    return (List<T>) List.of(new Document(graphExtraId, "void x() {}", Map.of(
+                            "chunkId", "c-g", "type", "METHOD", "className", "Caller", "elementName", "x",
+                            "filePath", "src/main/java/com/acme/Caller.java")));
+                }
+                return List.of();
+            }
+        };
+
+        RetrievalConfig rc = new RetrievalConfig();
+        rc.setGraphEnabled(true);
+        rc.setHeuristicRankingMode(RetrievalConfig.HeuristicRankingMode.LEGACY);
+        java.util.concurrent.ExecutorService workers = java.util.concurrent.Executors.newFixedThreadPool(4);
+        RetrievalStrategySelector sel = new RetrievalStrategySelector(
+                testVectorStore, concJdbc, symbolExtractor, config, archBuilder,
+                new ObjectMapper(), workers, lucene, new ReciprocalRankFusion(rc),
+                rc, null, null, null, mockGraph);
+
+        java.util.concurrent.ExecutorService callers = java.util.concurrent.Executors.newFixedThreadPool(4);
+        try {
+            List<java.util.concurrent.Future<Boolean>> futures = new ArrayList<>();
+            for (int i = 0; i < 20; i++) {
+                final boolean useStructuredAndGraph = (i % 2 == 0);
+                futures.add(callers.submit(() -> {
+                    try {
+                        rc.setGraphEnabledOverride(useStructuredAndGraph);
+                        rc.setHeuristicRankingModeOverride(useStructuredAndGraph
+                                ? RetrievalConfig.HeuristicRankingMode.STRUCTURED
+                                : RetrievalConfig.HeuristicRankingMode.LEGACY);
+                        var out = sel.retrieveWithOutcome(
+                                "Who calls Conc.a()?", QueryIntent.RELATIONSHIP, "repo-conc", RetrievalStrategy.HYBRID, 10);
+                        boolean hasGraph = out.documents().stream().anyMatch(d -> graphExtraId.equals(d.getId()));
+                        boolean hasOrigin = out.documents().stream().anyMatch(d ->
+                                d.getMetadata().containsKey(RetrievalConstants.METADATA_CANDIDATE_ORIGIN));
+                        return useStructuredAndGraph ? (hasGraph && hasOrigin) : (!hasGraph && !hasOrigin);
+                    } finally {
+                        rc.clearGraphEnabledOverride();
+                        rc.clearHeuristicRankingModeOverride();
+                    }
+                }));
+            }
+            for (var f : futures) {
+                assertTrue(f.get(), "Concurrent LEGACY/OFF and STRUCTURED/ON requests must remain completely isolated");
+            }
+            assertNull(rc.getGraphEnabledOverride());
+            assertNull(rc.getHeuristicRankingModeOverride());
+        } finally {
+            callers.shutdownNow();
+            workers.shutdownNow();
         }
     }
 

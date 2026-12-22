@@ -487,11 +487,13 @@ public class RetrievalBenchmark {
 
         try {
             // Step 1: Retrieve documents with configured topK and retrieval mode using retrieveWithDiagnostics
-            int retrievalTopK = hasGroundTruth ? Math.max(topK, 25) : topK;
+            int retrievalTopK = hasGroundTruth ? Math.max(topK, RetrievalEvaluator.MAX_CUTOFF) : topK;
+            int candidateInputCap = retrievalConfig != null ? retrievalConfig.getMaxCandidateDepth()
+                    : RetrievalConfig.BASELINE_MAX_CANDIDATE_DEPTH;
             ChatMode effectiveChatMode = (chatMode != null) ? chatMode : ChatMode.AUTO;
 
             RetrievalService.RetrievalDiagnostics diagnostics = retrievalService.retrieveWithDiagnostics(
-                    bq.getQuery(), retrievalTopK, repositoryId, effectiveChatMode, strategyOverride, rerankingStrategy);
+                    bq.getQuery(), candidateInputCap, retrievalTopK, repositoryId, effectiveChatMode, strategyOverride, rerankingStrategy);
 
             List<Document> documents = diagnostics.documents();
             QueryIntent classified = (diagnostics.intent() != null) ? diagnostics.intent() : QueryIntent.UNKNOWN;
@@ -581,10 +583,11 @@ public class RetrievalBenchmark {
                     "FAILED",
                     ex.getMessage(),
                     retrievedChunks,
-                    null,
+                    hasGroundTruth ? evaluator.evaluateQuery(List.of(), bq.getRelevantChunks(), null) : null,
                     operationalMetrics);
             result.setCandidateCount(null);
             result.setHasGroundTruth(hasGroundTruth);
+            if (hasGroundTruth) result.setUnmatchedGroundTruths(bq.getRelevantChunks());
             if (!effectiveGraphEnabled) {
                 result.setGraphStatus("DISABLED");
             } else if (effectiveStrategy != RetrievalStrategy.HYBRID) {

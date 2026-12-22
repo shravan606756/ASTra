@@ -307,7 +307,8 @@ public class AblationBenchmarkRunner {
                         try {
                             retrievalService.retrieveWithDiagnostics(
                                     queries.get(wi).getQuery(),
-                                    Math.max(baseEffectiveInvariants.finalTopK(), 20),
+                                    retrievalConfig.getMaxCandidateDepth(),
+                                    Math.max(baseEffectiveInvariants.finalTopK(), RetrievalEvaluator.MAX_CUTOFF),
                                     repoId,
                                     ChatMode.AUTO,
                                     arm.getStrategy(),
@@ -321,7 +322,7 @@ public class AblationBenchmarkRunner {
             }
 
             int execSeq = 0;
-            int retrievalDepth = Math.max(baseEffectiveInvariants.finalTopK(), 20);
+            int retrievalDepth = Math.max(baseEffectiveInvariants.finalTopK(), RetrievalEvaluator.MAX_CUTOFF);
             for (int qIdx = 0; qIdx < queries.size(); qIdx++) {
                 BenchmarkQueryDefinition bq = queries.get(qIdx);
                 for (int step = 0; step < armCount; step++) {
@@ -484,6 +485,7 @@ public class AblationBenchmarkRunner {
         try {
             RetrievalService.RetrievalDiagnostics diag = retrievalService.retrieveWithDiagnostics(
                     bq.getQuery(),
+                    retrievalConfig.getMaxCandidateDepth(),
                     retrievalDepth,
                     repoId,
                     ChatMode.AUTO,
@@ -618,10 +620,22 @@ public class AblationBenchmarkRunner {
                     "FAILED",
                     ex.getMessage(),
                     chunkDtos,
-                    null,
+                    hasGroundTruth ? evaluator.evaluateQuery(List.of(), bq.getRelevantChunks(), null) : null,
                     new QueryOperationalMetricsDTO(qLatency, 0L, 0L, 0L, 0, null)
             );
             failDto.setHasGroundTruth(hasGroundTruth);
+            if (hasGroundTruth) failDto.setUnmatchedGroundTruths(bq.getRelevantChunks());
+            RetrievalEvaluator.SuppliedAndEdgeMetrics emptySupplied = evaluator.evaluateSuppliedAndEdges(
+                    List.of(), bq.getRelevantChunks(), bq.getExpectedEdges());
+            if (failDto.getQualityMetrics() != null || emptySupplied.edgeRecall() != null) {
+                QueryQualityMetricsDTO failedQuality = failDto.getQualityMetrics() != null
+                        ? failDto.getQualityMetrics() : new QueryQualityMetricsDTO();
+                failedQuality.setSuppliedSpanFraction(emptySupplied.suppliedSpanFraction());
+                failedQuality.setSuppliedAllEvidenceHit(emptySupplied.suppliedAllEvidenceHit());
+                failedQuality.setEdgePrecision(emptySupplied.edgePrecision());
+                failedQuality.setEdgeRecall(emptySupplied.edgeRecall());
+                failDto.setQualityMetrics(failedQuality);
+            }
             acc.queryResults.add(failDto);
             return qLatency;
         }
@@ -825,7 +839,9 @@ public class AblationBenchmarkRunner {
                 invariants.indexTimeMs(),
                 invariants.peakHeapBytes(),
                 acc.totalSigOnlyMatches,
-                citationCorrectness
+                citationCorrectness,
+                summary.getMap(),
+                summary.getCutoffMetrics()
         );
 
         return new ArmEvaluationResult(arm, pinned, metrics, ff, queryResults);

@@ -117,6 +117,22 @@ public class RetrievalServiceImpl implements RetrievalService {
     public RetrievalDiagnostics retrieveWithDiagnostics(String query, int topK, String repositoryId,
                                                         ChatMode mode, RetrievalStrategy strategy,
                                                         String rerankingStrategyName) {
+        return retrieveInternal(query, topK, 0, repositoryId, mode, strategy, rerankingStrategyName);
+    }
+
+    @Override
+    public RetrievalDiagnostics retrieveWithDiagnostics(String query, int candidateInputCap, int outputTopK,
+                                                        String repositoryId, ChatMode mode, RetrievalStrategy strategy,
+                                                        String rerankingStrategyName) {
+        if (candidateInputCap <= 0 || outputTopK <= 0) {
+            throw new IllegalArgumentException("Benchmark candidate input cap and output depth must be positive");
+        }
+        return retrieveInternal(query, outputTopK, candidateInputCap, repositoryId, mode, strategy, rerankingStrategyName);
+    }
+
+    private RetrievalDiagnostics retrieveInternal(String query, int topK, int candidateInputCap,
+                                                  String repositoryId, ChatMode mode, RetrievalStrategy strategy,
+                                                  String rerankingStrategyName) {
         long startTime = System.currentTimeMillis();
 
         // Step 1: Resolve intent
@@ -138,7 +154,7 @@ public class RetrievalServiceImpl implements RetrievalService {
         com.shravan.jcode_intelligence.graph.CodeGraphService.GraphRetrievalOutcome graphOutcome = null;
         if (strategySelector != null) {
             strategySelector.clearLastGraphOutcome();
-            strategySelector.setRequestedTopKOverride(topK);
+            strategySelector.setRequestedTopKOverride(candidateInputCap > 0 ? candidateInputCap : topK);
             try {
                 rawDocuments = strategySelector.retrieve(query, intent, repositoryId, effectiveStrategy);
                 graphOutcome = strategySelector.consumeLastGraphOutcome();
@@ -153,6 +169,9 @@ public class RetrievalServiceImpl implements RetrievalService {
                     intent, effectiveStrategy, rawDocuments.size(), query);
         } else {
             rawDocuments = retrieve(query, topK, repositoryId, mode, strategy);
+        }
+        if (candidateInputCap > 0 && rawDocuments.size() > candidateInputCap) {
+            rawDocuments = new ArrayList<>(rawDocuments.subList(0, candidateInputCap));
         }
         long candidateDuration = System.currentTimeMillis() - candidateStartTime;
 
@@ -203,6 +222,9 @@ public class RetrievalServiceImpl implements RetrievalService {
             }
         } else {
             ranked = rawDocuments;
+        }
+        if (candidateInputCap > 0 && ranked != null && ranked.size() > finalTopK) {
+            ranked = new ArrayList<>(ranked.subList(0, finalTopK));
         }
         long rerankDuration = System.currentTimeMillis() - rerankStartTime;
 

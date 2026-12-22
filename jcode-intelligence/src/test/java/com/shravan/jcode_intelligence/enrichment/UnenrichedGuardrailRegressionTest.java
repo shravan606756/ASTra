@@ -298,7 +298,7 @@ class UnenrichedGuardrailRegressionTest {
         when(stateStore.getEffectiveStatus("bench-repo", sparseGen)).thenReturn(EnrichmentStatus.ABSENT);
 
         RetrievalService retrievalService = mock(RetrievalService.class);
-        when(retrievalService.retrieveWithDiagnostics(anyString(), anyInt(), eq("bench-repo"), any(), any(), any()))
+        when(retrievalService.retrieveWithDiagnostics(anyString(), anyInt(), anyInt(), eq("bench-repo"), any(), any(), any()))
                 .thenReturn(new RetrievalService.RetrievalDiagnostics(
                         List.of(new Document("b1", "void m() {}", Map.of(
                                 "filePath", "src/A.java", "elementName", "m", "type", "METHOD", "startLine", 1, "endLine", 1))),
@@ -381,7 +381,7 @@ class UnenrichedGuardrailRegressionTest {
             assertNotNull(noGraphResp);
             assertEquals(1, noGraphResp.getSummary().getTotalQueries());
             verify(retrievalService, times(1))
-                    .retrieveWithDiagnostics(anyString(), anyInt(), eq("bench-repo"), any(), any(), any());
+                    .retrieveWithDiagnostics(anyString(), anyInt(), anyInt(), eq("bench-repo"), any(), any(), any());
         } finally {
             sparseStore.close();
         }
@@ -404,7 +404,7 @@ class UnenrichedGuardrailRegressionTest {
         when(stateStore.getEffectiveStatus("abl-repo", sparseGen)).thenReturn(EnrichmentStatus.ABSENT);
 
         RetrievalService retrievalService = mock(RetrievalService.class);
-        when(retrievalService.retrieveWithDiagnostics(anyString(), anyInt(), eq("abl-repo"), any(), any(), any()))
+        when(retrievalService.retrieveWithDiagnostics(anyString(), anyInt(), anyInt(), eq("abl-repo"), any(), any(), any()))
                 .thenAnswer(inv -> {
                     Document doc = new Document("a1", "void m() {}", Map.of(
                             "filePath", "src/A.java", "elementName", "m", "type", "METHOD",

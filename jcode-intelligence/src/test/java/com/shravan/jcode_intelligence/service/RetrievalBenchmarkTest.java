@@ -535,6 +535,39 @@ class RetrievalBenchmarkTest {
     }
 
     @Test
+    void benchmarkRetrievalCapsCandidatesBeforeRerankingAndPreservesNormalDefaults() {
+        RetrievalStrategySelector selector = org.mockito.Mockito.mock(RetrievalStrategySelector.class);
+        RetrievalReranker reranker = org.mockito.Mockito.mock(RetrievalReranker.class);
+        org.mockito.Mockito.when(reranker.name()).thenReturn("heuristic");
+        List<Document> candidates = java.util.stream.IntStream.range(0, 6)
+                .mapToObj(i -> new Document("candidate-" + i, Map.of("type", "CLASS"))).toList();
+        org.mockito.Mockito.when(selector.retrieve("find class", QueryIntent.CLASS, "test", RetrievalStrategy.DENSE))
+                .thenReturn(candidates);
+        org.mockito.Mockito.when(reranker.rerank(org.mockito.ArgumentMatchers.anyList(),
+                        org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.any(),
+                        org.mockito.ArgumentMatchers.nullable(String.class), org.mockito.ArgumentMatchers.anyList(),
+                        org.mockito.ArgumentMatchers.anyInt()))
+                .thenAnswer(invocation -> {
+                    List<Document> input = invocation.getArgument(0);
+                    int output = invocation.getArgument(5);
+                    return input.subList(0, Math.min(output, input.size()));
+                });
+        RetrievalServiceImpl service = new RetrievalServiceImpl(intentClassifier, selector, reranker,
+                new SymbolExtractor(), new com.shravan.jcode_intelligence.config.IntentRetrievalConfig(), new RetrievalConfig());
+        var benchmark = service.retrieveWithDiagnostics("find class", 4, 2, "test", ChatMode.EXPLAIN_CLASS,
+                RetrievalStrategy.DENSE, "heuristic");
+        assertEquals(4, benchmark.rawDocuments().size());
+        assertEquals(4, benchmark.rerankedPrefix());
+        assertEquals(2, benchmark.documents().size());
+        org.mockito.Mockito.verify(selector).setRequestedTopKOverride(4);
+        var normal = service.retrieveWithDiagnostics("find class", 2, "test", ChatMode.EXPLAIN_CLASS,
+                RetrievalStrategy.DENSE, "heuristic");
+        assertEquals(6, normal.rawDocuments().size());
+        assertEquals(2, normal.documents().size());
+        org.mockito.Mockito.verify(selector).setRequestedTopKOverride(2);
+    }
+
+    @Test
     @DisplayName("Benchmark graphEnabled request flag overrides RetrievalConfig cleanly per run and restores prior state")
     void testGraphEnabledOverrideScopedPerBenchmarkRun() {
         RetrievalConfig rc = new RetrievalConfig();
@@ -543,7 +576,7 @@ class RetrievalBenchmarkTest {
         List<Boolean> observedGraphFlags = new ArrayList<>();
         RetrievalServiceImpl capturingService = new RetrievalServiceImpl(null, null, null, null, null, rc, null) {
             @Override
-            public RetrievalDiagnostics retrieveWithDiagnostics(String query, int topK, String repositoryId,
+            public RetrievalDiagnostics retrieveWithDiagnostics(String query, int candidateInputCap, int topK, String repositoryId,
                                                                 ChatMode mode, RetrievalStrategy strategy,
                                                                 String rerankingStrategyName) {
                 observedGraphFlags.add(rc.isGraphEnabled());
@@ -583,7 +616,7 @@ class RetrievalBenchmarkTest {
 
         RetrievalServiceImpl outcomeService = new RetrievalServiceImpl(null, null, null, null, null, rc, null) {
             @Override
-            public RetrievalDiagnostics retrieveWithDiagnostics(String query, int topK, String repositoryId,
+            public RetrievalDiagnostics retrieveWithDiagnostics(String query, int candidateInputCap, int topK, String repositoryId,
                                                                 ChatMode mode, RetrievalStrategy strategy,
                                                                 String rerankingStrategyName) {
                 if (query.contains("fallback")) {
@@ -770,7 +803,7 @@ class RetrievalBenchmarkTest {
         List<Boolean> observedGraph = new ArrayList<>();
         RetrievalServiceImpl capturingService = new RetrievalServiceImpl(null, null, null, null, null, rc) {
             @Override
-            public RetrievalDiagnostics retrieveWithDiagnostics(String query, int topK, String repositoryId,
+            public RetrievalDiagnostics retrieveWithDiagnostics(String query, int candidateInputCap, int topK, String repositoryId,
                                                                 ChatMode mode, RetrievalStrategy strategy,
                                                                 String rerankingStrategy) {
                 observedCallSites.add(rc.isCallSitesEnabled());

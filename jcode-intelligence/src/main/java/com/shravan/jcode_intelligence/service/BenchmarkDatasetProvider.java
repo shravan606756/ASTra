@@ -147,6 +147,12 @@ public class BenchmarkDatasetProvider {
             return null;
         }
         String version = json.path("version").asText("1.0.0");
+        if (!isV2(version)) {
+            String violationContext = findV2AnnotationViolationContext(json);
+            if (violationContext != null) {
+                throw new IllegalArgumentException(violationContext + ": v2 annotation fields require version 2.x");
+            }
+        }
         if (isV2(version)) {
             // Validate numeric JSON values before Jackson can coerce fractional or string values.
             JsonNode queries = json.path("queries");
@@ -194,6 +200,35 @@ public class BenchmarkDatasetProvider {
         return version != null && version.matches("2(?:\\.\\d+){0,2}");
     }
 
+    private static boolean hasV2AnnotationField(JsonNode json) {
+        return findV2AnnotationViolationContext(json) != null;
+    }
+
+    private static String findV2AnnotationViolationContext(JsonNode json) {
+        JsonNode queries = json.path("queries");
+        if (!queries.isArray()) {
+            return null;
+        }
+        String suiteName = json.path("suiteName").asText();
+        for (int qIdx = 0; qIdx < queries.size(); qIdx++) {
+            JsonNode query = queries.get(qIdx);
+            JsonNode chunks = query.path("relevantChunks");
+            if (!chunks.isArray()) {
+                continue;
+            }
+            String queryId = query.path("queryId").asText("queries[" + qIdx + "]");
+            for (int cIdx = 0; cIdx < chunks.size(); cIdx++) {
+                JsonNode chunk = chunks.get(cIdx);
+                for (String field : List.of("owner", "chunkType", "signature", "evidenceForm", "role")) {
+                    if (chunk.hasNonNull(field)) {
+                        return "Suite '" + suiteName + "', query '" + queryId + "', relevantChunks[" + cIdx + "]";
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
     private void validateSuite(BenchmarkSuite suite) {
         require(suite != null, "Benchmark suite", "must be a JSON object");
         String context = "Suite '" + suite.getSuiteName() + "'";
@@ -204,6 +239,21 @@ public class BenchmarkDatasetProvider {
                 context, "version must identify a supported v1 or v2 suite");
         if (!isV2(version)) {
             require(suite.getQueries().stream().noneMatch(Objects::isNull), context, "queries must not contain null");
+            for (int qIdx = 0; qIdx < suite.getQueries().size(); qIdx++) {
+                BenchmarkQueryDefinition query = suite.getQueries().get(qIdx);
+                if (query.getRelevantChunks() != null) {
+                    String queryId = hasText(query.getQueryId()) ? query.getQueryId() : "queries[" + qIdx + "]";
+                    for (int cIdx = 0; cIdx < query.getRelevantChunks().size(); cIdx++) {
+                        RelevantChunkDefinition chunk = query.getRelevantChunks().get(cIdx);
+                        if (chunk != null && (chunk.getOwner() != null || chunk.getChunkType() != null
+                                || chunk.getSignature() != null || chunk.getEvidenceForm() != null
+                                || chunk.getRole() != null)) {
+                            throw new IllegalArgumentException(context + ", query '" + queryId + "', relevantChunks["
+                                    + cIdx + "]: v2 annotation fields require version 2.x");
+                        }
+                    }
+                }
+            }
             return;
         }
         require(!suite.getQueries().isEmpty(), context, "queries must not be empty");

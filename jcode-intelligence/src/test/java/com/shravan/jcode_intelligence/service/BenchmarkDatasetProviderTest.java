@@ -437,6 +437,86 @@ class BenchmarkDatasetProviderTest {
         assertTrue(error.getMessage().contains("duplicate queryId"));
     }
 
+    @Test
+    void rejectsV2AnnotationFieldsWhenSuiteDoesNotDeclareVersion2() {
+        ObjectMapper mapper = new ObjectMapper();
+        List<String> v2Fields = List.of(
+                "\"owner\":\"com.acme.Sample\"",
+                "\"chunkType\":\"UNKNOWN\"",
+                "\"signature\":\"work()\"",
+                "\"evidenceForm\":\"BODY\"",
+                "\"role\":\"ANSWER\""
+        );
+        for (String versionClause : List.of("", "\"version\":\"1.0.0\",", "\"version\":\"1.1.0\",")) {
+            for (String v2Field : v2Fields) {
+                String json = """
+                        {
+                          "suiteName": "legacy-with-v2",
+                          %s
+                          "defaultRepositoryId": "test",
+                          "queries": [{
+                            "queryId": "Q1",
+                            "query": "Where is Sample?",
+                            "category": "Class identification",
+                            "expectedIntent": "CLASS",
+                            "relevantChunks": [{
+                              "filePath": "src/main/java/com/acme/Sample.java",
+                              "symbol": "Sample",
+                              %s,
+                              "relevance": 3
+                            }]
+                          }]
+                        }
+                        """.formatted(versionClause, v2Field);
+                BenchmarkDatasetProvider isolated = loadResources(mapper, resource("legacy-with-v2.json", json));
+                assertFalse(isolated.getAvailableSuites().contains("legacy-with-v2"));
+                IllegalArgumentException error = assertThrows(IllegalArgumentException.class,
+                        () -> isolated.getSuite("legacy-with-v2"));
+                assertTrue(error.getMessage().contains("legacy-with-v2"), error.getMessage());
+                assertTrue(error.getMessage().contains("Q1"), error.getMessage());
+                assertTrue(error.getMessage().contains("v2 annotation fields require version 2.x"), error.getMessage());
+            }
+        }
+
+        // Direct registerSuite must also reject v1 suites carrying v2 fields
+        RelevantChunkDefinition gt = new RelevantChunkDefinition("src/main/java/com/acme/Sample.java", "Sample", 3);
+        gt.setOwner("com.acme.Sample");
+        BenchmarkSuite v1WithOwner = new BenchmarkSuite("direct-v1-v2", "desc", "1.0.0", "test",
+                List.of(new BenchmarkQueryDefinition("Q1", "Where is Sample?", "Class identification",
+                        null, "CLASS", List.of(gt), "Answer", List.of())));
+        IllegalArgumentException directErr = assertThrows(IllegalArgumentException.class,
+                () -> provider.registerSuite(v1WithOwner));
+        assertTrue(directErr.getMessage().contains("direct-v1-v2"), directErr.getMessage());
+        assertTrue(directErr.getMessage().contains("Q1"), directErr.getMessage());
+        assertTrue(directErr.getMessage().contains("v2 annotation fields require version 2.x"), directErr.getMessage());
+
+        // Legacy v1 suites without v2 fields continue to load cleanly
+        assertEquals(50, provider.getSuite("default").getQueries().size());
+        assertEquals(30, provider.getSuite("structural").getQueries().size());
+        assertEquals(50, provider.getSuite("javaparser-3.28.2-validated").getQueries().size());
+
+        // Legacy unversioned suite without v2 fields continues to load cleanly
+        String validUnversioned = """
+                {
+                  "suiteName": "legacy-unversioned",
+                  "defaultRepositoryId": "test",
+                  "queries": [{
+                    "queryId": "Q1",
+                    "query": "Where is Sample?",
+                    "category": "Class identification",
+                    "expectedIntent": "CLASS",
+                    "relevantChunks": [{
+                      "filePath": "src/main/java/com/acme/Sample.java",
+                      "symbol": "Sample",
+                      "relevance": 3
+                    }]
+                  }]
+                }
+                """;
+        BenchmarkDatasetProvider validIsolated = loadResources(mapper, resource("legacy-unversioned.json", validUnversioned));
+        assertEquals(1, validIsolated.getSuite("legacy-unversioned").getQueries().size());
+    }
+
     private static BenchmarkQueryDefinition query(BenchmarkSuite suite, String id) {
         return suite.getQueries().stream().filter(q -> id.equals(q.getQueryId())).findFirst().orElseThrow();
     }

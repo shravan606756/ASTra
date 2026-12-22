@@ -1,0 +1,40 @@
+{
+  "expectedRevision" : "6b7c17ec4b97509f36a88e651f6c95272164227c",
+  "invalidLegacyRevision" : "d8c5f6e80b435b6dfaa79148db9d6d34bbf37c68",
+  "legacyPinDetail" : "Legacy pin is unavailable upstream (Git fetch: not our ref; GitHub commit API: 422). V1 files retain their original metadata.",
+  "checkout" : "/tmp/javaparser-v2",
+  "actualRevision" : "6b7c17ec4b97509f36a88e651f6c95272164227c",
+  "sourceStatus" : "AVAILABLE",
+  "sourceDetail" : null,
+  "inventory" : "jcode-intelligence/data/sparse-index/jpAftGraphImpl",
+  "inventoryRevision" : "6b7c17ec4b97509f36a88e651f6c95272164227c",
+  "inventoryStatus" : "AVAILABLE",
+  "inventoryDetail" : null,
+  "suites" : [ {
+    "suiteFile" : "jcode-intelligence/src/main/resources/benchmarks/default-v2.json",
+    "suiteName" : "default-v2",
+    "schemaStatus" : "PASS",
+    "sourceStatus" : "PASS",
+    "inventoryStatus" : "PASS",
+    "queryCount" : 50,
+    "judgmentCount" : 138,
+    "sourceErrors" : [ ],
+    "inventoryErrors" : [ ],
+    "sourceValidUnreachableItems" : [ ],
+    "error" : null,
+    "accepted" : true
+  }, {
+    "suiteFile" : "jcode-intelligence/src/main/resources/benchmarks/structural-v2.json",
+    "suiteName" : "structural-v2",
+    "schemaStatus" : "PASS",
+    "sourceStatus" : "PASS",
+    "inventoryStatus" : "PASS",
+    "queryCount" : 30,
+    "judgmentCount" : 204,
+    "sourceErrors" : [ ],
+    "inventoryErrors" : [ ],
+    "sourceValidUnreachableItems" : [ ],
+    "error" : null,
+    "accepted" : true
+  } ]
+}

@@ -11,6 +11,55 @@ public class RelevantChunkDefinition {
     private Integer endLine;
     private int relevance = 2; // 0: irrelevant, 1: partially related, 2: relevant, 3: highly relevant
     private boolean signatureOnly = false;
+    // V2 annotations identify a repository-relative Java declaration.
+    // Owner includes package and enclosing types (e.g. com.acme.Outer.Inner).
+    private String owner;
+    private String chunkType;
+    // Erased callable identity key, e.g. work(java.lang.String,int), for methods and constructors.
+    private String signature;
+    // DECLARATION, SIGNATURE, or BODY.
+    private String evidenceForm;
+    private EvidenceRole role;
+
+    public EvidenceRole getRole() {
+        return role;
+    }
+
+    public void setRole(EvidenceRole role) {
+        this.role = role;
+    }
+
+    public String getOwner() {
+        return owner;
+    }
+
+    public void setOwner(String owner) {
+        this.owner = owner;
+    }
+
+    public String getChunkType() {
+        return chunkType;
+    }
+
+    public void setChunkType(String chunkType) {
+        this.chunkType = chunkType;
+    }
+
+    public String getSignature() {
+        return signature;
+    }
+
+    public void setSignature(String signature) {
+        this.signature = signature;
+    }
+
+    public String getEvidenceForm() {
+        return evidenceForm;
+    }
+
+    public void setEvidenceForm(String evidenceForm) {
+        this.evidenceForm = evidenceForm;
+    }
 
     public RelevantChunkDefinition() {
     }

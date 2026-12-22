@@ -411,7 +411,7 @@ class UnenrichedGuardrailRegressionTest {
                             "startLine", 1, "endLine", 1, "generationId", sparseGen));
                     return new RetrievalService.RetrievalDiagnostics(
                             List.of(doc), List.of(doc), Map.of("sparse", 1),
-                            QueryIntent.WORKFLOW, inv.getArgument(4), "heuristic",
+                            QueryIntent.WORKFLOW, inv.getArgument(5), "heuristic",
                             3L, 2L, 0L, "heuristic", null, 100, 1, "DISABLED", null);
                 });
 
@@ -442,10 +442,19 @@ class UnenrichedGuardrailRegressionTest {
                 AblationReport.WarmColdState.COLD, 10L, 1024L, false);
 
         try {
-            // A2, A3, A4 run cleanly on ABSENT Stage-1-only repo
+            // A2, A3, A4 run cleanly on ABSENT Stage-1-only repo with zero failures
             AblationReport.AblationSuiteReport stage1Report = runner.runArms(
                     suite, List.of(AblationArm.A2, AblationArm.A3, AblationArm.A4), cfg);
             assertEquals(3, stage1Report.armResults().size());
+            assertEquals(List.of("A2", "A3", "A4"),
+                    stage1Report.armResults().stream().map(r -> r.arm().getArmId()).toList());
+            for (AblationReport.ArmEvaluationResult armResult : stage1Report.armResults()) {
+                assertEquals(0, armResult.failuresAndFallbacks().failedQueries(),
+                        armResult.arm().getArmId() + " must complete without failed queries");
+                assertEquals(1, armResult.queryResults().size());
+                assertEquals("SUCCESS", armResult.queryResults().get(0).getStatus(),
+                        armResult.arm().getArmId() + " query must report SUCCESS");
+            }
 
             // A6 (call-site arm) and A9 (graph arm) fail fast with GenerationInvariantException
             assertThrows(AblationBenchmarkRunner.GenerationInvariantException.class,

@@ -1,0 +1,293 @@
+package com.shravan.jcode_intelligence.service;
+
+import com.shravan.jcode_intelligence.graph.EdgeTraversalProfile;
+import com.shravan.jcode_intelligence.graph.GraphPath;
+import com.shravan.jcode_intelligence.graph.GraphPathStep;
+import com.shravan.jcode_intelligence.model.QualifiedTarget;
+import com.shravan.jcode_intelligence.model.StructuralQueryPlan;
+import com.shravan.jcode_intelligence.model.calls.CallSiteEvidence;
+import com.shravan.jcode_intelligence.model.calls.CallTarget;
+import com.shravan.jcode_intelligence.service.calls.CallTargetParser;
+import org.springframework.ai.document.Document;
+
+import java.util.*;
+
+/**
+ * Request-local evidence eligibility and the three path features shared by
+ * candidate admission and ranking. Scalar graph metadata is display-only.
+ */
+record StructuralEvidenceAssessment(double relation, double confidence, double seedSupport, double role,
+                                    Set<String> pathKeys, Set<String> coverage) {
+    static final StructuralEvidenceAssessment EMPTY =
+            new StructuralEvidenceAssessment(0, 0, 0, 0, Set.of(), Set.of());
+
+    boolean verified() {
+        return relation > 0;
+    }
+
+    private static final Set<String> VERIFIED_RESOLUTION_MODES = Set.of(
+            "SYMBOL", "DIRECT", "STATIC", "SUPER_CALL", "CHAIN", "VAR", "INTERFACE_DISPATCH",
+            "INHERITED", "OVERLOAD", "HIERARCHY", "OVERRIDE", "FAN_OUT", "OVERRIDE_FAN_OUT",
+            "CONSTRUCTOR", "METHOD_REF");
+    private static final Set<String> CORROBORATION_MODES = Set.of("FAN_OUT", "OVERRIDE_FAN_OUT", "INHERITED");
+
+    private record Witness(GraphPath path, String seed, String binding, double compatibility) {}
+
+    static StructuralEvidenceAssessment assess(Document doc, StructuralQueryPlan plan, int tierCeiling) {
+        return assess(doc, plan, tierCeiling, true, true);
+    }
+
+    static StructuralEvidenceAssessment assess(Document doc, StructuralQueryPlan plan, int tierCeiling,
+                                                boolean graphPermitted, boolean callSitesPermitted) {
+        if (doc == null || plan == null || !plan.supportsSelectiveExpansion()) return EMPTY;
+        Map<String, Object> meta = doc.getMetadata();
+        if (Boolean.TRUE.equals(meta.get(RetrievalConstants.METADATA_CALL_SITE_UNRESOLVED_ONLY))) return EMPTY;
+        String type = String.valueOf(meta.getOrDefault("type", ""));
+        Map<String, String> seeds = new HashMap<>();
+        Set<String> keys = new HashSet<>();
+        Set<String> coverage = new HashSet<>();
+        double relation = 0;
+        double confidence = 0;
+        double bestConfidence = -1;
+        double bestRole = 0;
+        Set<String> coveredClauses = new HashSet<>();
+        for (var clause : plan.clauses()) {
+            if (clause.confidence() < 0.8 || !answerKind(type, clause.answerKinds())) continue;
+            var policy = EdgeTraversalProfile.resolveRelationPolicy(plan, clause);
+            if (policy == EdgeTraversalProfile.TraversalRelationPolicy.PROFILE_DEFAULT) continue;
+            List<CallSiteEvidence> calls = callSitesPermitted ? GraphEvidenceMerger.extractCallSiteEvidence(meta).stream()
+                    .filter(ev -> verifiedCall(ev, doc, clause)).toList() : List.of();
+            List<Witness> compatible = new ArrayList<>();
+            List<GraphPath> paths = graphPermitted ? GraphEvidenceMerger.extractPaths(meta) : List.of();
+            for (GraphPath path : paths) {
+                if (path.pathTier() == null || path.pathTier() > tierCeiling || path.pathConfidence() <= 0 || !validPath(path, doc)) continue;
+                GraphPathStep first = path.steps().get(0);
+                String seedBinding = incoming(first) ? first.targetBinding() : first.sourceBinding();
+                String binding = boundTarget(seedBinding, clause.anchors());
+                if (binding == null && clause.anchors().isEmpty()
+                        && clause.relation() == StructuralQueryPlan.Relation.WORKFLOW
+                        && "DENSE_SPARSE_CONSENSUS".equals(path.seedOrigin())) {
+                    binding = seedBinding;
+                }
+                double compatibility = pathCompatibility(path, policy);
+                if (binding != null && compatibility > 0) {
+                    compatible.add(new Witness(path, path.canonicalSeedKey(), binding, compatibility));
+                }
+            }
+
+            boolean covered = false;
+            for (Witness witness : compatible) {
+                GraphPath path = witness.path();
+                if (path.pathTier() > 1) {
+                    boolean independent = compatible.stream().anyMatch(other -> other != witness
+                            && other.path().pathTier() == 1 && !other.seed().isBlank()
+                            && !witness.seed().isBlank() && !other.seed().equals(witness.seed())
+                            && !other.path().seedNodeId().equals(path.seedNodeId()));
+                    boolean callCorroboration = calls.stream().anyMatch(call ->
+                            Objects.equals(witness.binding(), boundTarget(call.targetDisplay(), clause.anchors())));
+                    if (!independent && !callCorroboration && !textCorroborates(doc, witness.binding())) continue;
+                }
+                covered = true;
+                bestRole = Math.max(bestRole, pathRole(path, clause.relation()));
+                if (!witness.seed().isBlank()) seeds.merge(path.seedNodeId(), witness.seed(),
+                        (a, b) -> a.compareTo(b) <= 0 ? a : b);
+                keys.add(path.canonicalEdgeSequenceKey());
+                coverage.add(clause.relation() + "|" + witness.binding());
+                // Take the highest confidence verified witness; its direction determines
+                // relation credit, with direction breaking equal-confidence ties.
+                if (path.pathConfidence() > bestConfidence
+                        || (path.pathConfidence() == bestConfidence && witness.compatibility() > relation)) {
+                    bestConfidence = path.pathConfidence();
+                    relation = witness.compatibility();
+                    confidence = path.pathConfidence();
+                }
+            }
+            for (CallSiteEvidence call : calls) {
+                covered = true;
+                bestRole = Math.max(bestRole, 0.85);
+                coverage.add(clause.relation() + "|" + boundTarget(call.targetDisplay(), clause.anchors()));
+                double reliability = call.category() == CallSiteEvidence.CallSiteCategory.CONFIRMED_CALL ? 1.0 : 0.85;
+                // A call occurrence is an alternative witness. It contributes no independent
+                // graph seed and cannot stack another confidence or relation bonus.
+                if (reliability > bestConfidence || (reliability == bestConfidence && relation < 1)) {
+                    bestConfidence = reliability;
+                    relation = 1;
+                    confidence = reliability;
+                }
+            }
+            if (covered) coveredClauses.add(clause.relation() + "|" + clause.direction() + "|"
+                    + clause.anchors().stream().map(QualifiedTarget::symbol).sorted().toList());
+        }
+        if (coveredClauses.isEmpty()) return EMPTY;
+        double role = coveredClauses.size() > 1 && coverage.size() > 1 ? 1.0 : bestRole;
+        return new StructuralEvidenceAssessment(relation, confidence, seedSupport(new HashSet<>(seeds.values()).size()), role,
+                Set.copyOf(keys), Set.copyOf(coverage));
+    }
+
+    private static double pathRole(GraphPath path, StructuralQueryPlan.Relation relation) {
+        if (relation == StructuralQueryPlan.Relation.WORKFLOW) return 0.75;
+        if (relation == StructuralQueryPlan.Relation.CALLERS || relation == StructuralQueryPlan.Relation.CALLEES) {
+            long calls = path.steps().stream().filter(step -> switch (step.edgeKind()) {
+                case CALLS, STATIC_CALL, CONSTRUCTOR_CALL, INTERFACE_DISPATCH -> true;
+                default -> false;
+            }).count();
+            if (calls > 1) return 0.55; // transitive caller/callee is contextual evidence
+        }
+        return 0.85;
+    }
+
+    static StructuralEvidenceAssessment workflowDeclaration(Document doc, StructuralQueryPlan plan) {
+        Map<String, Object> meta = doc.getMetadata();
+        String type = String.valueOf(meta.getOrDefault("type", ""));
+        for (var clause : plan.clauses()) {
+            if (clause.relation() != StructuralQueryPlan.Relation.WORKFLOW || !answerKind(type, clause.answerKinds())) continue;
+            for (QualifiedTarget anchor : clause.anchors()) {
+                boolean declaration = anchor.member() == null
+                        ? answerKind(type, Set.of(QualifiedTarget.EntityKind.TYPE))
+                        : answerKind(type, Set.of(QualifiedTarget.EntityKind.METHOD, QualifiedTarget.EntityKind.CONSTRUCTOR));
+                if (declaration && anchor.matchesOwner(meta) && anchor.matchesMember(meta) && anchor.matchesSignature(meta)) {
+                    return new StructuralEvidenceAssessment(0, 0, 0, 0.70, Set.of(), Set.of());
+                }
+            }
+        }
+        return EMPTY;
+    }
+
+    static double seedSupport(int distinctSeeds) {
+        return Math.min(1.0, Math.log1p(Math.max(0, distinctSeeds)) / Math.log(4));
+    }
+
+    /** Weakest directional transition determines compatibility of the whole path. */
+    static double pathCompatibility(GraphPath path, EdgeTraversalProfile.TraversalRelationPolicy policy) {
+        if (path.steps().isEmpty()) return 0;
+        double minimum = 1;
+        for (GraphPathStep step : path.steps()) {
+            if (step.edgeKind() == com.shravan.jcode_intelligence.graph.GraphEdgeKind.METHOD_REF) return 0;
+            if (step.edgeKind() == null || (!incoming(step) && !"OUTGOING".equalsIgnoreCase(step.direction()))) return 0;
+            minimum = Math.min(minimum, EdgeTraversalProfile.BALANCED.directionalMultiplier(step.edgeKind(), incoming(step), policy));
+        }
+        if (policy == EdgeTraversalProfile.TraversalRelationPolicy.CALLERS_INCOMING
+                || policy == EdgeTraversalProfile.TraversalRelationPolicy.CALLEES_OUTGOING) {
+            boolean containsCall = path.steps().stream().anyMatch(step -> switch (step.edgeKind()) {
+                case CALLS, STATIC_CALL, CONSTRUCTOR_CALL, INTERFACE_DISPATCH -> true;
+                default -> false;
+            });
+            if (!containsCall) return 0;
+        }
+        return minimum;
+    }
+
+    private static boolean validPath(GraphPath path, Document doc) {
+        Map<String, Object> meta = doc.getMetadata();
+        Object generation = meta.getOrDefault(RetrievalConstants.METADATA_GRAPH_GENERATION_ID,
+                meta.get(RetrievalConstants.METADATA_GENERATION_ID));
+        if (generation != null && !Objects.equals(generation.toString(), path.generationId())) return false;
+        if (path.repositoryId() != null && meta.get("repositoryId") != null
+                && !path.repositoryId().equals(meta.get("repositoryId").toString())) return false;
+        Object status = meta.get(RetrievalConstants.METADATA_GRAPH_STATUS);
+        if (status != null && !"coherent".equalsIgnoreCase(status.toString())) return false;
+        String cursor = path.seedNodeId();
+        for (GraphPathStep step : path.steps()) {
+            String mode = step.resolutionMode().toUpperCase(Locale.ROOT);
+            if (step.edgeId().isBlank() || !VERIFIED_RESOLUTION_MODES.contains(mode)) return false;
+            if (CORROBORATION_MODES.contains(mode) && step.edgeTier() < 2) return false;
+            String start = incoming(step) ? step.targetNodeId() : step.sourceNodeId();
+            if (start.isBlank() || (!cursor.isBlank() && !cursor.equals(start))) return false;
+            cursor = incoming(step) ? step.sourceNodeId() : step.targetNodeId();
+        }
+        Object aliases = meta.get(RetrievalConstants.METADATA_GRAPH_NODE_IDS);
+        return !cursor.isBlank() && (cursor.equals(doc.getId()) || cursor.equals(meta.get("chunkId"))
+                || aliases instanceof Collection<?> ids && ids.contains(cursor));
+    }
+
+    private static boolean incoming(GraphPathStep step) {
+        return "INCOMING".equalsIgnoreCase(step.direction());
+    }
+
+    private static String boundTarget(String identity, List<QualifiedTarget> anchors) {
+        if (identity == null || identity.isBlank()) return null;
+        try {
+            String parseable = identity.endsWith("()") ? identity.substring(0, identity.length() - 2) + "(void)" : identity;
+            CallTarget parsed = CallTargetParser.parse(parseable);
+            for (QualifiedTarget anchor : anchors) {
+                if (anchor.owner() != null && !ownerMatches(anchor.owner(), parsed.ownerType())) continue;
+                if (anchor.member() != null && !anchor.member().equals(parsed.methodName())) continue;
+                if (anchor.member() == null && parsed.methodName() != null) continue;
+                if (anchor.erasedSignature() != null) {
+                    if (parsed.parameterTypes() == null) continue;
+                    if (!anchor.matchesSignature(Map.of("identityKey", parsed.methodName() + "("
+                            + String.join(",", parsed.parameterTypes()) + ")"))) continue;
+                }
+                return anchor.symbol();
+            }
+        } catch (IllegalArgumentException ignored) {
+            // Display-only labels are insufficient to bind an explicit target.
+        }
+        return null;
+    }
+
+    private static boolean ownerMatches(String expected, String actual) {
+        return actual != null && (actual.equals(expected) || (!expected.contains(".") && actual.endsWith("." + expected)));
+    }
+
+    private static boolean verifiedCall(CallSiteEvidence call, Document doc, StructuralQueryPlan.RelationshipClause clause) {
+        if (clause.relation() != StructuralQueryPlan.Relation.CALLERS
+                || !call.resolved() || !call.verified()
+                || call.answerClassification() != CallSiteEvidence.AnswerClassification.DIRECT_ANSWER
+                || (call.category() != CallSiteEvidence.CallSiteCategory.CONFIRMED_CALL
+                    && call.category() != CallSiteEvidence.CallSiteCategory.INTERFACE_DISPATCH)) return false;
+        return callBindsToDocument(call, doc, clause);
+    }
+
+    static boolean hasBoundSupportingCallSite(Document doc, StructuralQueryPlan plan) {
+        return plan.clauses().stream().filter(c -> c.relation() == StructuralQueryPlan.Relation.CALLERS)
+                .anyMatch(clause -> GraphEvidenceMerger.extractCallSiteEvidence(doc.getMetadata()).stream()
+                        .anyMatch(call -> call.category() != CallSiteEvidence.CallSiteCategory.UNRESOLVED_CANDIDATE
+                                && call.answerClassification() == CallSiteEvidence.AnswerClassification.SUPPORTING_EVIDENCE
+                                && callBindsToDocument(call, doc, clause)));
+    }
+
+    private static boolean callBindsToDocument(CallSiteEvidence call, Document doc, StructuralQueryPlan.RelationshipClause clause) {
+        Map<String, Object> meta = doc.getMetadata();
+        if (call.repositoryId() != null && meta.get("repositoryId") != null
+                && !call.repositoryId().equals(meta.get("repositoryId"))) return false;
+        if (call.sparseGenerationId() != null && meta.get(RetrievalConstants.METADATA_GENERATION_ID) != null
+                && !call.sparseGenerationId().equals(meta.get(RetrievalConstants.METADATA_GENERATION_ID))) return false;
+        boolean callerMatches = !call.callerChunkId().isBlank()
+                && (call.callerChunkId().equals(doc.getId()) || call.callerChunkId().equals(meta.get("chunkId")));
+        if (!callerMatches && call.callerChunkId().equals(meta.get("parentCallableId"))
+                && meta.get("startLine") instanceof Number start && meta.get("endLine") instanceof Number end) {
+            callerMatches = call.callLine() >= start.intValue() && call.callLine() <= end.intValue();
+        }
+        if (!callerMatches) return false;
+        String binding = boundTarget(call.targetDisplay(), clause.anchors());
+        return binding != null && clause.anchors().stream().anyMatch(anchor -> anchor.symbol().equals(binding)
+                && (anchor.owner() == null || ownerMatches(anchor.owner(), call.canonicalTargetOwner()))
+                && (anchor.member() == null || anchor.member().equals(call.canonicalTargetMember()))
+                && (anchor.erasedSignature() == null || call.actualTargetSignature() == null
+                    && call.repositoryId() == null // restricted historical in-memory evidence representation
+                    || call.actualTargetSignature() != null
+                        && anchor.matchesSignature(Map.of("identityKey", call.actualTargetSignature()))));
+    }
+
+    private static boolean textCorroborates(Document doc, String binding) {
+        Object routes = doc.getMetadata().get(RetrievalConstants.METADATA_RETRIEVAL_ROUTES);
+        Collection<?> collection = routes instanceof Collection<?> values ? values
+                : routes instanceof String route ? List.of(route) : List.of();
+        if (!collection.contains(RetrievalConstants.ROUTE_VECTOR) && !collection.contains(RetrievalConstants.ROUTE_SPARSE)) return false;
+        // Require the actual target token in retrieved text, not merely the presence of a text route.
+        return doc.getText() != null && java.util.regex.Pattern.compile("(?<![\\w$])"
+                + java.util.regex.Pattern.quote(binding) + "(?![\\w$])").matcher(doc.getText()).find();
+    }
+
+    private static boolean answerKind(String type, Set<QualifiedTarget.EntityKind> kinds) {
+        if (kinds.isEmpty()) return true;
+        return switch (type.toUpperCase(Locale.ROOT)) {
+            case "CLASS", "INTERFACE", "ENUM", "RECORD", "ANNOTATION" -> kinds.contains(QualifiedTarget.EntityKind.TYPE);
+            case "METHOD", "METHOD_FRAGMENT" -> kinds.contains(QualifiedTarget.EntityKind.METHOD) || kinds.contains(QualifiedTarget.EntityKind.MEMBER);
+            case "CONSTRUCTOR" -> kinds.contains(QualifiedTarget.EntityKind.CONSTRUCTOR) || kinds.contains(QualifiedTarget.EntityKind.METHOD);
+            case "FIELD" -> kinds.contains(QualifiedTarget.EntityKind.FIELD);
+            default -> false;
+        };
+    }
+}

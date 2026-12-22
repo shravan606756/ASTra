@@ -1,5 +1,7 @@
 package com.shravan.jcode_intelligence.service;
 
+import com.shravan.jcode_intelligence.model.QualifiedTarget;
+import com.shravan.jcode_intelligence.service.calls.CallTargetParser;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
@@ -55,6 +57,12 @@ public class SymbolExtractor {
             List<String> methodSymbols,
             List<String> classSymbols
     ) {
+        public ExtractedSymbols {
+            allSymbols = List.copyOf(allSymbols);
+            methodSymbols = List.copyOf(methodSymbols);
+            classSymbols = List.copyOf(classSymbols);
+        }
+
         public boolean hasMultiple() {
             return allSymbols.size() > 1;
         }
@@ -62,6 +70,109 @@ public class SymbolExtractor {
         public boolean isEmpty() {
             return allSymbols.isEmpty();
         }
+    }
+
+    public List<QualifiedTarget> extractTargets(String query) {
+        if (query == null || query.isBlank()) {
+            return List.of();
+        }
+        Set<QualifiedTarget> targets = new LinkedHashSet<>();
+
+        // 1. Qualified invocations / references / dotted nested types using CallTargetParser:
+        //    e.g. LexicalPreservingPrinter.setup, JavaParser.parse(String), TypeSolver::solveType, BackupStrategy::new
+        Matcher qualMatcher = Pattern.compile(
+                "\\b(?:[a-zA-Z_$][\\w$]*\\.)*[A-Z][\\w$]*(?:\\.|::)[a-zA-Z_$][\\w$]*(?:\\([^)]*\\))?")
+                .matcher(query);
+        while (qualMatcher.find()) {
+            String candidate = qualMatcher.group();
+            if (SOURCE_FILE_SUFFIXES.stream().anyMatch(suffix -> candidate.endsWith("." + suffix))) continue;
+            try {
+                var parsed = CallTargetParser.parse(candidate);
+                if (parsed.methodName() != null) {
+                    QualifiedTarget.EntityKind kind = "<init>".equals(parsed.methodName())
+                            ? QualifiedTarget.EntityKind.CONSTRUCTOR
+                            : (candidate.contains("(") || candidate.contains("::")
+                                    ? QualifiedTarget.EntityKind.METHOD
+                                    : QualifiedTarget.EntityKind.MEMBER);
+                    targets.add(new QualifiedTarget(parsed.ownerType(), parsed.methodName(),
+                            kind, parsed.parameterTypes()));
+                } else if (parsed.ownerType() != null) {
+                    targets.add(new QualifiedTarget(parsed.ownerType(), null,
+                            QualifiedTarget.EntityKind.TYPE, null));
+                }
+            } catch (IllegalArgumentException ignored) {
+                // Source paths (e.g. Foo.java) and prose may resemble qualified symbols.
+            }
+        }
+
+        // 2. Unqualified parenthesized callables with optional explicit signatures: e.g. parse(String), doFragment()
+        Matcher parenMatcher = Pattern.compile("\\b([a-z_$][\\w$]*)\\s*(\\([^)]*\\))").matcher(query);
+        while (parenMatcher.find()) {
+            int start = parenMatcher.start();
+            if (start > 0 && (query.charAt(start - 1) == '.' || query.charAt(start - 1) == ':')) {
+                continue; // Already handled by qualified matcher above
+            }
+            String candidate = parenMatcher.group(1) + parenMatcher.group(2);
+            try {
+                var parsed = CallTargetParser.parse(candidate);
+                if (parsed.methodName() != null && !isCommonWord(parsed.methodName())) {
+                    boolean alreadyQualified = targets.stream()
+                            .anyMatch(t -> t.owner() != null && parsed.methodName().equals(t.member()));
+                    if (!alreadyQualified) {
+                        targets.add(new QualifiedTarget(null, parsed.methodName(),
+                                QualifiedTarget.EntityKind.METHOD, parsed.parameterTypes()));
+                    }
+                }
+            } catch (IllegalArgumentException ignored) {
+                // Non-signature parenthetical prose
+            }
+        }
+
+        Matcher qualifiedType = Pattern.compile("\\b(?:[a-z_$][\\w$]*\\.)+[A-Z][\\w$]*(?![\\w$.])").matcher(query);
+        while (qualifiedType.find()) {
+            String owner = qualifiedType.group();
+            if (targets.stream().noneMatch(t -> owner.equals(t.owner()))) {
+                targets.add(new QualifiedTarget(owner, null, QualifiedTarget.EntityKind.TYPE, null));
+            }
+        }
+        String queryOutsideParams = query.replaceAll("\\([^)]*\\)", "()");
+        ExtractedSymbols symbolsOutsideParams = extractDetailed(queryOutsideParams);
+        for (String owner : symbolsOutsideParams.classSymbols()) {
+            boolean ownerPresent = targets.stream().anyMatch(t -> t.owner() != null
+                    && (owner.equals(t.owner()) || t.owner().endsWith("." + owner)));
+            if (!ownerPresent) {
+                targets.add(new QualifiedTarget(owner, null, QualifiedTarget.EntityKind.TYPE, null));
+            }
+        }
+        ExtractedSymbols symbols = extractDetailed(query);
+        for (String member : symbols.methodSymbols()) {
+            boolean memberPresent = targets.stream().anyMatch(t -> member.equals(t.member()));
+            if (!memberPresent) {
+                targets.add(new QualifiedTarget(null, member, QualifiedTarget.EntityKind.MEMBER, null));
+            }
+        }
+        // Short Java type names (such as X or T) require explicit type context.
+        Matcher shortType = Pattern.compile("(?i:\\b(?:extends?|implements?|inherit(?:s)? from|class|interface|type|what is|where is))\\s+([A-Z][A-Za-z0-9_$]?)(?![\\w$.])")
+                .matcher(query);
+        while (shortType.find()) {
+            String owner = shortType.group(1);
+            if (targets.stream().noneMatch(t -> owner.equals(t.owner()))) {
+                targets.add(new QualifiedTarget(owner, null, QualifiedTarget.EntityKind.TYPE, null));
+            }
+        }
+        // Contextual bare operations are common in localization and caller questions.
+        // Constrain the grammar so general lowercase prose never becomes a symbol.
+        Matcher operation = Pattern.compile(
+                "(?i)\\b(?:where is|how is|who calls|what calls|find method|the method)\\s+([a-z_$][\\w$]*)(?=\\s*(?:defined|located|implemented|\\?|$))")
+                .matcher(query.trim());
+        while (operation.find()) {
+            String member = operation.group(1);
+            if (Character.isLowerCase(member.charAt(0)) && !Set.of("the", "a", "an", "it", "this", "that").contains(member)
+                    && targets.stream().noneMatch(t -> member.equals(t.member()))) {
+                targets.add(new QualifiedTarget(null, member, QualifiedTarget.EntityKind.MEMBER, null));
+            }
+        }
+        return List.copyOf(targets);
     }
 
     /**
@@ -221,7 +332,10 @@ public class SymbolExtractor {
      */
     private boolean isCommonWord(String candidate) {
         return switch (candidate) {
-            case "Who", "Whom", "Whose", "How", "What", "Where", "When", "Why", "Which",
+            case "Architecture", "Design", "Overview", "Resolution", "Concrete", "Abstract", "Implementation",
+                 "Implementations", "Inheritance", "Workflow", "Pipeline", "Classes", "Methods", "Interfaces",
+                 "Relationship", "Relationships", "Components", "Component", "Please", "AST", "Syntax", "Model",
+                 "Who", "Whom", "Whose", "How", "What", "Where", "When", "Why", "Which",
                  "Does", "Can", "Could", "Would", "Should",
                  "The", "This", "That", "Are", "Was", "Were",
                  "Has", "Have", "Had", "Will", "Did",

@@ -87,6 +87,10 @@ public class BenchmarkSummaryDTO {
     private Integer graphFallbackCount;
     private Integer rerankerFallbackCount;
     private String rerankingStrategy;
+    private String heuristicRankingMode;
+
+    public String getHeuristicRankingMode() { return heuristicRankingMode; }
+    public void setHeuristicRankingMode(String mode) { this.heuristicRankingMode = mode; }
     private BenchmarkGenerationSummaryDTO generationSummary;
 
     public BenchmarkSummaryDTO() {

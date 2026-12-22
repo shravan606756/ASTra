@@ -84,6 +84,8 @@ public class BenchmarkCommand implements Command {
         boolean strategyFlagPassed = false;
         Boolean graphEnabled = null;
         boolean graphFlagPassed = false;
+        String rankingMode = null;
+        boolean rankingModeFlagPassed = false;
         boolean showDetails = false;
         boolean evaluateGeneration = false;
         boolean generateFlagPassed = false;
@@ -111,6 +113,15 @@ public class BenchmarkCommand implements Command {
                     graphEnabled = Boolean.FALSE;
                     graphFlagPassed = true;
                     i++;
+                } else if ("--ranking-mode".equalsIgnoreCase(arg) || "--ranking".equalsIgnoreCase(arg)) {
+                    rankingModeFlagPassed = true;
+                    if (i + 1 < args.size() && !args.get(i + 1).startsWith("--")) {
+                        rankingMode = parseHeuristicRankingMode(args.get(i + 1));
+                        i += 2;
+                    } else {
+                        consoleUI.printWarning("Missing heuristic ranking mode, keeping server default.");
+                        i++;
+                    }
                 } else if ("--repo".equalsIgnoreCase(arg) || "--repository".equalsIgnoreCase(arg)) {
                     if (i + 1 < args.size() && !args.get(i + 1).startsWith("--")) {
                         repositoryName = args.get(i + 1).trim();
@@ -309,6 +320,12 @@ public class BenchmarkCommand implements Command {
                     }
                 }
             }
+            if (!rankingModeFlagPassed) {
+                String rmInput = prompt("Heuristic ranking mode [LEGACY/STRUCTURED] (Enter=server default): ");
+                if (!rmInput.isBlank()) {
+                    rankingMode = parseHeuristicRankingMode(rmInput);
+                }
+            }
         }
 
         // Build BenchmarkRequest
@@ -323,6 +340,9 @@ public class BenchmarkCommand implements Command {
         request.setRetrievalConfiguration(retrievalStrategy);
         if (graphEnabled != null) {
             request.setGraphEnabled(graphEnabled);
+        }
+        if (rankingMode != null) {
+            request.setHeuristicRankingMode(rankingMode);
         }
         request.setEvaluateGeneration(evaluateGeneration);
         if (sourceRoot != null && !sourceRoot.isBlank()) {
@@ -352,6 +372,21 @@ public class BenchmarkCommand implements Command {
         }
 
         return CommandResult.SUCCESS;
+    }
+
+    private String parseHeuristicRankingMode(String input) {
+        if (input == null || input.isBlank()) {
+            return null;
+        }
+        String norm = input.trim().toUpperCase(Locale.ROOT);
+        if ("1".equals(norm) || "LEGACY".equals(norm)) {
+            return "LEGACY";
+        }
+        if ("2".equals(norm) || "STRUCTURED".equals(norm)) {
+            return "STRUCTURED";
+        }
+        consoleUI.printWarning("Invalid ranking mode '" + input + "', using server default.");
+        return null;
     }
 
     private String parseRetrievalStrategy(String input) {
@@ -445,6 +480,8 @@ public class BenchmarkCommand implements Command {
                 || "--topk".equals(norm)
                 || "--graph".equals(norm)
                 || "--no-graph".equals(norm)
+                || "--ranking-mode".equals(norm)
+                || "--ranking".equals(norm)
                 || "--details".equals(norm)
                 || "--expand".equals(norm)
                 || "--show-questions".equals(norm)
@@ -467,6 +504,7 @@ public class BenchmarkCommand implements Command {
         consoleUI.printInfo("    --strategy, --mode <mode>  1/hybrid/HYBRID_RRF (default), 2/dense/DENSE_ONLY, 3/sparse/SPARSE_ONLY");
         consoleUI.printInfo("                              AUTO or ChatMode also accepted");
         consoleUI.printInfo("    --graph / --no-graph       Enable or disable Code Graph expansion (HYBRID_RRF/AUTO)");
+        consoleUI.printInfo("    --ranking-mode <mode>      Override heuristic ranking mode: LEGACY or STRUCTURED");
         consoleUI.printInfo("    --top-k <n>                Override retrieval topK (default: 5)");
         consoleUI.printInfo("    --details                  Expand all Question Results tables immediately");
         consoleUI.printInfo("    --generate                 Opt-in generation and citation evaluation");

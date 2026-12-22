@@ -117,6 +117,14 @@ class BenchmarkControllerTest {
 
         BenchmarkRequest byDataset = mapper.readValue("{\"repositoryId\":\"jpAftGraphImpl\",\"dataset\":\"structural\"}", BenchmarkRequest.class);
         assertEquals("structural", byDataset.getSuiteName());
+
+        BenchmarkRequest structuredReq = mapper.readValue(
+                "{\"repositoryId\":\"jpAftGraphImpl\",\"rankingMode\":\"structured\"}", BenchmarkRequest.class);
+        assertEquals("STRUCTURED", structuredReq.getHeuristicRankingMode());
+
+        BenchmarkRequest snakeReq = mapper.readValue(
+                "{\"repositoryId\":\"jpAftGraphImpl\",\"ranking_mode\":\"legacy\"}", BenchmarkRequest.class);
+        assertEquals("LEGACY", snakeReq.getHeuristicRankingMode());
     }
 }
 

@@ -552,6 +552,15 @@ class RetrievalBenchmarkTest {
                     int output = invocation.getArgument(5);
                     return input.subList(0, Math.min(output, input.size()));
                 });
+        org.mockito.Mockito.when(reranker.rerank(org.mockito.ArgumentMatchers.anyList(),
+                        org.mockito.ArgumentMatchers.any(com.shravan.jcode_intelligence.model.StructuralQueryPlan.class),
+                        org.mockito.ArgumentMatchers.nullable(String.class), org.mockito.ArgumentMatchers.anyList(),
+                        org.mockito.ArgumentMatchers.anyInt()))
+                .thenAnswer(invocation -> {
+                    List<Document> input = invocation.getArgument(0);
+                    int output = invocation.getArgument(4);
+                    return input.subList(0, Math.min(output, input.size()));
+                });
         RetrievalServiceImpl service = new RetrievalServiceImpl(intentClassifier, selector, reranker,
                 new SymbolExtractor(), new com.shravan.jcode_intelligence.config.IntentRetrievalConfig(), new RetrievalConfig());
         var benchmark = service.retrieveWithDiagnostics("find class", 4, 2, "test", ChatMode.EXPLAIN_CLASS,
@@ -1013,6 +1022,48 @@ class RetrievalBenchmarkTest {
 
         assertEquals(2, resp.getSummary().getFailedQueries());
         assertEquals(1, resp.getSummary().getSuccessfulQueries());
+    }
+
+    @Test
+    @DisplayName("Scopes heuristicRankingMode ThreadLocal override per benchmark run and restores prior state in finally")
+    void testHeuristicRankingModeOverrideScopedAndRestored() {
+        RetrievalConfig cfg = new RetrievalConfig();
+        cfg.setHeuristicRankingMode(RetrievalConfig.HeuristicRankingMode.LEGACY);
+        cfg.setGraphEnabled(false);
+
+        List<RetrievalConfig.HeuristicRankingMode> observedModes = new ArrayList<>();
+        RetrievalServiceImpl capturingService = new RetrievalServiceImpl(null, null, null, null, null) {
+            @Override
+            public List<Document> retrieve(String query, int topK, String repositoryId, ChatMode mode, RetrievalStrategy strategy) {
+                observedModes.add(cfg.resolveHeuristicRankingMode());
+                return List.of();
+            }
+        };
+
+        BenchmarkSuite tinySuite = new BenchmarkSuite(
+                "ranking-toggle-suite", "Toggle", "1.0", "repo-toggle",
+                List.of(new BenchmarkQueryDefinition("Q1", "How does Foo.bar work?", "Class", "repo-toggle", "METHOD", List.of(), "", List.of()))
+        );
+        datasetProvider.registerSuite(tinySuite);
+
+        RetrievalBenchmark benchmark = new RetrievalBenchmark(
+                capturingService, intentClassifier, datasetProvider, evaluator,
+                null, new ObjectMapper(), "target/benchmark-runs/", cfg);
+
+        BenchmarkRequest structuredReq = new BenchmarkRequest("repo-toggle", "ranking-toggle-suite", 5, "DENSE_ONLY", false);
+        structuredReq.setHeuristicRankingMode("STRUCTURED");
+        var response = benchmark.runBenchmark(structuredReq);
+        assertEquals("STRUCTURED", response.getSummary().getHeuristicRankingMode());
+        assertEquals("STRUCTURED", new ObjectMapper().valueToTree(response.getSummary()).get("heuristicRankingMode").asText());
+
+        assertEquals(List.of(RetrievalConfig.HeuristicRankingMode.STRUCTURED), observedModes);
+        assertEquals(RetrievalConfig.HeuristicRankingMode.LEGACY, cfg.resolveHeuristicRankingMode(),
+                "ThreadLocal heuristicRankingMode override must clear cleanly after runBenchmark");
+
+        BenchmarkRequest invalidReq = new BenchmarkRequest("repo-toggle", "ranking-toggle-suite", 5, "DENSE_ONLY", false);
+        invalidReq.setHeuristicRankingMode("UNKNOWN_MODE");
+        assertThrows(IllegalArgumentException.class, () -> benchmark.runBenchmark(invalidReq));
+        assertNull(cfg.getHeuristicRankingModeOverride());
     }
 
     // ── Stub Retrieval Service ────────────────────────────────

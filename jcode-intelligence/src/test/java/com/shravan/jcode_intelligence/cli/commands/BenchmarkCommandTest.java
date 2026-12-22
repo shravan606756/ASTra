@@ -596,6 +596,18 @@ class BenchmarkCommandTest {
         cmdGraph.execute(List.of("repo-a", "--suite", "default", "--strategy", "HYBRID_RRF", "--graph"));
         assertEquals("HYBRID_RRF", captured.get().getRetrievalConfiguration());
         assertEquals(Boolean.TRUE, captured.get().getGraphEnabled());
+        assertNull(captured.get().getHeuristicRankingMode());
+
+        BenchmarkCommand cmdStructured = new BenchmarkCommand(mockClient, context, consoleUI,
+                new Scanner(new ByteArrayInputStream(new byte[0])));
+        cmdStructured.execute(List.of("repo-a", "--suite", "default", "--strategy", "HYBRID_RRF", "--graph", "--ranking-mode", "STRUCTURED"));
+        assertEquals("STRUCTURED", captured.get().getHeuristicRankingMode());
+
+        String interactiveStructured = String.join("\n", "repo-a", "1", "10", "HYBRID_RRF", "y", "n", "STRUCTURED") + "\n";
+        BenchmarkCommand cmdInteractive = new BenchmarkCommand(mockClient, context, consoleUI,
+                new Scanner(new ByteArrayInputStream(interactiveStructured.getBytes(StandardCharsets.UTF_8))));
+        assertEquals(CommandResult.SUCCESS, cmdInteractive.execute(List.of()));
+        assertEquals("STRUCTURED", captured.get().getHeuristicRankingMode());
     }
 
     @Test

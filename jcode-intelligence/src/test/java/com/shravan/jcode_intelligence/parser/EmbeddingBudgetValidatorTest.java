@@ -1,5 +1,6 @@
 package com.shravan.jcode_intelligence.parser;
 
+import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
@@ -162,6 +163,85 @@ class EmbeddingBudgetValidatorTest {
             assertFalse(topLines.stream().anyMatch(m -> m.contains("chunkId=AuditClass::METHOD::m39")));
         } finally {
             logger.detachAppender(appender);
+        }
+    }
+
+    @Test
+    @DisplayName("Streaming validate(slice, accumulator) emits zero per-slice INFO top-20 logs and summarizes globally once")
+    void streamingValidationSuppressesPerSliceInfoTablesAndLogsGlobalTopTwentyOnce() {
+        ChunkingConfig chunkingConfig = new ChunkingConfig();
+        EmbeddingBudgetConfig budgetConfig = new EmbeddingBudgetConfig(2048, 128);
+        EmbeddingBudgetValidator validator = new EmbeddingBudgetValidator(
+                new CharBasedBudgetEstimator(chunkingConfig, budgetConfig));
+        EmbeddingBudgetValidator.AuditAccumulator accumulator = validator.createAuditAccumulator();
+
+        Logger logger = (Logger) LoggerFactory.getLogger(EmbeddingBudgetValidator.class);
+        Level previousLevel = logger.getLevel();
+        logger.setLevel(Level.DEBUG);
+        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        appender.start();
+        logger.addAppender(appender);
+        try {
+            for (int sliceIdx = 0; sliceIdx < 4; sliceIdx++) {
+                List<Document> slice = new ArrayList<>(10);
+                for (int j = 0; j < 10; j++) {
+                    int docNum = sliceIdx * 10 + j; // 0..39
+                    int size = (docNum + 1) * 25;
+                    Map<String, Object> meta = docNum == 39
+                            ? Map.of(
+                                    "type", "FIELD",
+                                    "className", "StreamClass",
+                                    "elementName", "d" + docNum,
+                                    "filePath", "src/StreamClass.java",
+                                    "chunkId", "StreamClass::FIELD::d" + docNum + "#refrag0",
+                                    "parent_chunk_id", "StreamClass::FIELD::d" + docNum)
+                            : Map.of(
+                                    "type", "METHOD",
+                                    "className", "StreamClass",
+                                    "elementName", "m" + docNum,
+                                    "filePath", "src/StreamClass.java",
+                                    "chunkId", "StreamClass::METHOD::m" + docNum);
+                    slice.add(new Document("stream-doc-" + docNum, "b".repeat(size), meta));
+                }
+                validator.validate(slice, accumulator);
+            }
+
+            List<ILoggingEvent> preSummaryInfoTop = appender.list.stream()
+                    .filter(e -> e.getLevel() == Level.INFO)
+                    .filter(e -> e.getFormattedMessage().contains("TOP-")
+                            || e.getFormattedMessage().contains("EMBEDDING BUDGET OBSERVABILITY LOG"))
+                    .toList();
+            assertTrue(preSummaryInfoTop.isEmpty(),
+                    "Per-slice validate() must emit zero INFO top-20 tables, found: " + preSummaryInfoTop);
+
+            appender.list.clear();
+            validator.logAuditSummary("streaming-repo", accumulator);
+
+            List<String> summaryInfoLines = appender.list.stream()
+                    .filter(e -> e.getLevel() == Level.INFO)
+                    .map(ILoggingEvent::getFormattedMessage)
+                    .toList();
+            assertEquals(1, summaryInfoLines.size(), "logAuditSummary must emit exactly one INFO line");
+            String summaryLine = summaryInfoLines.get(0);
+            assertTrue(summaryLine.contains("repo='streaming-repo'"));
+            assertTrue(summaryLine.contains("validatedDocs=40"));
+            assertTrue(summaryLine.contains("refragmentedDocs=1"));
+            assertTrue(summaryLine.contains("peakChars=1000"));
+            assertTrue(summaryLine.contains("topChunkId='StreamClass::FIELD::d39#refrag0'"));
+
+            List<String> debugTopLines = appender.list.stream()
+                    .filter(e -> e.getLevel() == Level.DEBUG)
+                    .map(ILoggingEvent::getFormattedMessage)
+                    .filter(msg -> msg.startsWith("TOP-"))
+                    .toList();
+            assertEquals(20, debugTopLines.size(),
+                    "logAuditSummary must log exact global top-20 at DEBUG");
+            assertTrue(debugTopLines.get(0).contains("chunkId=StreamClass::FIELD::d39#refrag0"));
+            assertTrue(debugTopLines.get(19).contains("chunkId=StreamClass::METHOD::m20"));
+            assertFalse(debugTopLines.stream().anyMatch(m -> m.contains("chunkId=StreamClass::METHOD::m19")));
+        } finally {
+            logger.detachAppender(appender);
+            logger.setLevel(previousLevel);
         }
     }
 }

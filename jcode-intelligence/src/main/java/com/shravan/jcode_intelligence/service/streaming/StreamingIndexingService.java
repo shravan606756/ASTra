@@ -45,11 +45,13 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.*;
+import java.util.stream.Stream;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -1010,15 +1012,12 @@ public class StreamingIndexingService {
         String rev = (sparseSession != null) ? sparseSession.getRevision() : null;
         int subBatchCounter = 0;
 
-        for (int sliceOffset = 0; sliceOffset < slice.size(); sliceOffset += dispatchSliceCap) {
+        Iterator<CodeChunk> chunks = slice.iterator();
+        Iterator<Document> converted = Collections.emptyIterator();
+        Iterator<Document> pending = Collections.emptyIterator();
+
+        while (true) {
             checkFailure(firstFailureRef);
-
-            int sliceEnd = Math.min(sliceOffset + dispatchSliceCap, slice.size());
-            List<CodeChunk> chunkWindow = slice.subList(sliceOffset, sliceEnd);
-            for (CodeChunk chunk : chunkWindow) {
-                chunk.setRepositoryId(repoId);
-            }
-
             // Acquire worker permit BEFORE preparing documents so slow providers apply backpressure
             try {
                 semaphore.acquire();
@@ -1033,14 +1032,28 @@ public class StreamingIndexingService {
                     checkFailure(firstFailureRef);
                 }
 
-                List<Document> docs = converter.convert(chunkWindow);
-                if (docs == null) {
-                    docs = Collections.emptyList();
+                List<Document> docs = new ArrayList<>(dispatchSliceCap);
+                while (docs.size() < dispatchSliceCap) {
+                    if (pending.hasNext()) {
+                        docs.add(pending.next());
+                    } else if (converted.hasNext()) {
+                        Document doc = converted.next();
+                        pending = (refragmentOverflow && budgetEstimator != null
+                                ? DocumentConverter.refragmentDocument(doc, budgetEstimator)
+                                : Stream.of(doc)).iterator();
+                    } else if (chunks.hasNext()) {
+                        CodeChunk chunk = chunks.next();
+                        chunk.setRepositoryId(repoId);
+                        List<Document> next = converter.convert(List.of(chunk));
+                        converted = next != null ? next.iterator() : Collections.emptyIterator();
+                    } else {
+                        break;
+                    }
                 }
-                if (budgetEstimator != null && refragmentOverflow && !docs.isEmpty()) {
-                    docs = DocumentConverter.refragmentOversizedDocuments(docs, budgetEstimator);
+                if (docs.isEmpty()) {
+                    break;
                 }
-                budgetValidator.validateAndAudit(docs, chunkWindow);
+                budgetValidator.validateAndAudit(docs, slice);
 
                 if (!docs.isEmpty() && (genId != null || rev != null)) {
                     List<Document> taggedDocs = new ArrayList<>(docs.size());
@@ -1093,85 +1106,50 @@ public class StreamingIndexingService {
                     denseDocs = stagedDenseDocs;
                 }
 
-                int docCount = denseDocs.size();
-                if (docCount == 0) {
-                    continue;
-                }
-
-                for (int i = 0; i < docCount; i += maxSubBatchSize) {
-                    checkFailure(firstFailureRef);
-
-                    int end = Math.min(i + maxSubBatchSize, docCount);
-                    List<Document> copiedSubBatch = new ArrayList<>(denseDocs.subList(i, end));
-
-                    boolean usingInitialPermit = initialPermitHeld;
-                    boolean extraPermitHeld = false;
-                    if (usingInitialPermit) {
-                        initialPermitHeld = false;
-                    } else {
+                final int capturedPass = passNumber;
+                final int capturedSubBatch = ++subBatchCounter;
+                final List<Document> finalStagedBatch = denseDocs;
+                final AtomicReference<Future<?>> handleRef = new AtomicReference<>();
+                final boolean[] taskFinished = new boolean[]{false};
+                try {
+                    Future<?> handle = executor.submit(() -> {
                         try {
-                            semaphore.acquire();
-                            extraPermitHeld = true;
-                        } catch (InterruptedException ie) {
-                            Thread.currentThread().interrupt();
-                            throw new RuntimeException("Interrupted while acquiring embedding worker permit", ie);
-                        }
-                        if (firstFailureRef.get() != null) {
-                            semaphore.release();
-                            extraPermitHeld = false;
-                            checkFailure(firstFailureRef);
-                        }
-                    }
-
-                    final int capturedPass = passNumber;
-                    final int capturedSubBatch = ++subBatchCounter;
-                    final List<Document> finalStagedBatch = copiedSubBatch;
-                    final AtomicReference<Future<?>> handleRef = new AtomicReference<>();
-                    final boolean[] taskFinished = new boolean[]{false};
-                    try {
-                        Future<?> handle = executor.submit(() -> {
-                            try {
-                                helper.embedAndStage(repoId, jobId, finalStagedBatch,
-                                        new EmbeddingBatchContext(capturedPass, capturedSubBatch));
-                                totalSubmittedDocs.addAndGet(finalStagedBatch.size());
-                                totalBatchesDispatched.incrementAndGet();
-                            } catch (Throwable t) {
-                                firstFailureRef.compareAndSet(null, t);
-                                log.error("[STREAMING WORKER FAILURE] repo='{}' job='{}' pass={} subBatch={} error={}",
-                                        repoId, jobId, capturedPass, capturedSubBatch, t.getMessage());
-                                if (t instanceof RuntimeException re) {
-                                    throw re;
-                                }
-                                if (t instanceof Error err) {
-                                    throw err;
-                                }
-                                throw new RuntimeException(t);
-                            } finally {
-                                synchronized (handleRef) {
-                                    taskFinished[0] = true;
-                                    Future<?> tracked = handleRef.get();
-                                    if (tracked != null) {
-                                        inFlightFutures.remove(tracked);
-                                    }
-                                }
-                                semaphore.release();
+                            helper.embedAndStage(repoId, jobId, finalStagedBatch,
+                                    new EmbeddingBatchContext(capturedPass, capturedSubBatch));
+                            totalSubmittedDocs.addAndGet(finalStagedBatch.size());
+                            totalBatchesDispatched.incrementAndGet();
+                        } catch (Throwable t) {
+                            firstFailureRef.compareAndSet(null, t);
+                            log.error("[STREAMING WORKER FAILURE] repo='{}' job='{}' pass={} subBatch={} error={}",
+                                    repoId, jobId, capturedPass, capturedSubBatch, t.getMessage());
+                            if (t instanceof RuntimeException re) {
+                                throw re;
                             }
-                        });
-                        usingInitialPermit = false;
-                        extraPermitHeld = false;
-                        synchronized (handleRef) {
-                            handleRef.set(handle);
-                            if (!taskFinished[0]) {
-                                inFlightFutures.add(handle);
+                            if (t instanceof Error err) {
+                                throw err;
                             }
-                        }
-                    } catch (Throwable submitEx) {
-                        if (usingInitialPermit || extraPermitHeld) {
+                            throw new RuntimeException(t);
+                        } finally {
+                            synchronized (handleRef) {
+                                taskFinished[0] = true;
+                                Future<?> tracked = handleRef.get();
+                                if (tracked != null) {
+                                    inFlightFutures.remove(tracked);
+                                }
+                            }
                             semaphore.release();
                         }
-                        firstFailureRef.compareAndSet(null, submitEx);
-                        throw submitEx;
+                    });
+                    initialPermitHeld = false;
+                    synchronized (handleRef) {
+                        handleRef.set(handle);
+                        if (!taskFinished[0]) {
+                            inFlightFutures.add(handle);
+                        }
                     }
+                } catch (Throwable submitEx) {
+                    firstFailureRef.compareAndSet(null, submitEx);
+                    throw submitEx;
                 }
             } finally {
                 if (initialPermitHeld) {

@@ -3,6 +3,7 @@ package com.shravan.jcode_intelligence.service.streaming;
 import com.shravan.jcode_intelligence.config.LargeRepoIndexingConfig;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 
 import java.time.Clock;
 import java.time.Instant;
@@ -44,6 +45,37 @@ class MemoryPressureControllerTest {
                 return millis.get();
             }
         };
+    }
+
+    @Test
+    void legacySafetyThresholdControlsPressureWhenReplacementIsUnset() {
+        LargeRepoIndexingConfig config = new LargeRepoIndexingConfig();
+        config.setSafetyHeadroomFraction(0.50);
+        MemoryPressureController controller = new MemoryPressureController(
+                config, () -> heapWithAvailablePercent(0.40), mutableClock(new AtomicLong(10_000)));
+        assertTrue(controller.evaluateFlush(100, 0, 0).shouldFlush());
+        assertEquals(0.60, config.getExitPressureHeadroomFraction(), 0.0001);
+        config.setEnterPressureHeadroomFraction(0.35);
+        assertEquals(0.35, config.getEnterPressureHeadroomFraction(), 0.0001);
+    }
+
+    @Test
+    void propertyBindingDistinguishesExplicitThresholdsFromDefaults() {
+        ApplicationContextRunner runner = new ApplicationContextRunner()
+                .withUserConfiguration(LargeRepoIndexingConfig.class)
+                .withPropertyValues("astra.indexing.large-repo.safety-headroom-fraction=0.50");
+        runner.run(context -> {
+            LargeRepoIndexingConfig config = context.getBean(LargeRepoIndexingConfig.class);
+            assertEquals(0.50, config.getEnterPressureHeadroomFraction());
+            assertEquals(0.60, config.getExitPressureHeadroomFraction(), 0.0001);
+        });
+        runner.withPropertyValues("astra.indexing.large-repo.enter-pressure-headroom-fraction=0.35",
+                        "astra.indexing.large-repo.exit-pressure-headroom-fraction=0.45")
+                .run(context -> {
+                    LargeRepoIndexingConfig config = context.getBean(LargeRepoIndexingConfig.class);
+                    assertEquals(0.35, config.getEnterPressureHeadroomFraction());
+                    assertEquals(0.45, config.getExitPressureHeadroomFraction());
+                });
     }
 
     @Test

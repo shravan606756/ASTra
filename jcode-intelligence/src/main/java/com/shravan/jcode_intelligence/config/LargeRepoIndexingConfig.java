@@ -31,20 +31,41 @@ public class LargeRepoIndexingConfig {
     /**
      * Legacy/baseline safety headroom fraction of max heap for memory relief flushes (0.25 default in code).
      */
-    @Value("${astra.indexing.large-repo.safety-headroom-fraction:0.25}")
     private double safetyHeadroomFraction = 0.25;
+    private boolean safetyHeadroomFractionConfigured;
+
+    @Value("${astra.indexing.large-repo.safety-headroom-fraction:#{null}}")
+    void configureSafetyHeadroomFraction(Double value) {
+        if (value != null) {
+            setSafetyHeadroomFraction(value);
+        }
+    }
 
     /**
      * Fraction of max heap below which moderate memory pressure mode is entered.
      */
-    @Value("${astra.indexing.large-repo.enter-pressure-headroom-fraction:0.35}")
     private double enterPressureHeadroomFraction = 0.35;
+    private boolean enterPressureHeadroomFractionConfigured;
+
+    @Value("${astra.indexing.large-repo.enter-pressure-headroom-fraction:#{null}}")
+    void configureEnterPressureHeadroomFraction(Double value) {
+        if (value != null) {
+            setEnterPressureHeadroomFraction(value);
+        }
+    }
 
     /**
      * Fraction of max heap above which moderate memory pressure mode is exited (hysteresis band).
      */
-    @Value("${astra.indexing.large-repo.exit-pressure-headroom-fraction:0.45}")
     private double exitPressureHeadroomFraction = 0.45;
+    private boolean exitPressureHeadroomFractionConfigured;
+
+    @Value("${astra.indexing.large-repo.exit-pressure-headroom-fraction:#{null}}")
+    void configureExitPressureHeadroomFraction(Double value) {
+        if (value != null) {
+            setExitPressureHeadroomFraction(value);
+        }
+    }
 
     /**
      * Fraction of max heap below which critical memory pressure overrides batch floors and cooldowns.
@@ -74,12 +95,14 @@ public class LargeRepoIndexingConfig {
     }
 
     public LargeRepoIndexingConfig(int batchSize) {
-        this(batchSize, 0.25);
+        this.batchSize = batchSize;
+        validate();
     }
 
     public LargeRepoIndexingConfig(int batchSize, double safetyHeadroomFraction) {
         this.batchSize = batchSize;
         this.safetyHeadroomFraction = safetyHeadroomFraction;
+        this.safetyHeadroomFractionConfigured = true;
         validate();
     }
 
@@ -104,19 +127,19 @@ public class LargeRepoIndexingConfig {
                     "astra.indexing.large-repo.critical-pressure-headroom-fraction must be in (0, 1), got: "
                             + criticalPressureHeadroomFraction);
         }
-        if (Double.isNaN(enterPressureHeadroomFraction)
-                || enterPressureHeadroomFraction <= criticalPressureHeadroomFraction
-                || enterPressureHeadroomFraction >= 1.0) {
+        if (Double.isNaN(getEnterPressureHeadroomFraction())
+                || getEnterPressureHeadroomFraction() <= criticalPressureHeadroomFraction
+                || getEnterPressureHeadroomFraction() >= 1.0) {
             throw new IllegalArgumentException(
                     "astra.indexing.large-repo.enter-pressure-headroom-fraction must be in (critical, 1), got: "
-                            + enterPressureHeadroomFraction);
+                            + getEnterPressureHeadroomFraction());
         }
-        if (Double.isNaN(exitPressureHeadroomFraction)
-                || exitPressureHeadroomFraction < enterPressureHeadroomFraction
-                || exitPressureHeadroomFraction >= 1.0) {
+        if (Double.isNaN(getExitPressureHeadroomFraction())
+                || getExitPressureHeadroomFraction() < getEnterPressureHeadroomFraction()
+                || getExitPressureHeadroomFraction() >= 1.0) {
             throw new IllegalArgumentException(
                     "astra.indexing.large-repo.exit-pressure-headroom-fraction must be in [enter, 1), got: "
-                            + exitPressureHeadroomFraction);
+                            + getExitPressureHeadroomFraction());
         }
         if (minPressureFlushChunks <= 0) {
             throw new IllegalArgumentException(
@@ -169,10 +192,12 @@ public class LargeRepoIndexingConfig {
                     "astra.indexing.large-repo.safety-headroom-fraction must be in (0, 1), got: " + safetyHeadroomFraction);
         }
         this.safetyHeadroomFraction = safetyHeadroomFraction;
+        this.safetyHeadroomFractionConfigured = true;
     }
 
     public double getEnterPressureHeadroomFraction() {
-        return enterPressureHeadroomFraction;
+        return safetyHeadroomFractionConfigured && !enterPressureHeadroomFractionConfigured
+                ? safetyHeadroomFraction : enterPressureHeadroomFraction;
     }
 
     public void setEnterPressureHeadroomFraction(double enterPressureHeadroomFraction) {
@@ -184,10 +209,13 @@ public class LargeRepoIndexingConfig {
                             + enterPressureHeadroomFraction);
         }
         this.enterPressureHeadroomFraction = enterPressureHeadroomFraction;
+        this.enterPressureHeadroomFractionConfigured = true;
     }
 
     public double getExitPressureHeadroomFraction() {
-        return exitPressureHeadroomFraction;
+        return safetyHeadroomFractionConfigured && !enterPressureHeadroomFractionConfigured
+                && !exitPressureHeadroomFractionConfigured
+                ? Math.min(0.95, getEnterPressureHeadroomFraction() + 0.10) : exitPressureHeadroomFraction;
     }
 
     public void setExitPressureHeadroomFraction(double exitPressureHeadroomFraction) {
@@ -199,6 +227,7 @@ public class LargeRepoIndexingConfig {
                             + exitPressureHeadroomFraction);
         }
         this.exitPressureHeadroomFraction = exitPressureHeadroomFraction;
+        this.exitPressureHeadroomFractionConfigured = true;
     }
 
     public double getCriticalPressureHeadroomFraction() {

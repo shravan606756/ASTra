@@ -1072,6 +1072,18 @@ class EmbeddingQueueTest {
     }
 
     @Test
+    void retainsNonNullDiagnosticForNullExceptionMessage() throws Exception {
+        String jobId = "job-null-error";
+        queue.registerJob(jobId, "repo");
+        EmbeddedRecord record = new EmbeddedRecord("error", jobId, "repo", "text",
+                Map.of(), new float[]{0.1f}, new CompletableFuture<>());
+        queue.submit(record);
+        queue.recordFailed(record, new RuntimeException((String) null));
+        assertEquals(1, queue.getJobSummary(jobId).failedCount());
+        assertEquals(List.of("Unknown persistence error"), queue.getRetainedErrorMessages(jobId));
+    }
+
+    @Test
     @DisplayName("Caps retained persistence error messages at MAX_RETAINED_ERROR_MESSAGES while keeping exact failed count")
     void capsRetainedErrorMessagesWhilePreservingTotalCount() throws Exception {
         String jobId = "job-error-cap";

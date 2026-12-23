@@ -103,6 +103,15 @@ class StreamingIndexingServicePressureTest {
     @DisplayName("Slow embedding provider bounds in-memory prepared Document slices via permit-before-convert backpressure")
     @SuppressWarnings("unchecked")
     void slowEmbeddingProviderBoundsProducerMemory() throws Exception {
+        assertBoundedPreparation(false);
+    }
+
+    @Test
+    void denseChunksBoundExpandedDocumentsWhileWorkersBlock() throws Exception {
+        assertBoundedPreparation(true);
+    }
+
+    private void assertBoundedPreparation(boolean dense) throws Exception {
         StringBuilder code = new StringBuilder("package p;\npublic class ManyMethods {\n");
         for (int i = 0; i < 19; i++) {
             code.append("    public void m").append(i).append("() { int x = ").append(i).append("; }\n");
@@ -112,11 +121,24 @@ class StreamingIndexingServicePressureTest {
         Files.writeString(file, code.toString()); // 20 chunks total (1 class + 19 methods)
 
         AtomicInteger preparedChunkCount = new AtomicInteger(0);
+        AtomicInteger preparedDocumentCount = new AtomicInteger(0);
+        EmbeddingBudgetValidator validator = spy(realBudgetValidator);
+        doAnswer(inv -> {
+            List<Document> docs = inv.getArgument(0);
+            assertTrue(docs.size() <= 2);
+            preparedDocumentCount.addAndGet(docs.size());
+            return inv.callRealMethod();
+        }).when(validator).validateAndAudit(anyList(), anyList());
         DocumentConverter spyConverter = spy(new DocumentConverter());
         doAnswer(inv -> {
             List<CodeChunk> chunks = inv.getArgument(0);
             preparedChunkCount.addAndGet(chunks.size());
-            return inv.callRealMethod();
+            List<Document> docs = (List<Document>) inv.callRealMethod();
+            if (!dense) {
+                return docs;
+            }
+            String content = "0xabcdef, ".repeat(5000);
+            return docs.stream().map(doc -> doc.mutate().text(content).build()).toList();
         }).when(spyConverter).convert(anyList());
 
         CountDownLatch workersEnteredEmbed = new CountDownLatch(2);
@@ -166,7 +188,7 @@ class StreamingIndexingServicePressureTest {
         };
 
         StreamingIndexingService service = new StreamingIndexingService(
-                realParser, spyConverter, realBudgetValidator, realSummaryGenerator,
+                realParser, spyConverter, validator, realSummaryGenerator,
                 new LargeRepoIndexingConfig(20), chunkConfig, queue, provider,
                 mockRepoMgmtService, null
         );
@@ -200,12 +222,19 @@ class StreamingIndexingServicePressureTest {
 
             assertTrue(waitingOnBackpressure.get(), "Producer must park on worker permit backpressure");
             int preparedWhileBlocked = preparedChunkCount.get();
-            assertEquals(4, preparedWhileBlocked,
-                    "With 2 workers and sliceSize=2, only 4 chunks (not all 20) may be prepared while workers block");
+            assertEquals(4, preparedDocumentCount.get(),
+                    "Only two documents per worker may be validated while both workers block");
+            assertEquals(dense ? 1 : 4, preparedWhileBlocked,
+                    "Dense chunks must dispatch their children before converting further chunks");
 
             releaseWorkers.countDown();
             int totalDocs = indexingFuture.get(10, TimeUnit.SECONDS);
-            assertEquals(21, totalDocs); // 20 element chunks + 1 package summary
+            if (dense) {
+                assertTrue(totalDocs > 21);
+                assertEquals(preparedDocumentCount.get(), totalDocs);
+            } else {
+                assertEquals(21, totalDocs); // 20 element chunks + 1 package summary
+            }
         } finally {
             releaseWorkers.countDown();
             drainStop.set(true);
@@ -250,8 +279,8 @@ class StreamingIndexingServicePressureTest {
                 try {
                     List<EmbeddedRecord> batch = queue.drainBatch(10, 25);
                     for (EmbeddedRecord r : batch) {
-                        queue.recordPersisted(r);
                         persistedCount.incrementAndGet();
+                        queue.recordPersisted(r);
                     }
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();

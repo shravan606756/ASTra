@@ -1400,7 +1400,7 @@ public class EmbeddingQueue {
         void addRetainedError(String message) {
             synchronized (recordErrors) {
                 if (recordErrors.size() < MAX_RETAINED_ERROR_MESSAGES) {
-                    recordErrors.add(message);
+                    recordErrors.add(message != null ? message : "Unknown persistence error");
                 }
             }
         }

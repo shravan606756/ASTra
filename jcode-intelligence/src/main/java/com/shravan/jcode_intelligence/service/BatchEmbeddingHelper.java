@@ -7,11 +7,17 @@ import org.springframework.ai.document.Document;
 import org.springframework.ai.embedding.EmbeddingModel;
 
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.regex.Pattern;
 
 /**
  * Helper that encapsulates per-batch embedding generation and staging to {@link EmbeddingQueue}.
@@ -23,6 +29,19 @@ import java.util.concurrent.CompletableFuture;
 public class BatchEmbeddingHelper {
 
     private static final Logger log = LoggerFactory.getLogger(BatchEmbeddingHelper.class);
+
+    public static final int MAX_BISECTION_DEPTH = 10;
+    public static final int MAX_RECOVERY_CALLS_PER_SUB_BATCH = 64;
+    public static final int MAX_SINGLE_DOC_REDUCTION_ATTEMPTS = 5;
+    public static final int MIN_EMBEDDING_CHARS = 512;
+    public static final double REDUCTION_KEEP_RATIO = 0.67;
+
+    public static final String METADATA_EMBEDDING_TEXT_REDUCED = "embedding_text_reduced";
+    public static final String METADATA_EMBEDDING_ORIGINAL_CHARS = "embedding_original_chars";
+    public static final String METADATA_EMBEDDING_REDUCED_CHARS = "embedding_reduced_chars";
+
+    private static final Pattern HTTP_400_PATTERN = Pattern.compile("(?i).*\\b400\\b.*");
+    private static final Pattern AUTH_STATUS_PATTERN = Pattern.compile("(?i).*\\b(?:401|403)\\b.*");
 
     private final EmbeddingQueue embeddingQueue;
     private final EmbeddingModel embeddingModel;
@@ -74,11 +93,17 @@ public class BatchEmbeddingHelper {
      */
     public List<EmbeddedRecord> embedAndStage(String repositoryId, String jobId, List<Document> batch,
                                               String generationId, String revision) {
+        return embedAndStage(repositoryId, jobId, batch, generationId, revision, EmbeddingBatchContext.NONE);
+    }
+
+    public List<EmbeddedRecord> embedAndStage(String repositoryId, String jobId, List<Document> batch,
+                                              String generationId, String revision,
+                                              EmbeddingBatchContext context) {
         if (batch == null || batch.isEmpty()) {
             return List.of();
         }
         if ((generationId == null || generationId.isBlank()) && (revision == null || revision.isBlank())) {
-            return embedAndStage(repositoryId, jobId, batch);
+            return embedAndStage(repositoryId, jobId, batch, context);
         }
 
         List<Document> enrichedBatch = new ArrayList<>(batch.size());
@@ -96,33 +121,38 @@ public class BatchEmbeddingHelper {
             enrichedBatch.add(doc.mutate().metadata(meta).build());
         }
 
-        return embedAndStage(repositoryId, jobId, enrichedBatch);
+        return embedAndStage(repositoryId, jobId, enrichedBatch, context);
     }
 
     public List<EmbeddedRecord> embedAndStage(String repositoryId, String jobId, List<Document> batch) {
+        return embedAndStage(repositoryId, jobId, batch, EmbeddingBatchContext.NONE);
+    }
+
+    public List<EmbeddedRecord> embedAndStage(String repositoryId, String jobId, List<Document> batch,
+                                              EmbeddingBatchContext context) {
         if (batch == null || batch.isEmpty()) {
             return List.of();
         }
+        EmbeddingBatchContext effectiveContext = context != null ? context : EmbeddingBatchContext.NONE;
 
-        // Group chunks in this batch to request embeddings in a single model call with retry
-        List<String> texts = batch.stream()
-                .map(Document::getText)
-                .toList();
-        List<float[]> embeddings = embedWithRetry(texts, repositoryId, jobId);
-        if (embeddings == null || embeddings.size() != texts.size()) {
-            throw new IllegalStateException(String.format(
-                    "Embedding provider returned %d embedding(s) for %d input text(s) in repo '%s' job '%s'",
-                    embeddings != null ? embeddings.size() : 0, texts.size(), repositoryId, jobId));
-        }
+        List<Document> stagedDocs = new ArrayList<>(batch);
+        float[][] resolvedVectors = new float[batch.size()][];
+        AtomicInteger recoveryBudget = new AtomicInteger(MAX_RECOVERY_CALLS_PER_SUB_BATCH);
 
-        List<EmbeddedRecord> records = new ArrayList<>(batch.size());
-        for (int j = 0; j < batch.size(); j++) {
-            Document doc = batch.get(j);
-            String chunkId = (String) doc.getMetadata().get("chunkId");
+        resolveSliceEmbeddings(
+                repositoryId, jobId, effectiveContext,
+                batch, 0, batch.size(), 0, recoveryBudget,
+                stagedDocs, resolvedVectors);
+
+        List<EmbeddedRecord> records = new ArrayList<>(stagedDocs.size());
+        for (int j = 0; j < stagedDocs.size(); j++) {
+            Document doc = stagedDocs.get(j);
+            Map<String, Object> docMeta = doc.getMetadata() != null ? doc.getMetadata() : Map.of();
+            String chunkId = (String) docMeta.get("chunkId");
             String recordId = (doc.getId() != null && !doc.getId().isBlank())
                     ? doc.getId()
                     : EmbeddedRecord.generateDeterministicId(repositoryId, chunkId, doc.getText());
-            float[] embedding = embeddings.get(j);
+            float[] embedding = resolvedVectors[j];
             if (embedding == null || embedding.length == 0) {
                 throw new IllegalStateException(String.format(
                         "Embedding provider returned empty or null vector for document %d (chunkId: %s) in repo '%s'",
@@ -133,7 +163,7 @@ public class BatchEmbeddingHelper {
                     jobId,
                     repositoryId,
                     doc.getText(),
-                    doc.getMetadata(),
+                    docMeta,
                     embedding,
                     new CompletableFuture<>()
             ));
@@ -147,6 +177,156 @@ public class BatchEmbeddingHelper {
         }
 
         return records;
+    }
+
+    private void resolveSliceEmbeddings(String repositoryId,
+                                        String jobId,
+                                        EmbeddingBatchContext context,
+                                        List<Document> batch,
+                                        int start,
+                                        int end,
+                                        int depth,
+                                        AtomicInteger recoveryBudget,
+                                        List<Document> stagedDocs,
+                                        float[][] resolvedVectors) {
+        int sliceLen = end - start;
+        List<String> texts = new ArrayList<>(sliceLen);
+        for (int i = start; i < end; i++) {
+            texts.add(batch.get(i).getText());
+        }
+
+        try {
+            List<float[]> embeddings = embedWithRetry(texts, repositoryId, jobId);
+            if (embeddings == null || embeddings.size() != texts.size()) {
+                throw new IllegalStateException(String.format(
+                        "Embedding provider returned %d embedding(s) for %d input text(s) in repo '%s' job '%s'",
+                        embeddings != null ? embeddings.size() : 0, texts.size(), repositoryId, jobId));
+            }
+            for (int j = 0; j < sliceLen; j++) {
+                float[] vec = embeddings.get(j);
+                if (vec == null || vec.length == 0) {
+                    Document doc = batch.get(start + j);
+                    String chunkId = doc.getMetadata() != null ? (String) doc.getMetadata().get("chunkId") : null;
+                    throw new IllegalStateException(String.format(
+                            "Embedding provider returned empty or null vector for document %d (chunkId: %s) in repo '%s'",
+                            start + j, chunkId, repositoryId));
+                }
+                resolvedVectors[start + j] = vec;
+            }
+        } catch (Throwable t) {
+            if (!isContextLengthExceeded(t)) {
+                rethrowAsIs(t);
+            }
+            if (sliceLen > 1) {
+                if (depth >= MAX_BISECTION_DEPTH || recoveryBudget.decrementAndGet() < 0) {
+                    log.error("[EMBEDDING_CONTEXT_OVERFLOW] repo='{}' job='{}' pass={} subBatch={} sliceStart={} sliceSize={} depth={} recovery=bisection_budget_exhausted",
+                            repositoryId, jobId, context.passNumber(), context.subBatchIndex(), start, sliceLen, depth);
+                    rethrowAsIs(t);
+                }
+                int mid = start + (sliceLen / 2);
+                resolveSliceEmbeddings(repositoryId, jobId, context, batch, start, mid, depth + 1,
+                        recoveryBudget, stagedDocs, resolvedVectors);
+                resolveSliceEmbeddings(repositoryId, jobId, context, batch, mid, end, depth + 1,
+                        recoveryBudget, stagedDocs, resolvedVectors);
+            } else {
+                recoverSingleDocumentContextOverflow(
+                        repositoryId, jobId, context, batch.get(start), start, recoveryBudget,
+                        stagedDocs, resolvedVectors, t);
+            }
+        }
+    }
+
+    private void recoverSingleDocumentContextOverflow(String repositoryId,
+                                                      String jobId,
+                                                      EmbeddingBatchContext context,
+                                                      Document doc,
+                                                      int documentIndex,
+                                                      AtomicInteger recoveryBudget,
+                                                      List<Document> stagedDocs,
+                                                      float[][] resolvedVectors,
+                                                      Throwable initialError) {
+        Map<String, Object> origMeta = doc.getMetadata() != null ? doc.getMetadata() : Map.of();
+        String chunkId = String.valueOf(origMeta.getOrDefault("chunkId", "unknown"));
+        String filePath = String.valueOf(origMeta.getOrDefault("filePath", "unknown"));
+        String chunkType = String.valueOf(origMeta.getOrDefault("type", "unknown"));
+        String originalText = doc.getText() != null ? doc.getText() : "";
+        int originalChars = originalText.length();
+        int estTokens = originalChars / 4;
+
+        log.warn("[EMBEDDING_CONTEXT_OVERFLOW] repo='{}' job='{}' pass={} subBatch={} documentIndex={} chunkId='{}' filePath='{}' chunkType='{}' chars={} estTokens={} recovery=progressive_text_reduction",
+                repositoryId, jobId, context.passNumber(), context.subBatchIndex(), documentIndex,
+                chunkId, filePath, chunkType, originalChars, estTokens);
+
+        int currentLen = originalChars;
+        Throwable lastError = initialError;
+        for (int attempt = 1; attempt <= MAX_SINGLE_DOC_REDUCTION_ATTEMPTS; attempt++) {
+            if (currentLen <= MIN_EMBEDDING_CHARS || recoveryBudget.decrementAndGet() < 0) {
+                break;
+            }
+            int nextLen = computeReducedLength(originalText, currentLen);
+            if (nextLen >= currentLen) {
+                break;
+            }
+            String reducedInput = originalText.substring(0, nextLen);
+            try {
+                List<float[]> recovered = embedWithRetry(List.of(reducedInput), repositoryId, jobId);
+                if (recovered == null || recovered.size() != 1 || recovered.get(0) == null || recovered.get(0).length == 0) {
+                    throw new IllegalStateException(String.format(
+                            "Embedding provider returned invalid vector after text reduction for document %d (chunkId: %s) in repo '%s'",
+                            documentIndex, chunkId, repositoryId));
+                }
+                resolvedVectors[documentIndex] = recovered.get(0);
+                Map<String, Object> updatedMeta = new LinkedHashMap<>(origMeta);
+                updatedMeta.put(METADATA_EMBEDDING_TEXT_REDUCED, true);
+                updatedMeta.put(METADATA_EMBEDDING_ORIGINAL_CHARS, originalChars);
+                updatedMeta.put(METADATA_EMBEDDING_REDUCED_CHARS, nextLen);
+                stagedDocs.set(documentIndex, doc.mutate().metadata(updatedMeta).build());
+                return;
+            } catch (Throwable retryErr) {
+                lastError = retryErr;
+                if (!isContextLengthExceeded(retryErr)) {
+                    log.error("[EMBEDDING_CONTEXT_OVERFLOW] repo='{}' job='{}' pass={} subBatch={} documentIndex={} chunkId='{}' filePath='{}' chunkType='{}' chars={} estTokens={} recovery=non_context_failure",
+                            repositoryId, jobId, context.passNumber(), context.subBatchIndex(), documentIndex,
+                            chunkId, filePath, chunkType, originalChars, estTokens);
+                    rethrowAsIs(retryErr);
+                }
+                currentLen = nextLen;
+            }
+        }
+
+        log.error("[EMBEDDING_CONTEXT_OVERFLOW] repo='{}' job='{}' pass={} subBatch={} documentIndex={} chunkId='{}' filePath='{}' chunkType='{}' chars={} estTokens={} recovery=exhausted",
+                repositoryId, jobId, context.passNumber(), context.subBatchIndex(), documentIndex,
+                chunkId, filePath, chunkType, originalChars, estTokens);
+        rethrowAsIs(lastError);
+    }
+
+    private static int computeReducedLength(String text, int currentLen) {
+        int rawTarget = (int) Math.floor(currentLen * REDUCTION_KEEP_RATIO);
+        int targetLen = Math.max(MIN_EMBEDDING_CHARS, Math.min(currentLen - 1, rawTarget));
+        if (targetLen <= MIN_EMBEDDING_CHARS) {
+            return MIN_EMBEDDING_CHARS;
+        }
+        int windowStart = Math.max(MIN_EMBEDDING_CHARS, targetLen - 256);
+        int newlineBoundary = text.lastIndexOf('\n', targetLen);
+        if (newlineBoundary >= windowStart && newlineBoundary < currentLen) {
+            return newlineBoundary;
+        }
+        for (int i = targetLen; i >= windowStart; i--) {
+            if (Character.isWhitespace(text.charAt(i))) {
+                return i;
+            }
+        }
+        return targetLen;
+    }
+
+    private static RuntimeException rethrowAsIs(Throwable t) {
+        if (t instanceof RuntimeException re) {
+            throw re;
+        }
+        if (t instanceof Error err) {
+            throw err;
+        }
+        throw new RuntimeException("Embedding generation failed", t);
     }
 
     /**
@@ -169,6 +349,9 @@ public class BatchEmbeddingHelper {
             try {
                 return embeddingModel.embed(texts);
             } catch (Throwable t) {
+                if (isContextLengthExceeded(t)) {
+                    throw rethrowAsIs(t);
+                }
                 if (attempt >= maxRetries || !isTransientSocketOrModelError(t)) {
                     log.error("[EMBEDDING FAILURE] Exhausted {} attempt(s) or encountered non-retryable error for repo '{}' job '{}': {}",
                             attempt, repositoryId, jobId, t.getMessage());
@@ -192,6 +375,47 @@ public class BatchEmbeddingHelper {
             }
         }
         return List.of();
+    }
+
+    /**
+     * Narrow classifier matching only HTTP 400 errors combined with provider context-length semantics.
+     * Excludes unrelated 400 errors (unknown model, malformed JSON) and auth errors (401/403).
+     */
+    public static boolean isContextLengthExceeded(Throwable t) {
+        if (t == null) {
+            return false;
+        }
+        Set<Throwable> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+        boolean hasHttp400 = false;
+        boolean hasAuthError = false;
+        boolean hasContextLengthSemantics = false;
+
+        Throwable current = t;
+        while (current != null && visited.add(current)) {
+            if (current.getClass().getSimpleName().contains("BadRequest")) {
+                hasHttp400 = true;
+            }
+            String msg = current.getMessage();
+            if (msg != null && !msg.isBlank()) {
+                String lower = msg.toLowerCase(Locale.ROOT);
+                if (HTTP_400_PATTERN.matcher(lower).matches()) {
+                    hasHttp400 = true;
+                }
+                if (AUTH_STATUS_PATTERN.matcher(lower).matches()) {
+                    hasAuthError = true;
+                }
+                if (lower.contains("input length exceeds the context length")
+                        || lower.contains("exceeds the context length")
+                        || lower.contains("maximum context length")
+                        || lower.contains("context_length_exceeded")
+                        || lower.contains("context length exceeded")
+                        || lower.contains("too many tokens")) {
+                    hasContextLengthSemantics = true;
+                }
+            }
+            current = current.getCause();
+        }
+        return hasHttp400 && !hasAuthError && hasContextLengthSemantics;
     }
 
     /**

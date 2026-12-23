@@ -11,10 +11,68 @@ import org.junit.jupiter.api.Test;
 import org.springframework.ai.document.Document;
 
 import java.util.List;
+import java.util.Map;
+import java.util.stream.Collectors;
+
+import static org.mockito.Mockito.*;
 
 import static org.junit.jupiter.api.Assertions.*;
 
 class DocumentConverterTest {
+
+    @Test
+    void preservesSupplementaryCharactersAtBoundaryAndSingleLineBounds() {
+        ChunkBudgetEstimator estimator = mock(ChunkBudgetEstimator.class);
+        when(estimator.getMaxDocumentBudget()).thenReturn(5);
+        when(estimator.getMaxDocumentTokens()).thenReturn(5);
+        when(estimator.estimateTokens(anyString())).thenAnswer(inv -> ((String) inv.getArgument(0)).length());
+        String body = "abcd😀efgh😀ijkl";
+        List<Document> fragments = DocumentConverter.refragmentOversizedDocuments(
+                List.of(new Document(body, Map.of("startLine", 7, "endLine", 7))), estimator);
+        assertTrue(fragments.size() > 1);
+        for (Document fragment : fragments) {
+            assertTrue(fragment.getText().length() <= 5);
+            assertTrue(java.nio.charset.StandardCharsets.UTF_8.newEncoder().canEncode(fragment.getText()));
+            assertEquals(7, fragment.getMetadata().get("startLine"));
+            assertEquals(7, fragment.getMetadata().get("endLine"));
+        }
+        assertEquals(body, fragments.stream().map(Document::getText).collect(Collectors.joining()));
+    }
+
+    @Test
+    void assignsActualSourceLinesWithoutCountingRepeatedHeaders() {
+        ChunkBudgetEstimator estimator = mock(ChunkBudgetEstimator.class);
+        when(estimator.getMaxDocumentBudget()).thenReturn(80);
+        when(estimator.getMaxDocumentTokens()).thenReturn(80);
+        when(estimator.estimateTokens(anyString())).thenAnswer(inv -> ((String) inv.getArgument(0)).length());
+        String header = "// Enclosing: Example\n";
+        String body = ("x".repeat(39) + "\n").repeat(4);
+        List<Document> fragments = DocumentConverter.refragmentOversizedDocuments(
+                List.of(new Document(header + body, Map.of("startLine", 10, "endLine", 13))), estimator);
+        assertEquals(4, fragments.size());
+        for (int i = 0; i < fragments.size(); i++) {
+            assertEquals(10 + i, fragments.get(i).getMetadata().get("startLine"));
+            assertEquals(10 + i, fragments.get(i).getMetadata().get("endLine"));
+        }
+    }
+
+    @Test
+    void countsOnlyBodyLinesWhenHeaderIsTooLargeToRepeat() {
+        ChunkBudgetEstimator estimator = mock(ChunkBudgetEstimator.class);
+        when(estimator.getMaxDocumentBudget()).thenReturn(40);
+        when(estimator.getMaxDocumentTokens()).thenReturn(40);
+        when(estimator.estimateTokens(anyString())).thenAnswer(inv -> ((String) inv.getArgument(0)).length());
+        String header = "// Enclosing: " + "x".repeat(65) + "\n";
+        String body = ("y".repeat(39) + "\n").repeat(2);
+        List<Document> fragments = DocumentConverter.refragmentOversizedDocuments(
+                List.of(new Document(header + body, Map.of("startLine", 10, "endLine", 11))), estimator);
+        List<Document> bodyFragments = fragments.stream()
+                .filter(doc -> doc.getText().startsWith("y")).toList();
+        assertEquals(2, bodyFragments.size());
+        assertEquals(10, bodyFragments.get(0).getMetadata().get("startLine"));
+        assertEquals(11, bodyFragments.get(1).getMetadata().get("startLine"));
+        assertEquals(header + body, fragments.stream().map(Document::getText).collect(Collectors.joining()));
+    }
 
     @Test
     @DisplayName("Pre-staging refragmentation emits deterministic fragment IDs and parent metadata across runs")

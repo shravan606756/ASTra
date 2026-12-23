@@ -382,7 +382,14 @@ public class MethodFragmenter implements CodeFragmenter {
                                             String packageName,
                                             int maxFragmentChars,
                                             int maxFragmentTokens) {
-        int overheadLen = formatFragmentContent(signature, contextPreamble, "", fragmentIndex, enclosingClass, packageName).length();
+        String overhead = formatFragmentContent(signature, contextPreamble, "", fragmentIndex, enclosingClass, packageName);
+        int overheadLen = overhead.length();
+        int overheadTokens = budgetEstimator.estimateTokens(overhead);
+        maxFragmentChars = Math.min(maxFragmentChars, budgetEstimator.getMaxDocumentBudget());
+        maxFragmentTokens = Math.min(maxFragmentTokens, budgetEstimator.getMaxDocumentTokens());
+        if (overheadLen >= maxFragmentChars) {
+            maxFragmentChars = budgetEstimator.getMaxDocumentBudget();
+        }
         int maxBodyChars;
         if (maxFragmentChars > overheadLen + continuation.length() + 16) {
             maxBodyChars = maxFragmentChars - overheadLen - continuation.length();
@@ -392,32 +399,43 @@ public class MethodFragmenter implements CodeFragmenter {
             maxBodyChars = maxFragmentChars;
         }
         int hi = Math.min(line.length() - 1, Math.max(1, maxBodyChars));
-        String overhead = formatFragmentContent(signature, contextPreamble, "", fragmentIndex, enclosingClass, packageName);
-        int overheadTokens = budgetEstimator.estimateTokens(overhead);
+        // If repeated context alone exceeds the fragment token target, use the document
+        // limit to choose a safe body slice. The converter can refragment oversized context.
         if (overheadTokens >= maxFragmentTokens) {
-            return hi;
+            maxFragmentTokens = budgetEstimator.getMaxDocumentTokens();
         }
 
+        int safeHi = codePointBoundary(line, hi);
         String candidateHi = formatFragmentContent(signature, contextPreamble,
-                line.substring(0, hi) + continuation, fragmentIndex, enclosingClass, packageName);
-        if (budgetEstimator.estimateTokens(candidateHi) <= maxFragmentTokens) {
-            return hi;
+                line.substring(0, safeHi) + continuation, fragmentIndex, enclosingClass, packageName);
+        if (candidateHi.length() <= maxFragmentChars && budgetEstimator.estimateTokens(candidateHi) <= maxFragmentTokens) {
+            return safeHi;
         }
 
         int lo = 1;
-        int best = 1;
+        int best = codePointBoundary(line, 1);
         while (lo <= hi) {
             int mid = lo + (hi - lo) / 2;
+            int safeMid = codePointBoundary(line, mid);
             String candidate = formatFragmentContent(signature, contextPreamble,
-                    line.substring(0, mid) + continuation, fragmentIndex, enclosingClass, packageName);
-            if (budgetEstimator.estimateTokens(candidate) <= maxFragmentTokens) {
-                best = mid;
+                    line.substring(0, safeMid) + continuation, fragmentIndex, enclosingClass, packageName);
+            if (candidate.length() <= maxFragmentChars && budgetEstimator.estimateTokens(candidate) <= maxFragmentTokens) {
+                best = safeMid;
                 lo = mid + 1;
             } else {
                 hi = mid - 1;
             }
         }
         return best;
+    }
+
+    private static int codePointBoundary(String line, int end) {
+        end = Math.max(1, end);
+        if (end < line.length() && Character.isHighSurrogate(line.charAt(end - 1))
+                && Character.isLowSurrogate(line.charAt(end))) {
+            return end > 1 ? end - 1 : end + 1;
+        }
+        return end;
     }
 
     private int clampLine(int line, int maxLine) {

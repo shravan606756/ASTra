@@ -16,6 +16,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.stream.IntStream;
+import java.util.stream.Stream;
 
 /**
  * Converts {@link CodeChunk} instances into Spring AI {@link Document}
@@ -181,7 +183,7 @@ public class DocumentConverter {
                     }
                 }
             }
-            result.addAll(refragmentSingleDocument(doc, text, budgetEstimator));
+            refragmentDocument(doc, budgetEstimator).forEach(result::add);
         }
 
         return result != null ? result : documents;
@@ -192,14 +194,17 @@ public class DocumentConverter {
                 || budgetEstimator.estimateTokens(text) > budgetEstimator.getMaxDocumentTokens();
     }
 
-    private static List<Document> refragmentSingleDocument(
-            Document parentDoc,
-            String text,
-            ChunkBudgetEstimator budgetEstimator) {
+    /** Produces children on demand so streaming dispatch can bound the prepared document buffer. */
+    public static Stream<Document> refragmentDocument(Document parentDoc, ChunkBudgetEstimator budgetEstimator) {
+        String text = parentDoc.getText() != null ? parentDoc.getText() : "";
+        if (budgetEstimator == null || !exceedsBudget(text, budgetEstimator)) {
+            return Stream.of(parentDoc);
+        }
         int maxChars = Math.max(1, budgetEstimator.getMaxDocumentBudget());
         int maxTokens = Math.max(1, budgetEstimator.getMaxDocumentTokens());
 
         String headerPrefix = extractHeaderPrefix(text);
+        int sourceHeaderLength = headerPrefix.length();
         if (!headerPrefix.isEmpty()) {
             // Only keep header prefix across children if it leaves meaningful room for body content
             if (headerPrefix.length() >= maxChars - 32
@@ -213,7 +218,9 @@ public class DocumentConverter {
             headerPrefix = "";
         }
 
-        List<String> slices = partitionBodyDeterministically(body, headerPrefix, maxChars, maxTokens, budgetEstimator);
+        int sourceStartOffset = sourceHeaderLength - headerPrefix.length();
+        List<BodySlice> slices = partitionBodyDeterministically(
+                body, headerPrefix, sourceStartOffset, maxChars, maxTokens, budgetEstimator);
         int fragmentCount = slices.size();
 
         Map<String, Object> baseMeta = parentDoc.getMetadata() != null ? parentDoc.getMetadata() : Map.of();
@@ -226,9 +233,11 @@ public class DocumentConverter {
         String origChunkId = baseMeta.get("chunkId") != null ? String.valueOf(baseMeta.get("chunkId")) : null;
         String logicalParentChunkId = (origChunkId != null && !origChunkId.isBlank()) ? origChunkId : parentDocId;
 
-        List<Document> children = new ArrayList<>(fragmentCount);
-        for (int idx = 0; idx < fragmentCount; idx++) {
-            String childText = headerPrefix + slices.get(idx);
+        String prefix = headerPrefix;
+        String sourceBody = body;
+        return IntStream.range(0, fragmentCount).mapToObj(idx -> {
+            BodySlice slice = slices.get(idx);
+            String childText = prefix + sourceBody.substring(slice.start(), slice.end());
             String childDocId = UUID.nameUUIDFromBytes(
                     (DocumentIdGenerator.IDENTITY_VERSION + ":refrag:" + parentDocId + ":frag" + idx)
                             .getBytes(StandardCharsets.UTF_8))
@@ -252,9 +261,15 @@ public class DocumentConverter {
                 childMeta.put("chunkType", baseMeta.get("type"));
             }
 
-            children.add(new Document(childDocId, childText, childMeta));
-        }
-        return children;
+            if (baseMeta.get("startLine") instanceof Number startLine
+                    && baseMeta.get("endLine") instanceof Number endLine) {
+                int parentStart = startLine.intValue();
+                int parentEnd = endLine.intValue();
+                childMeta.put("startLine", Math.min(parentEnd, parentStart + slice.startLineOffset()));
+                childMeta.put("endLine", Math.min(parentEnd, parentStart + slice.endLineOffset()));
+            }
+            return new Document(childDocId, childText, childMeta);
+        });
     }
 
     private static String extractHeaderPrefix(String text) {
@@ -282,15 +297,19 @@ public class DocumentConverter {
         return pos > 0 ? text.substring(0, pos) : "";
     }
 
-    private static List<String> partitionBodyDeterministically(
+    private record BodySlice(int start, int end, int startLineOffset, int endLineOffset) {}
+
+    private static List<BodySlice> partitionBodyDeterministically(
             String body,
             String headerPrefix,
+            int sourceStartOffset,
             int maxChars,
             int maxTokens,
             ChunkBudgetEstimator budgetEstimator) {
-        List<String> slices = new ArrayList<>();
+        List<BodySlice> slices = new ArrayList<>();
         int len = body.length();
         int pos = 0;
+        int lineOffset = 0;
         int maxBodyChars = Math.max(1, maxChars - headerPrefix.length());
 
         while (pos < len) {
@@ -298,15 +317,25 @@ public class DocumentConverter {
             int fitEnd = findMaxFittingEnd(body, pos, hardEnd, headerPrefix, maxTokens, budgetEstimator);
 
             if (fitEnd < len) {
-                int boundaryEnd = snapToCleanBoundary(body, pos, fitEnd);
-                if (boundaryEnd > pos) {
+                int boundaryEnd = safeCodePointEnd(body, pos, snapToCleanBoundary(body, pos, fitEnd));
+                if (boundaryEnd > pos
+                        && budgetEstimator.estimateTokens(headerPrefix + body.substring(pos, boundaryEnd)) <= maxTokens) {
                     fitEnd = boundaryEnd;
                 }
             }
-            if (fitEnd <= pos) {
-                fitEnd = pos + 1;
+            String adjusted = headerPrefix + body.substring(pos, fitEnd);
+            if (adjusted.length() > maxChars || budgetEstimator.estimateTokens(adjusted) > maxTokens) {
+                throw new IllegalArgumentException("Cannot fit document slice within embedding budget");
             }
-            slices.add(body.substring(pos, fitEnd));
+            int startLineOffset = lineOffset;
+            for (int i = Math.max(pos, sourceStartOffset); i < fitEnd; i++) {
+                if (body.charAt(i) == '\n') {
+                    lineOffset++;
+                }
+            }
+            int endLineOffset = lineOffset - (fitEnd > sourceStartOffset
+                    && body.charAt(fitEnd - 1) == '\n' ? 1 : 0);
+            slices.add(new BodySlice(pos, fitEnd, startLineOffset, endLineOffset));
             pos = fitEnd;
         }
         return slices;
@@ -319,27 +348,35 @@ public class DocumentConverter {
             String headerPrefix,
             int maxTokens,
             ChunkBudgetEstimator budgetEstimator) {
-        if (hardEnd <= start + 1) {
-            return hardEnd;
-        }
-        String candidate = headerPrefix + body.substring(start, hardEnd);
+        int safeHardEnd = safeCodePointEnd(body, start, hardEnd);
+        String candidate = headerPrefix + body.substring(start, safeHardEnd);
         if (budgetEstimator.estimateTokens(candidate) <= maxTokens) {
-            return hardEnd;
+            return safeHardEnd;
         }
         int lo = start + 1;
         int hi = hardEnd - 1;
-        int best = lo;
+        int best = safeCodePointEnd(body, start, lo);
         while (lo <= hi) {
             int mid = lo + (hi - lo) / 2;
-            String slice = headerPrefix + body.substring(start, mid);
+            int safeMid = safeCodePointEnd(body, start, mid);
+            String slice = headerPrefix + body.substring(start, safeMid);
             if (budgetEstimator.estimateTokens(slice) <= maxTokens) {
-                best = mid;
+                best = safeMid;
                 lo = mid + 1;
             } else {
                 hi = mid - 1;
             }
         }
         return best;
+    }
+
+    private static int safeCodePointEnd(String text, int start, int end) {
+        if (end > start && end < text.length()
+                && Character.isHighSurrogate(text.charAt(end - 1))
+                && Character.isLowSurrogate(text.charAt(end))) {
+            return end - 1 > start ? end - 1 : end + 1;
+        }
+        return end;
     }
 
     private static int snapToCleanBoundary(String body, int start, int fitEnd) {

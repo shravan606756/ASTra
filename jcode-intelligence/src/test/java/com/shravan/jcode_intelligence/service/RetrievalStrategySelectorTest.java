@@ -213,13 +213,14 @@ class RetrievalStrategySelectorTest {
         assertTrue(executedSql.contains("metadata->>'repositoryId' = ?"), "SQL must enforce repository isolation: " + executedSql);
 
         Object[] args = testJdbcTemplate.executedArgs.get(0);
-        assertEquals(2, args.length);
+        assertEquals(3, args.length);
         assertTrue(args[0] instanceof String[]);
         String[] idArray = (String[]) args[0];
         assertEquals(2, idArray.length);
         assertEquals("P1", idArray[0]);
         assertEquals("P2", idArray[1]);
-        assertEquals("test-repo", args[1]);
+        assertArrayEquals(idArray, (String[]) args[1]);
+        assertEquals("test-repo", args[2]);
 
         // Parents are prepended before the 3 member documents
         assertEquals(5, result.size());
@@ -228,6 +229,24 @@ class RetrievalStrategySelectorTest {
         assertEquals("M1", result.get(2).getMetadata().get("chunkId"));
         assertEquals("M2", result.get(3).getMetadata().get("chunkId"));
         assertEquals("F1", result.get(4).getMetadata().get("chunkId"));
+    }
+
+    @Test
+    void enrichesMemberWithRefragmentedClassSummary() throws Exception {
+        Document member = new Document("member", Map.of("type", "METHOD", "chunkId", "M1", "parentChunkId", "P1"));
+        for (int i = 0; i < 2; i++) {
+            String chunkId = "P1#refrag" + i;
+            testJdbcTemplate.parentResponses.put(chunkId, new Document("uuid-" + i, "summary " + i,
+                    Map.of("type", "CLASS", "chunkId", chunkId, "parent_chunk_id", "P1")));
+        }
+        Method enrich = RetrievalStrategySelector.class.getDeclaredMethod("enrichWithParentContext", List.class, String.class);
+        enrich.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        List<Document> result = (List<Document>) enrich.invoke(selector, List.of(member), "test-repo");
+        assertEquals(3, result.size());
+        assertEquals(Set.of("uuid-0", "uuid-1"), result.subList(0, 2).stream()
+                .map(Document::getId).collect(java.util.stream.Collectors.toSet()));
+        assertTrue(testJdbcTemplate.executedQueries.get(0).contains("metadata->>'parent_chunk_id' = ANY (?)"));
     }
 
     @Test
@@ -248,7 +267,7 @@ class RetrievalStrategySelectorTest {
         String sql = testJdbcTemplate.executedQueries.get(0);
         assertTrue(sql.contains("metadata->>'chunkId' = ANY (?)"));
         assertFalse(sql.contains("metadata->>'repositoryId' = ?"), "Unscoped query must omit repository filter");
-        assertEquals(1, testJdbcTemplate.executedArgs.get(0).length);
+        assertEquals(2, testJdbcTemplate.executedArgs.get(0).length);
         assertTrue(testJdbcTemplate.executedArgs.get(0)[0] instanceof String[]);
         assertEquals("P1", ((String[]) testJdbcTemplate.executedArgs.get(0)[0])[0]);
     }
@@ -4129,6 +4148,13 @@ class RetrievalStrategySelectorTest {
                         Document doc = parentResponses.get(id);
                         if (doc != null) {
                             results.add((T) doc);
+                        }
+                        if (sql.contains("metadata->>'parent_chunk_id' = ANY (?)")) {
+                            for (Document candidate : parentResponses.values()) {
+                                if (id.equals(candidate.getMetadata().get("parent_chunk_id")) && candidate != doc) {
+                                    results.add((T) candidate);
+                                }
+                            }
                         }
                     }
                 }

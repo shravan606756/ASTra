@@ -73,6 +73,15 @@ class MethodFragmenterTest {
 
     @Test
     void giantSingleStatementPreservesAllSourceContent() {
+        assertGiantStatementPreserved(false);
+    }
+
+    @Test
+    void giantSingleStatementPreservesSupplementaryCharacters() {
+        assertGiantStatementPreserved(true);
+    }
+
+    private void assertGiantStatementPreserved(boolean supplementary) {
         int fragmentLimit = 450;
         ChunkingConfig chunkingConfig = new ChunkingConfig() {
             @Override
@@ -91,12 +100,12 @@ class MethodFragmenterTest {
             }
         };
         EmbeddingBudgetConfig budgetConfig = new EmbeddingBudgetConfig(1024, 64);
-        ChunkBudgetEstimator estimator = new CharBasedBudgetEstimator(chunkingConfig, budgetConfig);
-        MethodFragmenter fragmenter = new MethodFragmenter(extractor, estimator);
-
         StringBuilder payload = new StringBuilder();
         for (int i = 0; i < 120; i++) {
             payload.append("SEG").append(String.format("%03d", i));
+            if (supplementary) {
+                payload.append("😀");
+            }
         }
         String tailMarker = "FINAL_TAIL_TOKEN_XYZ";
         String fullPayload = payload + tailMarker;
@@ -115,15 +124,43 @@ class MethodFragmenterTest {
         CompilationUnit cu = javaParser.parse(code).getResult().orElseThrow();
         MethodDeclaration method = cu.findFirst(MethodDeclaration.class).orElseThrow();
 
+        ChunkBudgetEstimator estimator = new CharBasedBudgetEstimator(chunkingConfig, budgetConfig);
+        if (supplementary) {
+            String statement = method.getBody().orElseThrow().getStatement(0).getTokenRange().orElseThrow().toString();
+            String prefix = "// Fragment 0 of method\n// Enclosing type: "
+                    + extractor.getPackageName(cu) + "." + extractor.getEnclosingClassName(method)
+                    + "\n" + extractor.getMethodSignature(method) + " {\n";
+            String continuation = "\n// ... [sub-fragment line continued in part 2]";
+            // A length-based token estimator makes the unadjusted endpoint land
+            // exactly between the first emoji's two UTF-16 code units.
+            int tokenLimit = prefix.length() + statement.indexOf("😀") + 1 + continuation.length() + 2;
+            estimator = new CharBasedBudgetEstimator(chunkingConfig, budgetConfig) {
+                @Override
+                public int getMaxFragmentTokens() {
+                    return tokenLimit;
+                }
+
+                @Override
+                public int estimateTokens(String content) {
+                    return content.length();
+                }
+            };
+        }
+        MethodFragmenter fragmenter = new MethodFragmenter(extractor, estimator);
+
         List<CodeChunk> fragments = fragmenter.fragment(method, cu, "com.example.generated.LookupGenerator::CLASS");
         assertTrue(fragments.size() >= 3, "Giant single-line statement must split cleanly across fragments");
 
+        if (supplementary) {
+            assertTrue(fragments.get(0).getContent().contains("SEG000\n// ... [sub-fragment line continued"));
+        }
         StringBuilder reconstructedBody = new StringBuilder();
         for (CodeChunk frag : fragments) {
             assertTrue(frag.getContent().length() <= fragmentLimit,
                     "Each giant statement sub-fragment must stay within " + fragmentLimit
                             + " chars, got " + frag.getContent().length());
             String content = frag.getContent();
+            assertTrue(java.nio.charset.StandardCharsets.UTF_8.newEncoder().canEncode(content));
             int sigEnd = content.indexOf("buildTable() {\n");
             assertTrue(sigEnd >= 0);
             String bodyPart = content.substring(sigEnd + "buildTable() {\n".length());

@@ -20,6 +20,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 
@@ -548,9 +549,7 @@ public class EmbeddingQueue {
         if (tracker != null) {
             tracker.submissionsCompleted.set(true);
             tracker.markFailed(cause);
-            if (tracker.getState() != JobState.UNRESOLVED_FENCED) {
-                tracker.setState(JobState.FAILED_FENCED);
-            }
+            tracker.setState(JobState.FAILED_FENCED);
             log.error("Job {} marked failed: {}", jobId, cause != null ? cause.getMessage() : "Unknown error");
             checkJobTerminalState(tracker);
         } else if (jobId != null) {
@@ -1120,9 +1119,7 @@ public class EmbeddingQueue {
             tracker.cancelledCount.incrementAndGet();
             tracker.failedCount.incrementAndGet();
             tracker.markFailed(cause);
-            if (tracker.getState() != JobState.UNRESOLVED_FENCED) {
-                tracker.setState(JobState.FAILED_FENCED);
-            }
+            tracker.setState(JobState.FAILED_FENCED);
             checkJobTerminalState(tracker);
             lock.lock();
             try {
@@ -1185,9 +1182,7 @@ public class EmbeddingQueue {
             tracker.failedCount.incrementAndGet();
             tracker.recordErrors.add(cause != null ? cause.getMessage() : "Unknown write error");
             tracker.markFailed(cause);
-            if (tracker.getState() != JobState.UNRESOLVED_FENCED) {
-                tracker.setState(JobState.FAILED_FENCED);
-            }
+            tracker.setState(JobState.FAILED_FENCED);
             checkJobTerminalState(tracker);
             lock.lock();
             try {
@@ -1332,7 +1327,7 @@ public class EmbeddingQueue {
         private final AtomicInteger cancelledCount = new AtomicInteger(0);
         private final AtomicBoolean submissionsCompleted = new AtomicBoolean(false);
         private final AtomicBoolean failed = new AtomicBoolean(false);
-        private volatile JobState state = JobState.ACTIVE;
+        private final AtomicReference<JobState> state = new AtomicReference<>(JobState.ACTIVE);
         private final CompletableFuture<Void> completionFuture = new CompletableFuture<>();
         private final List<String> recordErrors = Collections.synchronizedList(new ArrayList<>());
         private final Set<String> persistedRecordIds = ConcurrentHashMap.newKeySet();
@@ -1386,13 +1381,15 @@ public class EmbeddingQueue {
         }
 
         public JobState getState() {
-            return state;
+            return state.get();
         }
 
         void setState(JobState newState) {
-            if (newState != null) {
-                this.state = newState;
+            if (newState == null) {
+                return;
             }
+            state.updateAndGet(current ->
+                    current == JobState.UNRESOLVED_FENCED ? current : newState);
         }
 
         public CompletableFuture<Void> getCompletionFuture() {

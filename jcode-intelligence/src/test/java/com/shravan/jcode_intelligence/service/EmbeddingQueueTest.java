@@ -1042,6 +1042,34 @@ class EmbeddingQueueTest {
         assertEquals(Set.of("job-active-unresolved", "job-tombstone-unresolved"),
                 queue.getUnresolvedFencedJobIds());
     }
+
+    @Test
+    @DisplayName("UNRESOLVED_FENCED is sticky in JobTracker.setState against failJob, recordCancelled, and recordFailed")
+    void testUnresolvedFencedIsStickyAcrossStateUpdates() throws Exception {
+        EmbeddingQueue.JobTracker directTracker = new EmbeddingQueue.JobTracker("direct-job", "repo-1");
+        directTracker.setState(EmbeddingQueue.JobState.UNRESOLVED_FENCED);
+        directTracker.setState(EmbeddingQueue.JobState.FAILED_FENCED);
+        directTracker.setState(EmbeddingQueue.JobState.SETTLED);
+        directTracker.setState(null);
+        assertEquals(EmbeddingQueue.JobState.UNRESOLVED_FENCED, directTracker.getState());
+
+        String jobId = "job-sticky-unresolved";
+        queue.registerJob(jobId, "repo-1");
+        EmbeddedRecord r1 = new EmbeddedRecord("rec-1", jobId, "repo-1", "a", Map.of(), new float[]{0.1f}, new CompletableFuture<>());
+        EmbeddedRecord r2 = new EmbeddedRecord("rec-2", jobId, "repo-1", "b", Map.of(), new float[]{0.2f}, new CompletableFuture<>());
+        queue.submit(r1);
+        queue.submit(r2);
+
+        queue.markJobUnresolvedFenced(jobId);
+        assertEquals(EmbeddingQueue.JobState.UNRESOLVED_FENCED, queue.getJobState(jobId));
+
+        queue.failJob(jobId, new RuntimeException("late fail"));
+        queue.recordFailed(r1, new RuntimeException("late write fail"));
+        queue.recordCancelled(r2, new RuntimeException("late cancel"));
+
+        assertEquals(EmbeddingQueue.JobState.UNRESOLVED_FENCED, queue.getJobState(jobId));
+        assertTrue(queue.getUnresolvedFencedJobIds().contains(jobId));
+    }
 }
 
 

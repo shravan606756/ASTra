@@ -1,21 +1,27 @@
 package com.shravan.jcode_intelligence.converter;
 
 import com.shravan.jcode_intelligence.model.CodeChunk;
+import com.shravan.jcode_intelligence.parser.spi.ChunkBudgetEstimator;
 import com.shravan.jcode_intelligence.util.DocumentIdGenerator;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.ai.document.Document;
 import org.springframework.stereotype.Component;
 
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 
 /**
  * Converts {@link CodeChunk} instances into Spring AI {@link Document}
- * objects suitable for embedding and storage in vector stores.
+ * objects suitable for embedding and storage in vector stores, and provides
+ * deterministic pre-staging refragmentation for documents that exceed
+ * model-aware token or character embedding budgets.
  *
  * <p>Ensures that no metadata key with a null value is ever added to a Document,
  * fully satisfying Spring AI's requirement that metadata values must never be null.
@@ -128,6 +134,241 @@ public class DocumentConverter {
         }
 
         return documents;
+    }
+
+    /**
+     * Converts {@link CodeChunk}s to {@link Document}s and refragments any document exceeding the
+     * effective token or character ceiling before Lucene/pgvector staging.
+     */
+    public List<Document> convertAndRefragment(List<CodeChunk> chunks, ChunkBudgetEstimator budgetEstimator) {
+        return refragmentOversizedDocuments(convert(chunks), budgetEstimator);
+    }
+
+    /**
+     * Deterministically refragments any {@link Document} exceeding {@code budgetEstimator}'s
+     * document character or token ceiling into child {@link Document}s that preserve 100%
+     * of the body text and fit within both limits including their converted header prefix.
+     *
+     * <p>Static so callers with mocked {@link DocumentConverter} beans can invoke refragmentation
+     * safely without losing documents to unstubbed mock returns.
+     */
+    public static List<Document> refragmentOversizedDocuments(
+            List<Document> documents,
+            ChunkBudgetEstimator budgetEstimator) {
+        if (documents == null || documents.isEmpty() || budgetEstimator == null) {
+            return documents != null ? documents : List.of();
+        }
+
+        List<Document> result = null;
+        for (int i = 0; i < documents.size(); i++) {
+            Document doc = documents.get(i);
+            if (doc == null) {
+                continue;
+            }
+            String text = doc.getText() != null ? doc.getText() : "";
+            if (!exceedsBudget(text, budgetEstimator)) {
+                if (result != null) {
+                    result.add(doc);
+                }
+                continue;
+            }
+
+            if (result == null) {
+                result = new ArrayList<>(documents.size() + 4);
+                for (int j = 0; j < i; j++) {
+                    if (documents.get(j) != null) {
+                        result.add(documents.get(j));
+                    }
+                }
+            }
+            result.addAll(refragmentSingleDocument(doc, text, budgetEstimator));
+        }
+
+        return result != null ? result : documents;
+    }
+
+    private static boolean exceedsBudget(String text, ChunkBudgetEstimator budgetEstimator) {
+        return text.length() > budgetEstimator.getMaxDocumentBudget()
+                || budgetEstimator.estimateTokens(text) > budgetEstimator.getMaxDocumentTokens();
+    }
+
+    private static List<Document> refragmentSingleDocument(
+            Document parentDoc,
+            String text,
+            ChunkBudgetEstimator budgetEstimator) {
+        int maxChars = Math.max(1, budgetEstimator.getMaxDocumentBudget());
+        int maxTokens = Math.max(1, budgetEstimator.getMaxDocumentTokens());
+
+        String headerPrefix = extractHeaderPrefix(text);
+        if (!headerPrefix.isEmpty()) {
+            // Only keep header prefix across children if it leaves meaningful room for body content
+            if (headerPrefix.length() >= maxChars - 32
+                    || budgetEstimator.estimateTokens(headerPrefix) >= maxTokens - 16) {
+                headerPrefix = "";
+            }
+        }
+        String body = text.substring(headerPrefix.length());
+        if (body.isEmpty()) {
+            body = text;
+            headerPrefix = "";
+        }
+
+        List<String> slices = partitionBodyDeterministically(body, headerPrefix, maxChars, maxTokens, budgetEstimator);
+        int fragmentCount = slices.size();
+
+        Map<String, Object> baseMeta = parentDoc.getMetadata() != null ? parentDoc.getMetadata() : Map.of();
+        String parentDocId = (parentDoc.getId() != null && !parentDoc.getId().isBlank())
+                ? parentDoc.getId()
+                : DocumentIdGenerator.generateDeterministicId(
+                        String.valueOf(baseMeta.getOrDefault("repositoryId", "default")),
+                        baseMeta.get("chunkId") != null ? String.valueOf(baseMeta.get("chunkId")) : null,
+                        text);
+        String origChunkId = baseMeta.get("chunkId") != null ? String.valueOf(baseMeta.get("chunkId")) : null;
+        String logicalParentChunkId = (origChunkId != null && !origChunkId.isBlank()) ? origChunkId : parentDocId;
+
+        List<Document> children = new ArrayList<>(fragmentCount);
+        for (int idx = 0; idx < fragmentCount; idx++) {
+            String childText = headerPrefix + slices.get(idx);
+            String childDocId = UUID.nameUUIDFromBytes(
+                    (DocumentIdGenerator.IDENTITY_VERSION + ":refrag:" + parentDocId + ":frag" + idx)
+                            .getBytes(StandardCharsets.UTF_8))
+                    .toString();
+
+            Map<String, Object> childMeta = new LinkedHashMap<>(baseMeta);
+            childMeta.put("parent_chunk_id", logicalParentChunkId);
+            if (!childMeta.containsKey("parentChunkId") || childMeta.get("parentChunkId") == null) {
+                childMeta.put("parentChunkId", logicalParentChunkId);
+            }
+            if (!childMeta.containsKey("parentCallableId") && origChunkId != null && !origChunkId.isBlank()) {
+                childMeta.put("parentCallableId", origChunkId);
+            }
+            childMeta.put("chunkId", logicalParentChunkId + "#refrag" + idx);
+            childMeta.put("fragment_index", idx);
+            childMeta.put("fragment_count", fragmentCount);
+            childMeta.put("fragmentIndex", idx);
+            childMeta.put("fragmented", true);
+            childMeta.put("contentLength", childText.length());
+            if (baseMeta.containsKey("type") && !childMeta.containsKey("chunkType")) {
+                childMeta.put("chunkType", baseMeta.get("type"));
+            }
+
+            children.add(new Document(childDocId, childText, childMeta));
+        }
+        return children;
+    }
+
+    private static String extractHeaderPrefix(String text) {
+        int pos = 0;
+        int len = text.length();
+        int headerLines = 0;
+        while (pos < len && headerLines < 5) {
+            int lineEnd = text.indexOf('\n', pos);
+            if (lineEnd < 0) {
+                break;
+            }
+            String line = text.substring(pos, lineEnd);
+            if (line.startsWith("// Package:")
+                    || line.startsWith("// Enclosing:")
+                    || line.startsWith("// Enclosing type:")
+                    || line.startsWith("// Class Purpose:")
+                    || line.startsWith("// Logical ID:")
+                    || line.startsWith("// Fragment ")) {
+                pos = lineEnd + 1;
+                headerLines++;
+            } else {
+                break;
+            }
+        }
+        return pos > 0 ? text.substring(0, pos) : "";
+    }
+
+    private static List<String> partitionBodyDeterministically(
+            String body,
+            String headerPrefix,
+            int maxChars,
+            int maxTokens,
+            ChunkBudgetEstimator budgetEstimator) {
+        List<String> slices = new ArrayList<>();
+        int len = body.length();
+        int pos = 0;
+        int maxBodyChars = Math.max(1, maxChars - headerPrefix.length());
+
+        while (pos < len) {
+            int hardEnd = Math.min(len, pos + maxBodyChars);
+            int fitEnd = findMaxFittingEnd(body, pos, hardEnd, headerPrefix, maxTokens, budgetEstimator);
+
+            if (fitEnd < len) {
+                int boundaryEnd = snapToCleanBoundary(body, pos, fitEnd);
+                if (boundaryEnd > pos) {
+                    fitEnd = boundaryEnd;
+                }
+            }
+            if (fitEnd <= pos) {
+                fitEnd = pos + 1;
+            }
+            slices.add(body.substring(pos, fitEnd));
+            pos = fitEnd;
+        }
+        return slices;
+    }
+
+    private static int findMaxFittingEnd(
+            String body,
+            int start,
+            int hardEnd,
+            String headerPrefix,
+            int maxTokens,
+            ChunkBudgetEstimator budgetEstimator) {
+        if (hardEnd <= start + 1) {
+            return hardEnd;
+        }
+        String candidate = headerPrefix + body.substring(start, hardEnd);
+        if (budgetEstimator.estimateTokens(candidate) <= maxTokens) {
+            return hardEnd;
+        }
+        int lo = start + 1;
+        int hi = hardEnd - 1;
+        int best = lo;
+        while (lo <= hi) {
+            int mid = lo + (hi - lo) / 2;
+            String slice = headerPrefix + body.substring(start, mid);
+            if (budgetEstimator.estimateTokens(slice) <= maxTokens) {
+                best = mid;
+                lo = mid + 1;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        return best;
+    }
+
+    private static int snapToCleanBoundary(String body, int start, int fitEnd) {
+        int windowLen = fitEnd - start;
+        if (windowLen <= 1) {
+            return fitEnd;
+        }
+        int minAcceptable = start + Math.max(1, windowLen / 2);
+
+        // Prefer newline boundary first
+        int nl = body.lastIndexOf('\n', fitEnd - 1);
+        if (nl >= minAcceptable) {
+            return nl + 1;
+        }
+        // Prefer statement / list delimiter boundaries
+        for (int i = fitEnd - 1; i >= minAcceptable; i--) {
+            char c = body.charAt(i);
+            if (c == ';') {
+                return i + 1;
+            }
+        }
+        // Fallback to whitespace or comma boundary
+        for (int i = fitEnd - 1; i >= minAcceptable; i--) {
+            char c = body.charAt(i);
+            if (Character.isWhitespace(c) || c == ',') {
+                return i + 1;
+            }
+        }
+        return fitEnd;
     }
 
     /**

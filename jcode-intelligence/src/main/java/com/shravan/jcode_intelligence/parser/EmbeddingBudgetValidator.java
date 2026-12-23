@@ -9,13 +9,17 @@ import org.springframework.ai.document.Document;
 import org.springframework.stereotype.Component;
 
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
+import java.util.PriorityQueue;
 
 /**
  * Pre-embedding validation and observability component.
  *
- * <p>Audits document sizes before vector storage and enforces hard budget limits.
+ * <p>Audits document sizes before vector storage using a fixed-capacity min-heap ({@code O(20)} memory)
+ * and enforces both the configured token budget and hard character safety ceiling.
  * If any document exceeds the configured embedding budget, this validator logs
  * comprehensive diagnostics and throws an {@link EmbeddingException} before
  * the embedding model can fail.
@@ -25,10 +29,21 @@ public class EmbeddingBudgetValidator {
 
     private static final Logger log = LoggerFactory.getLogger(EmbeddingBudgetValidator.class);
 
+    public static final int TOP_AUDIT_LIMIT = 20;
+
+    private static final Comparator<DocumentAudit> AUDIT_MIN_HEAP_ORDER =
+            Comparator.comparingInt(DocumentAudit::charCount)
+                    .thenComparingInt(DocumentAudit::estimatedTokens)
+                    .thenComparingInt(DocumentAudit::index);
+
     private final ChunkBudgetEstimator budgetEstimator;
 
     public EmbeddingBudgetValidator(ChunkBudgetEstimator budgetEstimator) {
         this.budgetEstimator = budgetEstimator;
+    }
+
+    public ChunkBudgetEstimator getBudgetEstimator() {
+        return budgetEstimator;
     }
 
     public record DocumentAudit(
@@ -43,7 +58,7 @@ public class EmbeddingBudgetValidator {
     ) {}
 
     /**
-     * Audits all documents and throws an exception if any document exceeds the embedding limit.
+     * Audits all documents and throws an exception if any document exceeds the embedding token or char limit.
      */
     public void validateAndAudit(List<Document> documents, List<CodeChunk> originalChunks) {
         if (documents == null || documents.isEmpty()) {
@@ -51,57 +66,89 @@ public class EmbeddingBudgetValidator {
         }
 
         int maxDocumentChars = budgetEstimator.getMaxDocumentBudget();
-        List<DocumentAudit> audits = new ArrayList<>();
+        int maxDocumentTokens = budgetEstimator.getMaxDocumentTokens();
+        PriorityQueue<DocumentAudit> topAuditsHeap = new PriorityQueue<>(TOP_AUDIT_LIMIT + 1, AUDIT_MIN_HEAP_ORDER);
         DocumentAudit violatingAudit = null;
 
         for (int i = 0; i < documents.size(); i++) {
             Document doc = documents.get(i);
-            Map<String, Object> meta = doc.getMetadata();
+            String text = doc.getText() != null ? doc.getText() : "";
+            int chars = text.length();
+            int estTokens = budgetEstimator.estimateTokens(text);
 
+            boolean exceedsLimit = chars > maxDocumentChars || estTokens > maxDocumentTokens;
+            boolean qualifiesForTopAudit = topAuditsHeap.size() < TOP_AUDIT_LIMIT
+                    || comparePrimitivesToAudit(chars, estTokens, i, topAuditsHeap.peek()) > 0;
+
+            if (!exceedsLimit && !qualifiesForTopAudit) {
+                continue;
+            }
+
+            Map<String, Object> meta = doc.getMetadata() != null ? doc.getMetadata() : Map.of();
             String type = String.valueOf(meta.getOrDefault("type", "UNKNOWN"));
             String className = String.valueOf(meta.getOrDefault("className", "UNKNOWN"));
             String elementName = String.valueOf(meta.getOrDefault("elementName", "UNKNOWN"));
             String filePath = String.valueOf(meta.getOrDefault("filePath", "UNKNOWN"));
             String chunkId = String.valueOf(meta.getOrDefault("chunkId", "UNKNOWN"));
 
-            int chars = doc.getText() != null ? doc.getText().length() : 0;
-            int estTokens = chars / 4;
-
             DocumentAudit audit = new DocumentAudit(i, type, className, elementName, filePath, chars, estTokens, chunkId);
-            audits.add(audit);
 
-            if (chars > maxDocumentChars && violatingAudit == null) {
+            if (qualifiesForTopAudit) {
+                if (topAuditsHeap.size() < TOP_AUDIT_LIMIT) {
+                    topAuditsHeap.offer(audit);
+                } else {
+                    topAuditsHeap.poll();
+                    topAuditsHeap.offer(audit);
+                }
+            }
+
+            if (exceedsLimit && violatingAudit == null) {
                 violatingAudit = audit;
             }
         }
 
-        // Sort by size for diagnostic logging
-        audits.sort((a, b) -> Integer.compare(b.charCount(), a.charCount()));
+        List<DocumentAudit> topAudits = new ArrayList<>(topAuditsHeap);
+        topAudits.sort(AUDIT_MIN_HEAP_ORDER.reversed());
 
         log.info("=== EMBEDDING BUDGET OBSERVABILITY LOG (TOP 20 LARGEST DOCUMENTS) ===");
-        for (int i = 0; i < Math.min(20, audits.size()); i++) {
-            DocumentAudit a = audits.get(i);
-            log.info(String.format("TOP-%-2d [Index %-4d] %-15s | %-25s | %-25s | chars=%-6d | estTokens=%-5d | path=%s",
-                    i + 1, a.index(), a.type(), a.className(), a.elementName(), a.charCount(), a.estimatedTokens(), a.filePath()));
+        for (int i = 0; i < topAudits.size(); i++) {
+            DocumentAudit a = topAudits.get(i);
+            log.info(String.format("TOP-%-2d [Index %-4d] %-15s | %-25s | %-25s | chunkId=%s | chars=%-6d | estTokens=%-5d | path=%s",
+                    i + 1, a.index(), a.type(), a.className(), a.elementName(), a.chunkId(), a.charCount(), a.estimatedTokens(), a.filePath()));
         }
         log.info("==========================================================================================");
 
-        // Fail-fast validation check
         if (violatingAudit != null) {
             String msg = String.format(
-                    "PRE-EMBEDDING BUDGET VALIDATION FAILED! Document index %d [%s: %s#%s] size (%d chars / ~%d tokens) exceeds maximum limit of %d chars (~%d tokens). File: %s",
+                    "PRE-EMBEDDING BUDGET VALIDATION FAILED! Document index %d [%s: %s#%s, chunkId=%s] size (%d chars / ~%d tokens) exceeds maximum limit of %d chars / %d tokens. File: %s",
                     violatingAudit.index(),
                     violatingAudit.type(),
                     violatingAudit.className(),
                     violatingAudit.elementName(),
+                    violatingAudit.chunkId(),
                     violatingAudit.charCount(),
                     violatingAudit.estimatedTokens(),
                     maxDocumentChars,
-                    maxDocumentChars / 4,
+                    maxDocumentTokens,
                     violatingAudit.filePath()
             );
             log.error(msg);
             throw new EmbeddingException(msg);
         }
+    }
+
+    private static int comparePrimitivesToAudit(int chars, int estTokens, int index, DocumentAudit threshold) {
+        if (threshold == null) {
+            return 1;
+        }
+        int cmp = Integer.compare(chars, threshold.charCount());
+        if (cmp != 0) {
+            return cmp;
+        }
+        cmp = Integer.compare(estTokens, threshold.estimatedTokens());
+        if (cmp != 0) {
+            return cmp;
+        }
+        return Integer.compare(index, threshold.index());
     }
 }

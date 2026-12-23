@@ -1,0 +1,145 @@
+package com.shravan.jcode_intelligence.parser;
+
+import com.github.javaparser.JavaParser;
+import com.github.javaparser.ast.CompilationUnit;
+import com.github.javaparser.ast.body.MethodDeclaration;
+import com.shravan.jcode_intelligence.config.ChunkingConfig;
+import com.shravan.jcode_intelligence.config.EmbeddingBudgetConfig;
+import com.shravan.jcode_intelligence.config.JavaParserConfig;
+import com.shravan.jcode_intelligence.model.CodeChunk;
+import com.shravan.jcode_intelligence.parser.spi.ChunkBudgetEstimator;
+import org.junit.jupiter.api.Test;
+
+import java.util.List;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class MethodFragmenterTest {
+
+    private final JavaParser javaParser = new JavaParserConfig().javaParser();
+    private final MetadataExtractor extractor = new MetadataExtractor();
+
+    @Test
+    void includesSignatureAndVariableContextInBudget() {
+        int fragmentLimit = 450;
+        ChunkingConfig chunkingConfig = new ChunkingConfig() {
+            @Override
+            public int getMaxMethodChars() {
+                return 300;
+            }
+
+            @Override
+            public int getMaxFragmentChars() {
+                return fragmentLimit;
+            }
+
+            @Override
+            public int getMaxDocumentChars() {
+                return 2000;
+            }
+        };
+        EmbeddingBudgetConfig budgetConfig = new EmbeddingBudgetConfig(1024, 64);
+        ChunkBudgetEstimator estimator = new CharBasedBudgetEstimator(chunkingConfig, budgetConfig);
+        MethodFragmenter fragmenter = new MethodFragmenter(extractor, estimator);
+
+        String code = """
+                package com.example.service;
+
+                public class AccountLedgerProcessor {
+                    public void processTransactionLedgerWithLongSignature(String accountId, String currencyCode, long amountMinorUnits) {
+                        String accountKey = "ACCT:" + accountId + ":" + currencyCode;
+                        long normalizedAmount = amountMinorUnits * 100L;
+                        System.out.println("Step 1 processing ledger entry for " + accountKey);
+                        System.out.println("Step 2 verifying balance checksum " + normalizedAmount);
+                        System.out.println("Step 3 committing audit trail for " + accountKey);
+                        System.out.println("Step 4 notifying downstream settlement bus " + normalizedAmount);
+                    }
+                }
+                """;
+
+        CompilationUnit cu = javaParser.parse(code).getResult().orElseThrow();
+        MethodDeclaration method = cu.findFirst(MethodDeclaration.class).orElseThrow();
+
+        List<CodeChunk> fragments = fragmenter.fragment(method, cu, "com.example.service.AccountLedgerProcessor::CLASS");
+        assertTrue(fragments.size() >= 2, "Method must split into multiple fragments under 450-char limit");
+
+        for (CodeChunk frag : fragments) {
+            assertTrue(frag.getContent().length() <= fragmentLimit,
+                    "Formatted fragment (including header, signature, and preamble) exceeded "
+                            + fragmentLimit + " chars: actual=" + frag.getContent().length()
+                            + "\n" + frag.getContent());
+        }
+    }
+
+    @Test
+    void giantSingleStatementPreservesAllSourceContent() {
+        int fragmentLimit = 450;
+        ChunkingConfig chunkingConfig = new ChunkingConfig() {
+            @Override
+            public int getMaxMethodChars() {
+                return 300;
+            }
+
+            @Override
+            public int getMaxFragmentChars() {
+                return fragmentLimit;
+            }
+
+            @Override
+            public int getMaxDocumentChars() {
+                return 2000;
+            }
+        };
+        EmbeddingBudgetConfig budgetConfig = new EmbeddingBudgetConfig(1024, 64);
+        ChunkBudgetEstimator estimator = new CharBasedBudgetEstimator(chunkingConfig, budgetConfig);
+        MethodFragmenter fragmenter = new MethodFragmenter(extractor, estimator);
+
+        StringBuilder payload = new StringBuilder();
+        for (int i = 0; i < 120; i++) {
+            payload.append("SEG").append(String.format("%03d", i));
+        }
+        String tailMarker = "FINAL_TAIL_TOKEN_XYZ";
+        String fullPayload = payload + tailMarker;
+
+        String code = """
+                package com.example.generated;
+
+                public class LookupGenerator {
+                    public String buildTable() {
+                        String table = "%s";
+                        return table;
+                    }
+                }
+                """.formatted(fullPayload);
+
+        CompilationUnit cu = javaParser.parse(code).getResult().orElseThrow();
+        MethodDeclaration method = cu.findFirst(MethodDeclaration.class).orElseThrow();
+
+        List<CodeChunk> fragments = fragmenter.fragment(method, cu, "com.example.generated.LookupGenerator::CLASS");
+        assertTrue(fragments.size() >= 3, "Giant single-line statement must split cleanly across fragments");
+
+        StringBuilder reconstructedBody = new StringBuilder();
+        for (CodeChunk frag : fragments) {
+            assertTrue(frag.getContent().length() <= fragmentLimit,
+                    "Each giant statement sub-fragment must stay within " + fragmentLimit
+                            + " chars, got " + frag.getContent().length());
+            String content = frag.getContent();
+            int sigEnd = content.indexOf("buildTable() {\n");
+            assertTrue(sigEnd >= 0);
+            String bodyPart = content.substring(sigEnd + "buildTable() {\n".length());
+            int contIdx = bodyPart.indexOf("\n// ... [sub-fragment line continued");
+            if (contIdx >= 0) {
+                bodyPart = bodyPart.substring(0, contIdx);
+            } else if (bodyPart.endsWith("}\n")) {
+                bodyPart = bodyPart.substring(0, bodyPart.length() - "}\n".length());
+            }
+            reconstructedBody.append(bodyPart);
+        }
+
+        String joined = reconstructedBody.toString().replace("\n", "");
+        assertTrue(joined.contains(fullPayload),
+                "Full single-statement source payload including tail marker must be reconstructed losslessly");
+        assertTrue(joined.contains("return table;"),
+                "Trailing statement after giant single-line literal must be preserved");
+    }
+}

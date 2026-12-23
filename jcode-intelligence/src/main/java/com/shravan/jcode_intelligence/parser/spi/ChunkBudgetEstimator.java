@@ -32,4 +32,35 @@ public interface ChunkBudgetEstimator {
     int getMaxFieldBudget();
 
     int getMaxDocumentBudget();
+
+    /**
+     * Estimates the number of model tokens required for {@code content}.
+     */
+    default int estimateTokens(String content) {
+        return content == null ? 0 : content.length() / 4;
+    }
+
+    /**
+     * Returns the effective maximum usable embedding token budget per document.
+     */
+    default int getMaxDocumentTokens() {
+        return Math.max(1, getMaxDocumentBudget() / 4);
+    }
+
+    /**
+     * Returns the effective maximum token target per method fragment.
+     */
+    default int getMaxFragmentTokens() {
+        int maxDocChars = Math.max(1, getMaxDocumentBudget());
+        int maxDocTokens = Math.max(1, getMaxDocumentTokens());
+        long scaled = ((long) maxDocTokens * Math.max(1, getMaxFragmentBudget())) / maxDocChars;
+        return Math.max(1, (int) Math.min(maxDocTokens, scaled));
+    }
+
+    /**
+     * Returns true if the estimated token count of {@code content} exceeds {@link #getMaxDocumentTokens()}.
+     */
+    default boolean exceedsDocumentTokenBudget(String content) {
+        return estimateTokens(content) > getMaxDocumentTokens();
+    }
 }

@@ -1421,28 +1421,27 @@ class RetrievalRerankerTest {
         List<Document> sigRanked = reranker.rerank(List.of(unrelatedParse, otherOverload, exactOverload), sigPlan, 3);
         assertEquals(List.of("parse-str", "parse-file", "other-parse"), sigRanked.stream().map(Document::getId).toList());
 
-        // 3. Unqualified generic member attenuation via distinct declaration count lets higher-retrieval class/member beat noisy exact-name collisions
+        // 3. Unqualified generic member attenuation via distinct declaration count reverses order between count=1 and count=64
         Document noisyGet = new Document("noisy-get", "Object get() {}", Map.of(
                 "type", "METHOD", "className", "SomeUtil", "elementName", "get",
                 RetrievalConstants.METADATA_DENSE_SCORE, 0.40));
-        Document relevantHolder = new Document("rel-holder", "class CacheStore { void lookup() {} }", Map.of(
-                "type", "METHOD", "className", "CacheStore", "elementName", "CacheStore",
+        Document higherDenseLookup = new Document("rel-lookup", "class CacheStore { void lookup() {} }", Map.of(
+                "type", "METHOD", "className", "CacheStore", "elementName", "lookup",
                 RetrievalConstants.METADATA_DENSE_SCORE, 0.95));
-        var freqPlan = new com.shravan.jcode_intelligence.model.StructuralQueryPlan(
-                "How does CacheStore get() work?",
-                QueryIntent.METHOD,
-                List.of(
-                        new com.shravan.jcode_intelligence.model.QualifiedTarget(
-                                "CacheStore", null, com.shravan.jcode_intelligence.model.QualifiedTarget.EntityKind.TYPE, null),
-                        new com.shravan.jcode_intelligence.model.QualifiedTarget(
-                                null, "get", com.shravan.jcode_intelligence.model.QualifiedTarget.EntityKind.METHOD, null)),
-                List.of(),
-                Map.of("get", 64));
-        List<Document> freqRanked = reranker.rerank(List.of(noisyGet, relevantHolder), freqPlan, 2);
-        assertEquals("rel-holder", freqRanked.get(0).getId(),
-                "Generic unqualified 'get' with 64 distinct declarations must be attenuated below CacheStore match");
+        List<com.shravan.jcode_intelligence.model.QualifiedTarget> getOnlyTarget = List.of(
+                new com.shravan.jcode_intelligence.model.QualifiedTarget(
+                        null, "get", com.shravan.jcode_intelligence.model.QualifiedTarget.EntityKind.METHOD, null));
+        var rareGetPlan = new com.shravan.jcode_intelligence.model.StructuralQueryPlan(
+                "How does get() work?", QueryIntent.METHOD, getOnlyTarget, List.of(), Map.of("get", 1));
+        var freqGetPlan = new com.shravan.jcode_intelligence.model.StructuralQueryPlan(
+                "How does get() work?", QueryIntent.METHOD, getOnlyTarget, List.of(), Map.of("get", 64));
+        assertEquals("noisy-get", reranker.rerank(List.of(noisyGet, higherDenseLookup), rareGetPlan, 2).get(0).getId(),
+                "Rare unqualified 'get' (count=1) receives full exact symbol bonus and beats dense-only mismatch");
+        assertEquals("rel-lookup", reranker.rerank(List.of(noisyGet, higherDenseLookup), freqGetPlan, 2).get(0).getId(),
+                "Generic unqualified 'get' (count=64) must be attenuated below higher-retrieval candidate");
 
-        // 4. Unrelated test method matching symbol cannot beat production match; explicit test & explicit field are preserved
+        // 4. Configured LEGACY test demotion applies identically across LEGACY & graph-OFF STRUCTURED,
+        //    while STRUCTURED (graph-ON) strongly demotes unrelated symbol-matching tests below production hits
         Document prodCaller = new Document("prod-caller", "void caller() {}", Map.of(
                 "type", "METHOD", "className", "ProdCaller", "elementName", "caller",
                 "filePath", "src/main/java/com/acme/ProdCaller.java",
@@ -1451,8 +1450,38 @@ class RetrievalRerankerTest {
                 "type", "METHOD", "className", "ExecuteIntegrationTest", "elementName", "execute",
                 "filePath", "src/test/java/com/acme/ExecuteIntegrationTest.java",
                 RetrievalConstants.METADATA_DENSE_SCORE, 0.95));
+        Document prodSameName = new Document("prod-exec", "void execute() {}", Map.of(
+                "type", "METHOD", "className", "ProdExecutor", "elementName", "execute",
+                "filePath", "src/main/java/com/acme/ProdExecutor.java",
+                RetrievalConstants.METADATA_DENSE_SCORE, 0.75));
         var prodPlan = StructuralQueryPlanner.plan("Who calls execute()?", QueryIntent.RELATIONSHIP);
-        List<Document> testDemoted = reranker.rerank(List.of(unrelatedTest, prodCaller), prodPlan, 2);
+
+        RetrievalConfig legacyOff = new RetrievalConfig();
+        legacyOff.setGraphEnabled(false);
+        legacyOff.setHeuristicRankingMode(RetrievalConfig.HeuristicRankingMode.LEGACY);
+        RetrievalConfig structuredOff = new RetrievalConfig();
+        structuredOff.setGraphEnabled(false);
+        structuredOff.setHeuristicRankingMode(RetrievalConfig.HeuristicRankingMode.STRUCTURED);
+        assertEquals(
+                new RetrievalReranker(config, legacyOff).rerank(List.of(unrelatedTest, prodSameName), prodPlan, 2)
+                        .stream().map(Document::getId).toList(),
+                new RetrievalReranker(config, structuredOff).rerank(List.of(unrelatedTest, prodSameName), prodPlan, 2)
+                        .stream().map(Document::getId).toList(),
+                "LEGACY and graph-OFF STRUCTURED must apply exact configured testDemotion identically");
+        assertEquals("prod-exec",
+                new RetrievalReranker(config, legacyOff).rerank(List.of(unrelatedTest, prodSameName), prodPlan, 2)
+                        .get(0).getId());
+
+        RetrievalConfig structuredOn = new RetrievalConfig();
+        structuredOn.setGraphEnabled(true);
+        structuredOn.setHeuristicRankingMode(RetrievalConfig.HeuristicRankingMode.STRUCTURED);
+        RetrievalReranker structuredReranker = new RetrievalReranker(config, structuredOn);
+        Document structuredProd = new Document("prod-caller", "void caller() {}", Map.of(
+                "type", "METHOD", "className", "ProdCaller", "elementName", "caller",
+                "filePath", "src/main/java/com/acme/ProdCaller.java",
+                RetrievalConstants.METADATA_DENSE_SCORE, 0.60,
+                RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_VECTOR, RetrievalConstants.ROUTE_GRAPH)));
+        List<Document> testDemoted = structuredReranker.rerank(List.of(unrelatedTest, structuredProd), prodPlan, 2);
         assertEquals(List.of("prod-caller", "unrelated-test"), testDemoted.stream().map(Document::getId).toList());
 
         var explicitTestPlan = StructuralQueryPlanner.plan("Show ExecuteIntegrationTest test cases", QueryIntent.CLASS);
@@ -1736,6 +1765,42 @@ class RetrievalRerankerTest {
                         baseCandidates, relPlan, "parse", List.of("JavaParser", "parse"), 3)
                         .stream().map(Document::getId).toList(),
                 "Graph-disabled STRUCTURED reranking must match LEGACY bit-for-bit");
+    }
+
+    @Test
+    @DisplayName("freezeHeuristicReference strips graph-consensus provenance and graph_rank aliases so S_hybrid stays graph-independent")
+    void testFreezeHeuristicReferenceStripsGraphConsensusProvenance() {
+        RetrievalConfig rc = new RetrievalConfig();
+        rc.setHeuristicRankingMode(RetrievalConfig.HeuristicRankingMode.STRUCTURED);
+        RetrievalReranker structured = new RetrievalReranker(config, rc);
+
+        Document tailWithGraphBonus = new Document("tail-graph", "void helper() {}", Map.ofEntries(
+                Map.entry("type", "METHOD"),
+                Map.entry("className", "TailHelper"),
+                Map.entry("elementName", "helper"),
+                Map.entry(RetrievalConstants.METADATA_RRF_SCORE, 0.030),
+                Map.entry(RetrievalConstants.METADATA_TEXT_RRF_SCORE, 0.015),
+                Map.entry("dense_rank", 1),
+                Map.entry("graph_rank", 1),
+                Map.entry(RetrievalConstants.METADATA_GRAPH_SCORE, 0.99),
+                Map.entry(RetrievalConstants.METADATA_EDGE_TIER, 1),
+                Map.entry(RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_DENSE_AND_GRAPH),
+                Map.entry(RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_VECTOR, RetrievalConstants.ROUTE_GRAPH))));
+        Document pureTextTop = new Document("pure-text", "void clean() {}", Map.ofEntries(
+                Map.entry("type", "METHOD"),
+                Map.entry("className", "Clean"),
+                Map.entry("elementName", "clean"),
+                Map.entry(RetrievalConstants.METADATA_RRF_SCORE, 0.025),
+                Map.entry(RetrievalConstants.METADATA_TEXT_RRF_SCORE, 0.025),
+                Map.entry("dense_rank", 1),
+                Map.entry(RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_DENSE_ONLY),
+                Map.entry(RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_VECTOR))));
+
+        StructuralQueryPlan plan = StructuralQueryPlanner.plan("Who calls Foo.bar()?", QueryIntent.RELATIONSHIP);
+        List<Document> ranked = structured.rerankWithPlan(
+                List.of(tailWithGraphBonus, pureTextTop), plan, "bar", List.of("Foo", "bar"), 2);
+        assertEquals(List.of("pure-text", "tail-graph"), ranked.stream().map(Document::getId).toList(),
+                "Rebuilding S_hybrid must strip DENSE_AND_GRAPH provenance so partial-graph consensus never inflates text reference order");
     }
 
     private static Document docWithCallSite(

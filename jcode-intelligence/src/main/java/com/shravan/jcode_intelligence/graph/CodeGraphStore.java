@@ -1369,20 +1369,32 @@ public class CodeGraphStore {
         if (useCache) {
             GenerationCacheKey key = new GenerationCacheKey(repo, gen);
             TraversalCacheKey travKey = TraversalCacheKey.of(repo, gen, explicitSeeds, syms, effective);
-            List<GraphTraversalHit> cachedHits = traversalCache.get(travKey);
+            long startEpoch;
+            List<GraphTraversalHit> cachedHits;
+            GenerationGraphSnapshot snapshot;
+            synchronized (repoCacheLock(repo)) {
+                startEpoch = cacheEpochCounter(repo).get();
+                cachedHits = traversalCache.get(travKey);
+                snapshot = (cachedHits == null) ? snapshotCache.get(key) : null;
+                if (snapshot != null) {
+                    touchSnapshotAccess(key);
+                }
+            }
             if (cachedHits != null) {
                 return cachedHits;
             }
-            GenerationGraphSnapshot snapshot = snapshotCache.get(key);
             if (snapshot != null) {
-                touchSnapshotAccess(key);
                 Map<String, WeightedSeedState> frontier = resolveSnapshotFrontier(snapshot, explicitSeeds, syms, effective);
                 if (frontier.isEmpty()) {
                     return List.of();
                 }
                 List<GraphTraversalHit> computed = runBoundedTraversal(
                         gen, snapshot.nodesById(), snapshot.incidentEdgesByNode(), frontier, effective, null, null);
-                traversalCache.put(travKey, computed);
+                synchronized (repoCacheLock(repo)) {
+                    if (cacheEpochCounter(repo).get() == startEpoch && snapshotCache.containsKey(key)) {
+                        traversalCache.put(travKey, computed);
+                    }
+                }
                 return computed;
             }
             // Cold cache: warm snapshot asynchronously only when within cache caps and serve via bounded SQL
@@ -1879,6 +1891,7 @@ public class CodeGraphStore {
             return List.of();
         }
         Set<String> resolvedSeeds = resolvedFrontier.keySet();
+        Set<String> effectiveExplicitAnchors = collectEffectiveExplicitAnchors(resolvedFrontier, options);
 
         Set<String> loadedAdjacencyNodes = new HashSet<>();
         Map<String, List<IncidentEdge>> incidentEdges = new HashMap<>();
@@ -1894,7 +1907,7 @@ public class CodeGraphStore {
             TraversalState initial = new TraversalState(
                     seed.nodeId(), seed.weight(), 0, seed.nodeId(), seed.origin(), seed.weight(),
                     Set.of(seed.nodeId()), List.of());
-            bestStatesByNode.computeIfAbsent(seed.nodeId(), k -> new TreeMap<>())
+            bestStatesByNode.computeIfAbsent(stateKey(seed.nodeId(), seed.nodeId()), k -> new TreeMap<>())
                     .computeIfAbsent(0, h -> new ArrayList<>())
                     .add(initial);
             pq.add(initial);
@@ -1948,7 +1961,7 @@ public class CodeGraphStore {
 
             List<IncidentEdge> rawNodeEdges = incidentEdges.getOrDefault(current.nodeId(), List.of());
             int sourceDegree = resolveNodeDegree(current.nodeId(), incidentEdges, nodeDegrees, options);
-            boolean sourceIsExplicitAnchor = isExplicitHubAnchor(current.nodeId(), options);
+            boolean sourceIsExplicitAnchor = isExplicitHubAnchor(current.nodeId(), effectiveExplicitAnchors);
             int fanoutCap = computePreferentialFanout(current.originSeedWeight(), maxSeedWeight, options.maxFanoutPerNode(), current.hops());
             List<IncidentEdge> topFanout = selectTopFanoutEdges(
                     rawNodeEdges, sourceDegree, sourceIsExplicitAnchor, fanoutCap, options, resolvedSeeds, current.pathNodeIds(),
@@ -2400,6 +2413,7 @@ public class CodeGraphStore {
             return List.of();
         }
         Set<String> resolvedSeeds = resolvedFrontier.keySet();
+        Set<String> effectiveExplicitAnchors = collectEffectiveExplicitAnchors(resolvedFrontier, options);
         Map<String, Integer> degreeCache = (precomputedNodeDegrees != null)
                 ? precomputedNodeDegrees
                 : new HashMap<>();
@@ -2412,7 +2426,7 @@ public class CodeGraphStore {
             TraversalState initial = new TraversalState(
                     seed.nodeId(), seed.weight(), 0, seed.nodeId(), seed.origin(), seed.weight(),
                     Set.of(seed.nodeId()), List.of());
-            bestStatesByNode.computeIfAbsent(seed.nodeId(), k -> new TreeMap<>())
+            bestStatesByNode.computeIfAbsent(stateKey(seed.nodeId(), seed.nodeId()), k -> new TreeMap<>())
                     .computeIfAbsent(0, h -> new ArrayList<>())
                     .add(initial);
             pq.add(initial);
@@ -2447,7 +2461,7 @@ public class CodeGraphStore {
 
             List<IncidentEdge> rawNodeEdges = incidentEdgesByNode.getOrDefault(current.nodeId(), List.of());
             int sourceDegree = resolveNodeDegree(current.nodeId(), incidentEdgesByNode, degreeCache, options);
-            boolean sourceIsExplicitAnchor = isExplicitHubAnchor(current.nodeId(), options);
+            boolean sourceIsExplicitAnchor = isExplicitHubAnchor(current.nodeId(), effectiveExplicitAnchors);
             rawNodeEdges = selectTopFanoutEdges(rawNodeEdges, sourceDegree, sourceIsExplicitAnchor,
                     Math.max(options.maxFanoutPerNode() * 64, 512), options, Set.of(), Set.of(),
                     nid -> resolveNodeDegree(nid, incidentEdgesByNode, degreeCache, options),
@@ -2762,6 +2776,26 @@ public class CodeGraphStore {
         return Math.min(maxFanoutPerNode, Math.max(2, (int) Math.ceil(maxFanoutPerNode * ratio)));
     }
 
+    private static Set<String> collectEffectiveExplicitAnchors(Map<String, WeightedSeedState> resolvedFrontier,
+                                                             GraphTraversalOptions options) {
+        Set<String> anchors = new LinkedHashSet<>();
+        if (options != null && options.explicitAnchorIds() != null) {
+            anchors.addAll(options.explicitAnchorIds());
+        }
+        if (resolvedFrontier != null) {
+            for (Map.Entry<String, WeightedSeedState> entry : resolvedFrontier.entrySet()) {
+                if (entry.getValue() != null && entry.getValue().explicitAnchor()) {
+                    anchors.add(entry.getKey());
+                }
+            }
+        }
+        return Set.copyOf(anchors);
+    }
+
+    private static boolean isExplicitHubAnchor(String nodeId, Set<String> effectiveExplicitAnchors) {
+        return nodeId != null && effectiveExplicitAnchors != null && effectiveExplicitAnchors.contains(nodeId);
+    }
+
     private static boolean isExplicitHubAnchor(String nodeId, GraphTraversalOptions options) {
         return nodeId != null && options != null && options.explicitAnchorIds() != null
                 && options.explicitAnchorIds().contains(nodeId);
@@ -2873,12 +2907,16 @@ public class CodeGraphStore {
 
     private static final int MAX_NON_DOMINATED_STATES_PER_HOP = 8;
 
+    private static String stateKey(String nodeId, String originSeedId) {
+        return (nodeId == null ? "" : nodeId) + "\0" + (originSeedId == null ? "" : originSeedId);
+    }
+
     private static boolean isStateActive(Map<String, NavigableMap<Integer, List<TraversalState>>> bestStatesByNode,
                                         TraversalState state) {
         if (state == null) {
             return false;
         }
-        NavigableMap<Integer, List<TraversalState>> byHop = bestStatesByNode.get(state.nodeId());
+        NavigableMap<Integer, List<TraversalState>> byHop = bestStatesByNode.get(stateKey(state.nodeId(), state.originSeedId()));
         if (byHop == null) {
             return false;
         }
@@ -2898,6 +2936,9 @@ public class CodeGraphStore {
                                                                 TraversalState weaker,
                                                                 Set<String> resolvedSeeds,
                                                                 GraphTraversalOptions options) {
+        if (!Objects.equals(stronger.originSeedId(), weaker.originSeedId())) {
+            return false;
+        }
         if (weaker.hops() >= options.maxHops()) {
             return true;
         }
@@ -2918,7 +2959,7 @@ public class CodeGraphStore {
                                        TraversalState candidate,
                                        Set<String> resolvedSeeds,
                                        GraphTraversalOptions options) {
-        NavigableMap<Integer, List<TraversalState>> byHop = bestStatesByNode.get(candidate.nodeId());
+        NavigableMap<Integer, List<TraversalState>> byHop = bestStatesByNode.get(stateKey(candidate.nodeId(), candidate.originSeedId()));
         if (byHop == null || byHop.isEmpty()) {
             return false;
         }
@@ -2947,7 +2988,7 @@ public class CodeGraphStore {
                                                 Set<String> resolvedSeeds,
                                                 GraphTraversalOptions options) {
         NavigableMap<Integer, List<TraversalState>> byHop =
-                bestStatesByNode.computeIfAbsent(candidate.nodeId(), k -> new TreeMap<>());
+                bestStatesByNode.computeIfAbsent(stateKey(candidate.nodeId(), candidate.originSeedId()), k -> new TreeMap<>());
         List<TraversalState> sameHop = byHop.computeIfAbsent(candidate.hops(), h -> new ArrayList<>(2));
         sameHop.removeIf(existing ->
                 isStrictlyBetter(candidate, existing)
@@ -3019,7 +3060,15 @@ public class CodeGraphStore {
         if (node.packageName() != null && !node.packageName().isBlank()
                 && !owner.startsWith(node.packageName() + ".")) owner = node.packageName() + "." + owner;
         String identity = node.identityKey();
-        if ("CONSTRUCTOR".equals(node.nodeType())) return owner + "::new";
+        if ("CONSTRUCTOR".equals(node.nodeType())) {
+            if (identity != null) {
+                int paren = identity.indexOf('(');
+                if (paren >= 0 && identity.endsWith(")")) {
+                    return owner + "::new" + identity.substring(paren);
+                }
+            }
+            return owner + "::new";
+        }
         if (identity != null && identity.contains("(")) return owner + "." + identity;
         if ("METHOD".equals(node.nodeType()) || "FIELD".equals(node.nodeType())
                 || "CONSTRUCTOR".equals(node.nodeType()) || "METHOD_FRAGMENT".equals(node.nodeType())) {
@@ -3451,12 +3500,10 @@ public class CodeGraphStore {
         for (WeightedGraphSeed ws : options.weightedSeeds()) {
             if (ws != null && ws.nodeId() == null && ws.symbol() != null) {
                 symbolsToQuery.add(ws.symbol());
-                try {
-                    var target = com.shravan.jcode_intelligence.service.calls.CallTargetParser.parse(ws.symbol());
-                    if (target.methodName() != null) symbolsToQuery.add(target.methodName());
-                    if (target.ownerType() != null) symbolsToQuery.add(target.ownerType().substring(target.ownerType().lastIndexOf('.') + 1));
-                } catch (IllegalArgumentException ignored) {
-                    // Ordinary symbol lookup remains supported.
+                var target = com.shravan.jcode_intelligence.model.QualifiedTarget.parseTargetKey(ws.symbol());
+                if (target != null) {
+                    if (target.member() != null) symbolsToQuery.add(target.member());
+                    if (target.owner() != null) symbolsToQuery.add(target.owner().substring(target.owner().lastIndexOf('.') + 1));
                 }
             }
         }
@@ -3535,27 +3582,23 @@ public class CodeGraphStore {
 
     private static Set<String> resolveWeightedSymbol(Collection<GraphNodeRecord> nodes, WeightedGraphSeed seed) {
         if (seed.targetKey() == null) return selectSymbolSeedNodeIds(nodes, List.of(seed.symbol()));
-        try {
-            var parsed = com.shravan.jcode_intelligence.service.calls.CallTargetParser.parse(seed.targetKey());
-            var target = new com.shravan.jcode_intelligence.model.QualifiedTarget(parsed.ownerType(), parsed.methodName(),
-                    parsed.methodName() == null ? com.shravan.jcode_intelligence.model.QualifiedTarget.EntityKind.TYPE
-                            : com.shravan.jcode_intelligence.model.QualifiedTarget.EntityKind.METHOD, parsed.parameterTypes());
-            return nodes.stream().filter(node -> {
-                Map<String, Object> meta = new HashMap<>();
-                meta.put("className", node.className());
-                meta.put("packageName", node.packageName());
-                meta.put("elementName", node.elementName());
-                meta.put("type", node.nodeType());
-                meta.put("identityKey", node.identityKey());
-                meta.put("chunkId", node.chunkId());
-                return target.matchesOwner(meta) && target.matchesMember(meta) && target.matchesSignature(meta)
-                        && (target.member() != null || isTypeDeclarationNode(node.nodeType()));
-            }).sorted(Comparator.comparing((GraphNodeRecord n) -> isTestFilePath(n.filePath()))
-                    .thenComparing(GraphNodeRecord::nodeId))
-                    .map(GraphNodeRecord::nodeId).collect(java.util.stream.Collectors.toCollection(LinkedHashSet::new));
-        } catch (IllegalArgumentException ignored) {
+        var target = com.shravan.jcode_intelligence.model.QualifiedTarget.parseTargetKey(seed.targetKey());
+        if (target == null) {
             return Set.of();
         }
+        return nodes.stream().filter(node -> {
+            Map<String, Object> meta = new HashMap<>();
+            meta.put("className", node.className());
+            meta.put("packageName", node.packageName());
+            meta.put("elementName", node.elementName());
+            meta.put("type", node.nodeType());
+            meta.put("identityKey", node.identityKey());
+            meta.put("chunkId", node.chunkId());
+            return target.matchesOwner(meta) && target.matchesMember(meta) && target.matchesSignature(meta)
+                    && (target.member() != null || isTypeDeclarationNode(node.nodeType()));
+        }).sorted(Comparator.comparing((GraphNodeRecord n) -> isTestFilePath(n.filePath()))
+                .thenComparing(GraphNodeRecord::nodeId))
+                .map(GraphNodeRecord::nodeId).collect(java.util.stream.Collectors.toCollection(LinkedHashSet::new));
     }
 
     private static void mergeSeedState(Map<String, WeightedSeedState> dest, WeightedSeedState incoming) {

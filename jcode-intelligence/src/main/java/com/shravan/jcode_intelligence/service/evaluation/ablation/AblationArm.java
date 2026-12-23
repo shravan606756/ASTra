@@ -91,7 +91,11 @@ public enum AblationArm {
         canonical.put("graphEnabled", graphEnabled);
         canonical.put("graphMaxHops", graphMaxHops);
         canonical.put("graphMaxTier", graphMaxTier);
+        boolean structuredRanking = false;
         if (retrievalConfig != null) {
+            var rankingMode = retrievalConfig.resolveHeuristicRankingMode();
+            structuredRanking = rankingMode == RetrievalConfig.HeuristicRankingMode.STRUCTURED;
+            canonical.put("heuristicRankingMode", rankingMode.name());
             canonical.put("rrfK", retrievalConfig.getRrfK());
             canonical.put("defaultDenseWeight", retrievalConfig.getDefaultDenseWeight());
             canonical.put("defaultSparseWeight", retrievalConfig.getDefaultSparseWeight());
@@ -101,6 +105,12 @@ public enum AblationArm {
             canonical.put("graphMaxFanoutPerNode", retrievalConfig.getGraphMaxFanoutPerNode());
             canonical.put("graphMaxVisitedNodes", retrievalConfig.getGraphMaxVisitedNodes());
             canonical.put("graphMaxCandidates", retrievalConfig.getGraphMaxCandidates());
+            if (structuredRanking) {
+                canonical.put("structuredReservedGraphShare", retrievalConfig.getStructuredReservedGraphShare());
+                canonical.put("structuredProtectedBaselineShare", retrievalConfig.getStructuredProtectedBaselineShare());
+                canonical.put("structuredMaxGraphOnlySlots", retrievalConfig.getStructuredMaxGraphOnlySlots());
+                canonical.put("structuredVerifiedTierCeiling", retrievalConfig.getStructuredVerifiedTierCeiling());
+            }
             for (com.shravan.jcode_intelligence.model.QueryIntent intent : com.shravan.jcode_intelligence.model.QueryIntent.values()) {
                 canonical.put("intentDense." + intent.name(), retrievalConfig.getDenseWeight(intent));
                 canonical.put("intentSparse." + intent.name(), retrievalConfig.getSparseWeight(intent));
@@ -109,6 +119,14 @@ public enum AblationArm {
         }
         if (intentConfig != null) {
             canonical.put("similarityThreshold", intentConfig.getSimilarityThreshold());
+            if (structuredRanking) {
+                canonical.put("wStructuralRelation", intentConfig.getWStructuralRelation());
+                canonical.put("wStructuralPath", intentConfig.getWStructuralPath());
+                canonical.put("wStructuralSeedSupport", intentConfig.getWStructuralSeedSupport());
+                canonical.put("wStructuralRole", intentConfig.getWStructuralRole());
+                canonical.put("wStructuralCallSite", intentConfig.getWStructuralCallSite());
+                canonical.put("wStructuralRedundancy", intentConfig.getWStructuralRedundancy());
+            }
         }
         if (invariants != null) {
             canonical.put("rerankingStrategy", invariants.rerankingStrategy());

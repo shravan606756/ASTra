@@ -159,5 +159,17 @@ class StructuralQueryPlannerTest {
         assertTrue(workflow.targets().stream().anyMatch(t -> "MethodCallExpr.resolve".equals(t.symbol())));
         var lowercase = StructuralQueryPlanner.plan("Where is parse defined?", QueryIntent.METHOD);
         assertTrue(lowercase.targets().stream().anyMatch(t -> "parse".equals(t.member())));
+
+        var outgoingImpl = StructuralQueryPlanner.plan("Which interfaces does Foo implement?", QueryIntent.RELATIONSHIP);
+        assertEquals(StructuralQueryPlan.Relation.IMPLEMENTATIONS, outgoingImpl.primaryRelation());
+        assertEquals(StructuralQueryPlan.Direction.OUTGOING, outgoingImpl.clauses().getFirst().direction());
+        assertEquals(EdgeTraversalProfile.TraversalRelationPolicy.INHERITANCE_SUPERTYPES,
+                EdgeTraversalProfile.resolveRelationPolicy(outgoingImpl));
+
+        var incomingImpl = StructuralQueryPlanner.plan("Which classes implement Foo?", QueryIntent.RELATIONSHIP);
+        assertEquals(StructuralQueryPlan.Relation.IMPLEMENTATIONS, incomingImpl.primaryRelation());
+        assertEquals(StructuralQueryPlan.Direction.INCOMING, incomingImpl.clauses().getFirst().direction());
+        assertEquals(EdgeTraversalProfile.TraversalRelationPolicy.IMPLEMENTATIONS_INCOMING,
+                EdgeTraversalProfile.resolveRelationPolicy(incomingImpl));
     }
 }

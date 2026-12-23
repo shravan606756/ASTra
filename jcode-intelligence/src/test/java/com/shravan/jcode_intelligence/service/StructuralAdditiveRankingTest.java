@@ -412,6 +412,39 @@ class StructuralAdditiveRankingTest {
         assertFalse(StructuralEvidenceAssessment.assess(caller, plan, 2, true, false).verified());
     }
 
+    @Test
+    void unresolvedCallSiteMetadataDoesNotDropVerifiedGraphPathOrConstructorOverloadKeys() {
+        var plan = StructuralQueryPlanner.plan("Who calls A.one?", QueryIntent.RELATIONSHIP);
+        Document base = method("mixed", "Caller", "run", "run()", 0.8);
+        Document doc = graph(base, caller("entry", "A.one", "mixed", "e-verified", 1, 0.90));
+        Map<String, Object> meta = new LinkedHashMap<>(doc.getMetadata());
+        meta.put(METADATA_CALL_SITE_UNRESOLVED_ONLY, true);
+        GraphEvidenceMerger.applyCallSiteEvidence(meta, List.of(new CallSiteEvidence(
+                CallSiteEvidence.CallSiteCategory.UNRESOLVED_CANDIDATE,
+                CallSiteEvidence.AnswerClassification.SUPPORTING_EVIDENCE,
+                "A.one", "A", "one", "mixed", "Caller", "run", "Caller.java", 10, false, false, "UNRESOLVED")));
+        StructuralEvidenceAssessment assessed = assess(doc.mutate().metadata(meta).build(), plan);
+        assertTrue(assessed.verified(), "Verified graph paths must still be assessed when doc also carries unresolved call-site metadata");
+        assertEquals(1.0, assessed.relation());
+
+        // Constructor seed bindings preserve parameter signatures for overload-safe binding and seed diversity
+        GraphPath ctorZero = new GraphPath("s1", "EXACT", 0.9, "gen",
+                List.of(new GraphPathStep("e1", GraphEdgeKind.CONSTRUCTOR_CALL, "INCOMING", "DIRECT", 1, 0.9,
+                        "c1", "s1", "Caller.run", "A.A", "com.acme.Caller.run()", "com.acme.A::new()")),
+                1, 0.8, 0.9, 1, "repo");
+        GraphPath ctorStr = new GraphPath("s2", "EXACT", 0.9, "gen",
+                List.of(new GraphPathStep("e2", GraphEdgeKind.CONSTRUCTOR_CALL, "INCOMING", "DIRECT", 1, 0.9,
+                        "c1", "s2", "Caller.run", "A.A", "com.acme.Caller.run()", "com.acme.A::new(java.lang.String)")),
+                1, 0.8, 0.9, 1, "repo");
+        assertNotEquals(ctorZero.canonicalSeedKey(), ctorStr.canonicalSeedKey());
+
+        var ctorPlan = StructuralQueryPlanner.plan("Who calls com.acme.A::new?", QueryIntent.RELATIONSHIP);
+        Document ctorDoc = graph(method("c1", "Caller", "run", "run()", 0.8), ctorZero, ctorStr);
+        StructuralEvidenceAssessment ctorAssessed = assess(ctorDoc, ctorPlan);
+        assertTrue(ctorAssessed.verified());
+        assertEquals(StructuralEvidenceAssessment.seedSupport(2), ctorAssessed.seedSupport(), 1e-9);
+    }
+
     private static List<String> ids(List<Document> docs) {
         return docs.stream().map(Document::getId).toList();
     }

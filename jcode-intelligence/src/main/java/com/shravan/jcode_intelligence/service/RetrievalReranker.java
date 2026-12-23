@@ -450,6 +450,27 @@ public class RetrievalReranker implements RerankingStrategy {
         meta.remove(RetrievalConstants.METADATA_CALL_SITE_EVIDENCE);
         meta.remove(RetrievalConstants.METADATA_CALL_SITE_DIRECT_ANSWER);
         meta.remove(RetrievalConstants.METADATA_CALL_SITE_UNRESOLVED_ONLY);
+        meta.remove("graph_rank");
+        Integer denseRank = firstInteger(meta, RetrievalConstants.METADATA_DENSE_RANK, "dense_rank");
+        Integer sparseRank = firstInteger(meta, RetrievalConstants.METADATA_SPARSE_RANK, "sparse_rank");
+        Object rawProv = firstNonNull(meta, RetrievalConstants.METADATA_FUSION_PROVENANCE, "fusion_provenance");
+        String existingProv = rawProv != null ? String.valueOf(rawProv) : null;
+        meta.remove("fusion_provenance");
+        if (denseRank != null && sparseRank != null
+                || RetrievalConstants.PROVENANCE_DENSE_SPARSE_AND_GRAPH.equals(existingProv)
+                || RetrievalConstants.PROVENANCE_DENSE_AND_SPARSE.equals(existingProv)) {
+            meta.put(RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_DENSE_AND_SPARSE);
+        } else if (denseRank != null
+                || RetrievalConstants.PROVENANCE_DENSE_AND_GRAPH.equals(existingProv)
+                || RetrievalConstants.PROVENANCE_DENSE_ONLY.equals(existingProv)) {
+            meta.put(RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_DENSE_ONLY);
+        } else if (sparseRank != null
+                || RetrievalConstants.PROVENANCE_SPARSE_AND_GRAPH.equals(existingProv)
+                || RetrievalConstants.PROVENANCE_SPARSE_ONLY.equals(existingProv)) {
+            meta.put(RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_SPARSE_ONLY);
+        } else {
+            meta.remove(RetrievalConstants.METADATA_FUSION_PROVENANCE);
+        }
         Set<String> routes = new LinkedHashSet<>(extractRouteSet(meta));
         routes.removeIf(r -> r.startsWith(RetrievalConstants.ROUTE_CALL_SITE));
         meta.put(RetrievalConstants.METADATA_RETRIEVAL_ROUTES, routes);
@@ -1273,12 +1294,10 @@ public class RetrievalReranker implements RerankingStrategy {
             score -= 30.0;
         }
 
-        // Factor 6: Production preference / strong unrelated test demotion (preserving explicitly requested tests)
+        // Factor 6: Production preference / configured test demotion (preserving explicitly requested tests)
         if (isTestDocumentPath(doc) && !isExplicitlyRequestedTest(doc, plan, targetSymbols)) {
-            double elemBonus = (config != null) ? config.getSymbolBonusElement() : IntentRetrievalConfig.BASELINE_SYMBOL_BONUS_ELEMENT;
             double cfgDemotion = (config != null) ? config.getTestDemotion() : IntentRetrievalConfig.BASELINE_TEST_DEMOTION;
-            double wSym = (config != null) ? Math.max(1.0, config.getWSymbol()) : 1.0;
-            score -= Math.max(cfgDemotion, wSym * elemBonus + 40.0);
+            score -= cfgDemotion;
         }
 
         return score;

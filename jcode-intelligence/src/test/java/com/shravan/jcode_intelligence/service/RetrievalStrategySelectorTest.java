@@ -3952,6 +3952,59 @@ class RetrievalStrategySelectorTest {
         }
     }
 
+    @Test
+    @DisplayName("preparePlan scopes owner/signature binding clause-locally and keeps BackupStrategy::new seed target keys parseable")
+    void testPreparePlanClauseLocalResolutionAndConstructorSeedTargetKey() {
+        TestJdbcTemplate jdbc = new TestJdbcTemplate() {
+            @Override
+            @SuppressWarnings("unchecked")
+            public <T> List<T> query(String sql, Object[] args, RowMapper<T> rowMapper) {
+                executedQueries.add(sql);
+                executedArgs.add(args != null ? args.clone() : new Object[0]);
+                if (sql.contains("WHERE (metadata->>'className' = ? OR metadata->>'className' = ?)")) {
+                    String owner = String.valueOf(args[0]);
+                    if ("OwnerA".equals(owner)) {
+                        return (List<T>) List.of(new Document("decl-a-alpha", "void alpha() {}", Map.of(
+                                "type", "METHOD", "className", "OwnerA", "elementName", "alpha",
+                                "identityKey", "alpha()")));
+                    }
+                    if ("OwnerB".equals(owner)) {
+                        return (List<T>) List.of(new Document("decl-b-beta", "void beta(int x) {}", Map.of(
+                                "type", "METHOD", "className", "OwnerB", "elementName", "beta",
+                                "identityKey", "beta(int)")));
+                    }
+                }
+                return List.of();
+            }
+        };
+        RetrievalConfig rc = new RetrievalConfig();
+        RetrievalStrategySelector sel = new RetrievalStrategySelector(
+                testVectorStore, jdbc, symbolExtractor, config, archBuilder,
+                new ObjectMapper(), Runnable::run, new TestLuceneStore(rc), new ReciprocalRankFusion(rc), rc);
+
+        // "alpha" appears in clause 1 with OwnerA and must bind only to OwnerA (not OwnerB),
+        // while OwnerB does NOT get spurious OwnerB.alpha binding.
+        StructuralQueryPlan plan = sel.preparePlan(
+                "Who calls OwnerA alpha and who calls OwnerB.beta(int)?", QueryIntent.RELATIONSHIP, "repo-1");
+        assertEquals(2, plan.clauses().size());
+        assertTrue(plan.clauses().get(0).anchors().stream()
+                .anyMatch(t -> "OwnerA".equals(t.owner()) && "alpha".equals(t.member())));
+        assertFalse(plan.clauses().get(1).anchors().stream()
+                .anyMatch(t -> "OwnerB".equals(t.owner()) && "alpha".equals(t.member())));
+        assertTrue(plan.clauses().get(1).anchors().stream()
+                .anyMatch(t -> "OwnerB".equals(t.owner()) && "beta".equals(t.member())
+                        && List.of("int").equals(t.erasedSignature())));
+
+        // Constructor targets produce parseable "Owner::new" target keys rather than "Owner.<init>"
+        StructuralQueryPlan ctorPlan = StructuralQueryPlanner.plan("Who calls BackupStrategy::new?", QueryIntent.RELATIONSHIP);
+        assertEquals("BackupStrategy::new", ctorPlan.targets().getFirst().symbol());
+        var frontier = RetrievalStrategySelector.buildWeightedSeedFrontier(
+                ctorPlan, List.of(), List.of(), List.of(), false);
+        assertFalse(frontier.seeds().isEmpty());
+        assertEquals("BackupStrategy::new", frontier.seeds().getFirst().targetKey());
+        assertNotNull(com.shravan.jcode_intelligence.service.calls.CallTargetParser.parse(frontier.seeds().getFirst().targetKey()));
+    }
+
     // ── Test doubles ──────────────────────────────────────────
 
     private static class RetrievalStrategyStrategyWrapper extends RetrievalStrategySelector {

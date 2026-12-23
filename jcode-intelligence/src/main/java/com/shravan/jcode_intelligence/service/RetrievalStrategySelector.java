@@ -827,91 +827,40 @@ public class RetrievalStrategySelector {
         if (repositoryId == null || repositoryId.isBlank() || jdbcTemplate == null) {
             return plan;
         }
-        Set<QualifiedTarget> targets = new LinkedHashSet<>(plan.targets());
+        Map<String, List<Document>> ownerDeclarationCache = new HashMap<>();
+        Set<QualifiedTarget> replacedUnqualifiedTargets = new LinkedHashSet<>();
+        List<StructuralQueryPlan.RelationshipClause> updatedClauses = new ArrayList<>(plan.clauses().size());
+        Set<QualifiedTarget> clauseDerivedTargets = new LinkedHashSet<>();
 
-        // Resolve lowercase / unqualified operation names as qualified members only when declarations
-        // of a named owner in the query support them AND the query actually contains candidate
-        // lowercase unbound operation tokens for that owner.
-        Set<String> namedOwners = new LinkedHashSet<>();
-        Set<String> ownerPackageSegments = new HashSet<>();
-        for (QualifiedTarget target : plan.targets()) {
-            if (target.owner() != null) {
-                namedOwners.add(target.owner());
-                int lastDot = target.owner().lastIndexOf('.');
-                if (lastDot > 0) {
-                    for (String seg : target.owner().substring(0, lastDot).split("\\.")) {
-                        if (!seg.isBlank()) {
-                            ownerPackageSegments.add(seg);
-                        }
-                    }
-                }
-            }
+        for (StructuralQueryPlan.RelationshipClause clause : plan.clauses()) {
+            Set<QualifiedTarget> clauseAnchors = new LinkedHashSet<>(clause.anchors());
+            String clauseText = (plan.clauses().size() > 1
+                    && clause.reason() != null && !clause.reason().isBlank()
+                    && !"PURE_LOCALIZATION".equals(clause.reason())
+                    && !"DEFAULT_LOCALIZATION".equals(clause.reason())
+                    && !"UNCERTAIN".equals(clause.reason()))
+                    ? clause.reason()
+                    : plan.query();
+            resolveClauseAnchorsWithOwnerDeclarations(
+                    clauseAnchors, clauseText, repositoryId, ownerDeclarationCache, replacedUnqualifiedTargets);
+            clauseDerivedTargets.addAll(clauseAnchors);
+            updatedClauses.add(new StructuralQueryPlan.RelationshipClause(
+                    List.copyOf(clauseAnchors), clause.relation(), clause.direction(),
+                    clause.answerKinds(), clause.confidence(), clause.reason()));
         }
-        Set<String> candidateLowerOps = new LinkedHashSet<>();
-        if (!namedOwners.isEmpty()) {
-            java.util.regex.Matcher pkgPrefixMatcher = PACKAGE_PREFIX_BEFORE_TYPE_PATTERN.matcher(plan.query());
-            while (pkgPrefixMatcher.find()) {
-                for (String seg : pkgPrefixMatcher.group(1).split("\\.")) {
-                    if (!seg.isBlank()) {
-                        ownerPackageSegments.add(seg);
-                    }
+
+        Set<QualifiedTarget> targets = new LinkedHashSet<>();
+        if (plan.clauses().isEmpty()) {
+            targets.addAll(plan.targets());
+            resolveClauseAnchorsWithOwnerDeclarations(
+                    targets, plan.query(), repositoryId, ownerDeclarationCache, replacedUnqualifiedTargets);
+        } else {
+            for (QualifiedTarget original : plan.targets()) {
+                if (!replacedUnqualifiedTargets.contains(original)) {
+                    targets.add(original);
                 }
             }
-            java.util.regex.Matcher standaloneLowerMatcher = STANDALONE_LOWERCASE_TOKEN_PATTERN.matcher(plan.query());
-            while (standaloneLowerMatcher.find()) {
-                String tok = standaloneLowerMatcher.group(1);
-                if (!isCommonPlanProseToken(tok) && !ownerPackageSegments.contains(tok)) {
-                    candidateLowerOps.add(tok);
-                }
-            }
-        }
-        Set<String> newlyQualifiedMembers = new HashSet<>();
-        for (String owner : namedOwners) {
-            Set<String> unboundForOwner = new LinkedHashSet<>();
-            for (String tok : candidateLowerOps) {
-                if (targets.stream().noneMatch(t -> t.owner() != null && tok.equals(t.member()))) {
-                    unboundForOwner.add(tok);
-                }
-            }
-            if (unboundForOwner.isEmpty()) {
-                continue;
-            }
-            QualifiedTarget ownerProbe = new QualifiedTarget(owner, null, QualifiedTarget.EntityKind.TYPE, null);
-            for (Document declaration : lookupOwnerDeclarationsForPlan(owner, repositoryId)) {
-                Map<String, Object> meta = declaration.getMetadata();
-                if (meta == null || !ownerProbe.matchesOwner(meta)) {
-                    continue;
-                }
-                String declType = String.valueOf(meta.getOrDefault("type", "")).trim().toUpperCase(Locale.ROOT);
-                if (!"METHOD".equals(declType) && !"CONSTRUCTOR".equals(declType) && !"FIELD".equals(declType)) {
-                    continue;
-                }
-                String member = String.valueOf(meta.getOrDefault("elementName", "")).trim();
-                if (!member.isEmpty() && unboundForOwner.contains(member)) {
-                    QualifiedTarget.EntityKind declKind = switch (declType) {
-                        case "FIELD" -> QualifiedTarget.EntityKind.FIELD;
-                        case "CONSTRUCTOR" -> QualifiedTarget.EntityKind.CONSTRUCTOR;
-                        default -> QualifiedTarget.EntityKind.METHOD;
-                    };
-                    boolean alreadyBound = targets.stream()
-                            .anyMatch(t -> owner.equals(t.owner()) && member.equals(t.member()));
-                    if (!alreadyBound) {
-                        List<QualifiedTarget> unbound = targets.stream().filter(t -> t.owner() == null && member.equals(t.member())).toList();
-                        if (unbound.isEmpty()) {
-                            targets.add(new QualifiedTarget(owner, member, declKind, null));
-                        } else {
-                            for (QualifiedTarget t : unbound) {
-                                QualifiedTarget bound = new QualifiedTarget(owner, member, declKind, t.erasedSignature());
-                                if (bound.matchesSignature(meta)) targets.add(bound);
-                            }
-                        }
-                    }
-                    if (targets.stream().anyMatch(t -> owner.equals(t.owner()) && member.equals(t.member()))) newlyQualifiedMembers.add(member);
-                }
-            }
-        }
-        if (!newlyQualifiedMembers.isEmpty()) {
-            targets.removeIf(t -> t.owner() == null && t.member() != null && newlyQualifiedMembers.contains(t.member()));
+            targets.addAll(clauseDerivedTargets);
         }
 
         Set<String> unqualifiedMembers = new LinkedHashSet<>();
@@ -944,32 +893,121 @@ public class RetrievalStrategySelector {
             }
         }
         List<QualifiedTarget> resolved = List.copyOf(targets);
-        List<StructuralQueryPlan.RelationshipClause> updatedClauses = plan.clauses().stream()
-                .map(clause -> {
-                    Set<QualifiedTarget> clauseAnchors = new LinkedHashSet<>();
-                    for (QualifiedTarget existing : clause.anchors()) {
-                        if (existing.owner() != null || existing.member() == null
-                                || !newlyQualifiedMembers.contains(existing.member())) {
-                            clauseAnchors.add(existing);
+        if (updatedClauses.isEmpty() && !resolved.isEmpty()) {
+            updatedClauses = plan.clauses();
+        }
+        return new StructuralQueryPlan(plan.query(), intent, resolved, List.copyOf(updatedClauses), counts);
+    }
+
+    private void resolveClauseAnchorsWithOwnerDeclarations(
+            Set<QualifiedTarget> clauseTargets,
+            String clauseText,
+            String repositoryId,
+            Map<String, List<Document>> ownerDeclarationCache,
+            Set<QualifiedTarget> replacedUnqualifiedTargets) {
+        Set<String> namedOwners = new LinkedHashSet<>();
+        Set<String> ownerPackageSegments = new HashSet<>();
+        for (QualifiedTarget target : clauseTargets) {
+            if (target.owner() != null) {
+                namedOwners.add(target.owner());
+                int lastDot = target.owner().lastIndexOf('.');
+                if (lastDot > 0) {
+                    for (String seg : target.owner().substring(0, lastDot).split("\\.")) {
+                        if (!seg.isBlank()) {
+                            ownerPackageSegments.add(seg);
                         }
                     }
-                    for (QualifiedTarget bound : resolved) {
-                        if (bound.owner() != null && bound.member() != null
-                                && newlyQualifiedMembers.contains(bound.member())
-                                && clause.anchors().stream().anyMatch(a -> bound.owner().equals(a.owner())
-                                        || (a.owner() == null && bound.member().equals(a.member())))) {
-                            clauseAnchors.add(bound);
+                }
+            }
+        }
+        if (namedOwners.isEmpty()) {
+            return;
+        }
+        Set<String> candidateLowerOps = new LinkedHashSet<>();
+        if (clauseText != null && !clauseText.isBlank()) {
+            java.util.regex.Matcher pkgPrefixMatcher = PACKAGE_PREFIX_BEFORE_TYPE_PATTERN.matcher(clauseText);
+            while (pkgPrefixMatcher.find()) {
+                for (String seg : pkgPrefixMatcher.group(1).split("\\.")) {
+                    if (!seg.isBlank()) {
+                        ownerPackageSegments.add(seg);
+                    }
+                }
+            }
+            java.util.regex.Matcher standaloneLowerMatcher = STANDALONE_LOWERCASE_TOKEN_PATTERN.matcher(clauseText);
+            while (standaloneLowerMatcher.find()) {
+                String tok = standaloneLowerMatcher.group(1);
+                if (!isCommonPlanProseToken(tok) && !ownerPackageSegments.contains(tok)) {
+                    candidateLowerOps.add(tok);
+                }
+            }
+        }
+        for (QualifiedTarget target : clauseTargets) {
+            if (target.owner() == null && target.member() != null) {
+                candidateLowerOps.add(target.member());
+            }
+        }
+        if (candidateLowerOps.isEmpty()) {
+            return;
+        }
+        Set<QualifiedTarget> clauseUnboundToRemove = new LinkedHashSet<>();
+        for (String owner : namedOwners) {
+            Set<String> unboundForOwner = new LinkedHashSet<>();
+            for (String tok : candidateLowerOps) {
+                boolean alreadyOwnerBoundToken = clauseTargets.stream()
+                        .anyMatch(t -> t.owner() != null && tok.equals(t.member()) && t.erasedSignature() == null);
+                boolean hasUnboundInClause = clauseTargets.stream()
+                        .anyMatch(t -> t.owner() == null && tok.equals(t.member()));
+                if (!alreadyOwnerBoundToken || hasUnboundInClause) {
+                    unboundForOwner.add(tok);
+                }
+            }
+            if (unboundForOwner.isEmpty()) {
+                continue;
+            }
+            QualifiedTarget ownerProbe = new QualifiedTarget(owner, null, QualifiedTarget.EntityKind.TYPE, null);
+            List<Document> declarations = ownerDeclarationCache.computeIfAbsent(
+                    owner, key -> lookupOwnerDeclarationsForPlan(key, repositoryId));
+            for (Document declaration : declarations) {
+                Map<String, Object> meta = declaration.getMetadata();
+                if (meta == null || !ownerProbe.matchesOwner(meta)) {
+                    continue;
+                }
+                String declType = String.valueOf(meta.getOrDefault("type", "")).trim().toUpperCase(Locale.ROOT);
+                if (!"METHOD".equals(declType) && !"CONSTRUCTOR".equals(declType) && !"FIELD".equals(declType)) {
+                    continue;
+                }
+                String member = String.valueOf(meta.getOrDefault("elementName", "")).trim();
+                if (!member.isEmpty() && unboundForOwner.contains(member)) {
+                    QualifiedTarget.EntityKind declKind = switch (declType) {
+                        case "FIELD" -> QualifiedTarget.EntityKind.FIELD;
+                        case "CONSTRUCTOR" -> QualifiedTarget.EntityKind.CONSTRUCTOR;
+                        default -> QualifiedTarget.EntityKind.METHOD;
+                    };
+                    List<QualifiedTarget> unbound = clauseTargets.stream()
+                            .filter(t -> t.owner() == null && member.equals(t.member()))
+                            .toList();
+                    if (unbound.isEmpty()) {
+                        boolean alreadyBound = clauseTargets.stream()
+                                .anyMatch(t -> owner.equals(t.owner()) && member.equals(t.member()));
+                        if (!alreadyBound) {
+                            clauseTargets.add(new QualifiedTarget(owner, member, declKind, null));
+                        }
+                    } else {
+                        for (QualifiedTarget t : unbound) {
+                            QualifiedTarget bound = new QualifiedTarget(owner, member, declKind, t.erasedSignature());
+                            if (bound.matchesSignature(meta)) {
+                                clauseTargets.add(bound);
+                                clauseUnboundToRemove.add(t);
+                            }
                         }
                     }
-                    if (clauseAnchors.isEmpty()) {
-                        clauseAnchors.addAll(resolved);
-                    }
-                    return new StructuralQueryPlan.RelationshipClause(
-                            List.copyOf(clauseAnchors), clause.relation(), clause.direction(),
-                            clause.answerKinds(), clause.confidence(), clause.reason());
-                })
-                .toList();
-        return new StructuralQueryPlan(plan.query(), intent, resolved, updatedClauses, counts);
+                }
+            }
+        }
+        if (!clauseUnboundToRemove.isEmpty()) {
+            clauseTargets.removeAll(clauseUnboundToRemove);
+            replacedUnqualifiedTargets.addAll(clauseUnboundToRemove);
+        }
     }
 
     private static final java.util.regex.Pattern PACKAGE_PREFIX_BEFORE_TYPE_PATTERN = java.util.regex.Pattern

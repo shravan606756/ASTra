@@ -188,7 +188,15 @@ public final class StructuralQueryPlanner {
                                                     double confidence,
                                                     String reason) {
         Direction direction = switch (relation) {
-            case CALLERS, IMPLEMENTATIONS -> Direction.INCOMING;
+            case CALLERS -> Direction.INCOMING;
+            case IMPLEMENTATIONS -> {
+                String lower = reason.toLowerCase(Locale.ROOT);
+                if (lower.matches(".*\\b(?:(?:what|which)\\s+(?:interfaces?\\s+)?does|does\\s+[A-Za-z_$][\\w$.]*)\\s+(?:[A-Za-z_$][\\w$.]*\\s+)?implement\\b.*")
+                        || lower.matches(".*\\binterfaces?\\s+(?:are\\s+)?implemented\\s+by\\b.*")) {
+                    yield Direction.OUTGOING;
+                }
+                yield Direction.INCOMING;
+            }
             case CALLEES, WORKFLOW -> Direction.OUTGOING;
             case INHERITANCE -> {
                 String lower = reason.toLowerCase(Locale.ROOT);

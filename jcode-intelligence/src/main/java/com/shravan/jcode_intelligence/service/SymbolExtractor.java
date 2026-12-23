@@ -117,7 +117,10 @@ public class SymbolExtractor {
                 var parsed = CallTargetParser.parse(candidate);
                 if (parsed.methodName() != null && !isCommonWord(parsed.methodName())) {
                     boolean alreadyQualified = targets.stream()
-                            .anyMatch(t -> t.owner() != null && parsed.methodName().equals(t.member()));
+                            .anyMatch(t -> t.owner() != null
+                                    && parsed.methodName().equals(t.member())
+                                    && (parsed.parameterTypes() == null
+                                            || java.util.Objects.equals(parsed.parameterTypes(), t.erasedSignature())));
                     if (!alreadyQualified) {
                         targets.add(new QualifiedTarget(null, parsed.methodName(),
                                 QualifiedTarget.EntityKind.METHOD, parsed.parameterTypes()));

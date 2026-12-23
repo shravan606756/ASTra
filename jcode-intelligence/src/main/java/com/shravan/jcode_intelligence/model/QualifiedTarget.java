@@ -21,8 +21,74 @@ public record QualifiedTarget(String owner, String member, EntityKind kind, List
         if (member == null) {
             return owner;
         }
-        return (owner == null ? "" : owner + ".") + member
-                + (erasedSignature == null ? "" : "(" + (erasedSignature.isEmpty() ? "void" : String.join(",", erasedSignature)) + ")");
+        String sig = erasedSignature == null
+                ? ""
+                : "(" + (erasedSignature.isEmpty() ? "void" : String.join(",", erasedSignature)) + ")";
+        if ("<init>".equals(member) && owner != null) {
+            return owner + "::new" + sig;
+        }
+        return (owner == null ? "" : owner + ".") + member + sig;
+    }
+
+    /**
+     * Parses a canonical symbol or binding target key (including constructor overload
+     * keys such as {@code Owner::new(String)} and {@code Owner.<init>(String)}).
+     * Returns {@code null} when {@code raw} is not a valid structural symbol key.
+     */
+    public static QualifiedTarget parseTargetKey(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        String trimmed = raw.trim();
+        String parseable = trimmed.endsWith("()")
+                ? trimmed.substring(0, trimmed.length() - 2) + "(void)"
+                : trimmed;
+        int ctorRefSig = parseable.indexOf("::new(");
+        if (ctorRefSig > 0 && parseable.endsWith(")")) {
+            String owner = parseable.substring(0, ctorRefSig).trim();
+            String sigSuffix = parseable.substring(ctorRefSig + "::new".length());
+            try {
+                var parsed = com.shravan.jcode_intelligence.service.calls.CallTargetParser.parse(owner + ".__ctor__" + sigSuffix);
+                return new QualifiedTarget(parsed.ownerType(), "<init>", EntityKind.CONSTRUCTOR, parsed.parameterTypes());
+            } catch (IllegalArgumentException ignored) {
+                return null;
+            }
+        }
+        int initIdx = parseable.indexOf(".<init>");
+        if (initIdx > 0) {
+            String owner = parseable.substring(0, initIdx).trim();
+            String suffix = parseable.substring(initIdx + ".<init>".length()).trim();
+            if (suffix.isEmpty()) {
+                try {
+                    var parsed = com.shravan.jcode_intelligence.service.calls.CallTargetParser.parse(owner + "::new");
+                    return new QualifiedTarget(parsed.ownerType(), "<init>", EntityKind.CONSTRUCTOR, null);
+                } catch (IllegalArgumentException ignored) {
+                    return null;
+                }
+            }
+            if (suffix.startsWith("(") && suffix.endsWith(")")) {
+                try {
+                    var parsed = com.shravan.jcode_intelligence.service.calls.CallTargetParser.parse(owner + ".__ctor__" + suffix);
+                    return new QualifiedTarget(parsed.ownerType(), "<init>", EntityKind.CONSTRUCTOR, parsed.parameterTypes());
+                } catch (IllegalArgumentException ignored) {
+                    return null;
+                }
+            }
+        }
+        try {
+            var parsed = com.shravan.jcode_intelligence.service.calls.CallTargetParser.parse(parseable);
+            EntityKind kind;
+            if ("<init>".equals(parsed.methodName())) {
+                kind = EntityKind.CONSTRUCTOR;
+            } else if (parsed.methodName() == null) {
+                kind = EntityKind.TYPE;
+            } else {
+                kind = EntityKind.METHOD;
+            }
+            return new QualifiedTarget(parsed.ownerType(), parsed.methodName(), kind, parsed.parameterTypes());
+        } catch (IllegalArgumentException ignored) {
+            return null;
+        }
     }
 
     /**

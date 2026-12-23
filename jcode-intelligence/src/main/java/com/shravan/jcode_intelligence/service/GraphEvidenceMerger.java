@@ -335,6 +335,7 @@ public final class GraphEvidenceMerger {
         meta.remove("graphScore");
         meta.remove(RetrievalConstants.METADATA_GRAPH_RANK);
         meta.remove("graphRank");
+        meta.remove("graph_rank");
         meta.remove(RetrievalConstants.METADATA_GRAPH_HOP);
         meta.remove("graph_hop");
         meta.remove(RetrievalConstants.METADATA_GRAPH_TRIPLETS);

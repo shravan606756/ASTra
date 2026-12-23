@@ -168,7 +168,14 @@ public enum EdgeTraversalProfile {
         return switch (relation) {
             case CALLERS -> TraversalRelationPolicy.CALLERS_INCOMING;
             case CALLEES -> TraversalRelationPolicy.CALLEES_OUTGOING;
-            case IMPLEMENTATIONS -> TraversalRelationPolicy.IMPLEMENTATIONS_INCOMING;
+            case IMPLEMENTATIONS -> {
+                StructuralQueryPlan.Direction dir = primaryClause != null
+                        ? primaryClause.direction()
+                        : StructuralQueryPlan.Direction.INCOMING;
+                yield dir == StructuralQueryPlan.Direction.OUTGOING
+                        ? TraversalRelationPolicy.INHERITANCE_SUPERTYPES
+                        : TraversalRelationPolicy.IMPLEMENTATIONS_INCOMING;
+            }
             case INHERITANCE -> {
                 StructuralQueryPlan.Direction dir = primaryClause != null
                         ? primaryClause.direction()

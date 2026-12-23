@@ -6,8 +6,6 @@ import com.shravan.jcode_intelligence.graph.GraphPathStep;
 import com.shravan.jcode_intelligence.model.QualifiedTarget;
 import com.shravan.jcode_intelligence.model.StructuralQueryPlan;
 import com.shravan.jcode_intelligence.model.calls.CallSiteEvidence;
-import com.shravan.jcode_intelligence.model.calls.CallTarget;
-import com.shravan.jcode_intelligence.service.calls.CallTargetParser;
 import org.springframework.ai.document.Document;
 
 import java.util.*;
@@ -41,7 +39,6 @@ record StructuralEvidenceAssessment(double relation, double confidence, double s
                                                 boolean graphPermitted, boolean callSitesPermitted) {
         if (doc == null || plan == null || !plan.supportsSelectiveExpansion()) return EMPTY;
         Map<String, Object> meta = doc.getMetadata();
-        if (Boolean.TRUE.equals(meta.get(RetrievalConstants.METADATA_CALL_SITE_UNRESOLVED_ONLY))) return EMPTY;
         String type = String.valueOf(meta.getOrDefault("type", ""));
         Map<String, String> seeds = new HashMap<>();
         Set<String> keys = new HashSet<>();
@@ -206,22 +203,22 @@ record StructuralEvidenceAssessment(double relation, double confidence, double s
 
     private static String boundTarget(String identity, List<QualifiedTarget> anchors) {
         if (identity == null || identity.isBlank()) return null;
-        try {
-            String parseable = identity.endsWith("()") ? identity.substring(0, identity.length() - 2) + "(void)" : identity;
-            CallTarget parsed = CallTargetParser.parse(parseable);
-            for (QualifiedTarget anchor : anchors) {
-                if (anchor.owner() != null && !ownerMatches(anchor.owner(), parsed.ownerType())) continue;
-                if (anchor.member() != null && !anchor.member().equals(parsed.methodName())) continue;
-                if (anchor.member() == null && parsed.methodName() != null) continue;
-                if (anchor.erasedSignature() != null) {
-                    if (parsed.parameterTypes() == null) continue;
-                    if (!anchor.matchesSignature(Map.of("identityKey", parsed.methodName() + "("
-                            + String.join(",", parsed.parameterTypes()) + ")"))) continue;
-                }
-                return anchor.symbol();
+        QualifiedTarget parsed = QualifiedTarget.parseTargetKey(identity);
+        if (parsed == null) {
+            return null;
+        }
+        String sigIdentity = parsed.member() != null && parsed.erasedSignature() != null
+                ? parsed.member() + "(" + String.join(",", parsed.erasedSignature()) + ")"
+                : null;
+        for (QualifiedTarget anchor : anchors) {
+            if (anchor.owner() != null && !ownerMatches(anchor.owner(), parsed.owner())) continue;
+            if (anchor.member() != null && !anchor.member().equals(parsed.member())) continue;
+            if (anchor.member() == null && parsed.member() != null) continue;
+            if (anchor.erasedSignature() != null) {
+                if (sigIdentity == null) continue;
+                if (!anchor.matchesSignature(Map.of("identityKey", sigIdentity))) continue;
             }
-        } catch (IllegalArgumentException ignored) {
-            // Display-only labels are insufficient to bind an explicit target.
+            return anchor.symbol();
         }
         return null;
     }

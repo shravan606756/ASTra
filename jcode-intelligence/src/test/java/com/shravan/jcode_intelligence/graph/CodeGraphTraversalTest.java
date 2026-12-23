@@ -1143,7 +1143,10 @@ class CodeGraphTraversalTest {
                 "WORKFLOW_MIXED must admit verified tier-1 INTERFACE_DISPATCH and invalidate traversal cache by policy");
         assertTrue(workflowCached.stream().anyMatch(h -> "OtherSeed".equals(h.nodeId()) && h.hops() >= 1 && !h.paths().isEmpty()),
                 "Nonzero-length path ending at AnotherSeed must attach corroborating evidence: " + workflowCached);
-        assertFalse(workflowCached.stream().anyMatch(h -> "AnchorHub".equals(h.nodeId())),
+        assertFalse(workflowCached.stream()
+                        .filter(h -> "AnchorHub".equals(h.nodeId()))
+                        .flatMap(h -> h.paths().stream())
+                        .anyMatch(p -> "AnchorHub".equals(p.seedNodeId())),
                 "Self-support path ending back at origin AnchorHub must never be recorded");
         // Verify AnchorHub relaxed source degree damping (Caller1 -> AnchorHub or AnchorHub -> CalleeOut > hub-dampened threshold)
         double calleeScore = workflowCached.stream().filter(h -> "CalleeOut".equals(h.nodeId()))
@@ -1166,6 +1169,98 @@ class CodeGraphTraversalTest {
         var resolved = CodeGraphStore.assembleFrontierFromCandidateNodes(Set.of("wrong"), List.of("Parser", "parse", "noise"), nodes, options);
         assertEquals(Set.of("right"), resolved.keySet());
         assertTrue(resolved.get("right").explicitAnchor());
+    }
+
+    @Test
+    @DisplayName("Resolved named anchor relaxes source hub damping, distinct origin seeds survive shared bridge dominance, traversalCache respects epoch eviction, and constructor bindings keep signatures")
+    void testNamedAnchorHubRelaxationOriginSeedDominanceEpochFenceAndConstructorBindings() {
+        // 1. Named explicit constructor anchor (nodeId == null) resolves, relaxes source hub damping,
+        //    preserves neighbor hub damping, and emits distinct constructor overload canonicalSeedKeys.
+        List<GraphNodeRecord> nodes = new ArrayList<>();
+        nodes.add(new GraphNodeRecord(REPO, GEN, "CtorZero", "CtorZero::C", "CtorZero::L", null,
+                "CONSTRUCTOR", "com.acme", "BackupStrategy", "BackupStrategy", "BackupStrategy()", "BackupStrategy()",
+                "src/main/java/com/acme/BackupStrategy.java", 1, 5, null, List.of(), List.of("public")));
+        nodes.add(new GraphNodeRecord(REPO, GEN, "CtorStr", "CtorStr::C", "CtorStr::L", null,
+                "CONSTRUCTOR", "com.acme", "BackupStrategy", "BackupStrategy", "BackupStrategy(java.lang.String)", "BackupStrategy(java.lang.String)",
+                "src/main/java/com/acme/BackupStrategy.java", 6, 10, null, List.of(), List.of("public")));
+        nodes.add(node("SeedB", "SeedB", "runB"));
+        nodes.add(node("Bridge", "Bridge", "bridge"));
+        nodes.add(node("SharedTarget", "SharedTarget", "target"));
+        for (int i = 0; i < 16; i++) {
+            nodes.add(node("HubOut_" + i, "HubOut" + i, "h" + i));
+        }
+
+        List<GraphEdgeRecord> edges = new ArrayList<>();
+        // CtorZero is a hub (16 outgoing edges > HUB_DEGREE_PIVOT) with an edge to Bridge -> SharedTarget
+        for (int i = 0; i < 16; i++) {
+            edges.add(edge("e-hub-" + i, "CtorZero", "HubOut_" + i, GraphEdgeKind.CALLS, "DIRECT", 1, 0.50));
+        }
+        edges.add(edge("e-a-bridge", "CtorZero", "Bridge", GraphEdgeKind.CALLS, "DIRECT", 1, 0.90));
+        edges.add(edge("e-str-bridge", "CtorStr", "Bridge", GraphEdgeKind.CALLS, "DIRECT", 1, 0.88));
+        edges.add(edge("e-b-bridge", "SeedB", "Bridge", GraphEdgeKind.CALLS, "DIRECT", 1, 0.85));
+        edges.add(edge("e-bridge-target", "Bridge", "SharedTarget", GraphEdgeKind.CALLS, "DIRECT", 1, 0.90));
+
+        // Also add 16 hub edges on CtorStr so both resolved constructor overloads are hubs (degree 17 > pivot 8)
+        for (int i = 0; i < 16; i++) {
+            edges.add(edge("e-hub-str-" + i, "CtorStr", "HubOut_" + i, GraphEdgeKind.CALLS, "DIRECT", 1, 0.50));
+        }
+
+        Map<String, GraphNodeRecord> nodeById = new HashMap<>();
+        nodes.forEach(n -> nodeById.put(n.nodeId(), n));
+        CodeGraphStore store = new CodeGraphStore(mockParityJdbcTemplate(nodes, edges, nodeById));
+
+        List<WeightedGraphSeed> seeds = List.of(
+                new WeightedGraphSeed("sym:BackupStrategy::new()", null, "BackupStrategy::new()", "BackupStrategy::new()",
+                        "BackupStrategy", WeightedGraphSeed.SeedOrigin.EXACT_QUALIFIED_DECLARATION, 0.95, true),
+                new WeightedGraphSeed("sym:BackupStrategy::new(java.lang.String)", null,
+                        "BackupStrategy::new(java.lang.String)", "BackupStrategy::new(java.lang.String)",
+                        "BackupStrategy", WeightedGraphSeed.SeedOrigin.EXACT_QUALIFIED_DECLARATION, 0.92, true),
+                new WeightedGraphSeed("SeedB", "SeedB", "SeedB", "SeedB",
+                        "SeedB", WeightedGraphSeed.SeedOrigin.DENSE_SPARSE_CONSENSUS, 0.85, false)
+        );
+        GraphTraversalOptions opts = new GraphTraversalOptions(
+                2, 0.85, 0.15, 2, 16, 100, 25,
+                EdgeTraversalProfile.WORKFLOW_FLOW,
+                EdgeTraversalProfile.TraversalRelationPolicy.WORKFLOW_MIXED,
+                seeds, Set.of());
+
+        List<GraphTraversalHit> uncached = store.traverseGeneration(
+                REPO, GEN, Set.of(), List.of("BackupStrategy::new()", "BackupStrategy::new(java.lang.String)", "SeedB"), opts, false);
+        // CtorZero was a named explicit anchor (nodeId == null) with degree 17; source damping must be relaxed
+        double bridgeScore = uncached.stream().filter(h -> "Bridge".equals(h.nodeId()))
+                .mapToDouble(GraphTraversalHit::score).findFirst().orElse(0.0);
+        List<WeightedGraphSeed> nonAnchorSeeds = seeds.stream()
+                .map(s -> new WeightedGraphSeed(s.seedKey(), s.nodeId(), s.symbol(), s.targetKey(), s.ownerKey(), s.origin(), s.weight(), false))
+                .toList();
+        double nonAnchorBridgeScore = store.traverseGeneration(
+                        REPO, GEN, Set.of(), List.of("BackupStrategy::new()", "BackupStrategy::new(java.lang.String)", "SeedB"),
+                        opts.withFrontier(nonAnchorSeeds, Set.of()), false)
+                .stream().filter(h -> "Bridge".equals(h.nodeId()))
+                .mapToDouble(GraphTraversalHit::score).findFirst().orElse(0.0);
+        assertTrue(bridgeScore > 0.70 && bridgeScore > nonAnchorBridgeScore,
+                "Resolved named explicit anchor (nodeId == null) must relax source hub damping vs non-anchor ("
+                        + bridgeScore + " vs " + nonAnchorBridgeScore + ")");
+
+        // Origin-seed dominance isolation: SeedB (lower weight) must NOT be pruned by CtorZero at Bridge,
+        // so SharedTarget receives independent paths from both CtorZero and SeedB.
+        GraphTraversalHit sharedHit = uncached.stream().filter(h -> "SharedTarget".equals(h.nodeId()))
+                .findFirst().orElseThrow();
+        Set<String> originSeeds = sharedHit.paths().stream().map(GraphPath::seedNodeId)
+                .collect(java.util.stream.Collectors.toSet());
+        assertTrue(originSeeds.contains("CtorZero") && originSeeds.contains("SeedB"),
+                "Higher-weight seed A must not dominate seed B at shared intermediate Bridge node: " + originSeeds);
+
+        // Constructor binding preserves overload identity in canonicalSeedKey
+        Set<String> canonicalKeys = sharedHit.paths().stream().map(GraphPath::canonicalSeedKey)
+                .collect(java.util.stream.Collectors.toSet());
+        assertTrue(canonicalKeys.contains("com.acme.BackupStrategy::new()")
+                        && canonicalKeys.contains("com.acme.BackupStrategy::new(java.lang.String)"),
+                "Distinct constructor overloads must preserve distinct canonicalSeedKeys: " + canonicalKeys);
+
+        // traversalCache epoch fence check via evictCache increments epoch cleanly
+        long beforeEpoch = store.getCacheEpoch(REPO);
+        store.evictCache(REPO);
+        assertTrue(store.getCacheEpoch(REPO) > beforeEpoch);
     }
 
     private record MockSqlArray(String[] values) implements java.sql.Array {

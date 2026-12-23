@@ -17,7 +17,6 @@ import org.springframework.ai.ollama.management.ModelManagementOptions;
 import org.springframework.ai.ollama.management.PullModelStrategy;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -35,10 +34,10 @@ import org.springframework.context.annotation.Configuration;
  */
 @Configuration
 @ConditionalOnClass(OllamaEmbeddingModel.class)
+@ConditionalOnProperty(name = "astra.embedding.provider", havingValue = "ollama", matchIfMissing = true)
 @EnableConfigurationProperties({
         OllamaEmbeddingProperties.class,
-        OllamaInitializationProperties.class,
-        EmbeddingBudgetConfig.class
+        OllamaInitializationProperties.class
 })
 public class OllamaEmbeddingConfiguration {
 
@@ -80,7 +79,6 @@ public class OllamaEmbeddingConfiguration {
     }
 
     @Bean
-    @ConditionalOnBean(OllamaApi.class)
     @ConditionalOnMissingBean(OllamaEmbeddingModel.class)
     @ConditionalOnProperty(
             name = SpringAIModelProperties.EMBEDDING_MODEL,

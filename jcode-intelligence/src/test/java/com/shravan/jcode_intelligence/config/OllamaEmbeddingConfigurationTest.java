@@ -11,6 +11,10 @@ import org.springframework.ai.ollama.api.OllamaApi;
 import org.springframework.ai.ollama.api.OllamaEmbeddingOptions;
 import org.springframework.ai.ollama.management.PullModelStrategy;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.boot.autoconfigure.AutoConfigurations;
+import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+import org.springframework.ai.model.ollama.autoconfigure.OllamaApiAutoConfiguration;
+import org.springframework.ai.model.ollama.autoconfigure.OllamaEmbeddingAutoConfiguration;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.client.MockRestServiceServer;
@@ -25,6 +29,54 @@ import static org.springframework.test.web.client.match.MockRestRequestMatchers.
 import static org.springframework.test.web.client.response.MockRestResponseCreators.withSuccess;
 
 class OllamaEmbeddingConfigurationTest {
+
+    private final ApplicationContextRunner runner = new ApplicationContextRunner()
+            .withUserConfiguration(EmbeddingBudgetConfig.class, OllamaEmbeddingConfiguration.class)
+            .withConfiguration(AutoConfigurations.of(OllamaApiAutoConfiguration.class,
+                    OllamaEmbeddingAutoConfiguration.class));
+
+    @Test
+    void autoConfiguredApiUsesCustomEmbeddingModel() {
+        RestClient.Builder builder = RestClient.builder();
+        MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
+        server.expect(requestTo("http://localhost:11434/api/embed"))
+                .andExpect(jsonPath("$.truncate", is(false)))
+                .andExpect(jsonPath("$.options.num_ctx", is(2048)))
+                .andRespond(withSuccess("{\"model\":\"nomic-embed-text\",\"embeddings\":[[0.1,0.2,0.3]]}",
+                        MediaType.APPLICATION_JSON));
+
+        runner.withBean(RestClient.Builder.class, () -> builder)
+                .withPropertyValues("astra.embedding.ollama.num-ctx=2048",
+                        "spring.ai.ollama.embedding.model=nomic-embed-text")
+                .run(context -> {
+                    assertNull(context.getStartupFailure());
+                    assertEquals(1, context.getBeansOfType(EmbeddingBudgetConfig.class).size());
+                    assertEquals(1, context.getBeansOfType(OllamaEmbeddingModel.class).size());
+                    OllamaEmbeddingModel model = context.getBean(OllamaEmbeddingModel.class);
+                    assertEquals(OllamaEmbeddingConfiguration.class, model.getClass().getEnclosingClass());
+                    model.embed(List.of("sample"));
+                    server.verify();
+                });
+    }
+
+    @Test
+    void openAiProviderDoesNotRequireOllama() {
+        runner.withPropertyValues("astra.embedding.provider=openai", "spring.ai.model.embedding=openai")
+                .run(context -> {
+                    assertNull(context.getStartupFailure());
+                    assertEquals(1, context.getBeansOfType(EmbeddingBudgetConfig.class).size());
+                    assertTrue(context.getBeansOfType(OllamaEmbeddingModel.class).isEmpty());
+                });
+        runner.withPropertyValues("astra.embedding.provider=openai")
+                .run(context -> {
+                    assertNull(context.getStartupFailure());
+                    assertFalse(context.containsBean("ollamaEmbeddingOptions"));
+                });
+        new ApplicationContextRunner()
+                .withUserConfiguration(EmbeddingBudgetConfig.class, OllamaEmbeddingConfiguration.class)
+                .withPropertyValues("astra.embedding.provider=openai")
+                .run(context -> assertNull(context.getStartupFailure()));
+    }
 
     @Test
     @DisplayName("Serializes model, truncate=false, and configured num_ctx on /api/embed wire payload")

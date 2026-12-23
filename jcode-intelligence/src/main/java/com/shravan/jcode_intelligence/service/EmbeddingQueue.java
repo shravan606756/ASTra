@@ -668,6 +668,17 @@ public class EmbeddingQueue {
     }
 
     /**
+     * Returns the current number of persisted records tracked for an active job, or 0 if not active.
+     */
+    public int getJobPersistedCount(String jobId) {
+        if (jobId == null) {
+            return 0;
+        }
+        JobTracker tracker = activeJobs.get(jobId);
+        return tracker != null ? tracker.persistedCount.get() : 0;
+    }
+
+    /**
      * Returns a point-in-time summary of counters and state for {@code jobId}, or {@code null} if untracked.
      */
     public JobSettlementSummary getJobSummary(String jobId) {

@@ -128,7 +128,7 @@ class StreamingIndexingServicePressureTest {
             assertTrue(docs.size() <= 2);
             preparedDocumentCount.addAndGet(docs.size());
             return inv.callRealMethod();
-        }).when(validator).validateAndAudit(anyList(), anyList());
+        }).when(validator).validate(anyList(), any());
         DocumentConverter spyConverter = spy(new DocumentConverter());
         doAnswer(inv -> {
             List<CodeChunk> chunks = inv.getArgument(0);

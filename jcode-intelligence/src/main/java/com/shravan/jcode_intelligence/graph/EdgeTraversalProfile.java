@@ -54,6 +54,8 @@ public enum EdgeTraversalProfile {
         CALLEES_OUTGOING,
         /** IMPLEMENTATIONS: inverse IMPLEMENTS (and subtype EXTENDS); outgoing hierarchy and calls blocked. */
         IMPLEMENTATIONS_INCOMING,
+        /** IMPLEMENTATIONS outgoing: outgoing IMPLEMENTS and intermediate EXTENDS/OVERRIDES; incoming hierarchy and calls blocked. */
+        IMPLEMENTATIONS_OUTGOING,
         /** INHERITANCE subtypes: incoming EXTENDS/IMPLEMENTS/OVERRIDES only. */
         INHERITANCE_SUBTYPES,
         /** INHERITANCE supertypes: outgoing EXTENDS/IMPLEMENTS/OVERRIDES only. */
@@ -129,6 +131,12 @@ public enum EdgeTraversalProfile {
                 case OVERRIDES -> incoming ? 0.80 : 0.0;
                 case INTERFACE_DISPATCH, CALLS, STATIC_CALL, CONSTRUCTOR_CALL, METHOD_REF -> 0.0;
             };
+            case IMPLEMENTATIONS_OUTGOING -> switch (kind) {
+                case IMPLEMENTS -> incoming ? 0.0 : 1.00;
+                case EXTENDS -> incoming ? 0.0 : 0.85;
+                case OVERRIDES -> incoming ? 0.0 : 0.80;
+                case INTERFACE_DISPATCH, CALLS, STATIC_CALL, CONSTRUCTOR_CALL, METHOD_REF -> 0.0;
+            };
             case INHERITANCE_SUBTYPES -> switch (kind) {
                 case EXTENDS, IMPLEMENTS -> incoming ? 1.00 : 0.0;
                 case OVERRIDES -> incoming ? 0.85 : 0.0;
@@ -173,7 +181,7 @@ public enum EdgeTraversalProfile {
                         ? primaryClause.direction()
                         : StructuralQueryPlan.Direction.INCOMING;
                 yield dir == StructuralQueryPlan.Direction.OUTGOING
-                        ? TraversalRelationPolicy.INHERITANCE_SUPERTYPES
+                        ? TraversalRelationPolicy.IMPLEMENTATIONS_OUTGOING
                         : TraversalRelationPolicy.IMPLEMENTATIONS_INCOMING;
             }
             case INHERITANCE -> {

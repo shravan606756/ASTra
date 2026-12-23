@@ -1263,6 +1263,34 @@ class CodeGraphTraversalTest {
         assertTrue(store.getCacheEpoch(REPO) > beforeEpoch);
     }
 
+    @Test
+    @DisplayName("IMPLEMENTATIONS_OUTGOING traverses intermediate EXTENDS superclass edges to reach implemented interfaces")
+    void testImplementationsOutgoingTraversesIntermediateSuperclass() {
+        GraphNodeRecord foo = new GraphNodeRecord(REPO, GEN, "Foo", "Foo::C", "Foo::L", null,
+                "CLASS", "com.acme", "Foo", "Foo", "Foo", "Foo",
+                "src/main/java/com/acme/Foo.java", 1, 10, null, List.of(), List.of("public"));
+        GraphNodeRecord base = new GraphNodeRecord(REPO, GEN, "Base", "Base::C", "Base::L", null,
+                "CLASS", "com.acme", "Base", "Base", "Base", "Base",
+                "src/main/java/com/acme/Base.java", 1, 10, null, List.of(), List.of("public"));
+        GraphNodeRecord bar = new GraphNodeRecord(REPO, GEN, "Bar", "Bar::C", "Bar::L", null,
+                "INTERFACE", "com.acme", "Bar", "Bar", "Bar", "Bar",
+                "src/main/java/com/acme/Bar.java", 1, 10, null, List.of(), List.of("public"));
+        List<GraphNodeRecord> nodes = List.of(foo, base, bar);
+        List<GraphEdgeRecord> edges = List.of(
+                edge("e-ext", "Foo", "Base", GraphEdgeKind.EXTENDS, "DIRECT", 1, 0.90),
+                edge("e-impl", "Base", "Bar", GraphEdgeKind.IMPLEMENTS, "DIRECT", 1, 0.95)
+        );
+        Map<String, GraphNodeRecord> nodeById = Map.of("Foo", foo, "Base", base, "Bar", bar);
+        CodeGraphStore store = new CodeGraphStore(mockParityJdbcTemplate(nodes, edges, nodeById));
+        var opts = GraphTraversalOptions.defaults()
+                .withProfile(EdgeTraversalProfile.HIERARCHY)
+                .withRelationPolicy(EdgeTraversalProfile.TraversalRelationPolicy.IMPLEMENTATIONS_OUTGOING);
+
+        List<GraphTraversalHit> hits = store.traverseGeneration(REPO, GEN, Set.of("Foo"), List.of(), opts, false);
+        assertTrue(hits.stream().anyMatch(h -> "Bar".equals(h.nodeId()) && h.hops() == 2),
+                "IMPLEMENTATIONS_OUTGOING must preserve EXTENDS traversal so Base leads to Bar: " + hits);
+    }
+
     private record MockSqlArray(String[] values) implements java.sql.Array {
         @Override public String getBaseTypeName() { return "text"; }
         @Override public int getBaseType() { return java.sql.Types.VARCHAR; }

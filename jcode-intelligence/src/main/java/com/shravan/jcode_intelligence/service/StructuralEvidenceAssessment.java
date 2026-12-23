@@ -49,7 +49,7 @@ record StructuralEvidenceAssessment(double relation, double confidence, double s
         double bestRole = 0;
         Set<String> coveredClauses = new HashSet<>();
         for (var clause : plan.clauses()) {
-            if (clause.confidence() < 0.8 || !answerKind(type, clause.answerKinds())) continue;
+            if (clause.confidence() < 0.8 || !eligibleForClause(type, clause)) continue;
             var policy = EdgeTraversalProfile.resolveRelationPolicy(plan, clause);
             if (policy == EdgeTraversalProfile.TraversalRelationPolicy.PROFILE_DEFAULT) continue;
             List<CallSiteEvidence> calls = callSitesPermitted ? GraphEvidenceMerger.extractCallSiteEvidence(meta).stream()
@@ -171,6 +171,11 @@ record StructuralEvidenceAssessment(double relation, double confidence, double s
             });
             if (!containsCall) return 0;
         }
+        if (policy == EdgeTraversalProfile.TraversalRelationPolicy.IMPLEMENTATIONS_OUTGOING) {
+            boolean containsImplements = path.steps().stream()
+                    .anyMatch(step -> step.edgeKind() == com.shravan.jcode_intelligence.graph.GraphEdgeKind.IMPLEMENTS);
+            if (!containsImplements) return 0;
+        }
         return minimum;
     }
 
@@ -275,6 +280,17 @@ record StructuralEvidenceAssessment(double relation, double confidence, double s
         // Require the actual target token in retrieved text, not merely the presence of a text route.
         return doc.getText() != null && java.util.regex.Pattern.compile("(?<![\\w$])"
                 + java.util.regex.Pattern.quote(binding) + "(?![\\w$])").matcher(doc.getText()).find();
+    }
+
+    private static boolean eligibleForClause(String type, StructuralQueryPlan.RelationshipClause clause) {
+        if (!answerKind(type, clause.answerKinds())) {
+            return false;
+        }
+        if (clause.relation() == StructuralQueryPlan.Relation.IMPLEMENTATIONS
+                && clause.direction() == StructuralQueryPlan.Direction.OUTGOING) {
+            return "INTERFACE".equalsIgnoreCase(type);
+        }
+        return true;
     }
 
     private static boolean answerKind(String type, Set<QualifiedTarget.EntityKind> kinds) {

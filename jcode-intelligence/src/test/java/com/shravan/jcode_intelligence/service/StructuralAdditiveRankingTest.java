@@ -445,6 +445,39 @@ class StructuralAdditiveRankingTest {
         assertEquals(StructuralEvidenceAssessment.seedSupport(2), ctorAssessed.seedSupport(), 1e-9);
     }
 
+    @Test
+    void outgoingImplementationsRejectSuperclassesWhileAllowingSuperclassAsIntermediateHop() {
+        var plan = StructuralQueryPlanner.plan("Which interfaces does Foo implement?", QueryIntent.RELATIONSHIP);
+
+        // Superclass Base reached via Foo -[EXTENDS]-> Base must NOT be eligible as an implemented interface answer
+        Document baseClass = new Document("base", "class Base {}", Map.of(
+                "repositoryId", "repo", "generationId", "gen", "type", "CLASS",
+                "className", "Base", "elementName", "Base",
+                "filePath", "src/main/java/Base.java", "chunkId", "base"));
+        GraphPath extendsOnly = path("foo", "Foo", "base", "e-ext",
+                GraphEdgeKind.EXTENDS, "OUTGOING", 1, "DIRECT", 0.90, 0.90);
+        assertFalse(assess(graph(baseClass, extendsOnly), plan).verified(),
+                "Superclass Base reached via EXTENDS must not verify for 'Which interfaces does Foo implement?'");
+        assertEquals(0.0, StructuralEvidenceAssessment.pathCompatibility(
+                extendsOnly, EdgeTraversalProfile.TraversalRelationPolicy.IMPLEMENTATIONS_OUTGOING));
+
+        // Outgoing interface reached through intermediate superclass: Foo -[EXTENDS]-> Base -[IMPLEMENTS]-> Bar
+        Document targetIface = new Document("bar", "interface Bar {}", Map.of(
+                "repositoryId", "repo", "generationId", "gen", "type", "INTERFACE",
+                "className", "Bar", "elementName", "Bar",
+                "filePath", "src/main/java/Bar.java", "chunkId", "bar"));
+        GraphPathStep stepExtends = new GraphPathStep("e-ext", GraphEdgeKind.EXTENDS, "OUTGOING", "DIRECT",
+                1, 0.90, "foo", "base", "Foo", "Base");
+        GraphPathStep stepImplements = new GraphPathStep("e-impl", GraphEdgeKind.IMPLEMENTS, "OUTGOING", "DIRECT",
+                1, 0.95, "base", "bar", "Base", "Bar");
+        GraphPath viaBase = new GraphPath("foo", "EXPLICIT", 1.0, "gen",
+                List.of(stepExtends, stepImplements), 2, 0.85, 0.80, 1, "repo");
+        StructuralEvidenceAssessment ifaceAssessed = assess(graph(targetIface, viaBase), plan);
+        assertTrue(ifaceAssessed.verified(),
+                "Interface Bar reached through intermediate superclass Base must verify for outgoing IMPLEMENTATIONS");
+        assertEquals(0.85, ifaceAssessed.relation(), 1e-9);
+    }
+
     private static List<String> ids(List<Document> docs) {
         return docs.stream().map(Document::getId).toList();
     }

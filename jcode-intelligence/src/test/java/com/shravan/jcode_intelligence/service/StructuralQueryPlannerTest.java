@@ -163,7 +163,7 @@ class StructuralQueryPlannerTest {
         var outgoingImpl = StructuralQueryPlanner.plan("Which interfaces does Foo implement?", QueryIntent.RELATIONSHIP);
         assertEquals(StructuralQueryPlan.Relation.IMPLEMENTATIONS, outgoingImpl.primaryRelation());
         assertEquals(StructuralQueryPlan.Direction.OUTGOING, outgoingImpl.clauses().getFirst().direction());
-        assertEquals(EdgeTraversalProfile.TraversalRelationPolicy.INHERITANCE_SUPERTYPES,
+        assertEquals(EdgeTraversalProfile.TraversalRelationPolicy.IMPLEMENTATIONS_OUTGOING,
                 EdgeTraversalProfile.resolveRelationPolicy(outgoingImpl));
 
         var incomingImpl = StructuralQueryPlanner.plan("Which classes implement Foo?", QueryIntent.RELATIONSHIP);

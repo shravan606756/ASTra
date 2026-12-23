@@ -1023,9 +1023,13 @@ class EmbeddingQueueTest {
         Set<String> persisted = queue.getPersistedRecordIds(jobId);
         assertEquals(Set.of(r1.id()), persisted, "Only successfully persisted records must be returned");
 
-        // Now caller cleans up the job
+        // Now caller cleans up the settled failed job; active tracker & persisted IDs are released,
+        // while the bounded failure tombstone keeps isJobFailed fenced and rejects late submitAll resurrection.
         queue.cleanupJob(jobId);
-        assertFalse(queue.isJobFailed(jobId), "Job should be cleaned up after explicit cleanupJob");
+        assertEquals(0, queue.getActiveJobCount(), "Cleaned failed job must release active tracker");
+        assertTrue(queue.getPersistedRecordIds(jobId).isEmpty(), "Persisted IDs snapshot must be released after cleanup");
+        assertEquals(EmbeddingQueue.JobState.FAILED_FENCED, queue.getJobState(jobId));
+        assertTrue(queue.isJobFailed(jobId), "Bounded failure tombstone must remain active after cleanupJob");
     }
 }
 

@@ -20,6 +20,7 @@ import com.shravan.jcode_intelligence.parser.IndexingStatisticsAccumulator;
 import com.shravan.jcode_intelligence.parser.JavaProjectParser;
 import com.shravan.jcode_intelligence.parser.PackageSummaryGenerator;
 import com.shravan.jcode_intelligence.service.BatchEmbeddingHelper;
+import com.shravan.jcode_intelligence.service.EmbeddingBatchContext;
 import com.shravan.jcode_intelligence.service.EmbeddingQueue;
 import com.shravan.jcode_intelligence.service.RepositoryManagementService;
 import com.shravan.jcode_intelligence.service.RetrievalConstants;
@@ -120,6 +121,14 @@ import java.util.concurrent.atomic.AtomicReference;
 public class StreamingIndexingService {
 
     private static final Logger log = LoggerFactory.getLogger(StreamingIndexingService.class);
+
+    private volatile Duration settlementTimeout = Duration.ofSeconds(30);
+
+    void setSettlementTimeoutForTesting(Duration settlementTimeout) {
+        if (settlementTimeout != null && !settlementTimeout.isNegative()) {
+            this.settlementTimeout = settlementTimeout;
+        }
+    }
 
     private final JavaProjectParser parser;
     private final DocumentConverter converter;
@@ -461,7 +470,7 @@ public class StreamingIndexingService {
         Semaphore semaphore = new Semaphore(configuredWorkers);
         AtomicReference<Throwable> firstFailureRef = new AtomicReference<>();
         ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
-        Set<CompletableFuture<Void>> inFlightFutures = ConcurrentHashMap.newKeySet();
+        Set<Future<?>> inFlightFutures = ConcurrentHashMap.newKeySet();
         AtomicInteger totalSubmittedDocs = new AtomicInteger(0);
         AtomicInteger totalBatchesDispatched = new AtomicInteger(0);
 
@@ -471,6 +480,9 @@ public class StreamingIndexingService {
         Throwable indexingFailure = null;
         boolean interrupted = false;
         boolean lookupSucceeded = false;
+        boolean producersTerminated = false;
+        boolean persistenceSettled = false;
+        boolean rollbackCompleted = false;
         Set<String> newTargetVectorIds = ConcurrentHashMap.newKeySet();
 
         PackageSummaryGenerator.Accumulator packageAccumulator = packageSummaryGenerator.createAccumulator();
@@ -498,10 +510,15 @@ public class StreamingIndexingService {
                     && stagedSparseGenId != null
                     && repositoryManagementService != null
                     && repositoryManagementService.supportsStagedVectorPromotion();
+            if (repositoryPreviouslyIndexed && !useStagedVectorWrites) {
+                throw new IllegalStateException(
+                        "Streaming re-indexing of existing repository '" + repoId
+                                + "' requires staged vector writes and promotion support (found "
+                                + preExistingVectorIds.size() + " live vector(s)) to preserve prior embeddings on failure");
+            }
             if (repositoryPreviouslyIndexed) {
-                log.info("Repository '{}' was previously indexed (found {} existing vector(s)); {} existing vectors on failure",
-                        repoId, preExistingVectorIds.size(),
-                        useStagedVectorWrites ? "staging G2 writes separately to preserve" : "preserving");
+                log.info("Repository '{}' was previously indexed (found {} existing vector(s)); staging G2 writes separately to preserve existing vectors on failure",
+                        repoId, preExistingVectorIds.size());
             }
             WorkspaceFingerprint.Result parsedFpResult = null;
             try (JavaProjectParser.DigestCaptureScope digestCapture = JavaProjectParser.captureFileDigests()) {
@@ -574,8 +591,17 @@ public class StreamingIndexingService {
             }
             semaphore.release(configuredWorkers);
 
-            // Await completion of any remaining in-flight future handles
-            CompletableFuture.allOf(inFlightFutures.toArray(new CompletableFuture[0])).join();
+            // Await completion of any remaining in-flight worker Future handles
+            for (Future<?> handle : new ArrayList<>(inFlightFutures)) {
+                try {
+                    handle.get();
+                } catch (ExecutionException ee) {
+                    Throwable cause = ee.getCause() != null ? ee.getCause() : ee;
+                    firstFailureRef.compareAndSet(null, cause);
+                } catch (CancellationException ce) {
+                    firstFailureRef.compareAndSet(null, ce);
+                }
+            }
 
             checkFailure(firstFailureRef);
 
@@ -700,44 +726,51 @@ public class StreamingIndexingService {
             log.error("[INDEX INCONSISTENCY] Large repository streaming failed for '{}'; stores may diverge: {}", repoId, t.getMessage());
 
             try {
-                // 1. Stop new submissions and cancel in-flight producers
+                // Step 1: FAILURE_DETECTED -> ADMISSION_CLOSED
                 firstFailureRef.compareAndSet(null, t);
-                for (CompletableFuture<Void> f : inFlightFutures) {
-                    f.cancel(true);
-                }
-                shutdownAndAwaitTermination(executor);
-                interrupted |= Thread.interrupted();
-
-                // 2. Mark job as failed in queue and await persistence settlement only if job registration succeeded
-                boolean settled = false;
                 if (jobRegistered) {
                     embeddingQueue.failJob(jobId, firstFailureRef.get());
+                }
+
+                // Step 2: PRODUCERS_TERMINATED (cancel real worker Future handles and await termination)
+                for (Future<?> f : new ArrayList<>(inFlightFutures)) {
+                    f.cancel(true);
+                }
+                producersTerminated = shutdownAndAwaitTermination(executor);
+                interrupted |= Thread.interrupted();
+
+                // Step 3: PERSISTENCE_SETTLED (await writer drain / cancellation settlement)
+                if (!jobRegistered) {
+                    persistenceSettled = true;
+                } else {
                     try {
-                        embeddingQueue.awaitJobSettled(jobId, Duration.ofSeconds(30));
-                        settled = true;
+                        embeddingQueue.awaitJobSettled(jobId, settlementTimeout);
+                        persistenceSettled = true;
+                    } catch (InterruptedException settleInterrupt) {
+                        interrupted = true;
+                        persistenceSettled = false;
+                        log.error("Interrupted waiting for in-flight persistence settlement for job '{}' in repository '{}': {}",
+                                jobId, repoId, settleInterrupt.getMessage());
                     } catch (Exception settleEx) {
-                        log.warn("Timed out or interrupted waiting for in-flight persistence to settle for job '{}': {}",
-                                jobId, settleEx.getMessage());
-                        interrupted |= settleEx instanceof InterruptedException;
-                        interrupted |= Thread.interrupted();
+                        persistenceSettled = false;
+                        log.error("Timed out or failed waiting for in-flight persistence to settle for job '{}' in repository '{}': {}",
+                                jobId, repoId, settleEx.getMessage());
                     }
                 }
 
-                // 4. Reconcile sparse session based on whether the new generation became live
+                // Step 4: ROLLBACK_COMPLETE (strictly guarded on producersTerminated && persistenceSettled && safe sparse state)
                 SparseLiveState sparseState = assessStreamingSparseLiveState(
                         repoId, stagedSparseGenId, sparsePublished, stagedSparseSession);
                 boolean newGenerationLive = (sparseState == SparseLiveState.LIVE);
 
                 if (sparseState == SparseLiveState.UNKNOWN) {
+                    rollbackCompleted = false;
                     log.error("[INDEX INCONSISTENCY] Streaming run failed for '{}' with unknown sparse publication status; skipping destructive rollback: {}",
                             repoId, t.getMessage());
                     if (repositoryManagementService != null && lookupSucceeded) {
-                        try {
-                            repositoryManagementService.markRepositoryInconsistent(repoId,
-                                    "Streaming sparse publication status unknown after indexing failure: " + t.getMessage());
-                        } catch (Exception markEx) {
-                            log.error("Failed to mark repository '{}' inconsistent: {}", repoId, markEx.getMessage());
-                        }
+                        surfaceInconsistentStatus(repoId,
+                                "Streaming sparse publication status unknown after indexing failure: " + t.getMessage(),
+                                t);
                     }
                 } else if (!newGenerationLive) {
                     if (sparseSession != null && luceneGenerationStore != null) {
@@ -749,83 +782,81 @@ public class StreamingIndexingService {
                         sparseSession = null;
                     }
 
-                    // 5. Job-specific rollback: delete only newly inserted dense vectors actually persisted by this job
-                    if (repositoryManagementService != null) {
-                        if (!settled) {
-                            log.error("Skipping dense vector rollback for job '{}' in repository '{}' because in-flight persistence did not settle; writes must be fenced before deletion",
-                                    jobId, repoId);
-                        } else if (!lookupSucceeded) {
-                            log.warn("Existing vector lookup failed before submitting writes for job '{}'; skipping dense rollback",
-                                    jobId);
-                        } else if (!repositoryPreviouslyIndexed) {
-                            // Brand-new repository: rollback only records that were actually persisted by this failed job
-                            Set<String> persistedIds = embeddingQueue.getPersistedRecordIds(jobId);
-                            if (!persistedIds.isEmpty()) {
+                    if (!producersTerminated || !persistenceSettled) {
+                        rollbackCompleted = false;
+                        log.error("[UNRESOLVED STREAMING FAILURE] Skipping dense vector rollback for job '{}' in repository '{}' (producersTerminated={}, persistenceSettled={}); writes are unfenced and job remains UNRESOLVED_FENCED",
+                                jobId, repoId, producersTerminated, persistenceSettled);
+                        if (repositoryManagementService != null && lookupSucceeded) {
+                            surfaceInconsistentStatus(repoId,
+                                    "Streaming persistence did not settle after failure: " + t.getMessage(),
+                                    t);
+                        }
+                    } else if (!lookupSucceeded || (repositoryPreviouslyIndexed && !useStagedVectorWrites)) {
+                        // Failed before dispatching dense writes (lookup error or non-staged reindex guard) -> live vectors untouched
+                        rollbackCompleted = true;
+                    } else if (repositoryManagementService != null) {
+                        EmbeddingQueue.JobSettlementSummary summary = jobRegistered
+                                ? embeddingQueue.getJobSummary(jobId)
+                                : null;
+                        int summarySubmitted = summary != null
+                                ? Math.max(totalSubmittedDocs.get(), summary.submittedCount())
+                                : totalSubmittedDocs.get();
+                        int summaryCancelled = summary != null ? summary.cancelledCount() : 0;
+                        int summaryPersisted = summary != null ? summary.persistedCount() : 0;
+                        Set<String> persistedIds = jobRegistered
+                                ? embeddingQueue.getPersistedRecordIds(jobId)
+                                : Collections.emptySet();
+                        int distinctPersistedIds = persistedIds != null ? persistedIds.size() : 0;
+                        int deletedRows = 0;
+
+                        if (!repositoryPreviouslyIndexed) {
+                            // Brand-new repository: rollback only rows actually persisted by this failed job
+                            if (persistedIds != null && !persistedIds.isEmpty()) {
                                 try {
-                                    int deleted = repositoryManagementService.deleteVectorsByIds(persistedIds);
-                                    log.info("Rolled back {} dense vector(s) for failed streaming job '{}' in repository '{}'",
-                                            deleted, jobId, repoId);
+                                    deletedRows = repositoryManagementService.deleteVectorsByIds(persistedIds);
+                                    rollbackCompleted = true;
                                 } catch (Exception delEx) {
+                                    rollbackCompleted = false;
+                                    if (delEx != t) {
+                                        t.addSuppressed(delEx);
+                                    }
                                     log.error("Failed to clean up job dense vectors for '{}' on streaming failure: {}", repoId, delEx.getMessage());
                                 }
+                            } else {
+                                rollbackCompleted = true;
                             }
-                        } else if (useStagedVectorWrites) {
+                        } else {
+                            // Existing repository with staged G2 writes: discard only staged G2 rows, leaving G1 untouched
                             try {
-                                int discarded = repositoryManagementService.discardStagedVectors(repoId, stagedSparseGenId);
-                                log.info("Discarded {} staged dense vector(s) for failed streaming job '{}' in repository '{}'",
-                                        discarded, jobId, repoId);
+                                deletedRows = repositoryManagementService.discardStagedVectors(repoId, stagedSparseGenId);
+                                rollbackCompleted = true;
                             } catch (Exception discardEx) {
+                                rollbackCompleted = false;
                                 if (discardEx != t) {
                                     t.addSuppressed(discardEx);
                                 }
                                 log.error("Failed to discard staged dense vectors for '{}': {}", repoId, discardEx.getMessage());
                             }
-                        } else {
-                            // Previously indexed repository without staged vector promotion: preserve all pre-existing vectors!
-                            // Delete only IDs that were persisted by this job AND did not exist before this job.
-                            Set<String> newlyPersistedIds = new HashSet<>(embeddingQueue.getPersistedRecordIds(jobId));
-                            newlyPersistedIds.removeAll(preExistingVectorIds);
-                            if (!newlyPersistedIds.isEmpty()) {
-                                try {
-                                    int deleted = repositoryManagementService.deleteVectorsByIds(newlyPersistedIds);
-                                    log.info("Rolled back {} newly-added dense vector(s) for failed streaming job '{}' in previously-indexed repository '{}'",
-                                            deleted, jobId, repoId);
-                                } catch (Exception delEx) {
-                                    log.error("Failed to clean up newly added vectors for '{}': {}", repoId, delEx.getMessage());
-                                }
-                            } else {
-                                log.info("Preserving all pre-existing dense vectors for previously-indexed repository '{}' on streaming job failure",
-                                        repoId);
-                            }
+                        }
 
-                            // Restore generationId for pre-existing vectors that were overwritten by this failed job
-                            Set<String> overwrittenPreExistingIds = new HashSet<>(embeddingQueue.getPersistedRecordIds(jobId));
-                            overwrittenPreExistingIds.retainAll(preExistingVectorIds);
-                            if (!overwrittenPreExistingIds.isEmpty()) {
-                                try {
-                                    int retagged = repositoryManagementService.retagVectorGeneration(overwrittenPreExistingIds, previousActiveGen);
-                                    log.info("Retagged {} overwritten pre-existing dense vector(s) back to active generation '{}' for failed streaming job '{}' in repository '{}'",
-                                            retagged, previousActiveGen, jobId, repoId);
-                                } catch (Exception retagEx) {
-                                    log.warn("Failed to retag overwritten pre-existing vectors for '{}' on failure: {}", repoId, retagEx.getMessage());
-                                }
-                            }
+                        log.info("[STREAMING ROLLBACK] repo='{}' job='{}' submittedDocs={} cancelledRecords={} persistedRecords={} distinctPersistedIds={} deletedRows={} rollbackCompleted={}",
+                                repoId, jobId, summarySubmitted, summaryCancelled, summaryPersisted,
+                                distinctPersistedIds, deletedRows, rollbackCompleted);
+
+                        if (lookupSucceeded && jobRegistered) {
+                            surfaceInconsistentStatus(repoId, "Streaming indexing failed: " + t.getMessage(), t);
                         }
-                        if (lookupSucceeded) {
-                            String reason = "Streaming indexing failed: " + t.getMessage();
-                            try {
-                                repositoryManagementService.markRepositoryInconsistent(repoId, reason);
-                            } catch (Exception markEx) {
-                                log.error("Failed to mark repository '{}' inconsistent: {}", repoId, markEx.getMessage());
-                            }
-                        }
+                    } else {
+                        rollbackCompleted = true;
                     }
                 } else {
+                    rollbackCompleted = true;
                     log.warn("Post-publish step failed for streaming repository '{}'; retaining the published sparse generation and any pending dense promotion: {}",
                             repoId, t.getMessage());
                 }
 
             } catch (Exception rollbackEx) {
+                rollbackCompleted = false;
                 if (rollbackEx != t) {
                     t.addSuppressed(rollbackEx);
                 }
@@ -845,11 +876,20 @@ public class StreamingIndexingService {
             throw new RuntimeException("Large repository streaming pipeline failed", t);
         } finally {
             try {
-                shutdownAndAwaitTermination(executor);
+                boolean terminatedInFinally = shutdownAndAwaitTermination(executor);
+                if (indexingFailure != null) {
+                    producersTerminated = producersTerminated || terminatedInFinally;
+                }
             } finally {
                 interrupted |= Thread.interrupted();
                 try {
-                    embeddingQueue.cleanupJob(jobId);
+                    if (!jobRegistered || indexingFailure == null) {
+                        embeddingQueue.cleanupJob(jobId);
+                    } else if (producersTerminated && persistenceSettled && rollbackCompleted) {
+                        embeddingQueue.cleanupJob(jobId);
+                    } else {
+                        embeddingQueue.markJobUnresolvedFenced(jobId);
+                    }
                 } catch (RuntimeException cleanupEx) {
                     if (indexingFailure == null) {
                         throw cleanupEx;
@@ -857,13 +897,27 @@ public class StreamingIndexingService {
                     if (cleanupEx != indexingFailure) {
                         indexingFailure.addSuppressed(cleanupEx);
                     }
-                    log.error("Failed to clean up streaming job '{}': {}", jobId, cleanupEx.getMessage());
+                    log.error("Failed to finalize streaming job '{}' cleanup state: {}", jobId, cleanupEx.getMessage());
                 } finally {
                     if (interrupted) {
                         Thread.currentThread().interrupt();
                     }
                 }
             }
+        }
+    }
+
+    private void surfaceInconsistentStatus(String repoId, String reason, Throwable primaryFailure) {
+        if (repositoryManagementService == null) {
+            return;
+        }
+        try {
+            repositoryManagementService.markRepositoryInconsistent(repoId, reason);
+        } catch (Exception markEx) {
+            if (primaryFailure != null && markEx != primaryFailure) {
+                primaryFailure.addSuppressed(markEx);
+            }
+            log.error("Failed to mark repository '{}' inconsistent: {}", repoId, markEx.getMessage(), markEx);
         }
     }
 
@@ -893,7 +947,7 @@ public class StreamingIndexingService {
             int maxSubBatchSize,
             Semaphore semaphore,
             ExecutorService executor,
-            Set<CompletableFuture<Void>> inFlightFutures,
+            Set<Future<?>> inFlightFutures,
             AtomicReference<Throwable> firstFailureRef,
             BatchEmbeddingHelper helper,
             AtomicInteger totalSubmittedDocs,
@@ -993,28 +1047,48 @@ public class StreamingIndexingService {
                 checkFailure(firstFailureRef);
             }
 
-            CompletableFuture<Void> taskFuture = new CompletableFuture<>();
-            inFlightFutures.add(taskFuture);
+            final int capturedPass = passNumber;
+            final int capturedSubBatch = (i / maxSubBatchSize) + 1;
             final List<Document> finalStagedBatch = copiedSubBatch;
+            final AtomicReference<Future<?>> handleRef = new AtomicReference<>();
+            final boolean[] taskFinished = new boolean[]{false};
             try {
-                CompletableFuture.runAsync(() -> {
+                Future<?> handle = executor.submit(() -> {
                     try {
-                        helper.embedAndStage(repoId, jobId, finalStagedBatch);
+                        helper.embedAndStage(repoId, jobId, finalStagedBatch,
+                                new EmbeddingBatchContext(capturedPass, capturedSubBatch));
                         totalSubmittedDocs.addAndGet(finalStagedBatch.size());
                         totalBatchesDispatched.incrementAndGet();
-                        taskFuture.complete(null);
                     } catch (Throwable t) {
                         firstFailureRef.compareAndSet(null, t);
-                        taskFuture.completeExceptionally(t);
-                        throw t;
+                        log.error("[STREAMING WORKER FAILURE] repo='{}' job='{}' pass={} subBatch={} error={}",
+                                repoId, jobId, capturedPass, capturedSubBatch, t.getMessage());
+                        if (t instanceof RuntimeException re) {
+                            throw re;
+                        }
+                        if (t instanceof Error err) {
+                            throw err;
+                        }
+                        throw new RuntimeException(t);
                     } finally {
-                        inFlightFutures.remove(taskFuture);
+                        synchronized (handleRef) {
+                            taskFinished[0] = true;
+                            Future<?> tracked = handleRef.get();
+                            if (tracked != null) {
+                                inFlightFutures.remove(tracked);
+                            }
+                        }
                         semaphore.release();
                     }
-                }, executor);
+                });
+                synchronized (handleRef) {
+                    handleRef.set(handle);
+                    if (!taskFinished[0]) {
+                        inFlightFutures.add(handle);
+                    }
+                }
             } catch (Throwable submitEx) {
                 semaphore.release();
-                inFlightFutures.remove(taskFuture);
                 firstFailureRef.compareAndSet(null, submitEx);
                 throw submitEx;
             }
@@ -1106,9 +1180,9 @@ public class StreamingIndexingService {
         return false;
     }
 
-    private void shutdownAndAwaitTermination(ExecutorService executor) {
+    private boolean shutdownAndAwaitTermination(ExecutorService executor) {
         if (executor == null) {
-            return;
+            return true;
         }
         executor.shutdown();
         boolean interrupted = false;
@@ -1117,8 +1191,10 @@ public class StreamingIndexingService {
                 executor.shutdownNow();
                 if (!executor.awaitTermination(5, TimeUnit.SECONDS)) {
                     log.warn("Streaming executor workers did not terminate within bounded 10s timeout");
+                    return false;
                 }
             }
+            return executor.isTerminated();
         } catch (InterruptedException e) {
             interrupted = true;
             executor.shutdownNow();
@@ -1127,6 +1203,7 @@ public class StreamingIndexingService {
             } catch (InterruptedException ie) {
                 // bounded wait complete
             }
+            return executor.isTerminated();
         } finally {
             if (interrupted) {
                 Thread.currentThread().interrupt();

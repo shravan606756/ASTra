@@ -193,7 +193,7 @@ class RepositoryManagementServiceTransactionTest {
         LuceneGenerationStore store = mock(LuceneGenerationStore.class);
         RepositoryConcurrencyManager concurrencyManager = mock(RepositoryConcurrencyManager.class);
 
-        when(jdbcTemplate.update(eq("DELETE FROM vector_store WHERE metadata->>'repositoryId' = ?"), eq("repo@v1")))
+        when(jdbcTemplate.update(eq("DELETE FROM public.vector_store WHERE metadata->>'repositoryId' = ?"), eq("repo@v1")))
                 .thenReturn(10);
         when(jdbcTemplate.update(eq("DELETE FROM repository_statistics WHERE repository_id = ?"), eq("repo@v1")))
                 .thenReturn(1);
@@ -209,7 +209,7 @@ class RepositoryManagementServiceTransactionTest {
         verify(concurrencyManager).release("repo@v1");
 
         // Parameterized SQL updates executed for repo@v1
-        verify(jdbcTemplate).update("DELETE FROM vector_store WHERE metadata->>'repositoryId' = ?", "repo@v1");
+        verify(jdbcTemplate).update("DELETE FROM public.vector_store WHERE metadata->>'repositoryId' = ?", "repo@v1");
         verify(jdbcTemplate).update("DELETE FROM repository_statistics WHERE repository_id = ?", "repo@v1");
 
         // CRITICAL: LuceneGenerationStore must NEVER be called with the unsafe legacy ID
@@ -251,7 +251,7 @@ class RepositoryManagementServiceTransactionTest {
         int deleted = service.deleteVectorsByIds(java.util.List.of("uuid-1", "uuid-2"));
         assertEquals(2, deleted);
 
-        verify(jdbcTemplate).batchUpdate(eq("DELETE FROM vector_store WHERE id = ?::uuid"),
+        verify(jdbcTemplate).batchUpdate(eq("DELETE FROM public.vector_store WHERE id = ?::uuid"),
                 eq(java.util.List.of("uuid-1", "uuid-2")), eq(500), any());
     }
 
@@ -294,14 +294,14 @@ class RepositoryManagementServiceTransactionTest {
         RepositoryManagementServiceImpl service =
                 new RepositoryManagementServiceImpl(jdbcTemplate, concurrencyManager, store);
 
-        when(jdbcTemplate.query(eq("SELECT id::text FROM vector_store WHERE metadata->>'repositoryId' = ?"),
+        when(jdbcTemplate.query(eq("SELECT id::text FROM public.vector_store WHERE metadata->>'repositoryId' = ?"),
                 any(org.springframework.jdbc.core.RowMapper.class), eq("repo-success")))
                 .thenReturn(java.util.List.of("id-1", "id-2"));
 
         java.util.Set<String> ids = service.getRepositoryVectorIds("repo-success");
         assertEquals(java.util.Set.of("id-1", "id-2"), ids);
 
-        when(jdbcTemplate.query(eq("SELECT id::text FROM vector_store WHERE metadata->>'repositoryId' = ?"),
+        when(jdbcTemplate.query(eq("SELECT id::text FROM public.vector_store WHERE metadata->>'repositoryId' = ?"),
                 any(org.springframework.jdbc.core.RowMapper.class), eq("repo-fail")))
                 .thenThrow(new org.springframework.dao.CannotAcquireLockException("Database deadlock"));
 

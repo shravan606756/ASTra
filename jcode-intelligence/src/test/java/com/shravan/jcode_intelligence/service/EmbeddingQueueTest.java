@@ -1031,6 +1031,17 @@ class EmbeddingQueueTest {
         assertEquals(EmbeddingQueue.JobState.FAILED_FENCED, queue.getJobState(jobId));
         assertTrue(queue.isJobFailed(jobId), "Bounded failure tombstone must remain active after cleanupJob");
     }
+
+    @Test
+    @DisplayName("getUnresolvedFencedJobIds includes both active trackers and unresolved tombstones")
+    void testGetUnresolvedFencedJobIdsIncludesTombstones() {
+        queue.registerJob("job-active-unresolved", "repo-1");
+        queue.markJobUnresolvedFenced("job-active-unresolved");
+        queue.markJobUnresolvedFenced("job-tombstone-unresolved");
+
+        assertEquals(Set.of("job-active-unresolved", "job-tombstone-unresolved"),
+                queue.getUnresolvedFencedJobIds());
+    }
 }
 
 

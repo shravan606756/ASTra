@@ -647,13 +647,21 @@ public class EmbeddingQueue {
     }
 
     /**
-     * Returns all job IDs currently held in {@link JobState#UNRESOLVED_FENCED}.
+     * Returns all job IDs currently held in {@link JobState#UNRESOLVED_FENCED} across both
+     * active trackers and retained tombstones.
      */
     public Set<String> getUnresolvedFencedJobIds() {
-        Set<String> result = ConcurrentHashMap.newKeySet();
+        Set<String> result = new java.util.LinkedHashSet<>();
         for (JobTracker tracker : activeJobs.values()) {
             if (tracker.getState() == JobState.UNRESOLVED_FENCED) {
                 result.add(tracker.getJobId());
+            }
+        }
+        synchronized (tombstonedJobs) {
+            for (Map.Entry<String, JobState> entry : tombstonedJobs.entrySet()) {
+                if (entry.getValue() == JobState.UNRESOLVED_FENCED) {
+                    result.add(entry.getKey());
+                }
             }
         }
         return Collections.unmodifiableSet(result);
@@ -703,6 +711,9 @@ public class EmbeddingQueue {
         }
         JobTracker tracker = activeJobs.get(jobId);
         if (tracker == null) {
+            if (completedJobPersistedIds.containsKey(jobId) || tombstonedJobs.get(jobId) == JobState.SETTLED) {
+                return;
+            }
             if (failedJobs.contains(jobId) || failedJobCauses.containsKey(jobId)) {
                 throw new IllegalStateException("Job " + jobId + " tracker missing while marked failed; cannot verify persistence settlement");
             }

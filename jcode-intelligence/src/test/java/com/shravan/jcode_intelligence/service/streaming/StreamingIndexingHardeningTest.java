@@ -642,4 +642,67 @@ class StreamingIndexingHardeningTest {
             svcLogger.detachAppender(appender);
         }
     }
+
+    @Test
+    @DisplayName("20. Post-completion sparse publish failure preserves settlement proof, rolls back dense vectors, and cleans completed IDs without UNRESOLVED_FENCED")
+    void sparsePublishFailureAfterAwaitJobCompletionRollsBackAndCleansUp() throws Exception {
+        EmbeddingQueue realQueue = new EmbeddingQueue(new EmbeddingQueueConfig(20, 5, 1, 10, 1, 0, 10));
+        JdbcTemplate fakeJdbc = mock(JdbcTemplate.class);
+        when(fakeJdbc.batchUpdate(anyString(), any(BatchPreparedStatementSetter.class))).thenAnswer(inv -> {
+            BatchPreparedStatementSetter setter = inv.getArgument(1);
+            return new int[setter.getBatchSize()];
+        });
+        PgVectorBulkWriter writer = new PgVectorBulkWriter(
+                realQueue, fakeJdbc, new EmbeddingQueueConfig(20, 1, 1, 10, 1, 0, 10), new ObjectMapper());
+        writer.start();
+
+        try {
+            RepositoryManagementService repoMgmt = mock(RepositoryManagementService.class);
+            when(repoMgmt.getRepositoryVectorIds("repo-pub-fail")).thenReturn(Set.of());
+            when(repoMgmt.deleteVectorsByIds(anyCollection())).thenReturn(1);
+
+            LuceneGenerationStore failingSparse = mock(LuceneGenerationStore.class);
+            LuceneGenerationStore.StagingSession session = mock(LuceneGenerationStore.StagingSession.class);
+            when(session.getGenerationName()).thenReturn("gen_fail_pub");
+            when(failingSparse.stageGeneration("repo-pub-fail")).thenReturn(session);
+            doThrow(new java.io.IOException("disk full on publish")).when(failingSparse).publishGeneration(session);
+
+            Path f1 = tempDir.resolve("PubFailRealQueue.java");
+            when(parser.parse(List.of(f1))).thenReturn(List.of(chunk("pfrq-1", "class PubFailRealQueue {}")));
+
+            AtomicReference<String> jobRef = new AtomicReference<>();
+            BatchEmbeddingHelper helper = mock(BatchEmbeddingHelper.class);
+            doAnswer(inv -> {
+                String jobId = inv.getArgument(1);
+                jobRef.set(jobId);
+                List<Document> docs = inv.getArgument(2);
+                EmbeddedRecord r = new EmbeddedRecord(docs.get(0).getId(), jobId, "repo-pub-fail",
+                        docs.get(0).getText(), docs.get(0).getMetadata(), new float[]{0.4f}, new CompletableFuture<>());
+                realQueue.submitAll(List.of(r));
+                return List.of(r);
+            }).when(helper).embedAndStage(eq("repo-pub-fail"), anyString(), anyList(), any(EmbeddingBatchContext.class));
+
+            StreamingIndexingService svc = new StreamingIndexingService(
+                    parser, converter, budgetValidator, summaryGenerator,
+                    largeRepoConfig, chunkingConfig, realQueue, modelProvider,
+                    repoMgmt, helper, null, failingSparse);
+
+            RuntimeException ex = assertThrows(RuntimeException.class,
+                    () -> svc.index("repo-pub-fail", List.of(f1)));
+            assertTrue(ex.getMessage().contains("Sparse publish failed"));
+
+            String jobId = jobRef.get();
+            assertNotNull(jobId);
+            verify(repoMgmt).deleteVectorsByIds(argThat(ids -> ids.size() == 1));
+            verify(repoMgmt).markRepositoryInconsistent(eq("repo-pub-fail"), anyString());
+            assertTrue(realQueue.getUnresolvedFencedJobIds().isEmpty(),
+                    "Settled job must not be left in UNRESOLVED_FENCED: " + realQueue.getUnresolvedFencedJobIds());
+            assertEquals(EmbeddingQueue.JobState.FAILED_FENCED, realQueue.getJobState(jobId));
+            assertTrue(realQueue.getPersistedRecordIds(jobId).isEmpty(),
+                    "completedJobPersistedIds snapshot must be cleaned up after rollback");
+            assertEquals(0, realQueue.getActiveJobCount());
+        } finally {
+            writer.stop();
+        }
+    }
 }

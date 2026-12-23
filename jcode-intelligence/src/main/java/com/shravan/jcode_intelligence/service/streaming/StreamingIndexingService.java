@@ -482,7 +482,9 @@ public class StreamingIndexingService {
         boolean lookupSucceeded = false;
         boolean producersTerminated = false;
         boolean persistenceSettled = false;
+        boolean denseCompletionConfirmed = false;
         boolean rollbackCompleted = false;
+        Set<String> completedPersistedIds = Collections.emptySet();
         Set<String> newTargetVectorIds = ConcurrentHashMap.newKeySet();
 
         PackageSummaryGenerator.Accumulator packageAccumulator = packageSummaryGenerator.createAccumulator();
@@ -614,6 +616,8 @@ public class StreamingIndexingService {
             if (persistedRecordIds == null) {
                 persistedRecordIds = Collections.emptySet();
             }
+            denseCompletionConfirmed = true;
+            completedPersistedIds = Set.copyOf(persistedRecordIds);
 
             // Record pending promotion before publishing CURRENT, including empty generations.
             if (useStagedVectorWrites) {
@@ -739,8 +743,8 @@ public class StreamingIndexingService {
                 producersTerminated = shutdownAndAwaitTermination(executor);
                 interrupted |= Thread.interrupted();
 
-                // Step 3: PERSISTENCE_SETTLED (await writer drain / cancellation settlement)
-                if (!jobRegistered) {
+                // Step 3: PERSISTENCE_SETTLED (preserve awaitJobCompletion proof or await writer settlement)
+                if (!jobRegistered || denseCompletionConfirmed) {
                     persistenceSettled = true;
                 } else {
                     try {
@@ -798,15 +802,17 @@ public class StreamingIndexingService {
                         EmbeddingQueue.JobSettlementSummary summary = jobRegistered
                                 ? embeddingQueue.getJobSummary(jobId)
                                 : null;
+                        Set<String> persistedIds = (denseCompletionConfirmed && !completedPersistedIds.isEmpty())
+                                ? completedPersistedIds
+                                : (jobRegistered ? embeddingQueue.getPersistedRecordIds(jobId) : Collections.emptySet());
+                        int distinctPersistedIds = persistedIds != null ? persistedIds.size() : 0;
                         int summarySubmitted = summary != null
                                 ? Math.max(totalSubmittedDocs.get(), summary.submittedCount())
                                 : totalSubmittedDocs.get();
                         int summaryCancelled = summary != null ? summary.cancelledCount() : 0;
-                        int summaryPersisted = summary != null ? summary.persistedCount() : 0;
-                        Set<String> persistedIds = jobRegistered
-                                ? embeddingQueue.getPersistedRecordIds(jobId)
-                                : Collections.emptySet();
-                        int distinctPersistedIds = persistedIds != null ? persistedIds.size() : 0;
+                        int summaryPersisted = summary != null && summary.persistedCount() > 0
+                                ? summary.persistedCount()
+                                : distinctPersistedIds;
                         int deletedRows = 0;
 
                         if (!repositoryPreviouslyIndexed) {

@@ -12,7 +12,10 @@ import com.shravan.jcode_intelligence.service.enrichment.StructuralEnrichmentSer
 import com.shravan.jcode_intelligence.parser.CallSiteExtractor;
 import com.shravan.jcode_intelligence.sparse.store.CallSiteIndexStore;
 import com.shravan.jcode_intelligence.config.ChunkingConfig;
+import com.shravan.jcode_intelligence.config.EmbeddingBudgetConfig;
 import com.shravan.jcode_intelligence.converter.DocumentConverter;
+import com.shravan.jcode_intelligence.parser.CharBasedBudgetEstimator;
+import com.shravan.jcode_intelligence.parser.spi.ChunkBudgetEstimator;
 import com.shravan.jcode_intelligence.model.CodeChunk;
 import com.shravan.jcode_intelligence.model.IndexingStatistics;
 import com.shravan.jcode_intelligence.parser.EmbeddingBudgetValidator;
@@ -612,6 +615,15 @@ public class IndexingServiceImpl implements IndexingService {
         // [STEP 3] Convert to Spring AI Document objects
         log.info("[STEP 3] Converting {} CodeChunks to Spring AI Documents...", allChunks.size());
         List<Document> documents = converter.convert(allChunks);
+        ChunkBudgetEstimator estimator = (budgetValidator != null) ? budgetValidator.getBudgetEstimator() : null;
+        if (estimator != null && shouldRefragmentOnOverflow(estimator)) {
+            int beforeCount = documents.size();
+            documents = DocumentConverter.refragmentOversizedDocuments(documents, estimator);
+            if (documents.size() != beforeCount) {
+                log.info("[STEP 3 PRE-STAGING REFRAGMENT] Refragmented oversized documents: {} -> {} document(s)",
+                        beforeCount, documents.size());
+            }
+        }
         log.info("[STEP 3 COMPLETE] Converted {} Document(s)", documents.size());
 
         // [STEP 4] Pre-embedding budget validation and observability audit
@@ -1296,5 +1308,13 @@ public class IndexingServiceImpl implements IndexingService {
         }
         String trimmed = value.trim();
         return trimmed.isEmpty() ? null : trimmed;
+    }
+
+    private static boolean shouldRefragmentOnOverflow(ChunkBudgetEstimator estimator) {
+        if (estimator instanceof CharBasedBudgetEstimator cbe && cbe.getEmbeddingBudgetConfig() != null) {
+            return cbe.getEmbeddingBudgetConfig().getContextOverflowPolicy()
+                    == EmbeddingBudgetConfig.ContextOverflowPolicy.REFRAGMENT;
+        }
+        return true;
     }
 }

@@ -7,35 +7,68 @@ import org.springframework.context.annotation.Configuration;
 /**
  * Configuration for the large-repository streaming indexing pipeline.
  *
- * <p>Controls the batch size of chunks accumulated and processed per streaming wave
- * when indexing repositories classified as LARGE, as well as the safety headroom threshold
- * for early memory pressure flushes.
- *
- * <p><strong>Key Properties:</strong>
- * <ul>
- *   <li>{@code astra.indexing.large-repo.batch-size}: Base floor for dynamic wave chunk sizing
- *       (default: 2000). On machines with ample heap, the pass threshold expands dynamically
- *       above this base floor; on constrained machines (or unit tests), this base floor is respected.</li>
- *   <li>{@code astra.indexing.large-repo.safety-headroom-fraction}: Fraction of max heap below which
- *       an early emergency flush of any non-empty chunk buffer is triggered (default: 0.25, i.e. 25%).</li>
- * </ul>
+ * <p>Controls the base and maximum chunk pass sizing for streaming waves when indexing
+ * repositories classified as LARGE, as well as the memory-pressure hysteresis thresholds
+ * and flush cooldown intervals.
  */
 @Configuration
 public class LargeRepoIndexingConfig {
 
     /**
-     * Chunk batch size accumulated and processed per streaming wave in the LARGE repository pipeline.
+     * Base chunk batch size accumulated per streaming wave in the LARGE repository pipeline.
      * Default is 2000 chunks.
      */
     @Value("${astra.indexing.large-repo.batch-size:2000}")
     private int batchSize = 2000;
 
     /**
-     * Safety headroom fraction of max heap below which an early streaming pass flush is triggered.
-     * Default is 0.25 (triggers when unallocated heap dips below 25% of max heap).
+     * Hard upper cap on dynamically calculated streaming pass size in chunks.
+     * Prevents multi-gigabyte heaps from buffering tens of thousands of chunks in one wave.
+     */
+    @Value("${astra.indexing.large-repo.max-pass-chunks:4000}")
+    private int maxPassChunks = 4000;
+
+    /**
+     * Legacy/baseline safety headroom fraction of max heap for memory relief flushes (0.25 default in code).
      */
     @Value("${astra.indexing.large-repo.safety-headroom-fraction:0.25}")
     private double safetyHeadroomFraction = 0.25;
+
+    /**
+     * Fraction of max heap below which moderate memory pressure mode is entered.
+     */
+    @Value("${astra.indexing.large-repo.enter-pressure-headroom-fraction:0.35}")
+    private double enterPressureHeadroomFraction = 0.35;
+
+    /**
+     * Fraction of max heap above which moderate memory pressure mode is exited (hysteresis band).
+     */
+    @Value("${astra.indexing.large-repo.exit-pressure-headroom-fraction:0.45}")
+    private double exitPressureHeadroomFraction = 0.45;
+
+    /**
+     * Fraction of max heap below which critical memory pressure overrides batch floors and cooldowns.
+     */
+    @Value("${astra.indexing.large-repo.critical-pressure-headroom-fraction:0.10}")
+    private double criticalPressureHeadroomFraction = 0.10;
+
+    /**
+     * Minimum buffered chunk floor required before flushing under moderate pressure.
+     */
+    @Value("${astra.indexing.large-repo.min-pressure-flush-chunks:100}")
+    private int minPressureFlushChunks = 100;
+
+    /**
+     * Minimum elapsed milliseconds between consecutive moderate-pressure flushes.
+     */
+    @Value("${astra.indexing.large-repo.pressure-flush-cooldown-ms:2000}")
+    private long pressureFlushCooldownMs = 2000L;
+
+    /**
+     * Minimum elapsed milliseconds between rate-limited memory-pressure WARN log lines.
+     */
+    @Value("${astra.indexing.large-repo.pressure-log-cooldown-ms:5000}")
+    private long pressureLogCooldownMs = 5000L;
 
     public LargeRepoIndexingConfig() {
     }
@@ -56,27 +89,56 @@ public class LargeRepoIndexingConfig {
             throw new IllegalArgumentException(
                     "astra.indexing.large-repo.batch-size must be positive, got: " + batchSize);
         }
+        if (maxPassChunks <= 0) {
+            throw new IllegalArgumentException(
+                    "astra.indexing.large-repo.max-pass-chunks must be positive, got: " + maxPassChunks);
+        }
         if (Double.isNaN(safetyHeadroomFraction) || safetyHeadroomFraction <= 0.0 || safetyHeadroomFraction >= 1.0) {
             throw new IllegalArgumentException(
                     "astra.indexing.large-repo.safety-headroom-fraction must be in (0, 1), got: " + safetyHeadroomFraction);
         }
+        if (Double.isNaN(criticalPressureHeadroomFraction)
+                || criticalPressureHeadroomFraction <= 0.0
+                || criticalPressureHeadroomFraction >= 1.0) {
+            throw new IllegalArgumentException(
+                    "astra.indexing.large-repo.critical-pressure-headroom-fraction must be in (0, 1), got: "
+                            + criticalPressureHeadroomFraction);
+        }
+        if (Double.isNaN(enterPressureHeadroomFraction)
+                || enterPressureHeadroomFraction <= criticalPressureHeadroomFraction
+                || enterPressureHeadroomFraction >= 1.0) {
+            throw new IllegalArgumentException(
+                    "astra.indexing.large-repo.enter-pressure-headroom-fraction must be in (critical, 1), got: "
+                            + enterPressureHeadroomFraction);
+        }
+        if (Double.isNaN(exitPressureHeadroomFraction)
+                || exitPressureHeadroomFraction < enterPressureHeadroomFraction
+                || exitPressureHeadroomFraction >= 1.0) {
+            throw new IllegalArgumentException(
+                    "astra.indexing.large-repo.exit-pressure-headroom-fraction must be in [enter, 1), got: "
+                            + exitPressureHeadroomFraction);
+        }
+        if (minPressureFlushChunks <= 0) {
+            throw new IllegalArgumentException(
+                    "astra.indexing.large-repo.min-pressure-flush-chunks must be positive, got: "
+                            + minPressureFlushChunks);
+        }
+        if (pressureFlushCooldownMs < 0) {
+            throw new IllegalArgumentException(
+                    "astra.indexing.large-repo.pressure-flush-cooldown-ms must be non-negative, got: "
+                            + pressureFlushCooldownMs);
+        }
+        if (pressureLogCooldownMs < 0) {
+            throw new IllegalArgumentException(
+                    "astra.indexing.large-repo.pressure-log-cooldown-ms must be non-negative, got: "
+                            + pressureLogCooldownMs);
+        }
     }
 
-    /**
-     * Returns the configured base chunk batch size for large repository indexing waves.
-     *
-     * @return base chunk batch size
-     */
     public int getBatchSize() {
         return batchSize;
     }
 
-    /**
-     * Updates the base chunk batch size with pre-assignment validation.
-     *
-     * @param batchSize must be a strictly positive integer (> 0)
-     * @throws IllegalArgumentException if batchSize is non-positive
-     */
     public void setBatchSize(int batchSize) {
         if (batchSize <= 0) {
             throw new IllegalArgumentException(
@@ -85,26 +147,111 @@ public class LargeRepoIndexingConfig {
         this.batchSize = batchSize;
     }
 
-    /**
-     * Returns the safety headroom fraction of max heap for memory relief flushes.
-     *
-     * @return safety headroom fraction in range (0.0, 1.0)
-     */
+    public int getMaxPassChunks() {
+        return maxPassChunks;
+    }
+
+    public void setMaxPassChunks(int maxPassChunks) {
+        if (maxPassChunks <= 0) {
+            throw new IllegalArgumentException(
+                    "astra.indexing.large-repo.max-pass-chunks must be positive, got: " + maxPassChunks);
+        }
+        this.maxPassChunks = maxPassChunks;
+    }
+
     public double getSafetyHeadroomFraction() {
         return safetyHeadroomFraction;
     }
 
-    /**
-     * Updates the safety headroom fraction with pre-assignment validation.
-     *
-     * @param safetyHeadroomFraction must be strictly between 0.0 and 1.0 (exclusive) and not NaN
-     * @throws IllegalArgumentException if fraction is out of bounds or NaN
-     */
     public void setSafetyHeadroomFraction(double safetyHeadroomFraction) {
         if (Double.isNaN(safetyHeadroomFraction) || safetyHeadroomFraction <= 0.0 || safetyHeadroomFraction >= 1.0) {
             throw new IllegalArgumentException(
                     "astra.indexing.large-repo.safety-headroom-fraction must be in (0, 1), got: " + safetyHeadroomFraction);
         }
         this.safetyHeadroomFraction = safetyHeadroomFraction;
+    }
+
+    public double getEnterPressureHeadroomFraction() {
+        return enterPressureHeadroomFraction;
+    }
+
+    public void setEnterPressureHeadroomFraction(double enterPressureHeadroomFraction) {
+        if (Double.isNaN(enterPressureHeadroomFraction)
+                || enterPressureHeadroomFraction <= 0.0
+                || enterPressureHeadroomFraction >= 1.0) {
+            throw new IllegalArgumentException(
+                    "astra.indexing.large-repo.enter-pressure-headroom-fraction must be in (0, 1), got: "
+                            + enterPressureHeadroomFraction);
+        }
+        this.enterPressureHeadroomFraction = enterPressureHeadroomFraction;
+    }
+
+    public double getExitPressureHeadroomFraction() {
+        return exitPressureHeadroomFraction;
+    }
+
+    public void setExitPressureHeadroomFraction(double exitPressureHeadroomFraction) {
+        if (Double.isNaN(exitPressureHeadroomFraction)
+                || exitPressureHeadroomFraction <= 0.0
+                || exitPressureHeadroomFraction >= 1.0) {
+            throw new IllegalArgumentException(
+                    "astra.indexing.large-repo.exit-pressure-headroom-fraction must be in (0, 1), got: "
+                            + exitPressureHeadroomFraction);
+        }
+        this.exitPressureHeadroomFraction = exitPressureHeadroomFraction;
+    }
+
+    public double getCriticalPressureHeadroomFraction() {
+        return criticalPressureHeadroomFraction;
+    }
+
+    public void setCriticalPressureHeadroomFraction(double criticalPressureHeadroomFraction) {
+        if (Double.isNaN(criticalPressureHeadroomFraction)
+                || criticalPressureHeadroomFraction <= 0.0
+                || criticalPressureHeadroomFraction >= 1.0) {
+            throw new IllegalArgumentException(
+                    "astra.indexing.large-repo.critical-pressure-headroom-fraction must be in (0, 1), got: "
+                            + criticalPressureHeadroomFraction);
+        }
+        this.criticalPressureHeadroomFraction = criticalPressureHeadroomFraction;
+    }
+
+    public int getMinPressureFlushChunks() {
+        return minPressureFlushChunks;
+    }
+
+    public void setMinPressureFlushChunks(int minPressureFlushChunks) {
+        if (minPressureFlushChunks <= 0) {
+            throw new IllegalArgumentException(
+                    "astra.indexing.large-repo.min-pressure-flush-chunks must be positive, got: "
+                            + minPressureFlushChunks);
+        }
+        this.minPressureFlushChunks = minPressureFlushChunks;
+    }
+
+    public long getPressureFlushCooldownMs() {
+        return pressureFlushCooldownMs;
+    }
+
+    public void setPressureFlushCooldownMs(long pressureFlushCooldownMs) {
+        if (pressureFlushCooldownMs < 0) {
+            throw new IllegalArgumentException(
+                    "astra.indexing.large-repo.pressure-flush-cooldown-ms must be non-negative, got: "
+                            + pressureFlushCooldownMs);
+        }
+        this.pressureFlushCooldownMs = pressureFlushCooldownMs;
+    }
+
+    public long getPressureLogCooldownMs() {
+        return pressureLogCooldownMs;
+    }
+
+    public void setPressureLogCooldownMs(long pressureLogCooldownMs) {
+        if (pressureLogCooldownMs < 0) {
+            throw new IllegalArgumentException(
+                    "astra.indexing.large-repo.pressure-log-cooldown-ms must be non-negative, got: "
+                            + pressureLogCooldownMs);
+        }
+        this.pressureLogCooldownMs = pressureLogCooldownMs;
     }
 }

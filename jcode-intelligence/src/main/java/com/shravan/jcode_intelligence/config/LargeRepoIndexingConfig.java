@@ -70,8 +70,15 @@ public class LargeRepoIndexingConfig {
     /**
      * Fraction of max heap below which critical memory pressure overrides batch floors and cooldowns.
      */
-    @Value("${astra.indexing.large-repo.critical-pressure-headroom-fraction:0.10}")
     private double criticalPressureHeadroomFraction = 0.10;
+    private boolean criticalPressureHeadroomFractionConfigured;
+
+    @Value("${astra.indexing.large-repo.critical-pressure-headroom-fraction:#{null}}")
+    void configureCriticalPressureHeadroomFraction(Double value) {
+        if (value != null) {
+            setCriticalPressureHeadroomFraction(value);
+        }
+    }
 
     /**
      * Minimum buffered chunk floor required before flushing under moderate pressure.
@@ -120,26 +127,29 @@ public class LargeRepoIndexingConfig {
             throw new IllegalArgumentException(
                     "astra.indexing.large-repo.safety-headroom-fraction must be in (0, 1), got: " + safetyHeadroomFraction);
         }
-        if (Double.isNaN(criticalPressureHeadroomFraction)
-                || criticalPressureHeadroomFraction <= 0.0
-                || criticalPressureHeadroomFraction >= 1.0) {
+        double effectiveCritical = getCriticalPressureHeadroomFraction();
+        double effectiveEnter = getEnterPressureHeadroomFraction();
+        double effectiveExit = getExitPressureHeadroomFraction();
+        if (Double.isNaN(effectiveCritical)
+                || effectiveCritical <= 0.0
+                || effectiveCritical >= 1.0) {
             throw new IllegalArgumentException(
                     "astra.indexing.large-repo.critical-pressure-headroom-fraction must be in (0, 1), got: "
-                            + criticalPressureHeadroomFraction);
+                            + effectiveCritical);
         }
-        if (Double.isNaN(getEnterPressureHeadroomFraction())
-                || getEnterPressureHeadroomFraction() <= criticalPressureHeadroomFraction
-                || getEnterPressureHeadroomFraction() >= 1.0) {
+        if (Double.isNaN(effectiveEnter)
+                || effectiveEnter <= effectiveCritical
+                || effectiveEnter >= 1.0) {
             throw new IllegalArgumentException(
                     "astra.indexing.large-repo.enter-pressure-headroom-fraction must be in (critical, 1), got: "
-                            + getEnterPressureHeadroomFraction());
+                            + effectiveEnter);
         }
-        if (Double.isNaN(getExitPressureHeadroomFraction())
-                || getExitPressureHeadroomFraction() < getEnterPressureHeadroomFraction()
-                || getExitPressureHeadroomFraction() >= 1.0) {
+        if (Double.isNaN(effectiveExit)
+                || effectiveExit < effectiveEnter
+                || effectiveExit >= 1.0) {
             throw new IllegalArgumentException(
                     "astra.indexing.large-repo.exit-pressure-headroom-fraction must be in [enter, 1), got: "
-                            + getExitPressureHeadroomFraction());
+                            + effectiveExit);
         }
         if (minPressureFlushChunks <= 0) {
             throw new IllegalArgumentException(
@@ -213,9 +223,12 @@ public class LargeRepoIndexingConfig {
     }
 
     public double getExitPressureHeadroomFraction() {
-        return safetyHeadroomFractionConfigured && !enterPressureHeadroomFractionConfigured
-                && !exitPressureHeadroomFractionConfigured
-                ? Math.min(0.95, getEnterPressureHeadroomFraction() + 0.10) : exitPressureHeadroomFraction;
+        if (safetyHeadroomFractionConfigured && !enterPressureHeadroomFractionConfigured
+                && !exitPressureHeadroomFractionConfigured) {
+            double effectiveEnter = getEnterPressureHeadroomFraction();
+            return effectiveEnter + Math.min(0.10, (1.0 - effectiveEnter) * 0.5);
+        }
+        return exitPressureHeadroomFraction;
     }
 
     public void setExitPressureHeadroomFraction(double exitPressureHeadroomFraction) {
@@ -231,6 +244,13 @@ public class LargeRepoIndexingConfig {
     }
 
     public double getCriticalPressureHeadroomFraction() {
+        if (safetyHeadroomFractionConfigured && !enterPressureHeadroomFractionConfigured
+                && !criticalPressureHeadroomFractionConfigured) {
+            double effectiveEnter = getEnterPressureHeadroomFraction();
+            if (criticalPressureHeadroomFraction >= effectiveEnter) {
+                return Math.min(criticalPressureHeadroomFraction, effectiveEnter * 0.5);
+            }
+        }
         return criticalPressureHeadroomFraction;
     }
 
@@ -243,6 +263,7 @@ public class LargeRepoIndexingConfig {
                             + criticalPressureHeadroomFraction);
         }
         this.criticalPressureHeadroomFraction = criticalPressureHeadroomFraction;
+        this.criticalPressureHeadroomFractionConfigured = true;
     }
 
     public int getMinPressureFlushChunks() {

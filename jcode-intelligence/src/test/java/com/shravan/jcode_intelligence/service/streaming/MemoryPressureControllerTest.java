@@ -3,6 +3,8 @@ package com.shravan.jcode_intelligence.service.streaming;
 import com.shravan.jcode_intelligence.config.LargeRepoIndexingConfig;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 
 import java.time.Clock;
@@ -57,6 +59,58 @@ class MemoryPressureControllerTest {
         assertEquals(0.60, config.getExitPressureHeadroomFraction(), 0.0001);
         config.setEnterPressureHeadroomFraction(0.35);
         assertEquals(0.35, config.getEnterPressureHeadroomFraction(), 0.0001);
+    }
+
+    @ParameterizedTest
+    @ValueSource(doubles = {0.10, 0.50, 0.98})
+    @DisplayName("Legacy-only safetyHeadroomFraction produces strictly ordered 0 < critical < enter < exit < 1")
+    void legacyOnlySafetyHeadroomDerivesCoherentOrderedThresholds(double legacyHeadroom) {
+        LargeRepoIndexingConfig viaSetter = new LargeRepoIndexingConfig();
+        viaSetter.setSafetyHeadroomFraction(legacyHeadroom);
+        viaSetter.validate();
+
+        double critical = viaSetter.getCriticalPressureHeadroomFraction();
+        double enter = viaSetter.getEnterPressureHeadroomFraction();
+        double exit = viaSetter.getExitPressureHeadroomFraction();
+        assertTrue(0.0 < critical && critical < enter && enter < exit && exit < 1.0,
+                String.format("Expected 0 < critical (%s) < enter (%s) < exit (%s) < 1", critical, enter, exit));
+        assertEquals(legacyHeadroom, enter, 1e-9);
+
+        LargeRepoIndexingConfig viaCtor = new LargeRepoIndexingConfig(2000, legacyHeadroom);
+        assertEquals(enter, viaCtor.getEnterPressureHeadroomFraction(), 1e-9);
+        assertEquals(exit, viaCtor.getExitPressureHeadroomFraction(), 1e-9);
+        assertEquals(critical, viaCtor.getCriticalPressureHeadroomFraction(), 1e-9);
+
+        new ApplicationContextRunner()
+                .withUserConfiguration(LargeRepoIndexingConfig.class)
+                .withPropertyValues("astra.indexing.large-repo.safety-headroom-fraction=" + legacyHeadroom)
+                .run(context -> {
+                    assertNull(context.getStartupFailure());
+                    LargeRepoIndexingConfig bound = context.getBean(LargeRepoIndexingConfig.class);
+                    assertEquals(legacyHeadroom, bound.getEnterPressureHeadroomFraction(), 1e-9);
+                    assertTrue(bound.getCriticalPressureHeadroomFraction() < bound.getEnterPressureHeadroomFraction());
+                    assertTrue(bound.getExitPressureHeadroomFraction() > bound.getEnterPressureHeadroomFraction());
+                    assertTrue(bound.getExitPressureHeadroomFraction() < 1.0);
+                });
+    }
+
+    @Test
+    @DisplayName("Explicitly configured conflicting enter/exit/critical thresholds still fail strict validation")
+    void explicitConflictingReplacementThresholdsFailValidation() {
+        LargeRepoIndexingConfig enterNotAboveCritical = new LargeRepoIndexingConfig();
+        enterNotAboveCritical.setCriticalPressureHeadroomFraction(0.30);
+        enterNotAboveCritical.setEnterPressureHeadroomFraction(0.25);
+        assertThrows(IllegalArgumentException.class, enterNotAboveCritical::validate);
+
+        LargeRepoIndexingConfig exitBelowEnter = new LargeRepoIndexingConfig();
+        exitBelowEnter.setEnterPressureHeadroomFraction(0.50);
+        exitBelowEnter.setExitPressureHeadroomFraction(0.45);
+        assertThrows(IllegalArgumentException.class, exitBelowEnter::validate);
+
+        LargeRepoIndexingConfig legacyPlusConflictingCritical = new LargeRepoIndexingConfig();
+        legacyPlusConflictingCritical.setSafetyHeadroomFraction(0.20);
+        legacyPlusConflictingCritical.setCriticalPressureHeadroomFraction(0.20);
+        assertThrows(IllegalArgumentException.class, legacyPlusConflictingCritical::validate);
     }
 
     @Test

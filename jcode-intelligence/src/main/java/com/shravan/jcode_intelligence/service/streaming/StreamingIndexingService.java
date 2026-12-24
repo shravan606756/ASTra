@@ -1050,7 +1050,7 @@ public class StreamingIndexingService {
         Iterator<Document> converted = Collections.emptyIterator();
         Iterator<Document> pending = Collections.emptyIterator();
 
-        while (true) {
+        while (pending.hasNext() || converted.hasNext() || chunks.hasNext()) {
             checkFailure(firstFailureRef);
             // Acquire worker permit BEFORE preparing documents so slow providers apply backpressure
             try {
@@ -1085,7 +1085,7 @@ public class StreamingIndexingService {
                     }
                 }
                 if (docs.isEmpty()) {
-                    break;
+                    continue;
                 }
                 if (auditAccumulator != null) {
                     budgetValidator.validate(docs, auditAccumulator);

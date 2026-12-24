@@ -1,6 +1,10 @@
 package com.shravan.jcode_intelligence.service.streaming;
 
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.AppenderBase;
 import com.github.javaparser.JavaParser;
+import org.slf4j.LoggerFactory;
 import com.shravan.jcode_intelligence.config.ChunkingConfig;
 import com.shravan.jcode_intelligence.config.EmbeddingBudgetConfig;
 import com.shravan.jcode_intelligence.config.EmbeddingQueueConfig;
@@ -310,6 +314,102 @@ class StreamingIndexingServicePressureTest {
             drainStop.set(true);
             drainerFuture.cancel(true);
             drainerPool.shutdownNow();
+        }
+    }
+
+    @Test
+    @DisplayName("Single-worker final batch exits flushChunkSlice immediately without waiting for an unused permit")
+    @SuppressWarnings("unchecked")
+    void singleWorkerFinalBatchExitsFlushWithoutWaitingForUnusedPermit() throws Exception {
+        Path f1 = tempDir.resolve("SingleWorkerFinal.java");
+        Files.writeString(f1, """
+                public class SingleWorkerFinal {
+                    public void work() {}
+                }
+                """); // default package (0 package summaries), 2 chunks total -> single pass of 2 docs
+
+        CountDownLatch workerEnteredEmbed = new CountDownLatch(1);
+        CountDownLatch releaseWorker = new CountDownLatch(1);
+        CountDownLatch flushCompletedAndReachedAwaitWorkers = new CountDownLatch(1);
+
+        EmbeddingModel blockingModel = mock(EmbeddingModel.class);
+        when(blockingModel.embed(anyList())).thenAnswer(inv -> {
+            workerEnteredEmbed.countDown();
+            assertTrue(releaseWorker.await(10, TimeUnit.SECONDS));
+            List<String> texts = inv.getArgument(0);
+            List<float[]> embs = new ArrayList<>(texts.size());
+            for (int i = 0; i < texts.size(); i++) {
+                embs.add(new float[]{0.2f, 0.3f});
+            }
+            return embs;
+        });
+        ObjectProvider<EmbeddingModel> provider = mock(ObjectProvider.class);
+        when(provider.getIfAvailable()).thenReturn(blockingModel);
+
+        EmbeddingQueue queue = new EmbeddingQueue(new EmbeddingQueueConfig(100, 10, 2, 50, 1, 1, 10));
+        AtomicBoolean drainStop = new AtomicBoolean(false);
+        ExecutorService drainerPool = Executors.newSingleThreadExecutor();
+        Future<?> drainerFuture = drainerPool.submit(() -> {
+            while (!drainStop.get() && !Thread.currentThread().isInterrupted()) {
+                try {
+                    List<EmbeddedRecord> batch = queue.drainBatch(10, 25);
+                    for (EmbeddedRecord r : batch) {
+                        queue.recordPersisted(r);
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+        });
+
+        Logger streamingLogger = (Logger) LoggerFactory.getLogger(StreamingIndexingService.class);
+        AppenderBase<ILoggingEvent> awaitAppender = new AppenderBase<>() {
+            @Override
+            protected void append(ILoggingEvent eventObject) {
+                if (eventObject.getFormattedMessage().contains("[STREAMING STAGE - AWAIT WORKERS]")) {
+                    flushCompletedAndReachedAwaitWorkers.countDown();
+                }
+            }
+        };
+        awaitAppender.start();
+        streamingLogger.addAppender(awaitAppender);
+
+        ChunkingConfig chunkConfig = new ChunkingConfig() {
+            @Override
+            public int getBatchSize() {
+                return 2;
+            }
+
+            @Override
+            public int getMaxParallelWorkers() {
+                return 1;
+            }
+        };
+
+        ExecutorService runner = Executors.newSingleThreadExecutor();
+        try {
+            StreamingIndexingService service = new StreamingIndexingService(
+                    realParser, new DocumentConverter(), realBudgetValidator, realSummaryGenerator,
+                    new LargeRepoIndexingConfig(2), chunkConfig, queue, provider, mockRepoMgmtService, null);
+
+            Future<Integer> indexingFuture = runner.submit(() -> service.index("repo-single-worker", List.of(f1)));
+
+            assertTrue(workerEnteredEmbed.await(10, TimeUnit.SECONDS),
+                    "Single worker must enter embed() for the final batch");
+            assertTrue(flushCompletedAndReachedAwaitWorkers.await(5, TimeUnit.SECONDS),
+                    "flushChunkSlice() must return immediately after final batch dispatch while single worker still holds permit");
+
+            releaseWorker.countDown();
+            assertEquals(2, indexingFuture.get(10, TimeUnit.SECONDS));
+        } finally {
+            releaseWorker.countDown();
+            streamingLogger.detachAppender(awaitAppender);
+            awaitAppender.stop();
+            drainStop.set(true);
+            drainerFuture.cancel(true);
+            drainerPool.shutdownNow();
+            runner.shutdownNow();
         }
     }
 }

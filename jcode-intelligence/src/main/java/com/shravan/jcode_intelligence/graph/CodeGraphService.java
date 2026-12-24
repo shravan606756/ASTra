@@ -1141,7 +1141,7 @@ public class CodeGraphService {
                 }
                 appendStage2InvocationsLocked(session, obs.invocations());
             }
-        } catch (Exception | StackOverflowError | LinkageError e) {
+        } catch (Exception | LinkageError e) {
             failStage2ToIncoherent(session,
                     "Failed to record Stage 2 graph observations for generation '" + session.generationId + "': " + e.getMessage(),
                     e);

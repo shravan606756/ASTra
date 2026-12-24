@@ -20,6 +20,7 @@ import com.github.javaparser.ast.type.WildcardType;
 import com.shravan.jcode_intelligence.model.CodeChunk;
 import org.springframework.stereotype.Component;
 
+import java.lang.ref.SoftReference;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -43,7 +44,7 @@ public class MetadataExtractor {
     public static final com.github.javaparser.ast.DataKey<String> RELATIVE_FILE_PATH_KEY =
             new com.github.javaparser.ast.DataKey<>() {};
 
-    private record CachedParsedCu(long lastModifiedMillis, CompilationUnit cu) {}
+    private record CachedParsedCu(long lastModifiedMillis, SoftReference<CompilationUnit> cuRef) {}
     private record PackageDirKey(java.nio.file.Path dir, String pkg) {}
     private record CachedPackageTypes(long dirLastModifiedMillis, Set<String> typeNames) {}
 
@@ -962,17 +963,25 @@ public class MetadataExtractor {
             long mtime = java.nio.file.Files.getLastModifiedTime(norm).toMillis();
             CachedParsedCu cached = PARSED_CU_CACHE.get(norm);
             if (cached != null && cached.lastModifiedMillis() == mtime) {
-                return cached.cu();
+                CompilationUnit hit = cached.cuRef() != null ? cached.cuRef().get() : null;
+                if (hit != null) {
+                    return hit;
+                }
+                PARSED_CU_CACHE.remove(norm, cached);
             }
             synchronized (TYPE_LOOKUP_PARSER) {
                 cached = PARSED_CU_CACHE.get(norm);
                 if (cached != null && cached.lastModifiedMillis() == mtime) {
-                    return cached.cu();
+                    CompilationUnit hit = cached.cuRef() != null ? cached.cuRef().get() : null;
+                    if (hit != null) {
+                        return hit;
+                    }
+                    PARSED_CU_CACHE.remove(norm, cached);
                 }
                 var res = TYPE_LOOKUP_PARSER.parse(norm);
                 if (res.isSuccessful() && res.getResult().isPresent()) {
                     CompilationUnit parsed = res.getResult().get();
-                    PARSED_CU_CACHE.put(norm, new CachedParsedCu(mtime, parsed));
+                    PARSED_CU_CACHE.put(norm, new CachedParsedCu(mtime, new SoftReference<>(parsed)));
                     return parsed;
                 }
             }

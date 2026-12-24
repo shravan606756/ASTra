@@ -2,7 +2,6 @@ package com.shravan.jcode_intelligence.service.impl;
 
 import org.eclipse.jgit.api.Git;
 import org.eclipse.jgit.api.errors.GitAPIException;
-import org.eclipse.jgit.transport.TagOpt;
 import org.eclipse.jgit.lib.Constants;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -41,12 +40,26 @@ class GitServiceImplTest {
         GitServiceImpl service = spy(new GitServiceImpl() {
             @Override
             void fetchExactCommit(Git git, String sha) throws GitAPIException {
-                // Use a local native upload-pack as a strict server. JGit's in-process
-                // file transport permits reachable wants even with these flags unset.
-                git.getRepository().getConfig().setString("protocol", null, "version", "0");
-                git.fetch().setRemote("origin").setRefSpecs(sha).setDepth(1).setTagOpt(TagOpt.NO_TAGS)
-                        .setTransportConfigCallback(t -> t.setOptionUploadPack("git -c protocol.version=0 upload-pack"))
-                        .call();
+                // Native git with protocol.version=0 enforces allowReachableSHA1InWant=false locally
+                // and emits the server-side unadvertised-object rejection cleanly.
+                ProcessBuilder pb = new ProcessBuilder(
+                        "git", "-C", git.getRepository().getWorkTree().toString(),
+                        "-c", "protocol.version=0",
+                        "fetch", "--depth=1", "--no-tags", "origin", sha);
+                pb.redirectErrorStream(true);
+                try {
+                    Process proc = pb.start();
+                    String output = new String(proc.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+                    int exit = proc.waitFor();
+                    if (exit != 0) {
+                        throw new org.eclipse.jgit.api.errors.TransportException(output.trim());
+                    }
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    throw new org.eclipse.jgit.api.errors.TransportException("Interrupted native git fetch", ie);
+                } catch (IOException ioe) {
+                    throw new org.eclipse.jgit.api.errors.TransportException("Failed native git fetch", ioe);
+                }
             }
         });
         Path checkout = service.cloneRepositoryAtCommit(remote.url(), "master", remote.firstCommit());
@@ -82,6 +95,22 @@ class GitServiceImplTest {
         for (Path path : cleaned.getAllValues()) {
             assertFalse(Files.exists(path), () -> "Leaked temporary checkout " + path);
         }
+    }
+
+    @Test
+    void nonRejectionTransportAndEofErrorsFailFastWithoutFullCloneFallback() throws Exception {
+        Remote remote = createRemote(true);
+        GitServiceImpl service = spy(new GitServiceImpl() {
+            @Override
+            void fetchExactCommit(Git git, String sha) throws GitAPIException {
+                throw new org.eclipse.jgit.api.errors.TransportException(
+                        "connection reset", new java.io.EOFException("Unexpected end of input"));
+            }
+        });
+        assertThrows(IOException.class, () ->
+                service.cloneRepositoryAtCommit(remote.url(), "master", remote.firstCommit()));
+        verify(service, never()).resolveTargetRef(any(), any(), anyString());
+        verify(service, times(1)).cleanupRepository(any(Path.class), eq(true));
     }
 
     private void assertPinnedTree(Remote remote, GitServiceImpl service, Path checkout) throws Exception {

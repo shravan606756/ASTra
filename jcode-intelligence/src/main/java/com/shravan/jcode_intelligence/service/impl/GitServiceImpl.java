@@ -24,7 +24,6 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 
-import java.io.EOFException;
 import java.io.IOException;
 import java.net.URISyntaxException;
 import java.nio.file.Files;
@@ -213,17 +212,18 @@ public class GitServiceImpl implements GitService {
     }
 
     private static boolean exactFetchRejected(TransportException failure) {
-        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
-            // Older upload-pack servers may close the stream on a rejected want.
-            if (cause instanceof EOFException) {
-                return true;
-            }
+        Throwable cause = failure;
+        for (int depth = 0; cause != null && depth < 32; cause = cause.getCause(), depth++) {
             String message = cause.getMessage();
             if (message == null) {
                 continue;
             }
             String lower = message.toLowerCase(Locale.ROOT);
-            if (lower.contains("not our ref") || lower.contains("unadvertised object")
+            if (lower.contains("not our ref")
+                    || lower.contains("unadvertised object")
+                    || lower.contains("allowreachablesha1inwant")
+                    || lower.contains("allowanysha1inwant")
+                    || lower.contains("server does not allow request")
                     || lower.contains("server does not support shallow")
                     || (lower.contains("want ") && lower.contains(" not valid"))) {
                 return true;
@@ -232,7 +232,7 @@ public class GitServiceImpl implements GitService {
         return false;
     }
 
-    private String resolveTargetRef(java.util.Map<String, org.eclipse.jgit.lib.Ref> remoteRefs,
+    String resolveTargetRef(java.util.Map<String, org.eclipse.jgit.lib.Ref> remoteRefs,
                                     String branch,
                                     String gitUrl) throws IOException {
         if (remoteRefs == null || remoteRefs.isEmpty()) {

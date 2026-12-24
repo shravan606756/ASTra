@@ -302,6 +302,8 @@ class EnrichmentControllerTest {
         @Override public void execute(String sql) {}
         @Override public synchronized int update(String sql) { return update(sql, new Object[0]); }
 
+        private final java.util.Map<Object, Object> buildingTokens = new java.util.HashMap<>();
+
         @Override
         public synchronized int update(String sql, Object... args) {
             if (sql.contains("INSERT INTO repository_enrichment_state")) {
@@ -320,10 +322,10 @@ class EnrichmentControllerTest {
                 states.put(r.repositoryId, r);
                 return 1;
             }
-            if (sql.contains("attempt_status = 'BUILDING'") && sql.contains("WHERE repository_id = ?")) {
-                MutableStateRow r = states.get(args[0]);
+            if (sql.contains("building_attempt_token = ?,")) {
+                MutableStateRow r = states.get(args[1]);
                 String curAttempt = r != null && r.attemptStatus != null ? r.attemptStatus : "IDLE";
-                if (r != null && args[1].equals(r.sparseGenerationId)
+                if (r != null && args[2].equals(r.sparseGenerationId)
                         && !"BUILDING".equals(r.enrichmentStatus)
                         && !"BUILDING".equals(curAttempt)) {
                     boolean alreadyPublished = "READY".equals(r.enrichmentStatus) || "DEGRADED".equals(r.enrichmentStatus);
@@ -335,6 +337,7 @@ class EnrichmentControllerTest {
                     r.attemptError = null;
                     r.startedAt = Instant.now();
                     r.updatedAt = Instant.now();
+                    buildingTokens.put(args[1], args[0]);
                     return 1;
                 }
                 return 0;
@@ -356,6 +359,15 @@ class EnrichmentControllerTest {
             if (sql.contains("attempt_status = 'FAILED'") && sql.contains("WHERE repository_id = ?")) {
                 MutableStateRow r = states.get(args[2]);
                 if (r != null && args[3].equals(r.sparseGenerationId)) {
+                    if (args.length == 5 && (!("BUILDING".equals(r.attemptStatus))
+                            || !args[4].equals(buildingTokens.get(args[2])))) {
+                        return 0;
+                    }
+                    if (sql.contains("enrichment_status <> 'BUILDING'")
+                            && (("BUILDING".equals(r.enrichmentStatus)) || ("BUILDING".equals(r.attemptStatus)))) {
+                        return 0;
+                    }
+                    buildingTokens.remove(args[2]);
                     boolean alreadyPublished = "READY".equals(r.enrichmentStatus) || "DEGRADED".equals(r.enrichmentStatus);
                     if (!alreadyPublished) {
                         r.enrichmentStatus = "FAILED";

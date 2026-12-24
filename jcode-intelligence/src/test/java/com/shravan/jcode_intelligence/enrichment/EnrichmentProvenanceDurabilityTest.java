@@ -809,6 +809,8 @@ class EnrichmentProvenanceDurabilityTest {
             return update(sql, new Object[0]);
         }
 
+        private final java.util.Map<Object, Object> buildingTokens = new java.util.HashMap<>();
+
         @Override
         public synchronized int update(String sql, Object... args) {
             if (sql.contains("DELETE FROM vector_store")) {
@@ -893,12 +895,12 @@ class EnrichmentProvenanceDurabilityTest {
                         null, null, null, null, Instant.now()));
                 return 1;
             }
-            if (sql.contains("attempt_status = 'BUILDING'") && sql.contains("WHERE repository_id = ?")) {
-                RepositoryEnrichmentState cur = states.get((String) args[0]);
+            if (sql.contains("building_attempt_token = ?,")) {
+                RepositoryEnrichmentState cur = states.get((String) args[1]);
                 EnrichmentAttemptStatus curAttempt = cur != null && cur.attemptStatus() != null
                         ? cur.attemptStatus()
                         : EnrichmentAttemptStatus.IDLE;
-                if (cur != null && args[1].equals(cur.sparseGenerationId())
+                if (cur != null && args[2].equals(cur.sparseGenerationId())
                         && cur.enrichmentStatus() != EnrichmentStatus.BUILDING
                         && curAttempt != EnrichmentAttemptStatus.BUILDING) {
                     boolean alreadyPublished = cur.enrichmentStatus() == EnrichmentStatus.READY
@@ -911,6 +913,7 @@ class EnrichmentProvenanceDurabilityTest {
                             alreadyPublished ? cur.lastError() : null,
                             Instant.now(), Instant.now(),
                             EnrichmentAttemptStatus.BUILDING, null));
+                    buildingTokens.put(args[1], args[0]);
                     return 1;
                 }
                 return 0;
@@ -932,6 +935,15 @@ class EnrichmentProvenanceDurabilityTest {
             if (sql.contains("attempt_status = 'FAILED'") && sql.contains("WHERE repository_id = ?")) {
                 RepositoryEnrichmentState cur = states.get((String) args[2]);
                 if (cur != null && args[3].equals(cur.sparseGenerationId())) {
+                    if (args.length == 5 && (!(cur.attemptStatus() == EnrichmentAttemptStatus.BUILDING)
+                            || !args[4].equals(buildingTokens.get(args[2])))) {
+                        return 0;
+                    }
+                    if (sql.contains("enrichment_status <> 'BUILDING'")
+                            && ((cur.enrichmentStatus() == EnrichmentStatus.BUILDING) || (cur.attemptStatus() == EnrichmentAttemptStatus.BUILDING))) {
+                        return 0;
+                    }
+                    buildingTokens.remove(args[2]);
                     boolean alreadyPublished = cur.enrichmentStatus() == EnrichmentStatus.READY
                             || cur.enrichmentStatus() == EnrichmentStatus.DEGRADED;
                     states.put(cur.repositoryId(), new RepositoryEnrichmentState(

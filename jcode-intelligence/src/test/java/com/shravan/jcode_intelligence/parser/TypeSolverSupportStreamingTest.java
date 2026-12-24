@@ -162,4 +162,89 @@ class TypeSolverSupportStreamingTest {
                         }));
         assertEquals("unmasked error", err.getMessage());
     }
+
+    @Test
+    @DisplayName("AttemptControl records first fatal Throwable before signaling cancellation and teardown barrier restores interrupt")
+    void testAttemptControlOrderingAndBoundedTeardownWait() throws Exception {
+        TypeSolverSupport.AttemptControl control = new TypeSolverSupport.AttemptControl();
+        OutOfMemoryError rootOom = new OutOfMemoryError("root heap exhausted");
+        List<Throwable> seenInCancelHook = new ArrayList<>();
+        control.onCancel(() -> seenInCancelHook.add(control.getFirstFatal()));
+
+        assertTrue(control.recordFailure(new java.util.concurrent.ExecutionException(rootOom)));
+        assertFalse(control.recordFailure(new InterruptedException("secondary interrupt")));
+        assertSame(rootOom, control.getFirstFatal());
+        assertTrue(control.isCancelled());
+        assertEquals(1, seenInCancelHook.size());
+        assertSame(rootOom, seenInCancelHook.get(0),
+                "First fatal Throwable must be visible before cancel hooks execute");
+
+        Path srcRoot = tempDir.resolve("barrier/src/main/java");
+        Path f1 = srcRoot.resolve("com/example/Solo.java");
+        Files.createDirectories(f1.getParent());
+        Files.writeString(f1, "package com.example;\npublic class Solo {}\n", StandardCharsets.UTF_8);
+
+        java.util.concurrent.CountDownLatch entered = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch releaseWorker = new java.util.concurrent.CountDownLatch(1);
+        AtomicInteger timeoutNotifications = new AtomicInteger(0);
+        TypeSolverSupport.AttemptControl runControl = new TypeSolverSupport.AttemptControl();
+        Thread coordinator = Thread.currentThread();
+        Thread interrupter = new Thread(() -> {
+            try {
+                if (entered.await(5, java.util.concurrent.TimeUnit.SECONDS)) {
+                    coordinator.interrupt();
+                }
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        interrupter.setDaemon(true);
+        interrupter.start();
+
+        try {
+            TypeSolverSupport.WorkerExecutionOptions opts = new TypeSolverSupport.WorkerExecutionOptions(
+                    runControl,
+                    true,
+                    15L,
+                    5_000L,
+                    null,
+                    null,
+                    (name, waitedMs) -> {
+                        timeoutNotifications.incrementAndGet();
+                        releaseWorker.countDown();
+                    },
+                    true);
+            assertThrows(IllegalStateException.class, () ->
+                    TypeSolverSupport.forEachFileWithPerWorkerContext(
+                            "barrier-test",
+                            "repo-barrier",
+                            tempDir.resolve("barrier"),
+                            List.of(f1),
+                            1,
+                            () -> 1,
+                            (ctx, file) -> {
+                                entered.countDown();
+                                while (releaseWorker.getCount() > 0) {
+                                    try {
+                                        if (releaseWorker.await(5, java.util.concurrent.TimeUnit.SECONDS)) {
+                                            break;
+                                        }
+                                        throw new AssertionError("Executor teardown observer never released worker");
+                                    } catch (InterruptedException ignored) {
+                                        // Simulate worker ignoring initial interrupt briefly before finishing
+                                    }
+                                }
+                            },
+                            opts));
+            assertTrue(Thread.interrupted(), "Coordinator interrupt flag must be restored after teardown");
+            assertTrue(timeoutNotifications.get() >= 1,
+                    "Expected bounded wait deadline observer to fire at least once");
+            assertEquals(1, timeoutNotifications.get(),
+                    "Cooldown must rate-limit repeated deadline ERROR notifications across intervals");
+        } finally {
+            releaseWorker.countDown();
+            interrupter.interrupt();
+            Thread.interrupted();
+        }
+    }
 }

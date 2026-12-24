@@ -2,6 +2,7 @@ package com.shravan.jcode_intelligence.service.enrichment;
 
 import com.github.javaparser.JavaParser;
 import com.github.javaparser.ParseResult;
+import com.github.javaparser.Problem;
 import com.github.javaparser.ast.CompilationUnit;
 import com.github.javaparser.resolution.TypeSolver;
 import com.shravan.jcode_intelligence.config.EmbeddingQueueConfig;
@@ -43,6 +44,7 @@ import org.springframework.stereotype.Service;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
@@ -52,15 +54,20 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.ArrayBlockingQueue;
-import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.Condition;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
+import java.util.function.Function;
+import java.util.function.Supplier;
 
 /**
  * Unified Stage 2 structural enrichment orchestrator building {@link CallSiteIndexStore}
@@ -71,21 +78,116 @@ import java.util.function.Consumer;
 public class StructuralEnrichmentService {
 
     private static final Logger log = LoggerFactory.getLogger(StructuralEnrichmentService.class);
-    public static final int DEFAULT_WRITER_QUEUE_CAPACITY = 96;
+    /**
+     * Bounded single-writer queue capacity measured in queued files ({@link FileExtractionPayload} items,
+     * excluding the sentinel {@code POISON} end marker), not bytes.
+     */
+    public static final int DEFAULT_WRITER_QUEUE_CAPACITY = 16;
+    public static final int DEFAULT_LARGE_REPO_WORKER_CAP = 2;
+    public static final int LARGE_REPO_SOURCE_ROOTS_THRESHOLD = 64;
+    public static final int LARGE_REPO_FILES_THRESHOLD = 5_000;
     private static final int MAX_DIAGNOSTIC_NOTES = 10;
+    private static final int MAX_PARSE_PROBLEMS_LOGGED = 3;
+    private static final int MAX_PARSE_PROBLEM_CHARS = 240;
+    private static final String DEFAULT_OOM_MESSAGE = "Stage 2 failed: OutOfMemoryError";
+    private static final String DEFAULT_FAILED_MESSAGE = "Stage 2 enrichment failed";
 
-    private static final FileExtractionPayload POISON = new FileExtractionPayload(null, null, true);
+    static final FileExtractionPayload POISON = new FileExtractionPayload(null, null, true);
 
-    private record FileExtractionPayload(
+    record FileExtractionPayload(
             List<CallSiteRecord> callSites,
             CodeGraphExtractor.FileObservations graphObs,
             boolean poison) {
     }
 
-    private record WorkerExtractionBundle(
+    private record WorkerContextState(
+            TypeSolverSupport.WorkerSolverHandle solverHandle,
             CallSiteExtractor.ExtractionContext callSiteCtx,
             CodeGraphExtractor.ExtractionContext graphCtx,
-            JavaParser javaParser) {
+            JavaParser javaParser) implements AutoCloseable {
+        @Override
+        public void close() {
+            if (solverHandle != null) {
+                solverHandle.close();
+            }
+        }
+    }
+
+    private static final class WorkerExtractionBundle implements AutoCloseable {
+        private final Supplier<WorkerContextState> contextFactory;
+        private final int rotationFiles;
+        private final AtomicBoolean rotationSuppressed;
+        private final AtomicInteger peakParsedFilesOccupancy;
+        private final AtomicInteger totalFacadeEvictions;
+        private final AtomicInteger totalSolverRotations;
+        private WorkerContextState activeContext;
+        private int processedSinceRotation = 0;
+        private boolean pendingRotation = false;
+
+        private WorkerExtractionBundle(Supplier<WorkerContextState> contextFactory,
+                                       int rotationFiles,
+                                       AtomicBoolean rotationSuppressed,
+                                       AtomicInteger peakParsedFilesOccupancy,
+                                       AtomicInteger totalFacadeEvictions,
+                                       AtomicInteger totalSolverRotations) {
+            this.contextFactory = contextFactory;
+            this.rotationFiles = rotationFiles;
+            this.rotationSuppressed = rotationSuppressed;
+            this.peakParsedFilesOccupancy = peakParsedFilesOccupancy;
+            this.totalFacadeEvictions = totalFacadeEvictions;
+            this.totalSolverRotations = totalSolverRotations;
+            this.activeContext = contextFactory.get();
+        }
+
+        private WorkerContextState acquireActiveContext() {
+            if (activeContext == null) {
+                activeContext = contextFactory.get();
+                if (pendingRotation) {
+                    totalSolverRotations.incrementAndGet();
+                    pendingRotation = false;
+                }
+                processedSinceRotation = 0;
+            }
+            return activeContext;
+        }
+
+        private void completeFileAndMaybeRotate() {
+            processedSinceRotation++;
+            if (rotationFiles > 0
+                    && processedSinceRotation >= rotationFiles
+                    && !rotationSuppressed.get()) {
+                retireActiveContext();
+                if (!rotationSuppressed.get()) {
+                    pendingRotation = true;
+                } else {
+                    // Unsafe facade eviction already logged WARN and suppressed further rotation; keep any single
+                    // subsequent context pinned for the remainder of the attempt rather than rotating repeatedly.
+                    pendingRotation = false;
+                }
+            }
+        }
+
+        private void retireActiveContext() {
+            WorkerContextState retiring = activeContext;
+            activeContext = null;
+            if (retiring == null) {
+                return;
+            }
+            try {
+                retiring.close();
+            } finally {
+                TypeSolverSupport.WorkerSolverHandle handle = retiring.solverHandle();
+                if (handle != null) {
+                    peakParsedFilesOccupancy.accumulateAndGet(handle.getPeakParsedFilesOccupancy(), Math::max);
+                    totalFacadeEvictions.addAndGet(handle.getLastEvictionCount());
+                }
+            }
+        }
+
+        @Override
+        public void close() {
+            retireActiveContext();
+        }
     }
 
     private record ResolvedWorkspace(
@@ -107,8 +209,24 @@ public class StructuralEnrichmentService {
     private final JdbcTemplate jdbcTemplate;
     private final String vectorTableName;
 
+    private volatile Runnable writerQueueFullObserver;
+
+    void setWriterQueueFullObserver(Runnable observer) {
+        this.writerQueueFullObserver = observer;
+    }
+
     private volatile int workerCount = TypeSolverSupport.DEFAULT_MAX_WORKERS;
+    private volatile int largeRepoWorkerCap = DEFAULT_LARGE_REPO_WORKER_CAP;
     private volatile int writerQueueCapacity = DEFAULT_WRITER_QUEUE_CAPACITY;
+    private volatile int solverParsedFilesCacheLimit = TypeSolverSupport.DEFAULT_SOLVER_PARSED_FILES_CACHE_LIMIT;
+    private volatile int solverRotationFiles = TypeSolverSupport.DEFAULT_SOLVER_ROTATION_FILES;
+    private volatile TypeSolverSupport.SolverLifecycleMetrics lastAttemptSolverMetrics =
+            new TypeSolverSupport.SolverLifecycleMetrics(0, 0, 0);
+    private volatile long executorShutdownWaitMillis = TypeSolverSupport.DEFAULT_EXECUTOR_SHUTDOWN_WAIT_MS;
+    private volatile long teardownLogCooldownMillis = TypeSolverSupport.DEFAULT_TEARDOWN_LOG_COOLDOWN_MS;
+    private volatile TypeSolverSupport.ExecutorFactory extractionExecutorFactory;
+    private volatile Function<String, ExecutorService> writerExecutorFactory;
+    private volatile BiConsumer<String, Long> teardownTimeoutObserver;
 
     public StructuralEnrichmentService(
             RepositoryConcurrencyManager concurrencyManager,
@@ -167,13 +285,106 @@ public class StructuralEnrichmentService {
     }
 
     /**
-     * Sets the bounded blocking queue capacity between extraction workers and the single writer thread.
+     * Sets the adaptive worker cap applied when {@code sourceRoots > 64} or {@code eligibleFiles > 5000}
+     * ({@code 0} disables the adaptive cap).
      *
-     * @param writerQueueCapacity queue capacity (bounds unbuffered heap retention)
+     * @param largeRepoWorkerCap maximum extraction workers for large repos ({@code >= 0})
      */
-    @Value("${astra.enrichment.writer-queue-capacity:96}")
+    @Value("${astra.enrichment.large-repo-worker-cap:2}")
+    public void setLargeRepoWorkerCap(int largeRepoWorkerCap) {
+        if (largeRepoWorkerCap < 0) {
+            throw new IllegalArgumentException(
+                    "astra.enrichment.large-repo-worker-cap must be >= 0, got: " + largeRepoWorkerCap);
+        }
+        this.largeRepoWorkerCap = largeRepoWorkerCap;
+    }
+
+    /**
+     * Sets the bounded blocking queue capacity between extraction workers and the single writer thread,
+     * measured in files (not bytes).
+     *
+     * @param writerQueueCapacity queue capacity in files (bounds unbuffered heap retention)
+     */
+    @Value("${astra.enrichment.writer-queue-capacity:16}")
     public void setWriterQueueCapacity(int writerQueueCapacity) {
         this.writerQueueCapacity = Math.max(1, writerQueueCapacity);
+    }
+
+    /**
+     * Sets the shared per-worker {@code JavaParserTypeSolver} parsed-files LRU capacity.
+     *
+     * @param solverParsedFilesCacheLimit cache limit per worker across all source roots ({@code >= 1})
+     */
+    @Value("${astra.enrichment.solver-parsed-files-cache-limit:192}")
+    public void setSolverParsedFilesCacheLimit(int solverParsedFilesCacheLimit) {
+        if (solverParsedFilesCacheLimit < 1) {
+            throw new IllegalArgumentException(
+                    "astra.enrichment.solver-parsed-files-cache-limit must be >= 1, got: " + solverParsedFilesCacheLimit);
+        }
+        this.solverParsedFilesCacheLimit = solverParsedFilesCacheLimit;
+    }
+
+    /**
+     * Sets the per-worker processed-file threshold after which a worker's solver tree and caches are
+     * retired and evicted ({@code 0} disables periodic rotation).
+     *
+     * @param solverRotationFiles processed files before rotation ({@code >= 0})
+     */
+    @Value("${astra.enrichment.solver-rotation-files:500}")
+    public void setSolverRotationFiles(int solverRotationFiles) {
+        if (solverRotationFiles < 0) {
+            throw new IllegalArgumentException(
+                    "astra.enrichment.solver-rotation-files must be >= 0, got: " + solverRotationFiles);
+        }
+        this.solverRotationFiles = solverRotationFiles;
+    }
+
+    /**
+     * Returns numeric solver cache/rotation metrics captured from active and retired contexts during
+     * the most recent Stage 2 extraction attempt.
+     */
+    public TypeSolverSupport.SolverLifecycleMetrics getLastAttemptSolverMetrics() {
+        return lastAttemptSolverMetrics;
+    }
+
+    /**
+     * Configures the bounded per-executor teardown wait interval (default {@code 15_000 ms}) before
+     * logging rate-limited {@code ERROR} alerts while waiting for worker/writer termination.
+     */
+    public void setExecutorShutdownWaitMillis(long executorShutdownWaitMillis) {
+        this.executorShutdownWaitMillis = executorShutdownWaitMillis > 0
+                ? executorShutdownWaitMillis
+                : TypeSolverSupport.DEFAULT_EXECUTOR_SHUTDOWN_WAIT_MS;
+    }
+
+    /**
+     * Configures minimum cooldown between repeated teardown deadline {@code ERROR} logs (test seam).
+     */
+    public void setTeardownLogCooldownMillis(long teardownLogCooldownMillis) {
+        this.teardownLogCooldownMillis = teardownLogCooldownMillis > 0
+                ? teardownLogCooldownMillis
+                : TypeSolverSupport.DEFAULT_TEARDOWN_LOG_COOLDOWN_MS;
+    }
+
+    /**
+     * Test seam injecting a custom extraction executor factory. Passing {@code null} restores defaults.
+     */
+    public void setExtractionExecutorFactory(TypeSolverSupport.ExecutorFactory extractionExecutorFactory) {
+        this.extractionExecutorFactory = extractionExecutorFactory;
+    }
+
+    /**
+     * Test seam injecting a custom single-writer executor factory. Passing {@code null} restores defaults.
+     */
+    public void setWriterExecutorFactory(Function<String, ExecutorService> writerExecutorFactory) {
+        this.writerExecutorFactory = writerExecutorFactory;
+    }
+
+    /**
+     * Test seam observing rate-limited teardown wait deadline {@code ERROR} expiries.
+     */
+    public void setTeardownTimeoutObserver(BiConsumer<String, Long> teardownTimeoutObserver) {
+        this.teardownTimeoutObserver = teardownTimeoutObserver;
     }
 
     /**
@@ -241,8 +452,7 @@ public class StructuralEnrichmentService {
         String safeRepoId = LuceneGenerationStore.validateRepositoryId(repositoryId);
         long startTime = System.currentTimeMillis();
 
-        concurrencyManager.acquireOrThrow(safeRepoId);
-        long acquireMs = System.currentTimeMillis() - startTime;
+        long acquireMs = 0L;
         long hydrateMs = 0L;
         long extractMs = 0L;
         long publishMs = 0L;
@@ -251,10 +461,16 @@ public class StructuralEnrichmentService {
         boolean buildingMarked = false;
         String buildingAttemptToken = null;
         boolean recordFailureOnError = false;
+        final AtomicBoolean failurePersisted = new AtomicBoolean(false);
+        final TypeSolverSupport.AttemptControl stage2AttemptControl = new TypeSolverSupport.AttemptControl();
+        final AtomicReference<TypeSolverSupport.SolverLifecycleMetrics> attemptMetricsRef = new AtomicReference<>();
+        Throwable primaryFailure = null;
         CallSiteIndexStore.StagingSession callSiteSession = null;
         CodeGraphService.Stage2GraphSession graphSession = null;
 
+        concurrencyManager.acquireOrThrow(safeRepoId);
         try {
+            acquireMs = System.currentTimeMillis() - startTime;
             Optional<RepositoryEnrichmentState> stateOpt = enrichmentStateStore.findByRepositoryId(safeRepoId);
             String liveLuceneGen = resolveLuceneGenerationIfPresent(safeRepoId);
             final boolean hadLiveLuceneGen = (liveLuceneGen != null);
@@ -462,6 +678,19 @@ public class StructuralEnrichmentService {
             AtomicBoolean solverDigestConflict = new AtomicBoolean(false);
             long extractStart = System.currentTimeMillis();
             if (!eligibleFiles.isEmpty() && (callSiteSession != null || (graphSession != null && graphSession.isCoherentSoFar()))) {
+                final String targetGenForCallback = targetSparseGenId;
+                final String attemptTokenForCallback = buildingAttemptToken;
+                final Runnable persistFailureBeforeWait = () -> {
+                    if (attemptTokenForCallback != null
+                            && targetGenForCallback != null
+                            && failurePersisted.compareAndSet(false, true)) {
+                        markFailedBestEffort(
+                                safeRepoId,
+                                targetGenForCallback,
+                                attemptTokenForCallback,
+                                failureMessageFor(stage2AttemptControl.getFirstFatal()));
+                    }
+                };
                 runSingleParseWorkersWithBoundedWriter(
                         safeRepoId,
                         workspaceRoot,
@@ -474,7 +703,10 @@ public class StructuralEnrichmentService {
                         diagnosticNotes,
                         observedFileDigests,
                         solverFileDigests,
-                        solverDigestConflict);
+                        solverDigestConflict,
+                        stage2AttemptControl,
+                        persistFailureBeforeWait,
+                        attemptMetricsRef);
             }
 
             verifyParsedTreeParityBeforePublish(
@@ -541,7 +773,9 @@ public class StructuralEnrichmentService {
                 String reason = diagnosticNotes.isEmpty()
                         ? "Stage 2 failed to publish call-site or code-graph artifacts"
                         : String.join("; ", diagnosticNotes);
-                enrichmentStateStore.markFailedSafely(safeRepoId, targetSparseGenId, reason);
+                if (targetSparseGenId != null && failurePersisted.compareAndSet(false, true)) {
+                    markFailedBestEffort(safeRepoId, targetSparseGenId, buildingAttemptToken, reason);
+                }
                 buildingMarked = false;
                 recordFailureOnError = false;
                 throw new IllegalStateException(reason);
@@ -584,6 +818,7 @@ public class StructuralEnrichmentService {
                         acquireMs, hydrateMs, extractMs, publishMs, durationMs,
                         diagnosticSummary != null ? diagnosticSummary : "partial degradation");
             }
+            logAttemptMetricsIfAvailable(safeRepoId, finalStatus.name(), attemptMetricsRef.get());
 
             return new EnrichResponse(
                     safeRepoId,
@@ -596,25 +831,39 @@ public class StructuralEnrichmentService {
                     graphEdgeCount,
                     durationMs,
                     message);
-        } catch (VirtualMachineError vme) {
-            String failureMsg = vme.getMessage() != null ? vme.getMessage() : vme.getClass().getSimpleName();
-            discardStagingSafely(callSiteSession, graphSession, "Stage 2 aborted by JVM error: " + failureMsg);
-            if (vme instanceof StackOverflowError && buildingMarked && targetSparseGenId != null) {
-                enrichmentStateStore.markFailedSafely(safeRepoId, targetSparseGenId, "Stage 2 failed: " + failureMsg);
+        } catch (Error err) {
+            primaryFailure = err;
+            if (buildingMarked && buildingAttemptToken != null
+                    && targetSparseGenId != null
+                    && failurePersisted.compareAndSet(false, true)) {
+                markFailedBestEffort(safeRepoId, targetSparseGenId, buildingAttemptToken, failureMessageFor(err));
             }
             long totalMs = System.currentTimeMillis() - startTime;
-            log.error("[STAGE-2 FAILED] repo='{}' error='{}' acquireMs={} hydrateMs={} extractMs={} publishMs={} totalMs={}",
-                    safeRepoId, failureMsg, acquireMs, hydrateMs, extractMs, publishMs, totalMs);
-            throw vme;
+            try {
+                log.error("[STAGE-2 FAILED] repo='{}' error='{}' acquireMs={} hydrateMs={} extractMs={} publishMs={} totalMs={}",
+                        safeRepoId, failureMessageFor(err), acquireMs, hydrateMs, extractMs, publishMs, totalMs);
+                if (!(err instanceof OutOfMemoryError)) {
+                    logAttemptMetricsIfAvailable(safeRepoId, EnrichmentStatus.FAILED.name(), attemptMetricsRef.get());
+                }
+            } catch (Throwable ignored) {
+            }
+            throw err;
         } catch (Throwable t) {
-            String failureMsg = t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName();
-            discardStagingSafely(callSiteSession, graphSession, "Stage 2 failed: " + failureMsg);
-            if (recordFailureOnError && targetSparseGenId != null) {
-                enrichmentStateStore.markFailedSafely(safeRepoId, targetSparseGenId, failureMsg);
+            primaryFailure = t;
+            String failureMsg = failureMessageFor(t);
+            if ((recordFailureOnError || buildingMarked)
+                    && targetSparseGenId != null
+                    && failurePersisted.compareAndSet(false, true)) {
+                if (buildingMarked && buildingAttemptToken != null) {
+                    markFailedBestEffort(safeRepoId, targetSparseGenId, buildingAttemptToken, failureMsg);
+                } else if (!buildingMarked) {
+                    enrichmentStateStore.recordPreflightFailureSafely(safeRepoId, targetSparseGenId, failureMsg);
+                }
             }
             long totalMs = System.currentTimeMillis() - startTime;
             log.warn("[STAGE-2 FAILED] repo='{}' error='{}' acquireMs={} hydrateMs={} extractMs={} publishMs={} totalMs={}",
                     safeRepoId, failureMsg, acquireMs, hydrateMs, extractMs, publishMs, totalMs);
+            logAttemptMetricsIfAvailable(safeRepoId, EnrichmentStatus.FAILED.name(), attemptMetricsRef.get());
             if (t instanceof LuceneGenerationStore.SparseGenerationMismatchException mismatchEx) {
                 throw new EnrichmentGenerationFenceException(mismatchEx.getMessage());
             }
@@ -631,15 +880,39 @@ public class StructuralEnrichmentService {
             }
             throw new RuntimeException("Stage 2 enrichment failed for repository '" + safeRepoId + "': " + failureMsg, t);
         } finally {
-            enrichmentStateStore.releaseBuildingAttemptOwnership(safeRepoId, buildingAttemptToken);
-            if (tempCloneDir != null && gitService != null) {
-                long cleanupStart = System.currentTimeMillis();
-                gitService.cleanupRepository(tempCloneDir, true);
-                long cleanupElapsedMs = System.currentTimeMillis() - cleanupStart;
-                log.info("[STAGE-2 CLEANUP] repo='{}' tempDir='{}' elapsedMs={}",
-                        safeRepoId, tempCloneDir, cleanupElapsedMs);
+            // Cleanup ordering invariant:
+            // discard failed staging -> delete Stage 2-owned clone only -> release attempt ownership -> release repository lock -> restore interrupt
+            try {
+                if (callSiteSession != null || graphSession != null) {
+                    discardStagingSafely(callSiteSession, graphSession, failureMessageFor(primaryFailure));
+                }
+            } catch (Throwable cleanupErr) {
+                logCleanupFailureSafely(safeRepoId, "discard-staging", cleanupErr);
             }
-            concurrencyManager.release(safeRepoId);
+            if (tempCloneDir != null && gitService != null) {
+                try {
+                    long cleanupStart = System.currentTimeMillis();
+                    gitService.cleanupRepository(tempCloneDir, true);
+                    long cleanupElapsedMs = System.currentTimeMillis() - cleanupStart;
+                    log.info("[STAGE-2 CLEANUP] repo='{}' tempDir='{}' elapsedMs={}",
+                            safeRepoId, tempCloneDir, cleanupElapsedMs);
+                } catch (Throwable cleanupErr) {
+                    logCleanupFailureSafely(safeRepoId, "temp-clone", cleanupErr);
+                }
+            }
+            try {
+                enrichmentStateStore.releaseBuildingAttemptOwnership(safeRepoId, buildingAttemptToken);
+            } catch (Throwable cleanupErr) {
+                logCleanupFailureSafely(safeRepoId, "attempt-ownership", cleanupErr);
+            }
+            try {
+                concurrencyManager.release(safeRepoId);
+            } catch (Throwable cleanupErr) {
+                logCleanupFailureSafely(safeRepoId, "repository-lock", cleanupErr);
+            }
+            if (stage2AttemptControl.isCoordinatorInterrupted()) {
+                Thread.currentThread().interrupt();
+            }
         }
     }
 
@@ -1169,120 +1442,209 @@ public class StructuralEnrichmentService {
             List<String> diagnosticNotes,
             Map<String, WorkspaceFingerprint.FileEntry> observedDigests,
             Map<String, WorkspaceFingerprint.FileEntry> solverDigests,
-            AtomicBoolean solverDigestConflict) throws Exception {
+            AtomicBoolean solverDigestConflict,
+            TypeSolverSupport.AttemptControl attemptControl,
+            Runnable onFailureBeforeWait,
+            AtomicReference<TypeSolverSupport.SolverLifecycleMetrics> attemptMetricsOut) throws Exception {
+
+        if (Thread.interrupted()) {
+            attemptControl.markCoordinatorInterrupted();
+            attemptControl.recordFailure(new IllegalStateException("Stage 2 enrichment interrupted"));
+            if (onFailureBeforeWait != null) {
+                onFailureBeforeWait.run();
+            }
+            rethrowFailure(attemptControl.getFirstFatal());
+        }
+
+        // Capture all Stage 2 tuning knobs once per attempt so runtime execution and logs agree.
+        final int attemptConfiguredWorkerCount = this.workerCount;
+        final int attemptLargeRepoWorkerCap = this.largeRepoWorkerCap;
+        final int attemptWriterQueueCapacity = this.writerQueueCapacity;
+        final int attemptParsedFilesCacheLimit = this.solverParsedFilesCacheLimit;
+        final int attemptRotationFiles = this.solverRotationFiles;
 
         Set<Path> sourceRoots = TypeSolverSupport.inferSourceRoots(workspaceRoot, eligibleFiles);
+        final int requestedWorkers = resolveStage2RequestedWorkerCap(
+                attemptConfiguredWorkerCount, attemptLargeRepoWorkerCap, sourceRoots.size(), eligibleFiles.size());
+        final int actualWorkers = TypeSolverSupport.computeEffectiveWorkers(requestedWorkers, eligibleFiles.size());
+        long maxHeapBytes = Runtime.getRuntime().maxMemory();
+        long maxHeapMiB = (maxHeapBytes == Long.MAX_VALUE || maxHeapBytes <= 0L)
+                ? -1L
+                : (maxHeapBytes / (1024L * 1024L));
+        log.info("[STAGE-2 CONFIG] repo='{}' sourceRoots={} eligibleFiles={} actualWorkers={} writerQueueCapacity={} maxHeapMiB={} parsedFilesCacheLimit={} solverRotationFiles={}",
+                safeRepoId, sourceRoots.size(), eligibleFiles.size(), actualWorkers,
+                attemptWriterQueueCapacity, maxHeapMiB, attemptParsedFilesCacheLimit, attemptRotationFiles);
+
         String callSiteGenId = callSiteSession != null ? callSiteSession.getGenerationId() : null;
         String graphGenId = graphSession != null ? graphSession.getGenerationId() : null;
+        final AtomicBoolean unsafeFacadeWarningLogged = new AtomicBoolean(false);
+        final AtomicBoolean rotationSuppressed = new AtomicBoolean(false);
+        final AtomicInteger peakParsedFilesOccupancy = new AtomicInteger(0);
+        final AtomicInteger totalFacadeEvictions = new AtomicInteger(0);
+        final AtomicInteger totalSolverRotations = new AtomicInteger(0);
+        final Consumer<WorkspaceFingerprint.FileEntry> attemptDigestRecorder = entry -> {
+            if (entry == null) {
+                return;
+            }
+            WorkspaceFingerprint.FileEntry prev = solverDigests.putIfAbsent(entry.relativePath(), entry);
+            if (prev != null && !prev.equals(entry)) {
+                solverDigestConflict.set(true);
+            }
+            WorkspaceFingerprint.FileEntry parsed = observedDigests.get(entry.relativePath());
+            if (parsed != null && !parsed.equals(entry)) {
+                solverDigestConflict.set(true);
+            }
+        };
 
-        BlockingQueue<FileExtractionPayload> queue = new ArrayBlockingQueue<>(writerQueueCapacity);
+        WriterBlockingQueue queue = new WriterBlockingQueue(attemptWriterQueueCapacity, writerQueueFullObserver);
         AtomicBoolean writerAborted = new AtomicBoolean(false);
-        AtomicReference<Throwable> writerFailure = new AtomicReference<>();
+        ExecutorService writerExecutor = null;
+        boolean writerCompletedNormally = false;
 
-        ExecutorService writerExecutor = Executors.newSingleThreadExecutor(r -> {
-            Thread t = new Thread(r, "stage2-writer-" + safeRepoId);
-            t.setDaemon(true);
-            return t;
-        });
+        try {
+            writerExecutor = createWriterExecutor(safeRepoId);
+            Objects.requireNonNull(writerExecutor, "writerExecutorFactory returned null");
+            final ExecutorService activeWriterExecutor = writerExecutor;
+            attemptControl.onCancel(() -> {
+                queue.wakeWaiters(POISON);
+                TypeSolverSupport.shutDownExecutor(activeWriterExecutor, attemptControl);
+            });
 
-        Future<?> writerFuture = writerExecutor.submit(() -> {
-            try {
-                while (true) {
-                    FileExtractionPayload item = queue.take();
-                    if (item.poison()) {
-                        break;
+            Future<?> writerFuture = writerExecutor.submit(() -> {
+                boolean seenPoison = false;
+                try {
+                    while (!attemptControl.isCancelled() && !Thread.currentThread().isInterrupted()) {
+                        FileExtractionPayload item = queue.take();
+                        if (item.poison()) {
+                            seenPoison = true;
+                            break;
+                        }
+                        if (attemptControl.isCancelled() || Thread.currentThread().isInterrupted()) {
+                            break;
+                        }
+                        if (callSiteSession != null && item.callSites() != null && !item.callSites().isEmpty()) {
+                            callSiteIndexStore.addRecords(callSiteSession, item.callSites());
+                        }
+                        if (attemptControl.isCancelled() || Thread.currentThread().isInterrupted()) {
+                            break;
+                        }
+                        if (graphSession != null && graphSession.isCoherentSoFar() && item.graphObs() != null) {
+                            codeGraphService.recordStage2FileObservations(graphSession, item.graphObs());
+                        }
                     }
-                    if (callSiteSession != null && item.callSites() != null && !item.callSites().isEmpty()) {
-                        callSiteIndexStore.addRecords(callSiteSession, item.callSites());
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                } catch (Throwable t) {
+                    if (!(attemptControl.isCancelled() && TypeSolverSupport.isCancellationOrInterrupt(t))) {
+                        attemptControl.recordFailure(t);
                     }
-                    if (graphSession != null && graphSession.isCoherentSoFar() && item.graphObs() != null) {
-                        codeGraphService.recordStage2FileObservations(graphSession, item.graphObs());
+                } finally {
+                    writerAborted.set(true);
+                    if (!seenPoison && !attemptControl.isCancelled() && attemptControl.getFirstFatal() == null) {
+                        attemptControl.recordFailure(
+                                new IllegalStateException("Stage 2 writer terminated unexpectedly before draining queue"));
                     }
                 }
-            } catch (InterruptedException ie) {
-                Thread.currentThread().interrupt();
-            } catch (Throwable t) {
-                writerFailure.compareAndSet(null, t);
-            } finally {
-                writerAborted.set(true);
-            }
-        });
+            });
 
-        boolean poisonSent = false;
-        try {
+            TypeSolverSupport.WorkerExecutionOptions workerOpts = new TypeSolverSupport.WorkerExecutionOptions(
+                    attemptControl,
+                    true,
+                    executorShutdownWaitMillis,
+                    teardownLogCooldownMillis,
+                    extractionExecutorFactory,
+                    () -> {
+                        try {
+                            queue.wakeWaiters(POISON);
+                        } finally {
+                            TypeSolverSupport.shutDownExecutor(activeWriterExecutor, attemptControl);
+                            TypeSolverSupport.runTeardownCallback(onFailureBeforeWait, attemptControl);
+                        }
+                    },
+                    teardownTimeoutObserver,
+                    false);
+
+            Supplier<WorkerContextState> contextStateFactory = () -> {
+                TypeSolverSupport.WorkerSolverHandle solverHandle = TypeSolverSupport.createStage2SolverHandle(
+                        sourceRoots,
+                        workspaceRoot,
+                        attemptDigestRecorder,
+                        attemptParsedFilesCacheLimit,
+                        unsafeFacadeWarningLogged,
+                        rotationSuppressed);
+                try {
+                    TypeSolver solver = solverHandle.typeSolver();
+                    JavaParser javaParser = createWorkerJavaParser(solver);
+                    CallSiteExtractor.ExtractionContext csCtx = (callSiteSession != null)
+                            ? callSiteExtractor.createContextWithParser(
+                                    workspaceRoot, solver, javaParser, safeRepoId, callSiteGenId, effectiveRevision)
+                            : null;
+                    CodeGraphExtractor.ExtractionContext cgCtx = (graphSession != null)
+                            ? codeGraphExtractor.createContextWithParser(
+                                    workspaceRoot, solver, javaParser, safeRepoId, graphGenId)
+                            : null;
+                    return new WorkerContextState(solverHandle, csCtx, cgCtx, javaParser);
+                } catch (Throwable t) {
+                    try {
+                        solverHandle.close();
+                    } finally {
+                        peakParsedFilesOccupancy.accumulateAndGet(solverHandle.getPeakParsedFilesOccupancy(), Math::max);
+                        totalFacadeEvictions.addAndGet(solverHandle.getLastEvictionCount());
+                    }
+                    throw t;
+                }
+            };
+
             TypeSolverSupport.forEachFileWithPerWorkerContext(
                     "stage2-enrichment",
                     safeRepoId,
                     workspaceRoot,
                     eligibleFiles,
-                    workerCount,
-                    () -> {
-                        Consumer<WorkspaceFingerprint.FileEntry> solverDigestRecorder = entry -> {
-                            if (entry == null) {
-                                return;
-                            }
-                            WorkspaceFingerprint.FileEntry prev = solverDigests.putIfAbsent(entry.relativePath(), entry);
-                            if (prev != null && !prev.equals(entry)) {
-                                solverDigestConflict.set(true);
-                            }
-                            WorkspaceFingerprint.FileEntry parsed = observedDigests.get(entry.relativePath());
-                            if (parsed != null && !parsed.equals(entry)) {
-                                solverDigestConflict.set(true);
-                            }
-                        };
-                        TypeSolver solver = createWorkerTypeSolver(sourceRoots, workspaceRoot, solverDigestRecorder);
-                        JavaParser javaParser = createWorkerJavaParser(solver);
-                        CallSiteExtractor.ExtractionContext csCtx = (callSiteSession != null)
-                                ? callSiteExtractor.createContextWithParser(
-                                        workspaceRoot, solver, javaParser, safeRepoId, callSiteGenId, effectiveRevision)
-                                : null;
-                        CodeGraphExtractor.ExtractionContext cgCtx = (graphSession != null)
-                                ? codeGraphExtractor.createContextWithParser(
-                                        workspaceRoot, solver, javaParser, safeRepoId, graphGenId)
-                                : null;
-                        return new WorkerExtractionBundle(csCtx, cgCtx, javaParser);
-                    },
+                    actualWorkers,
+                    () -> new WorkerExtractionBundle(
+                            contextStateFactory,
+                            attemptRotationFiles,
+                            rotationSuppressed,
+                            peakParsedFilesOccupancy,
+                            totalFacadeEvictions,
+                            totalSolverRotations),
                     (bundle, file) -> {
-                        if (writerAborted.get()) {
-                            Throwable wf = writerFailure.get();
-                            throw new IllegalStateException("Stage 2 writer terminated early", wf);
-                        }
-                        CompilationUnit cu;
-                        try {
-                            if (!Files.isRegularFile(file) || !Files.isReadable(file)) {
-                                log.warn("[STAGE-2 WORKER ERROR] repo='{}' worker='{}' file='{}' error='IOException: unreadable file'",
-                                        safeRepoId, Thread.currentThread().getName(), relativeTelemetryPath(workspaceRoot, file));
-                                partialDegraded.set(true);
-                                appendDiagnosticNote(diagnosticNotes, "Unreadable file: " + file.getFileName());
-                                return;
-                            }
-                            ParseResult<CompilationUnit> parseResult = parseWorkerFile(
-                                    bundle.javaParser(), workspaceRoot, file, observedDigests);
-                            if (!parseResult.isSuccessful() || parseResult.getResult().isEmpty()) {
-                                log.warn("[STAGE-2 WORKER ERROR] repo='{}' worker='{}' file='{}' error='ParseProblemException: unparseable file'",
-                                        safeRepoId, Thread.currentThread().getName(), relativeTelemetryPath(workspaceRoot, file));
-                                partialDegraded.set(true);
-                                appendDiagnosticNote(diagnosticNotes, "Unparseable file: " + file.getFileName());
-                                return;
-                            }
-                            cu = parseResult.getResult().get();
-                            JavaProjectParser.attachRelativePath(cu, file, workspaceRoot);
-                        } catch (VirtualMachineError vme) {
-                            throw vme;
-                        } catch (Exception | LinkageError e) {
-                            log.warn("[STAGE-2 WORKER ERROR] repo='{}' worker='{}' file='{}' error='{}: {}'",
-                                    safeRepoId, Thread.currentThread().getName(),
-                                    relativeTelemetryPath(workspaceRoot, file),
-                                    e.getClass().getSimpleName(), e.getMessage());
-                            partialDegraded.set(true);
-                            appendDiagnosticNote(diagnosticNotes, "Parse failed in " + file.getFileName() + ": " + e.getMessage());
+                        if (attemptControl.isCancelled() || Thread.currentThread().isInterrupted()) {
                             return;
                         }
-
-                        List<CallSiteRecord> callSites = List.of();
-                        if (bundle.callSiteCtx() != null) {
+                        if (writerAborted.get()) {
+                            if (attemptControl.getFirstFatal() == null) {
+                                attemptControl.recordFailure(
+                                        new IllegalStateException("Stage 2 writer terminated early"));
+                            } else {
+                                attemptControl.cancel();
+                            }
+                            return;
+                        }
+                        WorkerContextState ctxState = bundle.acquireActiveContext();
+                        try {
+                            CompilationUnit cu;
                             try {
-                                callSites = callSiteExtractor.extractFromCompilationUnit(bundle.callSiteCtx(), file, cu);
+                                if (!Files.isRegularFile(file) || !Files.isReadable(file)) {
+                                    log.warn("[STAGE-2 WORKER ERROR] repo='{}' worker='{}' file='{}' error='IOException: unreadable file'",
+                                            safeRepoId, Thread.currentThread().getName(), relativeTelemetryPath(workspaceRoot, file));
+                                    partialDegraded.set(true);
+                                    appendDiagnosticNote(diagnosticNotes, "Unreadable file: " + file.getFileName());
+                                    return;
+                                }
+                                ParseResult<CompilationUnit> parseResult = parseWorkerFile(
+                                        ctxState.javaParser(), workspaceRoot, file, observedDigests);
+                                if (!parseResult.isSuccessful() || parseResult.getResult().isEmpty()) {
+                                    String relFile = relativeTelemetryPath(workspaceRoot, file);
+                                    String diagnostics = formatParseFailureDiagnostics(parseResult);
+                                    log.warn("[STAGE-2 WORKER ERROR] repo='{}' worker='{}' file='{}' error='ParseFailure({})'",
+                                            safeRepoId, Thread.currentThread().getName(), relFile, diagnostics);
+                                    partialDegraded.set(true);
+                                    appendDiagnosticNote(diagnosticNotes, "Unparseable file: " + relFile);
+                                    return;
+                                }
+                                cu = parseResult.getResult().get();
+                                JavaProjectParser.attachRelativePath(cu, file, workspaceRoot);
                             } catch (VirtualMachineError vme) {
                                 throw vme;
                             } catch (Exception | LinkageError e) {
@@ -1291,73 +1653,389 @@ public class StructuralEnrichmentService {
                                         relativeTelemetryPath(workspaceRoot, file),
                                         e.getClass().getSimpleName(), e.getMessage());
                                 partialDegraded.set(true);
-                                appendDiagnosticNote(diagnosticNotes,
-                                        "Call-site failed in " + file.getFileName() + ": " + e.getMessage());
+                                appendDiagnosticNote(diagnosticNotes, "Parse failed in " + file.getFileName() + ": " + e.getMessage());
+                                return;
+                            }
+
+                            if (attemptControl.isCancelled() || Thread.currentThread().isInterrupted()) {
+                                return;
+                            }
+
+                            List<CallSiteRecord> callSites = List.of();
+                            if (ctxState.callSiteCtx() != null) {
+                                try {
+                                    callSites = callSiteExtractor.extractFromCompilationUnit(ctxState.callSiteCtx(), file, cu);
+                                } catch (VirtualMachineError vme) {
+                                    throw vme;
+                                } catch (Exception | LinkageError e) {
+                                    log.warn("[STAGE-2 WORKER ERROR] repo='{}' worker='{}' file='{}' error='{}: {}'",
+                                            safeRepoId, Thread.currentThread().getName(),
+                                            relativeTelemetryPath(workspaceRoot, file),
+                                            e.getClass().getSimpleName(), e.getMessage());
+                                    partialDegraded.set(true);
+                                    appendDiagnosticNote(diagnosticNotes,
+                                            "Call-site failed in " + file.getFileName() + ": " + e.getMessage());
+                                }
+                            }
+
+                            if (attemptControl.isCancelled() || Thread.currentThread().isInterrupted()) {
+                                return;
+                            }
+
+                            CodeGraphExtractor.FileObservations graphObs = null;
+                            if (ctxState.graphCtx() != null) {
+                                try {
+                                    graphObs = codeGraphExtractor.extractFromCompilationUnit(ctxState.graphCtx(), file, cu);
+                                } catch (VirtualMachineError vme) {
+                                    throw vme;
+                                } catch (Exception | LinkageError e) {
+                                    log.warn("[STAGE-2 WORKER ERROR] repo='{}' worker='{}' file='{}' error='{}: {}'",
+                                            safeRepoId, Thread.currentThread().getName(),
+                                            relativeTelemetryPath(workspaceRoot, file),
+                                            e.getClass().getSimpleName(), e.getMessage());
+                                    partialDegraded.set(true);
+                                    appendDiagnosticNote(diagnosticNotes,
+                                            "Code-graph failed in " + file.getFileName() + ": " + e.getMessage());
+                                }
+                            }
+
+                            if ((!callSites.isEmpty() || graphObs != null) && !attemptControl.isCancelled()) {
+                                enqueuePayload(queue, new FileExtractionPayload(callSites, graphObs, false),
+                                        writerAborted, attemptControl, false);
+                            }
+                        } catch (RuntimeException | Error failure) {
+                            attemptControl.recordFailure(failure);
+                            throw failure;
+                        } finally {
+                            if (!attemptControl.isCancelled()) {
+                                bundle.completeFileAndMaybeRotate();
                             }
                         }
+                    },
+                    workerOpts);
 
-                        CodeGraphExtractor.FileObservations graphObs = null;
-                        if (bundle.graphCtx() != null) {
-                            try {
-                                graphObs = codeGraphExtractor.extractFromCompilationUnit(bundle.graphCtx(), file, cu);
-                            } catch (VirtualMachineError vme) {
-                                throw vme;
-                            } catch (Exception | LinkageError e) {
-                                log.warn("[STAGE-2 WORKER ERROR] repo='{}' worker='{}' file='{}' error='{}: {}'",
-                                        safeRepoId, Thread.currentThread().getName(),
-                                        relativeTelemetryPath(workspaceRoot, file),
-                                        e.getClass().getSimpleName(), e.getMessage());
-                                partialDegraded.set(true);
-                                appendDiagnosticNote(diagnosticNotes,
-                                        "Code-graph failed in " + file.getFileName() + ": " + e.getMessage());
-                            }
-                        }
-
-                        if (!callSites.isEmpty() || graphObs != null) {
-                            enqueueWithWriterCheck(queue, new FileExtractionPayload(callSites, graphObs, false),
-                                    writerAborted, writerFailure);
-                        }
-                    });
-
-            enqueueWithWriterCheck(queue, POISON, writerAborted, writerFailure);
-            poisonSent = true;
-            writerFuture.get();
-            if (writerFailure.get() != null) {
-                Throwable wf = writerFailure.get();
-                if (wf instanceof Exception ex) {
-                    throw ex;
-                }
-                throw new RuntimeException("Stage 2 writer failed", wf);
+            if (Thread.interrupted()) {
+                attemptControl.markCoordinatorInterrupted();
+                attemptControl.recordFailure(new IllegalStateException("Stage 2 enrichment interrupted"));
             }
+            if (attemptControl.getFirstFatal() == null && !attemptControl.isCancelled()) {
+                enqueuePayload(queue, POISON, writerAborted, attemptControl, true);
+            }
+            if (attemptControl.getFirstFatal() == null && !attemptControl.isCancelled()) {
+                try {
+                    writerFuture.get();
+                } catch (InterruptedException ie) {
+                    attemptControl.markCoordinatorInterrupted();
+                    Thread.interrupted();
+                    attemptControl.recordFailure(new IllegalStateException("Interrupted waiting for Stage 2 writer", ie));
+                } catch (Throwable t) {
+                    Throwable unwrapped = TypeSolverSupport.unwrapTransportException(t);
+                    if (!(unwrapped instanceof CancellationException) || attemptControl.getFirstFatal() == null) {
+                        attemptControl.recordFailure(unwrapped);
+                    } else {
+                        attemptControl.cancel();
+                    }
+                }
+            }
+
+            if (!attemptControl.isCancelled()) {
+                TypeSolverSupport.shutDownExecutor(writerExecutor, attemptControl);
+                TypeSolverSupport.awaitExecutorTermination(writerExecutor, "stage2-writer", safeRepoId,
+                        executorShutdownWaitMillis, teardownLogCooldownMillis, attemptControl, teardownTimeoutObserver,
+                        onFailureBeforeWait);
+            }
+
+            Throwable fatal = attemptControl.getFirstFatal();
+            if (fatal != null) {
+                rethrowFailure(fatal);
+            }
+            if (attemptControl.isCancelled()) {
+                throw new IllegalStateException("Stage 2 extraction cancelled");
+            }
+            writerCompletedNormally = true;
+        } catch (Throwable t) {
+            Throwable unwrapped = TypeSolverSupport.unwrapTransportException(t);
+            if (!(unwrapped instanceof CancellationException) || attemptControl.getFirstFatal() == null) {
+                attemptControl.recordFailure(unwrapped);
+            } else {
+                attemptControl.cancel();
+            }
+            rethrowFailure(attemptControl.getFirstFatal() != null ? attemptControl.getFirstFatal() : unwrapped);
         } finally {
             writerAborted.set(true);
-            if (!poisonSent) {
-                queue.clear();
-                queue.offer(POISON);
+            if (!writerCompletedNormally) {
+                if (Thread.interrupted()) {
+                    TypeSolverSupport.recordTeardownInterrupt(attemptControl);
+                }
+                attemptControl.cancel();
+                if (writerExecutor != null) {
+                    TypeSolverSupport.shutDownExecutor(writerExecutor, attemptControl);
+                }
+                TypeSolverSupport.awaitExecutorTermination(writerExecutor, "stage2-writer", safeRepoId,
+                        executorShutdownWaitMillis, teardownLogCooldownMillis, attemptControl, teardownTimeoutObserver,
+                        onFailureBeforeWait);
             }
-            writerExecutor.shutdown();
-            if (!writerExecutor.awaitTermination(15, TimeUnit.SECONDS)) {
-                writerFuture.cancel(true);
-                writerExecutor.shutdownNow();
+            try {
+                TypeSolverSupport.SolverLifecycleMetrics snapshot = new TypeSolverSupport.SolverLifecycleMetrics(
+                        peakParsedFilesOccupancy.get(),
+                        totalFacadeEvictions.get(),
+                        totalSolverRotations.get(),
+                        queue.getHighWaterMark());
+                this.lastAttemptSolverMetrics = snapshot;
+                if (attemptMetricsOut != null) {
+                    attemptMetricsOut.set(snapshot);
+                }
+            } catch (Throwable ignored) {
+                // Metrics must not displace a failure.
             }
         }
     }
 
-    private static void enqueueWithWriterCheck(BlockingQueue<FileExtractionPayload> queue,
-                                               FileExtractionPayload payload,
-                                               AtomicBoolean writerAborted,
-                                               AtomicReference<Throwable> writerFailure) {
+    static int resolveStage2RequestedWorkerCap(int configuredWorkerCount,
+                                              int largeRepoWorkerCap,
+                                              int sourceRootCount,
+                                              int eligibleFileCount) {
+        int requested = Math.max(1, configuredWorkerCount);
+        boolean largeRepo = sourceRootCount > LARGE_REPO_SOURCE_ROOTS_THRESHOLD
+                || eligibleFileCount > LARGE_REPO_FILES_THRESHOLD;
+        if (largeRepo && largeRepoWorkerCap > 0) {
+            requested = Math.min(requested, largeRepoWorkerCap);
+        }
+        return requested;
+    }
+
+    static String formatParseFailureDiagnostics(ParseResult<?> parseResult) {
+        if (parseResult == null || parseResult.getProblems() == null || parseResult.getProblems().isEmpty()) {
+            return "problems=0: [no compilation unit produced]";
+        }
+        List<Problem> problems = parseResult.getProblems();
+        int total = problems.size();
+        int limit = Math.min(MAX_PARSE_PROBLEMS_LOGGED, total);
+        StringBuilder sb = new StringBuilder();
+        sb.append("problems=").append(total).append(": [");
+        for (int i = 0; i < limit; i++) {
+            if (i > 0) {
+                sb.append(" | ");
+            }
+            Problem problem = problems.get(i);
+            String raw = null;
+            if (problem != null) {
+                raw = problem.getVerboseMessage();
+                if (raw == null || raw.isBlank()) {
+                    raw = problem.getMessage();
+                }
+            }
+            String folded = (raw != null ? raw : "").replaceAll("\\s+", " ").trim();
+            if (folded.length() > MAX_PARSE_PROBLEM_CHARS) {
+                folded = folded.substring(0, MAX_PARSE_PROBLEM_CHARS - 3) + "...";
+            }
+            sb.append(folded);
+        }
+        if (total > limit) {
+            sb.append(" | (+").append(total - limit).append(" more)");
+        }
+        sb.append(']');
+        return sb.toString();
+    }
+
+    private static void logAttemptMetricsIfAvailable(String safeRepoId,
+                                                     String status,
+                                                     TypeSolverSupport.SolverLifecycleMetrics metrics) {
+        if (metrics == null) {
+            return;
+        }
         try {
-            while (!writerAborted.get()) {
-                if (queue.offer(payload, 200, TimeUnit.MILLISECONDS)) {
+            log.info("[STAGE-2 METRICS] repo='{}' status='{}' peakParsedFilesOccupancy={} totalEvictions={} totalRotations={} writerQueueHighWaterMark={}",
+                    safeRepoId,
+                    status,
+                    metrics.peakParsedFilesCacheOccupancy(),
+                    metrics.totalFacadeEvictions(),
+                    metrics.totalSolverRotations(),
+                    metrics.writerQueueHighWaterMark());
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private ExecutorService createWriterExecutor(String safeRepoId) {
+        Function<String, ExecutorService> factory = this.writerExecutorFactory;
+        if (factory != null) {
+            return factory.apply(safeRepoId);
+        }
+        return Executors.newSingleThreadExecutor(r -> {
+            Thread t = new Thread(r, "stage2-writer-" + safeRepoId);
+            t.setDaemon(true);
+            return t;
+        });
+    }
+
+    /**
+     * Bounded FIFO file-count blocking queue capturing payload high-water mark atomically alongside
+     * enqueue mutation (excluding the {@code POISON} end sentinel).
+     */
+    static final class WriterBlockingQueue {
+        private final ReentrantLock lock = new ReentrantLock();
+        private final Condition notFull = lock.newCondition();
+        private final Condition notEmpty = lock.newCondition();
+        private final ArrayDeque<FileExtractionPayload> items;
+        private final int capacity;
+        private final Runnable fullObserver;
+        private int payloadDepth = 0;
+        private int highWaterMark = 0;
+
+        WriterBlockingQueue(int capacity) {
+            this(capacity, null);
+        }
+
+        WriterBlockingQueue(int capacity, Runnable fullObserver) {
+            this.fullObserver = fullObserver;
+            this.capacity = Math.max(1, capacity);
+            this.items = new ArrayDeque<>(this.capacity);
+        }
+
+        boolean offer(FileExtractionPayload payload, long timeout, TimeUnit unit) throws InterruptedException {
+            long nanos = unit.toNanos(Math.max(0L, timeout));
+            lock.lockInterruptibly();
+            try {
+                while (items.size() == capacity) {
+                    if (nanos <= 0L) {
+                        return false;
+                    }
+                    if (fullObserver != null) {
+                        fullObserver.run();
+                    }
+                    nanos = notFull.awaitNanos(nanos);
+                }
+                items.addLast(payload);
+                if (!payload.poison()) {
+                    payloadDepth++;
+                    if (payloadDepth > highWaterMark) {
+                        highWaterMark = payloadDepth;
+                    }
+                }
+                notEmpty.signal();
+                return true;
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        FileExtractionPayload take() throws InterruptedException {
+            lock.lockInterruptibly();
+            try {
+                while (items.isEmpty()) {
+                    notEmpty.await();
+                }
+                FileExtractionPayload item = items.removeFirst();
+                if (!item.poison() && payloadDepth > 0) {
+                    payloadDepth--;
+                }
+                notFull.signal();
+                return item;
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        void wakeWaiters(FileExtractionPayload poison) {
+            lock.lock();
+            try {
+                items.clear();
+                payloadDepth = 0;
+                items.addLast(poison);
+                notEmpty.signalAll();
+                notFull.signalAll();
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        int getHighWaterMark() {
+            lock.lock();
+            try {
+                return highWaterMark;
+            } finally {
+                lock.unlock();
+            }
+        }
+    }
+
+    private static void enqueuePayload(WriterBlockingQueue queue,
+                                       FileExtractionPayload payload,
+                                       AtomicBoolean writerAborted,
+                                       TypeSolverSupport.AttemptControl attemptControl,
+                                       boolean coordinatorThread) {
+        try {
+            while (!attemptControl.isCancelled()) {
+                if (writerAborted.get()) {
+                    if (attemptControl.getFirstFatal() == null && !attemptControl.isCancelled()) {
+                        attemptControl.recordFailure(
+                                new IllegalStateException("Stage 2 single-writer stopped before consuming payload"));
+                    } else {
+                        attemptControl.cancel();
+                    }
+                    return;
+                }
+                if (queue.offer(payload, 50, TimeUnit.MILLISECONDS)) {
                     return;
                 }
             }
-            Throwable wf = writerFailure.get();
-            throw new IllegalStateException("Stage 2 single-writer stopped before consuming payload", wf);
         } catch (InterruptedException ie) {
-            Thread.currentThread().interrupt();
-            throw new IllegalStateException("Interrupted while enqueueing Stage 2 extraction payload", ie);
+            if (coordinatorThread) {
+                attemptControl.markCoordinatorInterrupted();
+                Thread.interrupted();
+            } else {
+                Thread.currentThread().interrupt();
+            }
+            if (!attemptControl.isCancelled()) {
+                attemptControl.recordFailure(
+                        new IllegalStateException("Interrupted while enqueueing Stage 2 extraction payload", ie));
+            }
+        }
+    }
+
+    private static void rethrowFailure(Throwable failure) throws Exception {
+        if (failure instanceof Error err) {
+            throw err;
+        }
+        if (failure instanceof RuntimeException re) {
+            throw re;
+        }
+        if (failure instanceof Exception ex) {
+            throw ex;
+        }
+        throw new RuntimeException(failureMessageFor(failure), failure);
+    }
+
+    private void markFailedBestEffort(String safeRepoId, String targetSparseGenId, String attemptToken, String failureMsg) {
+        if (targetSparseGenId == null) {
+            return;
+        }
+        try {
+            enrichmentStateStore.markFailedSafely(safeRepoId, targetSparseGenId, attemptToken, failureMsg);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static String failureMessageFor(Throwable t) {
+        if (t == null) {
+            return DEFAULT_FAILED_MESSAGE;
+        }
+        if (t instanceof OutOfMemoryError) {
+            String msg = t.getMessage();
+            return (msg == null || msg.isEmpty()) ? DEFAULT_OOM_MESSAGE : msg;
+        }
+        String msg = t.getMessage();
+        return (msg != null && !msg.isBlank()) ? msg : t.getClass().getSimpleName();
+    }
+
+    private static void logCleanupFailureSafely(String safeRepoId, String step, Throwable cleanupErr) {
+        if (cleanupErr instanceof OutOfMemoryError) {
+            return;
+        }
+        try {
+            log.warn("[STAGE-2 CLEANUP] Ignoring secondary failure in '{}' for '{}': {}",
+                    step, safeRepoId, cleanupErr.getMessage());
+        } catch (Throwable ignored) {
         }
     }
 
@@ -1396,15 +2074,15 @@ public class StructuralEnrichmentService {
         if (callSiteSession != null && callSiteIndexStore != null) {
             try {
                 callSiteIndexStore.discardGeneration(callSiteSession);
-            } catch (Exception e) {
-                log.debug("Ignoring error discarding call-site session: {}", e.getMessage());
+            } catch (Throwable t) {
+                logCleanupFailureSafely(callSiteSession.getRepositoryId(), "discard-callsites", t);
             }
         }
         if (graphSession != null && codeGraphService != null) {
             try {
                 codeGraphService.discardStage2Session(graphSession, reason);
-            } catch (Exception e) {
-                log.debug("Ignoring error discarding Stage 2 graph session: {}", e.getMessage());
+            } catch (Throwable t) {
+                logCleanupFailureSafely(graphSession.getRepositoryId(), "discard-graph", t);
             }
         }
     }

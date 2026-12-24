@@ -97,6 +97,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -749,6 +750,28 @@ class StructuralEnrichmentServiceTest {
             assertNotNull(preserved.attemptError());
             assertFalse(preserved.attemptError().isBlank());
 
+            // Another coordinator claims the generation after the preflight state read.
+            RepositoryEnrichmentStateStore otherCoordinator = new RepositoryEnrichmentStateStore(jdbc, noopTxManager());
+            OutOfMemoryError preflightOom = new OutOfMemoryError("preflight OOM");
+            JavaSourceDiscovery preflightDiscovery = spy(new JavaSourceDiscovery());
+            doAnswer(inv -> {
+                assertTrue(otherCoordinator.tryMarkBuilding(repoId, sparseGen));
+                throw preflightOom;
+            }).when(preflightDiscovery).discover(any());
+            StructuralEnrichmentService preflightService = new StructuralEnrichmentService(
+                    new RepositoryConcurrencyManager(), stateStoreSpy, luceneStore, hydrator,
+                    new CallSiteExtractor(), callSiteStore, new CodeGraphExtractor(), graphService,
+                    new GitServiceImpl(), preflightDiscovery);
+            assertSame(preflightOom, assertThrows(OutOfMemoryError.class,
+                    () -> preflightService.enrichWithWorkspace(repoId, project)));
+            RepositoryEnrichmentState afterOom = stateStoreSpy.findByRepositoryId(repoId).orElseThrow();
+            assertEquals(EnrichmentStatus.READY, afterOom.enrichmentStatus());
+            assertEquals(EnrichmentAttemptStatus.BUILDING, afterOom.attemptStatus());
+            assertEquals(csGen, afterOom.callSitesGenerationId());
+            String otherToken = otherCoordinator.consumeLastAcquiredAttemptToken();
+            assertTrue(otherCoordinator.markFailed(repoId, sparseGen, otherToken, "end test attempt"));
+            otherCoordinator.releaseBuildingAttemptOwnership(repoId, otherToken);
+
             // 4. Rebuild requires successful BUILDING claim before running
             doReturn(false).when(stateStoreSpy).tryMarkBuilding(repoId, sparseGen);
             assertThrows(IndexingConflictException.class, () -> service.enrichWithWorkspace(repoId, project));
@@ -1326,6 +1349,817 @@ class StructuralEnrichmentServiceTest {
         }
     }
 
+    @Test
+    @DisplayName("1-worker Stage 2 runs on managed executor so writer OOM cancels blocked resolver and propagates exact OutOfMemoryError")
+    void testOneWorkerStage2WriterOomCancelsBlockedResolverAndMarksFencedFailed() throws Exception {
+        Path project = tempDir.resolve("one-worker-oom");
+        Path pkg = project.resolve("src/main/java/com/acme");
+        Files.createDirectories(pkg);
+        Files.writeString(pkg.resolve("Alpha.java"),
+                "package com.acme; public class Alpha { public void a() { b(); } private void b() {} }",
+                StandardCharsets.UTF_8);
+        Files.writeString(pkg.resolve("Beta.java"),
+                "package com.acme; public class Beta { public void c() {} }",
+                StandardCharsets.UTF_8);
+
+        RetrievalConfig rc = new RetrievalConfig();
+        rc.setIndexDir(tempDir.resolve("sparse-1w-oom").toString());
+        LuceneDocumentMapper mapper = new LuceneDocumentMapper();
+        LuceneGenerationStore luceneStore = new LuceneGenerationStore(rc, mapper, new LuceneQueryBuilder(rc));
+        CallSiteIndexStore callSiteStoreSpy = spy(new CallSiteIndexStore(tempDir.resolve("cs-1w-oom"), luceneStore));
+
+        InMemoryJdbc jdbc = new InMemoryJdbc();
+        RepositoryEnrichmentStateStore stateStore = new RepositoryEnrichmentStateStore(jdbc, noopTxManager());
+        CodeGraphStore graphStore = new CodeGraphStore(jdbc, noopTxManager());
+        graphStore.shutdownSnapshotWarmer();
+        CodeGraphService graphService = new CodeGraphService(new CodeGraphExtractor(), graphStore, luceneStore);
+        Stage1ChunkHydrator hydrator = new Stage1ChunkHydrator(luceneStore, jdbc, new EmbeddingQueueConfig(), mapper, rc);
+        RepositoryConcurrencyManager concurrencyManager = new RepositoryConcurrencyManager();
+
+        String repoId = "repo-1w-oom";
+        String sparseGen = publishStage1LocalRepo(repoId, project, luceneStore, stateStore, mock(VectorStore.class));
+
+        OutOfMemoryError writerOom = new OutOfMemoryError("writer oom boom");
+        CountDownLatch writerFailedLatch = new CountDownLatch(1);
+        CountDownLatch secondWorkerBlockedLatch = new CountDownLatch(1);
+        AtomicBoolean secondWorkerInterrupted = new AtomicBoolean(false);
+        AtomicReference<Thread> secondWorkerThread = new AtomicReference<>();
+
+        doAnswer(inv -> {
+            writerFailedLatch.countDown();
+            throw writerOom;
+        }).when(callSiteStoreSpy).addRecords(any(), anyList());
+
+        AtomicInteger parsedIndex = new AtomicInteger(0);
+        StructuralEnrichmentService service = new StructuralEnrichmentService(
+                concurrencyManager, stateStore, luceneStore, hydrator,
+                new CallSiteExtractor(), callSiteStoreSpy,
+                new CodeGraphExtractor(), graphService,
+                new GitServiceImpl(), new JavaSourceDiscovery()) {
+            @Override
+            ParseResult<com.github.javaparser.ast.CompilationUnit> parseWorkerFile(
+                    JavaParser javaParser,
+                    Path workspaceRoot,
+                    Path file,
+                    Map<String, WorkspaceFingerprint.FileEntry> observedDigests) throws IOException {
+                if (parsedIndex.incrementAndGet() == 2) {
+                    secondWorkerThread.set(Thread.currentThread());
+                    secondWorkerBlockedLatch.countDown();
+                    try {
+                        Thread.sleep(30_000L);
+                    } catch (InterruptedException ie) {
+                        secondWorkerInterrupted.set(true);
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                return super.parseWorkerFile(javaParser, workspaceRoot, file, observedDigests);
+            }
+        };
+        service.setWorkerCount(1);
+
+        try {
+            OutOfMemoryError thrown = assertThrows(OutOfMemoryError.class, () -> service.enrich(repoId));
+            assertSame(writerOom, thrown, "Exact original OutOfMemoryError must be rethrown");
+            assertTrue(writerFailedLatch.getCount() == 0);
+            assertTrue(secondWorkerBlockedLatch.getCount() == 0);
+            assertTrue(secondWorkerInterrupted.get(),
+                    "1-worker Stage 2 extraction must run on managed executor so writer OOM cancels blocked resolver");
+            assertNotSame(Thread.currentThread(), secondWorkerThread.get());
+            assertEquals(EnrichmentStatus.FAILED, stateStore.getEffectiveStatus(repoId, sparseGen));
+            assertFalse(stateStore.hasActiveBuildingAttemptOwnership(repoId));
+            assertFalse(concurrencyManager.isLocked(repoId));
+            assertFalse(callSiteStoreSpy.hasIndex(repoId));
+            assertTrue(jdbc.getGraphGenerations(repoId).stream().noneMatch(g -> "STAGING".equals(g.status)));
+        } finally {
+            callSiteStoreSpy.close();
+            luceneStore.close();
+            graphStore.shutdownSnapshotWarmer();
+        }
+    }
+
+    @Test
+    @DisplayName("Genuine StackOverflowError escapes CodeGraphService.recordStage2FileObservations into fatal writer path")
+    void testStackOverflowInRecordStage2FileObservationsEscapesIntoFatalWriterPath() throws Exception {
+        Path project = tempDir.resolve("cg-soe-proj");
+        Path pkg = project.resolve("src/main/java/com/acme");
+        Files.createDirectories(pkg);
+        Files.writeString(pkg.resolve("Deep.java"),
+                "package com.acme; public class Deep { public void run() { run(); } }",
+                StandardCharsets.UTF_8);
+
+        RetrievalConfig rc = new RetrievalConfig();
+        rc.setIndexDir(tempDir.resolve("sparse-cg-soe").toString());
+        LuceneDocumentMapper mapper = new LuceneDocumentMapper();
+        LuceneGenerationStore luceneStore = new LuceneGenerationStore(rc, mapper, new LuceneQueryBuilder(rc));
+        CallSiteIndexStore callSiteStore = new CallSiteIndexStore(tempDir.resolve("cs-cg-soe"), luceneStore);
+
+        InMemoryJdbc jdbc = new InMemoryJdbc();
+        RepositoryEnrichmentStateStore stateStore = new RepositoryEnrichmentStateStore(jdbc, noopTxManager());
+        CodeGraphStore graphStore = new CodeGraphStore(jdbc, noopTxManager());
+        graphStore.shutdownSnapshotWarmer();
+        CodeGraphService graphService = new CodeGraphService(new CodeGraphExtractor(), graphStore, luceneStore);
+        Stage1ChunkHydrator hydrator = new Stage1ChunkHydrator(luceneStore, jdbc, new EmbeddingQueueConfig(), mapper, rc);
+
+        String repoId = "repo-cg-soe";
+        String sparseGen = publishStage1LocalRepo(repoId, project, luceneStore, stateStore, mock(VectorStore.class));
+
+        StackOverflowError expectedSoe = new StackOverflowError("unexpected graph stack overflow");
+        CodeGraphStore graphStoreThrowingSoe = spy(graphStore);
+        CodeGraphService serviceSpy = spy(new CodeGraphService(new CodeGraphExtractor(), graphStoreThrowingSoe, luceneStore) {
+            @Override
+            public void recordStage2FileObservations(Stage2GraphSession session, CodeGraphExtractor.FileObservations obs) {
+                super.recordStage2FileObservations(session,
+                        new CodeGraphExtractor.FileObservations(obs.filePath(), obs.typeHierarchies(), obs.callableModifiers(), obs.invocations(), obs.overrideRelations()));
+            }
+        });
+        // Trigger StackOverflowError inside recordStage2FileObservations path via extractor catalog/observations hook
+        CodeGraphExtractor extractorSpy = spy(new CodeGraphExtractor());
+        doThrow(expectedSoe).when(serviceSpy).recordStage2FileObservations(any(), any());
+        // Verify directly that real CodeGraphService does NOT catch StackOverflowError inside recordStage2FileObservations
+        CodeGraphService throwingRealGraphService = new CodeGraphService(extractorSpy, graphStoreThrowingSoe, luceneStore);
+        CodeGraphExtractor.TypeHierarchyObservation soeHierarchy = mock(CodeGraphExtractor.TypeHierarchyObservation.class);
+        when(soeHierarchy.typeFqn()).thenThrow(expectedSoe);
+        CodeGraphExtractor.FileObservations explodingObs = new CodeGraphExtractor.FileObservations(
+                "src/main/java/com/acme/Deep.java",
+                List.of(soeHierarchy),
+                List.of(),
+                List.of(),
+                List.of());
+        CodeGraphService.Stage2GraphSession directSession = throwingRealGraphService.startStage2Session(
+                repoId, "direct-soe-gen", "job-direct", sparseGen, "rev-1");
+        assertSame(expectedSoe, assertThrows(StackOverflowError.class,
+                () -> throwingRealGraphService.recordStage2FileObservations(directSession, explodingObs)),
+                "CodeGraphService.recordStage2FileObservations must let StackOverflowError escape");
+        throwingRealGraphService.discardStage2Session(directSession, "cleanup");
+
+        StructuralEnrichmentService service = new StructuralEnrichmentService(
+                new RepositoryConcurrencyManager(), stateStore, luceneStore, hydrator,
+                new CallSiteExtractor(), callSiteStore,
+                extractorSpy, serviceSpy,
+                new GitServiceImpl(), new JavaSourceDiscovery());
+
+        try {
+            StackOverflowError thrown = assertThrows(StackOverflowError.class, () -> service.enrich(repoId));
+            assertSame(expectedSoe, thrown);
+            assertEquals(EnrichmentStatus.FAILED, stateStore.getEffectiveStatus(repoId, sparseGen));
+            assertTrue(jdbc.getGraphGenerations(repoId).stream().noneMatch(g -> "STAGING".equals(g.status)));
+        } finally {
+            callSiteStore.close();
+            luceneStore.close();
+            graphStore.shutdownSnapshotWarmer();
+        }
+    }
+
+    @Test
+    @DisplayName("Termination barrier awaits extraction FIRST then writer SECOND, marks FAILED before extended wait while preserving ownership/lock/workspace, and never deletes caller-owned workspace")
+    void testTeardownBarrierOrderingRateLimitedWaitAndCleanupInvariants() throws Exception {
+        Path project = tempDir.resolve("barrier-git-remote");
+        Path pkg = project.resolve("src/main/java/com/acme");
+        Files.createDirectories(pkg);
+        for (int i = 0; i < 4; i++) {
+            Files.writeString(pkg.resolve("Unit" + i + ".java"),
+                    "package com.acme; public class Unit" + i + " { public void f() {} }",
+                    StandardCharsets.UTF_8);
+        }
+        String branch;
+        try (Git git = Git.init().setDirectory(project.toFile()).setInitialBranch("main").call()) {
+            git.add().addFilepattern(".").call();
+            git.commit().setMessage("init").setAuthor("t", "t@e.com").setCommitter("t", "t@e.com").call();
+            branch = git.getRepository().getBranch();
+        }
+
+        RetrievalConfig rc = new RetrievalConfig();
+        rc.setIndexDir(tempDir.resolve("sparse-barrier").toString());
+        LuceneDocumentMapper mapper = new LuceneDocumentMapper();
+        LuceneGenerationStore luceneStore = new LuceneGenerationStore(rc, mapper, new LuceneQueryBuilder(rc));
+        Path csBaseDir = tempDir.resolve("cs-barrier");
+        CallSiteIndexStore callSiteStoreSpy = spy(new CallSiteIndexStore(csBaseDir, luceneStore));
+
+        InMemoryJdbc jdbc = new InMemoryJdbc();
+        RepositoryEnrichmentStateStore stateStoreSpy = spy(new RepositoryEnrichmentStateStore(jdbc, noopTxManager()));
+        CodeGraphStore graphStore = new CodeGraphStore(jdbc, noopTxManager());
+        graphStore.shutdownSnapshotWarmer();
+        CodeGraphService graphServiceSpy = spy(new CodeGraphService(new CodeGraphExtractor(), graphStore, luceneStore));
+        Stage1ChunkHydrator hydrator = new Stage1ChunkHydrator(luceneStore, jdbc, new EmbeddingQueueConfig(), mapper, rc);
+        RepositoryConcurrencyManager concurrencyManagerSpy = spy(new RepositoryConcurrencyManager());
+        GitServiceImpl gitServiceSpy = spy(new GitServiceImpl());
+
+        String repoId = "repo-barrier-git";
+        ChunkingConfig cc = new ChunkingConfig();
+        MetadataExtractor me = new MetadataExtractor();
+        CharBasedBudgetEstimator be = new CharBasedBudgetEstimator(cc);
+        JavaProjectParser jpp = new JavaProjectParser(
+                new JavaParserConfig().javaParser(),
+                new AstVisitor(new ChunkGenerator(me, new ClassSummaryBuilder(be), new MethodFragmenter(me, be), be)));
+        IndexingServiceImpl indexer = new IndexingServiceImpl(
+                jpp, new DocumentConverter(), mock(VectorStore.class), gitServiceSpy, jdbc,
+                new PackageSummaryGenerator(), new IndexingStatisticsCalculator(),
+                new EmbeddingBudgetValidator(be), cc, mock(RepositoryManagementService.class),
+                concurrencyManagerSpy, null, null, null, null, null,
+                luceneStore, null, null, null, stateStoreSpy, null);
+        indexer.indexGitRepository(project.toUri().toString(), repoId, branch);
+        String sparseGen = luceneStore.getCurrentGeneration(repoId).orElseThrow();
+
+        List<String> timeline = Collections.synchronizedList(new ArrayList<>());
+        CountDownLatch slowWorkerStarted = new CountDownLatch(1);
+        CountDownLatch releaseSlowWorker = new CountDownLatch(1);
+        AtomicBoolean ownershipDuringWait = new AtomicBoolean(false);
+        AtomicBoolean lockDuringWait = new AtomicBoolean(false);
+        AtomicBoolean stageDirPresentDuringWait = new AtomicBoolean(false);
+        AtomicReference<EnrichmentStatus> statusDuringWait = new AtomicReference<>();
+        AtomicInteger timeoutErrorCount = new AtomicInteger(0);
+
+        AtomicInteger workerFileCounter = new AtomicInteger(0);
+        StructuralEnrichmentService service = new StructuralEnrichmentService(
+                concurrencyManagerSpy, stateStoreSpy, luceneStore, hydrator,
+                new CallSiteExtractor(), callSiteStoreSpy,
+                new CodeGraphExtractor(), graphServiceSpy,
+                gitServiceSpy, new JavaSourceDiscovery()) {
+            @Override
+            ParseResult<com.github.javaparser.ast.CompilationUnit> parseWorkerFile(
+                    JavaParser javaParser,
+                    Path workspaceRoot,
+                    Path file,
+                    Map<String, WorkspaceFingerprint.FileEntry> observedDigests) throws IOException {
+                int idx = workerFileCounter.incrementAndGet();
+                if (idx == 1) {
+                    slowWorkerStarted.countDown();
+                    while (releaseSlowWorker.getCount() > 0) {
+                        try {
+                            releaseSlowWorker.await(20, TimeUnit.MILLISECONDS);
+                        } catch (InterruptedException ignored) {
+                            // Keep ignoring interrupts until timeout observer verifies state and releases
+                        }
+                    }
+                    return super.parseWorkerFile(javaParser, workspaceRoot, file, observedDigests);
+                }
+                try {
+                    slowWorkerStarted.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException ignored) {
+                }
+                throw new AssertionError("worker boom");
+            }
+        };
+        service.setWorkerCount(2);
+        service.setExecutorShutdownWaitMillis(15L);
+        service.setTeardownLogCooldownMillis(5_000L);
+        service.setTeardownTimeoutObserver((execName, waitedMs) -> {
+            timeoutErrorCount.incrementAndGet();
+            timeline.add("timeout-error:" + execName);
+            statusDuringWait.set(stateStoreSpy.getEffectiveStatus(repoId, sparseGen));
+            ownershipDuringWait.set(stateStoreSpy.hasActiveBuildingAttemptOwnership(repoId));
+            lockDuringWait.set(concurrencyManagerSpy.isLocked(repoId));
+            Path repoCsDir = csBaseDir.resolve(repoId);
+            if (Files.exists(repoCsDir)) {
+                try (var s = Files.list(repoCsDir)) {
+                    stageDirPresentDuringWait.set(s.anyMatch(p -> p.getFileName().toString().startsWith("stage-")));
+                } catch (IOException ignored) {
+                }
+            }
+            releaseSlowWorker.countDown();
+        });
+
+        service.setExtractionExecutorFactory((workers, prefix) -> {
+            var delegate = Executors.newFixedThreadPool(workers, r -> {
+                Thread t = new Thread(r, prefix + "-t");
+                t.setDaemon(true);
+                return t;
+            });
+            return new TrackingExecutorService(delegate, "extract", timeline);
+        });
+        service.setWriterExecutorFactory(rId -> {
+            var delegate = Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "writer-" + rId);
+                t.setDaemon(true);
+                return t;
+            });
+            return new TrackingExecutorService(delegate, "writer", timeline);
+        });
+
+        doAnswer(inv -> {
+            timeline.add("markFailedSafely");
+            return inv.callRealMethod();
+        }).when(stateStoreSpy).markFailedSafely(eq(repoId), eq(sparseGen), anyString(), any());
+        doAnswer(inv -> {
+            timeline.add("discardCallSites");
+            return inv.callRealMethod();
+        }).when(callSiteStoreSpy).discardGeneration(any());
+        doAnswer(inv -> {
+            timeline.add("cleanupClone");
+            return inv.callRealMethod();
+        }).when(gitServiceSpy).cleanupRepository(any(), org.mockito.ArgumentMatchers.anyBoolean());
+        doAnswer(inv -> {
+            timeline.add("releaseOwnership");
+            return inv.callRealMethod();
+        }).when(stateStoreSpy).releaseBuildingAttemptOwnership(eq(repoId), any());
+        doAnswer(inv -> {
+            timeline.add("releaseLock");
+            return inv.callRealMethod();
+        }).when(concurrencyManagerSpy).release(repoId);
+
+        try {
+            AssertionError thrown = assertThrows(AssertionError.class, () -> service.enrich(repoId));
+            assertEquals("worker boom", thrown.getMessage());
+
+            assertTrue(timeoutErrorCount.get() >= 1, "Deadline expiry observer must fire");
+            assertEquals(EnrichmentStatus.FAILED, statusDuringWait.get(),
+                    "Coordinator must persist FAILED BEFORE extended wait finishes");
+            assertTrue(ownershipDuringWait.get(), "Attempt token must remain owned until cleanup after termination");
+            assertTrue(lockDuringWait.get(), "Repository lock must remain held until cleanup after termination");
+            assertTrue(stageDirPresentDuringWait.get(), "Staging directory must stay intact during teardown wait");
+            assertFalse(stateStoreSpy.hasActiveBuildingAttemptOwnership(repoId));
+            assertFalse(concurrencyManagerSpy.isLocked(repoId));
+
+            int writerShutdownNow = timeline.indexOf("shutdownNow:writer");
+            int extractShutdownNow = timeline.indexOf("shutdownNow:extract");
+            int extractJoined = timeline.indexOf("terminated:extract");
+            int writerJoined = timeline.indexOf("terminated:writer");
+            int markFailedIdx = timeline.indexOf("markFailedSafely");
+            int timeoutIdx = timeline.indexOf("timeout-error:stage2-enrichment-extract");
+            int discardIdx = timeline.indexOf("discardCallSites");
+            int cloneIdx = timeline.indexOf("cleanupClone");
+            int ownershipIdx = timeline.indexOf("releaseOwnership");
+            int lockIdx = timeline.indexOf("releaseLock");
+
+            assertTrue(writerShutdownNow >= 0 && extractShutdownNow >= 0);
+            assertTrue(markFailedIdx >= 0 && markFailedIdx < timeoutIdx,
+                    "markFailedSafely must run BEFORE extended timeout wait: " + timeline);
+            assertTrue(writerShutdownNow < extractJoined && extractShutdownNow < extractJoined,
+                    "Both shutdownNow() calls must precede awaiting extraction executor: " + timeline);
+            assertTrue(extractJoined < writerJoined,
+                    "Extraction executor must terminate BEFORE writer executor is joined: " + timeline);
+            assertTrue(writerJoined < discardIdx, "Staging discard must wait until both executors terminate: " + timeline);
+            assertTrue(discardIdx < cloneIdx && cloneIdx < ownershipIdx && ownershipIdx < lockIdx,
+                    "Cleanup order must be discard -> delete clone -> release ownership -> release lock: " + timeline);
+
+            // Caller-owned inline clone workspace must NEVER be deleted on Stage 2 failure
+            Path callerClone = tempDir.resolve("caller-owned-inline-clone");
+            Files.createDirectories(callerClone.resolve("src/main/java/com/acme"));
+            Files.writeString(callerClone.resolve("src/main/java/com/acme/InlineA.java"),
+                    "package com.acme; public class InlineA { public void run() { work(); } private void work() {} }", StandardCharsets.UTF_8);
+            String inlineRepo = "repo-caller-clone";
+            String inlineSparse = publishStage1LocalRepo(inlineRepo, callerClone, luceneStore, stateStoreSpy, mock(VectorStore.class));
+
+            doThrow(new IllegalStateException("inline failure")).when(callSiteStoreSpy).addRecords(any(), anyList());
+            StructuralEnrichmentService inlineService = new StructuralEnrichmentService(
+                    concurrencyManagerSpy, stateStoreSpy, luceneStore, hydrator,
+                    new CallSiteExtractor(), callSiteStoreSpy,
+                    new CodeGraphExtractor(), graphServiceSpy,
+                    gitServiceSpy, new JavaSourceDiscovery());
+            assertThrows(IllegalStateException.class,
+                    () -> inlineService.enrichWithWorkspace(inlineRepo, callerClone, inlineSparse));
+            assertTrue(Files.exists(callerClone.resolve("src/main/java/com/acme/InlineA.java")),
+                    "Stage 2 failure must NEVER delete caller-owned inline clone workspace");
+        } finally {
+            callSiteStoreSpy.close();
+            luceneStore.close();
+            graphStore.shutdownSnapshotWarmer();
+        }
+    }
+
+    @Test
+    @DisplayName("Coordinator interruption waits for executors before cleanup, restores interrupt flag after cleanup, and partial startup/cleanup errors never mask primary failure")
+    void testCoordinatorInterruptionPartialStartupAndSecondaryCleanupSafety() throws Exception {
+        Path project = tempDir.resolve("coord-int-proj");
+        Path pkg = project.resolve("src/main/java/com/acme");
+        Files.createDirectories(pkg);
+        Files.writeString(pkg.resolve("Solo.java"),
+                "package com.acme; public class Solo { public void x() {} }",
+                StandardCharsets.UTF_8);
+
+        RetrievalConfig rc = new RetrievalConfig();
+        rc.setIndexDir(tempDir.resolve("sparse-coord").toString());
+        LuceneDocumentMapper mapper = new LuceneDocumentMapper();
+        LuceneGenerationStore luceneStore = new LuceneGenerationStore(rc, mapper, new LuceneQueryBuilder(rc));
+        CallSiteIndexStore callSiteStoreSpy = spy(new CallSiteIndexStore(tempDir.resolve("cs-coord"), luceneStore));
+
+        InMemoryJdbc jdbc = new InMemoryJdbc();
+        RepositoryEnrichmentStateStore stateStore = new RepositoryEnrichmentStateStore(jdbc, noopTxManager());
+        CodeGraphStore graphStore = new CodeGraphStore(jdbc, noopTxManager());
+        graphStore.shutdownSnapshotWarmer();
+        CodeGraphService graphService = new CodeGraphService(new CodeGraphExtractor(), graphStore, luceneStore);
+        Stage1ChunkHydrator hydrator = new Stage1ChunkHydrator(luceneStore, jdbc, new EmbeddingQueueConfig(), mapper, rc);
+        RepositoryConcurrencyManager concurrencyManager = new RepositoryConcurrencyManager();
+
+        String repoId = "repo-coord-int";
+        String sparseGen = publishStage1LocalRepo(repoId, project, luceneStore, stateStore, mock(VectorStore.class));
+
+        CountDownLatch workerEntered = new CountDownLatch(1);
+        CountDownLatch workerExited = new CountDownLatch(1);
+        AtomicBoolean discardSawInterruptedFlag = new AtomicBoolean(false);
+        doAnswer(inv -> {
+            discardSawInterruptedFlag.set(Thread.currentThread().isInterrupted());
+            throw new IllegalStateException("secondary discard failure");
+        }).doCallRealMethod().when(callSiteStoreSpy).discardGeneration(any());
+
+        StructuralEnrichmentService service = new StructuralEnrichmentService(
+                concurrencyManager, stateStore, luceneStore, hydrator,
+                new CallSiteExtractor(), callSiteStoreSpy,
+                new CodeGraphExtractor(), graphService,
+                new GitServiceImpl(), new JavaSourceDiscovery()) {
+            @Override
+            ParseResult<com.github.javaparser.ast.CompilationUnit> parseWorkerFile(
+                    JavaParser javaParser,
+                    Path workspaceRoot,
+                    Path file,
+                    Map<String, WorkspaceFingerprint.FileEntry> observedDigests) throws IOException {
+                workerEntered.countDown();
+                try {
+                    Thread.sleep(5_000L);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                } finally {
+                    workerExited.countDown();
+                }
+                return super.parseWorkerFile(javaParser, workspaceRoot, file, observedDigests);
+            }
+        };
+        service.setWorkerCount(1);
+
+        Thread mainThread = Thread.currentThread();
+        Thread interrupter = new Thread(() -> {
+            try {
+                if (workerEntered.await(5, TimeUnit.SECONDS)) {
+                    mainThread.interrupt();
+                }
+            } catch (InterruptedException ignored) {
+            }
+        });
+        interrupter.setDaemon(true);
+        interrupter.start();
+
+        try {
+            IllegalStateException thrown = assertThrows(IllegalStateException.class, () -> service.enrich(repoId));
+            assertTrue(thrown.getMessage().contains("interrupted"),
+                    "Primary coordinator interruption must not be masked by secondary discard failure");
+            assertTrue(Thread.interrupted(),
+                    "Coordinator thread interrupt flag must be restored AFTER teardown and cleanup complete");
+            assertFalse(discardSawInterruptedFlag.get(),
+                    "Cleanup steps must execute before interrupt flag is restored");
+            assertEquals(0, workerExited.getCount(),
+                    "Worker must be terminated before enrich returns");
+            assertEquals(EnrichmentStatus.FAILED, stateStore.getEffectiveStatus(repoId, sparseGen));
+            assertFalse(stateStore.hasActiveBuildingAttemptOwnership(repoId));
+            assertFalse(concurrencyManager.isLocked(repoId));
+
+            // Partial executor startup failure (extraction executor creation throws RejectedExecutionException)
+            String repoStartupFail = "repo-startup-fail";
+            String sparseStartup = publishStage1LocalRepo(repoStartupFail, project, luceneStore, stateStore, mock(VectorStore.class));
+            AtomicBoolean writerWasShutdown = new AtomicBoolean(false);
+            AtomicReference<java.util.concurrent.ExecutorService> writerExecRef = new AtomicReference<>();
+            service.setWriterExecutorFactory(rId -> {
+                var delegate = Executors.newSingleThreadExecutor();
+                var tracked = new TrackingExecutorService(delegate, "writer-startup", new ArrayList<>()) {
+                    @Override
+                    public List<Runnable> shutdownNow() {
+                        writerWasShutdown.set(true);
+                        return super.shutdownNow();
+                    }
+                };
+                writerExecRef.set(tracked);
+                return tracked;
+            });
+            service.setExtractionExecutorFactory((workers, prefix) -> {
+                throw new java.util.concurrent.RejectedExecutionException("pool creation denied");
+            });
+
+            java.util.concurrent.RejectedExecutionException startupEx = assertThrows(
+                    java.util.concurrent.RejectedExecutionException.class,
+                    () -> service.enrich(repoStartupFail));
+            assertEquals("pool creation denied", startupEx.getMessage());
+            assertTrue(writerWasShutdown.get(), "Writer started before extraction failure must be shut down");
+            assertNotNull(writerExecRef.get());
+            assertTrue(writerExecRef.get().isTerminated(),
+                    "Writer started before extraction failure must be terminated");
+            assertEquals(EnrichmentStatus.FAILED, stateStore.getEffectiveStatus(repoStartupFail, sparseStartup));
+            assertFalse(stateStore.hasActiveBuildingAttemptOwnership(repoStartupFail));
+            assertFalse(concurrencyManager.isLocked(repoStartupFail));
+        } finally {
+            Thread.interrupted();
+            callSiteStoreSpy.close();
+            luceneStore.close();
+            graphStore.shutdownSnapshotWarmer();
+        }
+    }
+
+    static class TrackingExecutorService extends java.util.concurrent.AbstractExecutorService {
+        private final java.util.concurrent.ExecutorService delegate;
+        private final String label;
+        private final List<String> timeline;
+        private final AtomicBoolean terminatedRecorded = new AtomicBoolean(false);
+
+        TrackingExecutorService(java.util.concurrent.ExecutorService delegate, String label, List<String> timeline) {
+            this.delegate = delegate;
+            this.label = label;
+            this.timeline = timeline;
+        }
+
+        @Override public void shutdown() { delegate.shutdown(); }
+        @Override public List<Runnable> shutdownNow() {
+            timeline.add("shutdownNow:" + label);
+            return delegate.shutdownNow();
+        }
+        @Override public boolean isShutdown() { return delegate.isShutdown(); }
+        @Override public boolean isTerminated() {
+            boolean done = delegate.isTerminated();
+            if (done && terminatedRecorded.compareAndSet(false, true)) {
+                timeline.add("terminated:" + label);
+            }
+            return done;
+        }
+        @Override public boolean awaitTermination(long timeout, TimeUnit unit) throws InterruptedException {
+            boolean done = delegate.awaitTermination(timeout, unit);
+            if (done && terminatedRecorded.compareAndSet(false, true)) {
+                timeline.add("terminated:" + label);
+            }
+            return done;
+        }
+        @Override public void execute(Runnable command) { delegate.execute(command); }
+    }
+
+    @Test
+    @DisplayName("Stage 2 rejects invalid solver config, disables rotation at 0, rotates cleanly with 1 worker, and never creates empty trailing context at EOF")
+    void testStage2SolverRotationConfigValidationAndLifecycleMetrics() throws Exception {
+        Path project = tempDir.resolve("rotation-proj");
+        Path pkg = project.resolve("src/main/java/com/rot");
+        Files.createDirectories(pkg);
+        for (int i = 0; i < 4; i++) {
+            Files.writeString(pkg.resolve("Item" + i + ".java"), """
+                    package com.rot;
+                    public class Item%d {
+                        public void step() { helper(); }
+                        private void helper() {}
+                    }
+                    """.formatted(i), StandardCharsets.UTF_8);
+        }
+
+        RetrievalConfig rc = new RetrievalConfig();
+        rc.setIndexDir(tempDir.resolve("sparse-rot").toString());
+        LuceneDocumentMapper mapper = new LuceneDocumentMapper();
+        LuceneGenerationStore luceneStore = new LuceneGenerationStore(rc, mapper, new LuceneQueryBuilder(rc));
+        CallSiteIndexStore callSiteStore = new CallSiteIndexStore(tempDir.resolve("cs-rot"), luceneStore);
+
+        InMemoryJdbc jdbc = new InMemoryJdbc();
+        RepositoryEnrichmentStateStore stateStore = new RepositoryEnrichmentStateStore(jdbc, noopTxManager());
+        CodeGraphStore graphStore = new CodeGraphStore(jdbc, noopTxManager());
+        graphStore.shutdownSnapshotWarmer();
+        CodeGraphService graphService = new CodeGraphService(new CodeGraphExtractor(), graphStore, luceneStore);
+        Stage1ChunkHydrator hydrator = new Stage1ChunkHydrator(luceneStore, jdbc, new EmbeddingQueueConfig(), mapper, rc);
+
+        String repoId = "repo-rot";
+        publishStage1LocalRepo(repoId, project, luceneStore, stateStore, mock(VectorStore.class));
+
+        StructuralEnrichmentService service = new StructuralEnrichmentService(
+                new RepositoryConcurrencyManager(), stateStore, luceneStore, hydrator,
+                new CallSiteExtractor(), callSiteStore,
+                new CodeGraphExtractor(), graphService,
+                new GitServiceImpl(), new JavaSourceDiscovery());
+
+        try {
+            assertThrows(IllegalArgumentException.class, () -> service.setSolverParsedFilesCacheLimit(0));
+            assertThrows(IllegalArgumentException.class, () -> service.setSolverRotationFiles(-1));
+
+            // 1. 4 files with rotation=2 -> retires context 1 after 2 files, rotates ONCE for file 3,
+            //    retires context 2 after file 4 (EOF) without allocating a 3rd trailing context.
+            service.setWorkerCount(1);
+            service.setSolverParsedFilesCacheLimit(2);
+            service.setSolverRotationFiles(2);
+            EnrichResponse rot4Resp = service.enrich(repoId);
+            assertEquals("READY", rot4Resp.getStatus());
+            var rot4Metrics = service.getLastAttemptSolverMetrics();
+            assertEquals(1, rot4Metrics.totalSolverRotations(),
+                    "4 files with rotation=2 must rotate once and NOT allocate an empty trailing context at EOF");
+            assertTrue(rot4Metrics.peakParsedFilesCacheOccupancy() <= 2,
+                    "Peak parsedFiles occupancy must stay bounded at limit=2");
+            assertTrue(rot4Metrics.totalFacadeEvictions() >= 1);
+
+            // 2. Add 5th unparseable file: degraded file still counts toward rotation -> 2 rotations total
+            Files.writeString(pkg.resolve("Bad.java"), "package com.rot; public class Bad { ??? }", StandardCharsets.UTF_8);
+            publishStage1LocalRepo(repoId, project, luceneStore, stateStore, mock(VectorStore.class));
+            EnrichResponse rot5Resp = service.enrich(repoId);
+            assertEquals("DEGRADED", rot5Resp.getStatus());
+            assertEquals(2, service.getLastAttemptSolverMetrics().totalSolverRotations(),
+                    "5th degraded file after threshold 4 must trigger 2nd rotation cleanly");
+
+            // 3. rotation=0 disables periodic rotation cleanly
+            service.setSolverRotationFiles(0);
+            EnrichResponse disabledResp = service.enrich(repoId);
+            assertEquals("DEGRADED", disabledResp.getStatus());
+            assertEquals(0, service.getLastAttemptSolverMetrics().totalSolverRotations(),
+                    "solverRotationFiles=0 must disable periodic rotation");
+        } finally {
+            callSiteStore.close();
+            luceneStore.close();
+            graphStore.shutdownSnapshotWarmer();
+        }
+    }
+
+    @Test
+    @DisplayName("Phase 3: adaptive large-repo worker cap defaults, validation, and small-input effective worker calculation")
+    void testStage2Phase3AdaptiveWorkerCapAndDefaults() {
+        assertEquals(16, StructuralEnrichmentService.DEFAULT_WRITER_QUEUE_CAPACITY);
+        assertEquals(2, StructuralEnrichmentService.DEFAULT_LARGE_REPO_WORKER_CAP);
+        assertEquals(64, StructuralEnrichmentService.LARGE_REPO_SOURCE_ROOTS_THRESHOLD);
+        assertEquals(5_000, StructuralEnrichmentService.LARGE_REPO_FILES_THRESHOLD);
+
+        StructuralEnrichmentService service = new StructuralEnrichmentService(
+                new RepositoryConcurrencyManager(),
+                mock(RepositoryEnrichmentStateStore.class),
+                mock(LuceneGenerationStore.class),
+                mock(Stage1ChunkHydrator.class),
+                new CallSiteExtractor(),
+                mock(CallSiteIndexStore.class),
+                new CodeGraphExtractor(),
+                mock(CodeGraphService.class),
+                new GitServiceImpl(),
+                new JavaSourceDiscovery());
+        assertThrows(IllegalArgumentException.class, () -> service.setLargeRepoWorkerCap(-1));
+        service.setLargeRepoWorkerCap(0);
+
+        // Normal repo under both thresholds keeps configured workerCount
+        assertEquals(4, StructuralEnrichmentService.resolveStage2RequestedWorkerCap(4, 2, 64, 5_000));
+        // Exceeding sourceRoots > 64 OR eligibleFiles > 5000 applies largeRepoWorkerCap
+        assertEquals(2, StructuralEnrichmentService.resolveStage2RequestedWorkerCap(4, 2, 65, 100));
+        assertEquals(2, StructuralEnrichmentService.resolveStage2RequestedWorkerCap(4, 2, 10, 5_001));
+        // largeRepoWorkerCap == 0 disables the adaptive cap
+        assertEquals(4, StructuralEnrichmentService.resolveStage2RequestedWorkerCap(4, 0, 200, 10_000));
+
+        // computeEffectiveWorkers applies small-input (< 4 files -> 1 worker) and bounds to maxWorkers
+        assertEquals(1, TypeSolverSupport.computeEffectiveWorkers(4, 1));
+        assertEquals(1, TypeSolverSupport.computeEffectiveWorkers(4, 3));
+        assertEquals(1, TypeSolverSupport.computeEffectiveWorkers(1, 100));
+        int cappedForFourFiles = TypeSolverSupport.computeEffectiveWorkers(2, 4);
+        assertTrue(cappedForFourFiles >= 1 && cappedForFourFiles <= 2);
+    }
+
+    @Test
+    @DisplayName("Phase 3: formatParseFailureDiagnostics folds whitespace, caps at 3 problems and 240 chars, and surfaces line/col")
+    void testStage2FormatParseFailureDiagnostics() {
+        String emptyMsg = StructuralEnrichmentService.formatParseFailureDiagnostics(null);
+        assertEquals("problems=0: [no compilation unit produced]", emptyMsg);
+
+        JavaParser parser = new JavaParserConfig().javaParser();
+        ParseResult<com.github.javaparser.ast.CompilationUnit> realFailure = parser.parse(
+                "package com.diag;\npublic class Bad {\n  void f() {\n    int x = ;\n  }\n}\n");
+        assertFalse(realFailure.isSuccessful());
+        String realDiag = StructuralEnrichmentService.formatParseFailureDiagnostics(realFailure);
+        assertTrue(realDiag.startsWith("problems="), "Unexpected diagnostics prefix: " + realDiag);
+        assertTrue(realDiag.contains("(line "), "Expected line/col in verbose parse failure: " + realDiag);
+
+        String longMsg = "B".repeat(300);
+        ParseResult<com.github.javaparser.ast.CompilationUnit> synthetic = new ParseResult<>(
+                null,
+                List.of(
+                        new com.github.javaparser.Problem("first\n   line\t\tproblem", null, null),
+                        new com.github.javaparser.Problem(longMsg, null, null),
+                        new com.github.javaparser.Problem("third problem", null, null),
+                        new com.github.javaparser.Problem("fourth omitted", null, null),
+                        new com.github.javaparser.Problem("fifth omitted", null, null)),
+                null);
+        String formatted = StructuralEnrichmentService.formatParseFailureDiagnostics(synthetic);
+        assertTrue(formatted.startsWith("problems=5: ["), formatted);
+        assertTrue(formatted.contains("first line problem"), "Expected folded whitespace: " + formatted);
+        assertTrue(formatted.contains("B".repeat(237) + "..."), "Expected 240-char truncation: " + formatted);
+        assertFalse(formatted.contains("fourth omitted"), "Only top 3 problems must be included: " + formatted);
+        assertTrue(formatted.endsWith("| (+2 more)]"), "Expected remaining problem count suffix: " + formatted);
+    }
+
+    @Test
+    @DisplayName("Phase 3: WriterBlockingQueue enforces bounded capacity/FIFO, excludes POISON from high-water mark, and captures metrics on enrich")
+    void testStage2WriterBlockingQueueAndHighWaterMarkMetric() throws Exception {
+        StructuralEnrichmentService.WriterBlockingQueue queue = new StructuralEnrichmentService.WriterBlockingQueue(2);
+        var p1 = new StructuralEnrichmentService.FileExtractionPayload(List.of(), null, false);
+        var p2 = new StructuralEnrichmentService.FileExtractionPayload(List.of(), null, false);
+        var p3 = new StructuralEnrichmentService.FileExtractionPayload(List.of(), null, false);
+
+        assertTrue(queue.offer(p1, 100, TimeUnit.MILLISECONDS));
+        assertTrue(queue.offer(p2, 100, TimeUnit.MILLISECONDS));
+        assertEquals(2, queue.getHighWaterMark());
+        assertFalse(queue.offer(p3, 20, TimeUnit.MILLISECONDS), "Full queue at capacity 2 must apply backpressure");
+
+        assertSame(p1, queue.take());
+        assertTrue(queue.offer(StructuralEnrichmentService.POISON, 100, TimeUnit.MILLISECONDS));
+        assertEquals(2, queue.getHighWaterMark(), "POISON sentinel must not inflate highWaterMark");
+        assertSame(p2, queue.take());
+        assertSame(StructuralEnrichmentService.POISON, queue.take());
+        assertTrue(queue.offer(p3, 100, TimeUnit.MILLISECONDS));
+        assertSame(p3, queue.take());
+        assertEquals(2, queue.getHighWaterMark());
+
+        // End-to-end verification that paused writer observes bounded writerQueueHighWaterMark in SolverLifecycleMetrics
+        Path project = tempDir.resolve("hwm-proj");
+        Path pkg = project.resolve("src/main/java/com/hwm");
+        Files.createDirectories(pkg);
+        for (int i = 0; i < 4; i++) {
+            Files.writeString(pkg.resolve("Node" + i + ".java"),
+                    "package com.hwm;\npublic class Node" + i + " { public void run() {} }\n",
+                    StandardCharsets.UTF_8);
+        }
+
+        RetrievalConfig rc = new RetrievalConfig();
+        rc.setIndexDir(tempDir.resolve("sparse-hwm").toString());
+        LuceneDocumentMapper mapper = new LuceneDocumentMapper();
+        LuceneGenerationStore luceneStore = new LuceneGenerationStore(rc, mapper, new LuceneQueryBuilder(rc));
+        CallSiteIndexStore callSiteStore = new CallSiteIndexStore(tempDir.resolve("cs-hwm"), luceneStore);
+        InMemoryJdbc jdbc = new InMemoryJdbc();
+        RepositoryEnrichmentStateStore stateStore = new RepositoryEnrichmentStateStore(jdbc, noopTxManager());
+        CodeGraphStore graphStore = new CodeGraphStore(jdbc, noopTxManager());
+        graphStore.shutdownSnapshotWarmer();
+        CodeGraphService graphService = new CodeGraphService(new CodeGraphExtractor(), graphStore, luceneStore);
+        Stage1ChunkHydrator hydrator = new Stage1ChunkHydrator(luceneStore, jdbc, new EmbeddingQueueConfig(), mapper, rc);
+
+        String repoId = "repo-hwm";
+        publishStage1LocalRepo(repoId, project, luceneStore, stateStore, mock(VectorStore.class));
+
+        StructuralEnrichmentService service = new StructuralEnrichmentService(
+                new RepositoryConcurrencyManager(), stateStore, luceneStore, hydrator,
+                new CallSiteExtractor(), callSiteStore,
+                new CodeGraphExtractor(), graphService,
+                new GitServiceImpl(), new JavaSourceDiscovery());
+
+        CountDownLatch allowWriterDrain = new CountDownLatch(1);
+        AtomicBoolean observedFullQueue = new AtomicBoolean();
+        service.setWorkerCount(1);
+        service.setWriterQueueCapacity(2);
+        service.setWriterQueueFullObserver(() -> {
+            observedFullQueue.set(true);
+            allowWriterDrain.countDown();
+        });
+        service.setWriterExecutorFactory(id -> Executors.newSingleThreadExecutor(r -> new Thread(() -> {
+            try {
+                allowWriterDrain.await(10, TimeUnit.SECONDS);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+            r.run();
+        }, "paused-writer-" + id)));
+
+        try {
+            EnrichResponse resp = service.enrich(repoId);
+            assertEquals("READY", resp.getStatus());
+            assertTrue(observedFullQueue.get());
+            assertEquals(2, service.getLastAttemptSolverMetrics().writerQueueHighWaterMark());
+        } finally {
+            allowWriterDrain.countDown();
+            callSiteStore.close();
+            luceneStore.close();
+            graphStore.shutdownSnapshotWarmer();
+        }
+    }
+
+    @Test
+    void postRotationDependencyReadParticipatesInParityFence() throws Exception {
+        Path project = tempDir.resolve("rotation-digest");
+        Path pkg = Files.createDirectories(project.resolve("src/main/java/com/rot"));
+        Path dependency = pkg.resolve("ZDependency.java");
+        Files.writeString(pkg.resolve("AFirst.java"), "package com.rot; class AFirst {}");
+        Files.writeString(pkg.resolve("BCaller.java"),
+                "package com.rot; class BCaller { void call() { new ZDependency().invoke(); } }");
+        Files.writeString(dependency, "package com.rot; class ZDependency { void invoke() {} }");
+
+        RetrievalConfig config = new RetrievalConfig();
+        config.setIndexDir(tempDir.resolve("sparse-rotation-digest").toString());
+        LuceneDocumentMapper mapper = new LuceneDocumentMapper();
+        LuceneGenerationStore lucene = new LuceneGenerationStore(config, mapper, new LuceneQueryBuilder(config));
+        CallSiteIndexStore calls = new CallSiteIndexStore(tempDir.resolve("calls-rotation-digest"), lucene);
+        InMemoryJdbc jdbc = new InMemoryJdbc();
+        RepositoryEnrichmentStateStore state = new RepositoryEnrichmentStateStore(jdbc, noopTxManager());
+        CallSiteExtractor extractor = spy(new CallSiteExtractor());
+        AtomicBoolean resolved = new AtomicBoolean();
+        doAnswer(inv -> {
+            Path file = inv.getArgument(1);
+            if (file.getFileName().toString().equals("BCaller.java")) {
+                com.github.javaparser.ast.CompilationUnit cu = inv.getArgument(2);
+                var call = cu.findFirst(com.github.javaparser.ast.expr.MethodCallExpr.class).orElseThrow();
+                assertEquals("com.rot.ZDependency", call.resolve().declaringType().getQualifiedName());
+                resolved.set(true);
+                Files.writeString(dependency,
+                        "package com.rot; class ZDependency { void invoke() { int changed = 1; } }");
+            }
+            return inv.callRealMethod();
+        }).when(extractor).extractFromCompilationUnit(any(), any(), any());
+
+        try {
+            String repo = "rotation-digest";
+            String generation = publishStage1LocalRepo(repo, project, lucene, state, mock(VectorStore.class));
+            StructuralEnrichmentService service = new StructuralEnrichmentService(
+                    new RepositoryConcurrencyManager(), state, lucene, null, extractor, calls,
+                    null, null, null, new JavaSourceDiscovery());
+            service.setWorkerCount(1);
+            service.setSolverRotationFiles(1);
+            EnrichmentParityException failure = assertThrows(EnrichmentParityException.class,
+                    () -> service.enrich(repo));
+            assertTrue(resolved.get());
+            assertTrue(failure.getMessage().contains("Resolved target source"));
+            assertTrue(failure.getMessage().contains("ZDependency.java"));
+            assertEquals(2, service.getLastAttemptSolverMetrics().totalSolverRotations());
+            assertEquals(EnrichmentStatus.FAILED, state.getEffectiveStatus(repo, generation));
+        } finally {
+            calls.close();
+            lucene.close();
+        }
+    }
+
     private static void seedLegacyVectorChunks(String repoId, Path projectRoot, String generationId, InMemoryJdbc jdbc)
             throws IOException {
         MetadataExtractor me = new MetadataExtractor();
@@ -1349,7 +2183,7 @@ class StructuralEnrichmentServiceTest {
         }
     }
 
-    private static String publishStage1LocalRepo(String repoId,
+    static String publishStage1LocalRepo(String repoId,
                                                 Path projectRoot,
                                                 LuceneGenerationStore luceneStore,
                                                 RepositoryEnrichmentStateStore stateStore,
@@ -1384,7 +2218,7 @@ class StructuralEnrichmentServiceTest {
         return gen;
     }
 
-    private static PlatformTransactionManager noopTxManager() {
+    static PlatformTransactionManager noopTxManager() {
         return new PlatformTransactionManager() {
             @Override
             public TransactionStatus getTransaction(TransactionDefinition def) {
@@ -1402,7 +2236,7 @@ class StructuralEnrichmentServiceTest {
     }
 
     @SuppressWarnings("unchecked")
-    private static final class InMemoryJdbc extends JdbcTemplate {
+    static final class InMemoryJdbc extends JdbcTemplate {
         private final AtomicLong seqGen = new AtomicLong(0L);
         private final Map<String, MutableStateRow> states = new ConcurrentHashMap<>();
         private final Map<String, Map<String, MutableGen>> graphGens = new ConcurrentHashMap<>();
@@ -1412,6 +2246,10 @@ class StructuralEnrichmentServiceTest {
 
         void addVectorRow(String repoId, String docId, String generationId, String metadataJson) {
             vectorRows.add(new MutableVectorRow(repoId, docId, generationId, metadataJson));
+        }
+
+        List<MutableGen> getGraphGenerations(String repoId) {
+            return new ArrayList<>(graphGens.getOrDefault(repoId, Map.of()).values());
         }
 
         @Override
@@ -1427,6 +2265,8 @@ class StructuralEnrichmentServiceTest {
         public synchronized int update(String sql) {
             return update(sql, new Object[0]);
         }
+
+        private final java.util.Map<Object, Object> buildingTokens = new java.util.HashMap<>();
 
         @Override
         public synchronized int update(String sql, Object... args) {
@@ -1527,10 +2367,10 @@ class StructuralEnrichmentServiceTest {
                 states.put(r.repositoryId, r);
                 return 1;
             }
-            if (sql.contains("attempt_status = 'BUILDING'") && sql.contains("WHERE repository_id = ?")) {
-                MutableStateRow r = states.get(args[0]);
+            if (sql.contains("building_attempt_token = ?,")) {
+                MutableStateRow r = states.get(args[1]);
                 String curAttempt = r != null && r.attemptStatus != null ? r.attemptStatus : "IDLE";
-                if (r != null && args[1].equals(r.sparseGenerationId)
+                if (r != null && args[2].equals(r.sparseGenerationId)
                         && !"BUILDING".equals(r.enrichmentStatus)
                         && !"BUILDING".equals(curAttempt)) {
                     boolean alreadyPublished = "READY".equals(r.enrichmentStatus) || "DEGRADED".equals(r.enrichmentStatus);
@@ -1542,6 +2382,7 @@ class StructuralEnrichmentServiceTest {
                     r.attemptError = null;
                     r.startedAt = Instant.now();
                     r.updatedAt = Instant.now();
+                    buildingTokens.put(args[1], args[0]);
                     return 1;
                 }
                 return 0;
@@ -1587,6 +2428,15 @@ class StructuralEnrichmentServiceTest {
             if (sql.contains("attempt_status = 'FAILED'") && sql.contains("WHERE repository_id = ?")) {
                 MutableStateRow r = states.get(args[2]);
                 if (r != null && args[3].equals(r.sparseGenerationId)) {
+                    if (args.length == 5 && (!("BUILDING".equals(r.attemptStatus))
+                            || !args[4].equals(buildingTokens.get(args[2])))) {
+                        return 0;
+                    }
+                    if (sql.contains("enrichment_status <> 'BUILDING'")
+                            && (("BUILDING".equals(r.enrichmentStatus)) || ("BUILDING".equals(r.attemptStatus)))) {
+                        return 0;
+                    }
+                    buildingTokens.remove(args[2]);
                     boolean alreadyPublished = "READY".equals(r.enrichmentStatus) || "DEGRADED".equals(r.enrichmentStatus);
                     if (!alreadyPublished) {
                         r.enrichmentStatus = "FAILED";

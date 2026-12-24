@@ -161,7 +161,29 @@ class DocumentConverterTest {
                     "Synthesized CLASS summary child must retain parent endLine");
         }
 
-        // 2. Verbatim METHOD source: multi-line body matching exact source lines 25..28
+        // 2. METHOD_FRAGMENT chunks contain synthetic signature/variable-context lines and must keep parent range
+        String fragText = "// Fragment 0 of method\n"
+                + "public void run() {\n"
+                + ("// synthetic preamble\n")
+                + ("System.out.println(\"frag_" + "z".repeat(20) + "\");\n").repeat(3)
+                + "}\n";
+        Document methodFragDoc = new Document("frag-doc-id", fragText, Map.of(
+                "type", ChunkType.METHOD_FRAGMENT.name(),
+                "summarized", false,
+                "startLine", 40,
+                "endLine", 45,
+                "chunkId", "com.example.BigClass::METHOD_FRAGMENT::METHOD::run()#fragment0"
+        ));
+        List<Document> methodFragChildren = DocumentConverter.refragmentOversizedDocuments(List.of(methodFragDoc), estimator);
+        assertTrue(methodFragChildren.size() > 1);
+        for (Document child : methodFragChildren) {
+            assertEquals(40, child.getMetadata().get("startLine"),
+                    "METHOD_FRAGMENT child must retain parent startLine");
+            assertEquals(45, child.getMetadata().get("endLine"),
+                    "METHOD_FRAGMENT child must retain parent endLine");
+        }
+
+        // 3. Verbatim METHOD source: multi-line body matching exact source lines 25..28
         String methodText = ("System.out.println(\"line_" + "y".repeat(20) + "\");\n").repeat(4);
         Document methodDoc = new Document("method-doc-id", methodText, Map.of(
                 "type", ChunkType.METHOD.name(),

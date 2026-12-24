@@ -275,9 +275,11 @@ public class DocumentConverter {
     }
 
     /**
-     * Only verbatim source chunks (methods, constructors, fragments, non-summarized fields) have
-     * line numbers that correspond 1:1 with newline offsets in their text. Synthesized summaries
-     * (CLASS/INTERFACE/ENUM/RECORD/PACKAGE or summarized fields) must keep the parent range intact.
+     * Only verbatim source chunks (methods, constructors, non-summarized fields) have line
+     * numbers that correspond 1:1 with newline offsets in their text. Synthesized summaries
+     * (CLASS/INTERFACE/ENUM/RECORD/PACKAGE or summarized fields) and {@code METHOD_FRAGMENT}
+     * chunks (whose text includes synthetic signature/variable-context preambles) must keep
+     * the parent range intact.
      */
     private static boolean isSourceAlignedDocument(Map<String, Object> metadata) {
         if (metadata == null || metadata.isEmpty()) {
@@ -298,7 +300,8 @@ public class DocumentConverter {
                 && !"INTERFACE".equals(type)
                 && !"ENUM".equals(type)
                 && !"RECORD".equals(type)
-                && !"PACKAGE".equals(type);
+                && !"PACKAGE".equals(type)
+                && !"METHOD_FRAGMENT".equals(type);
     }
 
     private static String extractHeaderPrefix(String text) {
@@ -415,10 +418,11 @@ public class DocumentConverter {
         }
         int minAcceptable = start + Math.max(1, windowLen / 2);
 
-        // Prefer newline boundary first
-        int nl = body.lastIndexOf('\n', fitEnd - 1);
-        if (nl >= minAcceptable) {
-            return nl + 1;
+        // Prefer newline boundary first (bounded to [minAcceptable, fitEnd) to avoid quadratic scans)
+        for (int i = fitEnd - 1; i >= minAcceptable; i--) {
+            if (body.charAt(i) == '\n') {
+                return i + 1;
+            }
         }
         // Prefer statement / list delimiter boundaries
         for (int i = fitEnd - 1; i >= minAcceptable; i--) {

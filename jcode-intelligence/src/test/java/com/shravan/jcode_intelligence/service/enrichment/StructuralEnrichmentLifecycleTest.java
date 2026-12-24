@@ -481,7 +481,7 @@ class StructuralEnrichmentLifecycleTest {
             Path cloned = (Path) inv.callRealMethod();
             ownedCloneRef.set(cloned);
             return cloned;
-        }).when(gitServiceSpy).cloneRepository(any(), any());
+        }).when(gitServiceSpy).cloneRepositoryAtCommit(any(), any(), any());
         doAnswer(inv -> {
             timeline.add("delete-owned-clone");
             return inv.callRealMethod();

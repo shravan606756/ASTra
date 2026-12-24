@@ -602,15 +602,6 @@ public class StructuralEnrichmentService {
                             "Source directory does not exist for repository '" + safeRepoId + "': " + normalizedOverride);
                 }
             }
-            if (overrideProjectPath == null
-                    && !legacyVectorGeneration
-                    && activeState != null
-                    && activeState.sourceType() == EnrichmentSourceType.GIT
-                    && trimToNull(activeState.commitSha()) == null) {
-                throw new EnrichmentSourceException(
-                        "Repository '" + safeRepoId + "' has GIT provenance without a verified commitSha; "
-                                + "refusing unverified clone. Re-index Stage 1 to restore provenance.");
-            }
             Path effectiveWorkspacePath = resolveEffectiveWorkspacePath(activeState, overrideProjectPath);
             verifyPreExtractionParity(
                     safeRepoId, targetSparseGenId, activeState, overrideProjectPath,
@@ -1378,30 +1369,32 @@ public class StructuralEnrichmentService {
                         "Recorded GIT source_location is empty for repository '" + safeRepoId + "'.");
             }
             String expectedSha = trimToNull(state.commitSha());
-            if (expectedSha == null) {
-                throw new EnrichmentSourceException(
-                        "Recorded GIT provenance for repository '" + safeRepoId
-                                + "' has no verified commit_sha; refusing unverified clone.");
-            }
             if (gitService == null) {
                 throw new EnrichmentSourceException(
                         "GitService is unavailable to clone repository '" + safeRepoId + "' from " + gitUrl);
             }
             Path cloneDir;
             try {
-                cloneDir = gitService.cloneRepository(gitUrl, trimToNull(state.gitBranch()));
+                String branch = trimToNull(state.gitBranch());
+                cloneDir = expectedSha == null
+                        ? gitService.cloneRepository(gitUrl, branch)
+                        : gitService.cloneRepositoryAtCommit(gitUrl, branch, expectedSha);
+            } catch (IllegalArgumentException e) {
+                throw new EnrichmentSourceException(
+                        "Invalid recorded Git source for repository '" + safeRepoId + "': " + e.getMessage(), e);
             } catch (IOException e) {
                 throw new EnrichmentSourceException(
                         "Failed to clone Git source '" + gitUrl + "' for repository '" + safeRepoId + "': " + e.getMessage(),
                         e);
             }
+            boolean verified = false;
             try {
                 GitService.GitOriginMetadata clonedMeta = gitService.resolveRepositoryOrigin(cloneDir);
                 String clonedSha = clonedMeta != null ? trimToNull(clonedMeta.commitSha()) : null;
-                if (!expectedSha.equals(clonedSha)) {
+                if (expectedSha != null && !expectedSha.equalsIgnoreCase(clonedSha)) {
                     throw new EnrichmentSourceException(
                             "Git commit SHA mismatch for repository '" + safeRepoId + "': expected '"
-                                    + expectedSha + "' but remote HEAD is '" + clonedSha + "'");
+                                    + expectedSha + "' but checkout HEAD is '" + clonedSha + "'");
                 }
                 String expectedFp = trimToNull(state.workspaceFingerprint());
                 if (expectedFp != null) {
@@ -1414,15 +1407,17 @@ public class StructuralEnrichmentService {
                                         + safeRepoId + "' (expected " + expectedFp + ", actual " + cloneFp.fingerprint() + ").");
                     }
                 }
-                return new ResolvedWorkspace(cloneDir, cloneDir, expectedSha);
-            } catch (RuntimeException | IOException ex) {
-                gitService.cleanupRepository(cloneDir);
-                if (ex instanceof RuntimeException re) {
-                    throw re;
-                }
+                ResolvedWorkspace workspace = new ResolvedWorkspace(cloneDir, cloneDir, clonedSha);
+                verified = true;
+                return workspace;
+            } catch (IOException ex) {
                 throw new EnrichmentSourceException(
                         "Failed to verify cloned Git workspace for repository '" + safeRepoId + "': " + ex.getMessage(),
                         ex);
+            } finally {
+                if (!verified) {
+                    gitService.cleanupRepository(cloneDir, true);
+                }
             }
         }
 

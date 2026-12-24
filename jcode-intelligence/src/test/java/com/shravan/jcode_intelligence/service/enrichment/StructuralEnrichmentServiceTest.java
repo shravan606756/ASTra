@@ -45,6 +45,7 @@ import com.shravan.jcode_intelligence.parser.MethodFragmenter;
 import com.shravan.jcode_intelligence.parser.PackageSummaryGenerator;
 import com.shravan.jcode_intelligence.service.IndexingService;
 import com.shravan.jcode_intelligence.service.RepositoryConcurrencyManager;
+import com.shravan.jcode_intelligence.service.GitService;
 import com.shravan.jcode_intelligence.service.RepositoryManagementService;
 import com.shravan.jcode_intelligence.service.RetrievalConstants;
 import com.shravan.jcode_intelligence.service.calls.CallsService;
@@ -1136,11 +1137,13 @@ class StructuralEnrichmentServiceTest {
         indexer.indexGitRepository(remoteGit.toUri().toString(), repoId, branch);
         String sparseGen1 = luceneStore.getCurrentGeneration(repoId).orElseThrow();
 
+        RepositoryConcurrencyManager concurrency = new RepositoryConcurrencyManager();
+        GitServiceImpl gitSpy = spy(new GitServiceImpl());
         StructuralEnrichmentService service = new StructuralEnrichmentService(
-                new RepositoryConcurrencyManager(), stateStoreSpy, luceneStore, hydratorSpy,
+                concurrency, stateStoreSpy, luceneStore, hydratorSpy,
                 new CallSiteExtractor(), callSiteStore,
                 new CodeGraphExtractor(), graphService,
-                new GitServiceImpl(), new JavaSourceDiscovery());
+                gitSpy, new JavaSourceDiscovery());
 
         CallsService callsService = new CallsService(
                 callSiteStore, luceneStore, null, null,
@@ -1158,36 +1161,33 @@ class StructuralEnrichmentServiceTest {
             assertEquals("FOUND", callsService.lookup(ChatRequest.forCalls("Billing.settle", repoId)).getCallLookup().getStatus());
             clearInvocations(stateStoreSpy);
 
-            // 2. Advance Git branch past recorded commit SHA -> source resolution refuses retry BEFORE tryMarkBuilding
-            Files.writeString(pkg.resolve("Billing.java"), """
-                    package com.acme;
-                    public class Billing {
-                        public void charge() { refund(); }
-                        private void refund() {}
-                    }
-                    """, StandardCharsets.UTF_8);
-            try (Git git = Git.open(remoteGit.toFile())) {
-                git.add().addFilepattern(".").call();
-                git.commit().setMessage("v2").setAuthor("t", "t@e.com").setCommitter("t", "t@e.com").call();
-            }
+            // Simulate a backend returning the wrong HEAD. A concurrent claim must survive preflight.
+            RepositoryEnrichmentStateStore otherCoordinator = new RepositoryEnrichmentStateStore(jdbc, noopTxManager());
+            AtomicReference<Path> rejectedClone = new AtomicReference<>();
+            doAnswer(inv -> {
+                rejectedClone.set(inv.getArgument(0));
+                assertTrue(otherCoordinator.tryMarkBuilding(repoId, sparseGen1));
+                return new GitService.GitOriginMetadata(branch, "f".repeat(40));
+            }).when(gitSpy).resolveRepositoryOrigin(any());
 
             EnrichmentSourceException srcEx = assertThrows(EnrichmentSourceException.class, () -> service.enrich(repoId));
             assertTrue(srcEx.getMessage().contains("SHA mismatch"));
+            verify(gitSpy, atLeastOnce()).cloneRepositoryAtCommit(remoteGit.toUri().toString(), branch, sha1);
             verify(stateStoreSpy, never()).tryMarkBuilding(repoId, sparseGen1);
+            assertFalse(concurrency.isLocked(repoId));
+            assertFalse(Files.exists(rejectedClone.get()));
 
             RepositoryEnrichmentState afterSourceFail = stateStoreSpy.findByRepositoryId(repoId).orElseThrow();
             assertEquals(EnrichmentStatus.READY, afterSourceFail.enrichmentStatus());
             assertEquals(csGen1, afterSourceFail.callSitesGenerationId());
             assertEquals(graphGen1, afterSourceFail.graphGenerationId());
-            assertEquals(EnrichmentAttemptStatus.FAILED, afterSourceFail.attemptStatus());
-            assertNotNull(afterSourceFail.attemptError());
-            assertFalse(afterSourceFail.attemptError().isBlank());
+            assertEquals(EnrichmentAttemptStatus.BUILDING, afterSourceFail.attemptStatus());
+            String otherToken = otherCoordinator.consumeLastAcquiredAttemptToken();
+            assertTrue(otherCoordinator.markFailed(repoId, sparseGen1, otherToken, "end test claim"));
+            otherCoordinator.releaseBuildingAttemptOwnership(repoId, otherToken);
+            doCallRealMethod().when(gitSpy).resolveRepositoryOrigin(any());
             assertEquals("FOUND", callsService.lookup(ChatRequest.forCalls("Billing.settle", repoId)).getCallLookup().getStatus());
 
-            // 3. Reset Git remote to sha1 so source resolution succeeds, then fail mid-extraction BEFORE publish
-            try (Git git = Git.open(remoteGit.toFile())) {
-                git.reset().setMode(org.eclipse.jgit.api.ResetCommand.ResetType.HARD).setRef(sha1).call();
-            }
             AtomicBoolean sawReadyAndBuildingDuringExtraction = new AtomicBoolean(false);
             doAnswer(inv -> {
                 RepositoryEnrichmentState midRun = stateStoreSpy.findByRepositoryId(repoId).orElseThrow();
@@ -1291,14 +1291,15 @@ class StructuralEnrichmentServiceTest {
                     luceneStore, null, null, null, stateStoreSpy, null);
             indexer.indexGitRepository(remoteGit.toUri().toString(), repoFailFirst, branch);
 
-            // Advance remote HEAD so first-time enrich fails during source resolution
-            Files.writeString(remoteGit.resolve("src/main/java/com/acme/Flow.java"),
-                    "package com.acme; public class Flow { public void run() { work2(); } private void work2() {} }",
-                    StandardCharsets.UTF_8);
-            try (Git git = Git.open(remoteGit.toFile())) {
+            // Replace the source with unrelated history so the Stage 1 commit no longer exists.
+            Path unrelated = tempDir.resolve("unrelated-history");
+            try (Git git = Git.init().setDirectory(unrelated.toFile()).setInitialBranch(branch).call()) {
+                Files.writeString(unrelated.resolve("README.md"), "unrelated history");
                 git.add().addFilepattern(".").call();
-                git.commit().setMessage("advance").setAuthor("t", "t@e.com").setCommitter("t", "t@e.com").call();
+                git.commit().setMessage("replacement").setAuthor("t", "t@e.com").setCommitter("t", "t@e.com").call();
             }
+            new GitServiceImpl().cleanupRepository(remoteGit, true);
+            Files.move(unrelated, remoteGit);
 
             assertThrows(EnrichmentSourceException.class, () -> service.enrich(repoFailFirst));
             RepositoryEnrichmentState absentFailedState = stateStoreSpy.findByRepositoryId(repoFailFirst).orElseThrow();

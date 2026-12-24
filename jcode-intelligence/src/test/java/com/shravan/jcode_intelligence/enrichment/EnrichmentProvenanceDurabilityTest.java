@@ -212,11 +212,20 @@ class EnrichmentProvenanceDurabilityTest {
                     new CallSiteExtractor(), csStore2, new CodeGraphExtractor(), graphService2,
                     gitSpy, new JavaSourceDiscovery(), sharedJdbc, new EmbeddingQueueConfig());
 
+            try (Git git = Git.open(repoBDir.toFile())) {
+                Files.writeString(repoBDir.resolve("src/main/java/com/acme/BetaService.java"),
+                        "package com.acme; public class BetaService { void newerMethod() {} }");
+                git.add().addFilepattern(".").call();
+                git.commit().setMessage("Advance release after Stage 1")
+                        .setAuthor("test", "test@example.invalid")
+                        .setCommitter("test", "test@example.invalid").call();
+            }
             EnrichResponse enrichResp = enrichmentService2.enrich(repoId);
             assertEquals("READY", enrichResp.getStatus());
             assertEquals(g2, enrichResp.getSparseGenerationId());
-            verify(gitSpy).cloneRepository(repoBUrl, "release");
-            verify(gitSpy, never()).cloneRepository(eq(repoAUrl), any());
+            verify(gitSpy).cloneRepositoryAtCommit(repoBUrl, "release", shaB);
+            verify(gitSpy, never()).cloneRepository(anyString(), any());
+            verify(gitSpy, never()).cloneRepositoryAtCommit(eq(repoAUrl), any(), any());
         } finally {
             csStore2.close();
             store2.close();
@@ -226,7 +235,7 @@ class EnrichmentProvenanceDurabilityTest {
 
     @Test
     @DisplayName("Active G2 without provenance.json never inherits G1 GIT origin/branch or clears commitSha, and fails closed")
-    void testNoCrossGenerationOriginRelabelingOrUnverifiedGitClone() throws Exception {
+    void testNoCrossGenerationOriginRelabelingAndLegacyBranchFallback() throws Exception {
         RetrievalConfig rc = new RetrievalConfig();
         rc.setIndexDir(tempDir.resolve("sparse-norelabel").toString());
         rc.setSparseEnabled(true);
@@ -290,7 +299,7 @@ class EnrichmentProvenanceDurabilityTest {
                             || ex.getMessage().toLowerCase().contains("provenance"),
                     "Failure message must instruct Stage 1 re-index: " + ex.getMessage());
 
-            // Also verify direct GIT invariant: even if a corrupt DB row has GIT with null commitSha, refuse clone
+            // Legacy GIT state without a pin uses branch checkout, never a pinned fetch.
             String repoUnverifiedGit = "repo-git-null-sha";
             var sGit = luceneStore.stageGeneration(repoUnverifiedGit);
             String gGit = sGit.getGenerationName();
@@ -302,8 +311,11 @@ class EnrichmentProvenanceDurabilityTest {
                     repoUnverifiedGit, gGit, EnrichmentSourceType.GIT, "https://example.com/repo-c.git", "main", null,
                     null, EnrichmentStatus.ABSENT, null, null, null, null, Instant.now()));
 
+            when(gitMock.cloneRepository("https://example.com/repo-c.git", "main"))
+                    .thenThrow(new IOException("fixture branch unavailable"));
             assertThrows(EnrichmentSourceException.class, () -> enrichService.enrich(repoUnverifiedGit));
-            verifyNoInteractions(gitMock);
+            verify(gitMock).cloneRepository("https://example.com/repo-c.git", "main");
+            verify(gitMock, never()).cloneRepositoryAtCommit(any(), any(), any());
         } finally {
             csStore.close();
             luceneStore.close();

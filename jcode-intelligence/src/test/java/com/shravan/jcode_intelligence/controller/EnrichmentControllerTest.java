@@ -187,7 +187,7 @@ class EnrichmentControllerTest {
                     .andExpect(jsonPath("$.status").value("READY"))
                     .andExpect(jsonPath("$.sparseGenerationId").value(gitGen));
 
-            // 5. Remote commit_sha drifts on already-READY repo -> 422 Unprocessable Entity, preserves READY + generation IDs, records attempt_status=FAILED
+            // A newer remote tip leaves the original Stage 1 snapshot usable.
             Files.writeString(remoteGit.resolve("src/main/java/com/acme/GitSvc.java"),
                     "package com.acme; public class GitSvc { public void m1() { m3(); } private void m3() {} }",
                     StandardCharsets.UTF_8);
@@ -197,15 +197,22 @@ class EnrichmentControllerTest {
             }
 
             mvc.perform(post("/api/v1/repositories/repo-git-ok/enrich"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.status").value("READY"))
+                    .andExpect(jsonPath("$.sparseGenerationId").value(gitGen));
+            var publishedGit = stateStore.findByRepositoryId("repo-git-ok").orElseThrow();
+
+            // An unavailable origin still returns 422 and preserves the published generations.
+            Files.move(remoteGit, tempDir.resolve("offline-origin"));
+            mvc.perform(post("/api/v1/repositories/repo-git-ok/enrich"))
                     .andExpect(status().isUnprocessableEntity())
-                    .andExpect(jsonPath("$.message", containsString("SHA mismatch")));
-            assertEquals(EnrichmentStatus.READY, stateStore.getEffectiveStatus("repo-git-ok", gitGen));
+                    .andExpect(jsonPath("$.message", containsString("Failed to clone Git source")));
             var preservedGit = stateStore.findByRepositoryId("repo-git-ok").orElseThrow();
             assertEquals(EnrichmentStatus.READY, preservedGit.enrichmentStatus());
-            assertNotNull(preservedGit.callSitesGenerationId());
-            assertNotNull(preservedGit.graphGenerationId());
+            assertEquals(publishedGit.callSitesGenerationId(), preservedGit.callSitesGenerationId());
+            assertEquals(publishedGit.graphGenerationId(), preservedGit.graphGenerationId());
             assertEquals(EnrichmentAttemptStatus.FAILED, preservedGit.attemptStatus());
-            assertTrue(preservedGit.attemptError() != null && preservedGit.attemptError().contains("SHA mismatch"));
+            assertTrue(preservedGit.attemptError().contains("Failed to clone Git source"));
 
             // 6. Active lock conflict -> 409 Conflict
             concurrencyManager.acquireOrThrow("repo-local-ok");

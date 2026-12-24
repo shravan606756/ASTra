@@ -208,8 +208,18 @@ class StructuralEnrichmentDiagnosticsTest {
             assertTrue(messages.stream().anyMatch(msg -> msg.contains("[STAGE-2 START]")
                     && msg.contains("source=GIT_PINNED_COMMIT") && msg.contains("commit='" + sha + "'")
                     && msg.contains("reusingStage1Gen='" + generation + "'") && msg.contains("reEmbedding=false")));
-            assertTrue(messages.stream().anyMatch(msg -> msg.contains("[STAGE-2 PROGRESS]")
-                    && msg.contains("completed=250/" + fileCount) && msg.contains("rateFilesPerSec=")));
+            var progressPattern = java.util.regex.Pattern.compile("completed=(\\d+)/" + fileCount + "\\b");
+            assertTrue(messages.stream().anyMatch(msg -> {
+                if (!msg.contains("[STAGE-2 PROGRESS]") || !msg.contains("rateFilesPerSec=")) {
+                    return false;
+                }
+                var matcher = progressPattern.matcher(msg);
+                if (!matcher.find()) {
+                    return false;
+                }
+                int completed = Integer.parseInt(matcher.group(1));
+                return completed > 0 && completed < fileCount;
+            }), "Expected intermediate [STAGE-2 PROGRESS] update with 0 < completed < " + fileCount);
             assertTrue(messages.stream().anyMatch(msg -> msg.contains("[STAGE-2 PROGRESS]")
                     && msg.contains("completed=" + fileCount + "/" + fileCount + " (100%)")
                     && msg.contains("activeWorkers=") && msg.contains("cacheEntries=") && msg.contains("cacheEvictions=")

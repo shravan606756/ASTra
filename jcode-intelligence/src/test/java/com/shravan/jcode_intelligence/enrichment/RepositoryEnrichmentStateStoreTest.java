@@ -760,9 +760,16 @@ class RepositoryEnrichmentStateStoreTest {
                 String expected = (String) args[3];
                 MutableRow row = table.get(repo);
                 if (row != null && expected.equals(row.sparseGenerationId)) {
-                    if (args.length == 5 && (!("BUILDING".equals(row.attemptStatus))
-                            || !args[4].equals(buildingTokens.get(args[2])))) {
-                        return 0;
+                    String normSql = sql.replaceAll("\\s+", " ").trim().toLowerCase(java.util.Locale.ROOT);
+                    String whereClause = normSql.substring(normSql.indexOf(" where "));
+                    if (args.length == 5) {
+                        assertTrue(whereClause.contains("attempt_status = 'building'")
+                                        && whereClause.contains("building_attempt_token = ?"),
+                                "Expected SQL WHERE clause to enforce attempt_status='BUILDING' and building_attempt_token=?, got: " + sql);
+                        if (!("BUILDING".equals(row.attemptStatus))
+                                || !args[4].equals(buildingTokens.get(args[2]))) {
+                            return 0;
+                        }
                     }
                     if (sql.contains("enrichment_status <> 'BUILDING'")
                             && (("BUILDING".equals(row.enrichmentStatus)) || ("BUILDING".equals(row.attemptStatus)))) {

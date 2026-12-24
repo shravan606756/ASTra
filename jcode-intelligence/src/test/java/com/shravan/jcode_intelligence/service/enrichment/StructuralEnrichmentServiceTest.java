@@ -1387,6 +1387,8 @@ class StructuralEnrichmentServiceTest {
         AtomicReference<Thread> secondWorkerThread = new AtomicReference<>();
 
         doAnswer(inv -> {
+            assertTrue(secondWorkerBlockedLatch.await(5, TimeUnit.SECONDS),
+                    "Worker should enter blocked parse before writer throws OOM");
             writerFailedLatch.countDown();
             throw writerOom;
         }).when(callSiteStoreSpy).addRecords(any(), anyList());
@@ -1432,6 +1434,7 @@ class StructuralEnrichmentServiceTest {
             assertFalse(callSiteStoreSpy.hasIndex(repoId));
             assertTrue(jdbc.getGraphGenerations(repoId).stream().noneMatch(g -> "STAGING".equals(g.status)));
         } finally {
+            secondWorkerBlockedLatch.countDown();
             callSiteStoreSpy.close();
             luceneStore.close();
             graphStore.shutdownSnapshotWarmer();
@@ -1514,6 +1517,9 @@ class StructuralEnrichmentServiceTest {
     @Test
     @DisplayName("Termination barrier awaits extraction FIRST then writer SECOND, marks FAILED before extended wait while preserving ownership/lock/workspace, and never deletes caller-owned workspace")
     void testTeardownBarrierOrderingRateLimitedWaitAndCleanupInvariants() throws Exception {
+        org.junit.jupiter.api.Assumptions.assumeTrue(
+                Runtime.getRuntime().availableProcessors() >= 2,
+                "Requires at least 2 processors for 2 parallel extraction workers");
         Path project = tempDir.resolve("barrier-git-remote");
         Path pkg = project.resolve("src/main/java/com/acme");
         Files.createDirectories(pkg);
@@ -2429,9 +2435,16 @@ class StructuralEnrichmentServiceTest {
             if (sql.contains("attempt_status = 'FAILED'") && sql.contains("WHERE repository_id = ?")) {
                 MutableStateRow r = states.get(args[2]);
                 if (r != null && args[3].equals(r.sparseGenerationId)) {
-                    if (args.length == 5 && (!("BUILDING".equals(r.attemptStatus))
-                            || !args[4].equals(buildingTokens.get(args[2])))) {
-                        return 0;
+                    String normSql = sql.replaceAll("\\s+", " ").trim().toLowerCase(java.util.Locale.ROOT);
+                    String whereClause = normSql.substring(normSql.indexOf(" where "));
+                    if (args.length == 5) {
+                        assertTrue(whereClause.contains("attempt_status = 'building'")
+                                        && whereClause.contains("building_attempt_token = ?"),
+                                "Expected SQL WHERE clause to enforce attempt_status='BUILDING' and building_attempt_token=?, got: " + sql);
+                        if (!("BUILDING".equals(r.attemptStatus))
+                                || !args[4].equals(buildingTokens.get(args[2]))) {
+                            return 0;
+                        }
                     }
                     if (sql.contains("enrichment_status <> 'BUILDING'")
                             && (("BUILDING".equals(r.enrichmentStatus)) || ("BUILDING".equals(r.attemptStatus)))) {

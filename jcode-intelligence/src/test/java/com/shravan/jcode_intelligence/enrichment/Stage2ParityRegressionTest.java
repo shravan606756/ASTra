@@ -469,9 +469,16 @@ class Stage2ParityRegressionTest {
             if (sql.contains("attempt_status = 'FAILED'") && sql.contains("WHERE repository_id = ?")) {
                 RepositoryEnrichmentState cur = states.get((String) args[2]);
                 if (cur != null && args[3].equals(cur.sparseGenerationId())) {
-                    if (args.length == 5 && (!(cur.attemptStatus() == EnrichmentAttemptStatus.BUILDING)
-                            || !args[4].equals(buildingTokens.get(args[2])))) {
-                        return 0;
+                    String normSql = sql.replaceAll("\\s+", " ").trim().toLowerCase(java.util.Locale.ROOT);
+                    String whereClause = normSql.substring(normSql.indexOf(" where "));
+                    if (args.length == 5) {
+                        assertTrue(whereClause.contains("attempt_status = 'building'")
+                                        && whereClause.contains("building_attempt_token = ?"),
+                                "Expected SQL WHERE clause to enforce attempt_status='BUILDING' and building_attempt_token=?, got: " + sql);
+                        if (!(cur.attemptStatus() == EnrichmentAttemptStatus.BUILDING)
+                                || !args[4].equals(buildingTokens.get(args[2]))) {
+                            return 0;
+                        }
                     }
                     if (sql.contains("enrichment_status <> 'BUILDING'")
                             && ((cur.enrichmentStatus() == EnrichmentStatus.BUILDING) || (cur.attemptStatus() == EnrichmentAttemptStatus.BUILDING))) {

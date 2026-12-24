@@ -611,7 +611,7 @@ public class StructuralEnrichmentService {
             Path workspaceRoot = workspace.workspaceRoot();
             String effectiveRevision = workspace.revision();
 
-            logStage2Start(safeRepoId, targetSparseGenId, legacyVectorGeneration, overrideProjectPath, activeState);
+            logStage2Start(safeRepoId, targetSparseGenId, legacyVectorGeneration, activeState, workspace);
 
             recordFailureOnError = false;
             buildingMarked = enrichmentStateStore.tryMarkBuilding(safeRepoId, targetSparseGenId);
@@ -907,34 +907,21 @@ public class StructuralEnrichmentService {
         }
     }
 
-    private void logStage2Start(String safeRepoId,
-                                String targetSparseGenId,
-                                boolean adoptedLegacyPgVector,
-                                Path overrideProjectPath,
-                                RepositoryEnrichmentState state) {
-        if (adoptedLegacyPgVector) {
-            String pathStr = (overrideProjectPath != null)
-                    ? overrideProjectPath.toAbsolutePath().normalize().toString()
-                    : (state != null ? trimToNull(state.sourceLocation()) : null);
-            log.info("[STAGE-2 START] repo='{}' sparseGen='{}' source=LEGACY_PGVECTOR_ADOPTION path='{}'",
-                    safeRepoId, targetSparseGenId, pathStr != null ? pathStr : "-");
-            return;
-        }
-        if (overrideProjectPath != null) {
-            log.info("[STAGE-2 START] repo='{}' sparseGen='{}' source=LOCAL_OVERRIDE path='{}'",
-                    safeRepoId, targetSparseGenId, overrideProjectPath.toAbsolutePath().normalize());
-            return;
-        }
-        if (state != null && state.sourceType() == EnrichmentSourceType.GIT) {
-            log.info("[STAGE-2 START] repo='{}' sparseGen='{}' source=GIT_RECLONE branch='{}' commit='{}'",
-                    safeRepoId, targetSparseGenId,
-                    trimToNull(state.gitBranch()) != null ? trimToNull(state.gitBranch()) : "HEAD",
-                    trimToNull(state.commitSha()) != null ? trimToNull(state.commitSha()) : "-");
-            return;
-        }
-        String localPath = state != null ? trimToNull(state.sourceLocation()) : null;
-        log.info("[STAGE-2 START] repo='{}' sparseGen='{}' source=LOCAL path='{}'",
-                safeRepoId, targetSparseGenId, localPath != null ? localPath : "-");
+    private void logStage2Start(String repoId,
+                                String sparseGenerationId,
+                                boolean legacyPgVector,
+                                RepositoryEnrichmentState state,
+                                ResolvedWorkspace workspace) {
+        boolean gitClone = workspace.tempCloneDir() != null;
+        String pinnedSha = gitClone ? trimToNull(state.commitSha()) : null;
+        String source = gitClone
+                ? (pinnedSha == null ? "GIT_BRANCH_CLONE" : "GIT_PINNED_COMMIT")
+                : "LOCAL_WORKSPACE";
+        String branch = gitClone ? trimToNull(state.gitBranch()) : null;
+        log.info("[STAGE-2 START] repo='{}' reusingStage1Gen='{}' source={} branch='{}' commit='{}' "
+                        + "path='{}' legacyPgVector={} reEmbedding=false workspacePurpose=AST_RESOLUTION",
+                repoId, sparseGenerationId, source, branch != null ? branch : (gitClone ? "HEAD" : "-"),
+                workspace.revision() != null ? workspace.revision() : "-", workspace.workspaceRoot(), legacyPgVector);
     }
 
     private String resolveLuceneGenerationIfPresent(String safeRepoId) {
@@ -1459,6 +1446,7 @@ public class StructuralEnrichmentService {
         final int attemptRotationFiles = this.solverRotationFiles;
 
         Set<Path> sourceRoots = TypeSolverSupport.inferSourceRoots(workspaceRoot, eligibleFiles);
+        TypeSolverSupport.Stage2SourceIndex sources = TypeSolverSupport.indexStage2Sources(sourceRoots, eligibleFiles);
         final int requestedWorkers = resolveStage2RequestedWorkerCap(
                 attemptConfiguredWorkerCount, attemptLargeRepoWorkerCap, sourceRoots.size(), eligibleFiles.size());
         final int actualWorkers = TypeSolverSupport.computeEffectiveWorkers(requestedWorkers, eligibleFiles.size());
@@ -1492,6 +1480,7 @@ public class StructuralEnrichmentService {
         };
 
         WriterBlockingQueue queue = new WriterBlockingQueue(attemptWriterQueueCapacity, writerQueueFullObserver);
+        Stage2Progress progress = new Stage2Progress(safeRepoId, eligibleFiles.size(), queue, totalSolverRotations);
         AtomicBoolean writerAborted = new AtomicBoolean(false);
         ExecutorService writerExecutor = null;
         boolean writerCompletedNormally = false;
@@ -1509,7 +1498,11 @@ public class StructuralEnrichmentService {
                 boolean seenPoison = false;
                 try {
                     while (!attemptControl.isCancelled() && !Thread.currentThread().isInterrupted()) {
-                        FileExtractionPayload item = queue.take();
+                        FileExtractionPayload item = queue.poll(Stage2Progress.INTERVAL_NANOS);
+                        progress.reportIfDue();
+                        if (item == null) {
+                            continue;
+                        }
                         if (item.poison()) {
                             seenPoison = true;
                             break;
@@ -1560,14 +1553,15 @@ public class StructuralEnrichmentService {
                     false);
 
             Supplier<WorkerContextState> contextStateFactory = () -> {
-                TypeSolverSupport.WorkerSolverHandle solverHandle = TypeSolverSupport.createStage2SolverHandle(
-                        sourceRoots,
+                TypeSolverSupport.WorkerSolverHandle solverHandle = TypeSolverSupport.createIndexedStage2SolverHandle(
+                        sources,
                         workspaceRoot,
                         attemptDigestRecorder,
                         attemptParsedFilesCacheLimit,
                         unsafeFacadeWarningLogged,
                         rotationSuppressed);
                 try {
+                    solverHandle.trackParsedFiles(progress.parsedFiles);
                     TypeSolver solver = solverHandle.typeSolver();
                     JavaParser javaParser = createWorkerJavaParser(solver);
                     CallSiteExtractor.ExtractionContext csCtx = (callSiteSession != null)
@@ -1616,8 +1610,9 @@ public class StructuralEnrichmentService {
                             }
                             return;
                         }
-                        WorkerContextState ctxState = bundle.acquireActiveContext();
+                        progress.activeWorkers.incrementAndGet();
                         try {
+                            WorkerContextState ctxState = bundle.acquireActiveContext();
                             CompilationUnit cu;
                             try {
                                 if (!Files.isRegularFile(file) || !Files.isReadable(file)) {
@@ -1702,8 +1697,11 @@ public class StructuralEnrichmentService {
                             attemptControl.recordFailure(failure);
                             throw failure;
                         } finally {
+                            progress.activeWorkers.decrementAndGet();
                             if (!attemptControl.isCancelled()) {
                                 bundle.completeFileAndMaybeRotate();
+                                progress.completed.incrementAndGet();
+                                progress.reportIfDue();
                             }
                         }
                     },
@@ -1863,6 +1861,46 @@ public class StructuralEnrichmentService {
         });
     }
 
+    private static final class Stage2Progress {
+        private static final long INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(15);
+        private static final int FILE_INTERVAL = 250;
+
+        private final String repoId;
+        private final int total;
+        private final WriterBlockingQueue queue;
+        private final AtomicInteger rotations;
+        private final AtomicInteger completed = new AtomicInteger();
+        private final AtomicInteger activeWorkers = new AtomicInteger();
+        private final TypeSolverSupport.ParsedFilesMetrics parsedFiles = new TypeSolverSupport.ParsedFilesMetrics();
+        private final long startedAt = System.nanoTime();
+        private long lastReportAt = startedAt;
+        private int lastReportedCount;
+
+        private Stage2Progress(String repoId, int total, WriterBlockingQueue queue, AtomicInteger rotations) {
+            this.repoId = repoId;
+            this.total = total;
+            this.queue = queue;
+            this.rotations = rotations;
+        }
+
+        private synchronized void reportIfDue() {
+            int count = completed.get();
+            long now = System.nanoTime();
+            if ((count == total && lastReportedCount == total)
+                    || (count != total && count - lastReportedCount < FILE_INTERVAL
+                        && now - lastReportAt < INTERVAL_NANOS)) {
+                return;
+            }
+            lastReportedCount = count;
+            lastReportAt = now;
+            double elapsedSeconds = Math.max(1L, now - startedAt) / 1_000_000_000.0;
+            log.info("[STAGE-2 PROGRESS] repo='{}' completed={}/{} ({}%) rateFilesPerSec={} activeWorkers={} "
+                            + "cacheEntries={} cacheEvictions={} rotations={} writerQueueDepth={}",
+                    repoId, count, total, count * 100L / total, Math.round(count / elapsedSeconds * 10) / 10.0,
+                    activeWorkers.get(), parsedFiles.entries(), parsedFiles.evictions(), rotations.get(), queue.payloadDepth());
+        }
+    }
+
     /**
      * Bounded FIFO file-count blocking queue capturing payload high-water mark atomically alongside
      * enqueue mutation (excluding the {@code POISON} end sentinel).
@@ -1915,17 +1953,33 @@ public class StructuralEnrichmentService {
         }
 
         FileExtractionPayload take() throws InterruptedException {
+            return poll(Long.MAX_VALUE);
+        }
+
+        FileExtractionPayload poll(long nanos) throws InterruptedException {
             lock.lockInterruptibly();
             try {
                 while (items.isEmpty()) {
-                    notEmpty.await();
+                    if (nanos <= 0) {
+                        return null;
+                    }
+                    nanos = notEmpty.awaitNanos(nanos);
                 }
                 FileExtractionPayload item = items.removeFirst();
-                if (!item.poison() && payloadDepth > 0) {
+                if (!item.poison()) {
                     payloadDepth--;
                 }
                 notFull.signal();
                 return item;
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        private int payloadDepth() {
+            lock.lock();
+            try {
+                return payloadDepth;
             } finally {
                 lock.unlock();
             }

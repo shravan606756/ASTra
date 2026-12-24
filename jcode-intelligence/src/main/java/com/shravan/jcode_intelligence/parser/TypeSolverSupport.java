@@ -4,6 +4,7 @@ import com.github.javaparser.JavaParser;
 import com.github.javaparser.ParseResult;
 import com.github.javaparser.ParserConfiguration;
 import com.github.javaparser.ast.CompilationUnit;
+import com.github.javaparser.resolution.Navigator;
 import com.github.javaparser.resolution.TypeSolver;
 import com.github.javaparser.resolution.cache.Cache;
 import com.github.javaparser.resolution.cache.CacheStats;
@@ -11,7 +12,6 @@ import com.github.javaparser.resolution.declarations.ResolvedReferenceTypeDeclar
 import com.github.javaparser.resolution.model.SymbolReference;
 import com.github.javaparser.symbolsolver.JavaSymbolSolver;
 import com.github.javaparser.symbolsolver.cache.DefaultCacheStats;
-import com.github.javaparser.symbolsolver.cache.NoCache;
 import com.github.javaparser.symbolsolver.javaparsermodel.JavaParserFacade;
 import com.github.javaparser.symbolsolver.resolution.typesolvers.CombinedTypeSolver;
 import com.github.javaparser.symbolsolver.resolution.typesolvers.JavaParserTypeSolver;
@@ -24,6 +24,7 @@ import java.io.BufferedReader;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStreamReader;
+import java.io.UncheckedIOException;
 import java.lang.ref.SoftReference;
 import java.lang.reflect.Field;
 import java.nio.charset.Charset;
@@ -31,6 +32,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Comparator;
+import java.util.HashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -45,6 +48,7 @@ import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionService;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorCompletionService;
 import java.util.concurrent.ExecutorService;
@@ -54,11 +58,13 @@ import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -285,9 +291,120 @@ public final class TypeSolverSupport {
     }
 
     /**
-     * Builds a managed Stage 2 per-worker solver tree with a single shared access-order parsed-file
-     * LRU, no-op directory cache, bounded soft-valued symbol caches, verified parent chains, and
-     * tracked facade root identities for deterministic close/rotation eviction.
+     * Builds the Stage 2 lookup once from the already discovered files. No source is parsed here.
+     */
+    public static Stage2SourceIndex indexStage2Sources(Set<Path> roots, List<Path> files) {
+        Map<Path, Integer> rootOrder = new HashMap<>();
+        for (Path root : roots) {
+            if (root != null) {
+                rootOrder.putIfAbsent(root.toAbsolutePath().normalize(), rootOrder.size());
+            }
+        }
+
+        Map<String, List<Path>> canonical = new HashMap<>();
+        Map<String, List<Path>> packages = new HashMap<>();
+        List<Path> moduleFiles = new ArrayList<>();
+        Map<Path, Integer> fileOrder = new HashMap<>();
+        for (Path candidate : files) {
+            Path file = candidate.toAbsolutePath().normalize();
+            String filename = file.getFileName().toString();
+            if (!filename.endsWith(".java") || filename.equals("package-info.java")) {
+                continue;
+            }
+            Path directory = file.getParent();
+            Path root = directory;
+            while (root != null && !rootOrder.containsKey(root)) {
+                root = root.getParent();
+            }
+            if (root == null || fileOrder.putIfAbsent(file, rootOrder.get(root)) != null) {
+                continue;
+            }
+            if (filename.equals("module-info.java")) {
+                moduleFiles.add(file);
+                continue;
+            }
+            String pkg = root.relativize(directory).toString().replace(root.getFileSystem().getSeparator(), ".");
+            String simpleName = filename.substring(0, filename.length() - ".java".length());
+            canonical.computeIfAbsent(qualify(pkg, simpleName), ignored -> new ArrayList<>()).add(file);
+            packages.computeIfAbsent(pkg, ignored -> new ArrayList<>()).add(file);
+        }
+        Comparator<Path> order = Comparator.<Path>comparingInt(fileOrder::get).thenComparing(Comparator.naturalOrder());
+        moduleFiles.sort(order);
+        return new Stage2SourceIndex(freezePaths(canonical, order), freezePaths(packages, order), List.copyOf(moduleFiles));
+    }
+
+    private static Map<String, List<Path>> freezePaths(Map<String, List<Path>> paths, Comparator<Path> order) {
+        paths.replaceAll((key, values) -> values.stream().sorted(order).toList());
+        return Map.copyOf(paths);
+    }
+
+    private static String qualify(String pkg, String name) {
+        return pkg.isEmpty() ? name : pkg + "." + name;
+    }
+
+    public static final class Stage2SourceIndex {
+        private final Map<String, List<Path>> canonicalFqnToPaths;
+        private final Map<String, List<Path>> packageToFiles;
+        private final List<Path> moduleFiles;
+        private final Map<String, Map<String, List<Path>>> packageDeclarations = new ConcurrentHashMap<>();
+        private Map<String, List<ModulePackages>> modulePackages;
+
+        private Stage2SourceIndex(Map<String, List<Path>> canonicalFqnToPaths,
+                                  Map<String, List<Path>> packageToFiles,
+                                  List<Path> moduleFiles) {
+            this.canonicalFqnToPaths = canonicalFqnToPaths;
+            this.packageToFiles = packageToFiles;
+            this.moduleFiles = moduleFiles;
+        }
+
+        private Map<String, List<Path>> declarationsIn(String pkg, DigestCapturingParsedFilesCache parsedFiles) {
+            return packageDeclarations.computeIfAbsent(pkg, key -> {
+                Map<String, List<Path>> declarations = new HashMap<>();
+                for (Path file : packageToFiles.get(key)) {
+                    // Use a cached AST if present. Otherwise scan one file at a time
+                    // without filling the worker's LRU or keeping a directory of ASTs.
+                    parsedFiles.readForIndex(file).ifPresent(cu -> {
+                        if (packageName(cu).equals(key)) {
+                            cu.getTypes().forEach(type -> declarations
+                                    .computeIfAbsent(type.getNameAsString(), ignored -> new ArrayList<>()).add(file));
+                        }
+                    });
+                }
+                declarations.replaceAll((name, paths) -> List.copyOf(paths));
+                return Map.copyOf(declarations);
+            });
+        }
+
+        private synchronized List<ModulePackages> exportedPackages(String moduleName,
+                                                                   DigestCapturingParsedFilesCache parsedFiles) {
+            if (modulePackages == null) {
+                Map<String, List<ModulePackages>> modules = new HashMap<>();
+                for (Path descriptor : moduleFiles) {
+                    parsedFiles.readForIndex(descriptor).flatMap(CompilationUnit::getModule).ifPresent(module -> {
+                        List<String> packages = module.getDirectives().stream()
+                                .filter(directive -> directive.isModuleExportsDirective())
+                                .map(directive -> directive.asModuleExportsDirective().getNameAsString())
+                                .toList();
+                        modules.computeIfAbsent(module.getNameAsString(), ignored -> new ArrayList<>())
+                                .add(new ModulePackages(descriptor.getParent(), packages));
+                    });
+                }
+                modules.replaceAll((name, exports) -> List.copyOf(exports));
+                modulePackages = Map.copyOf(modules);
+            }
+            return modulePackages.getOrDefault(moduleName, List.of());
+        }
+    }
+
+    private record ModulePackages(Path root, List<String> packages) {}
+
+    private static String packageName(CompilationUnit cu) {
+        return cu.getPackageDeclaration().map(declaration -> declaration.getNameAsString()).orElse("");
+    }
+
+    /**
+     * Compatibility overload for callers that have roots but no prebuilt index.
+     * Stage 2 uses the existing discovery list and builds its index once per attempt.
      */
     public static WorkerSolverHandle createStage2SolverHandle(
             Set<Path> sourceRoots,
@@ -296,10 +413,39 @@ public final class TypeSolverSupport {
             int parsedFilesCacheLimit,
             AtomicBoolean unsafeFacadeWarningLogged,
             AtomicBoolean rotationSuppressed) {
+        validateParsedFilesCacheLimit(parsedFilesCacheLimit);
+        Set<Path> roots = sourceRoots == null ? Set.of() : sourceRoots;
+        Set<Path> files = new LinkedHashSet<>();
+        for (Path root : roots) {
+            if (root == null || !Files.isDirectory(root)) {
+                continue;
+            }
+            try (var tree = Files.walk(root)) {
+                tree.filter(file -> file.toString().endsWith(".java") && Files.isRegularFile(file))
+                        .forEach(files::add);
+            } catch (IOException | UncheckedIOException e) {
+                log.debug("Unable to index Java source root {}", root, e);
+            }
+        }
+        return createIndexedStage2SolverHandle(indexStage2Sources(roots, List.copyOf(files)), workspaceRoot,
+                solverDigestConsumer, parsedFilesCacheLimit, unsafeFacadeWarningLogged, rotationSuppressed);
+    }
+
+    private static void validateParsedFilesCacheLimit(int parsedFilesCacheLimit) {
         if (parsedFilesCacheLimit < 1) {
             throw new IllegalArgumentException(
                     "parsedFilesCacheLimit must be >= 1, got: " + parsedFilesCacheLimit);
         }
+    }
+
+    public static WorkerSolverHandle createIndexedStage2SolverHandle(
+            Stage2SourceIndex sources,
+            Path workspaceRoot,
+            Consumer<WorkspaceFingerprint.FileEntry> solverDigestConsumer,
+            int parsedFilesCacheLimit,
+            AtomicBoolean unsafeFacadeWarningLogged,
+            AtomicBoolean rotationSuppressed) {
+        validateParsedFilesCacheLimit(parsedFilesCacheLimit);
         AtomicBoolean warningFlag = unsafeFacadeWarningLogged != null
                 ? unsafeFacadeWarningLogged
                 : new AtomicBoolean(false);
@@ -312,7 +458,7 @@ public final class TypeSolverSupport {
         JavaParser sharedSolverParser = new JavaParser(solverConfig);
         DigestCapturingParsedFilesCache sharedParsedFilesCache = new DigestCapturingParsedFilesCache(
                 parsedFilesCacheLimit, sharedSolverParser, workspaceRoot, solverDigestConsumer);
-        SoftSymbolReferenceCache<RootQualifiedTypeKey> sharedFoundTypesCache =
+        SoftSymbolReferenceCache<String> sharedFoundTypesCache =
                 new SoftSymbolReferenceCache<>(FOUND_TYPES_CACHE_LIMIT);
         SoftSymbolReferenceCache<String> combinedTypeCache =
                 new SoftSymbolReferenceCache<>(COMBINED_SOLVER_TYPE_CACHE_LIMIT);
@@ -329,34 +475,17 @@ public final class TypeSolverSupport {
                     combinedTypeCache);
             trackedRootIdentities.add(combined);
 
-            if (sourceRoots != null) {
-                int rootIdx = 0;
-                for (Path root : sourceRoots) {
-                    try {
-                        if (root != null && Files.isDirectory(root)) {
-                            Cache<String, SymbolReference<ResolvedReferenceTypeDeclaration>> rootFoundTypes =
-                                    new RootQualifiedFoundTypesView(sharedFoundTypesCache, rootIdx++);
-                            JavaParserTypeSolver childSolver = new JavaParserTypeSolver(
-                                    root,
-                                    sharedSolverParser,
-                                    sharedParsedFilesCache,
-                                    NoCache.create(),
-                                    rootFoundTypes);
-                            addDistinctIdentity(trackedRootIdentities, childSolver);
-                            combined.add(childSolver);
-                            childSolvers.add(childSolver);
-                        }
-                    } catch (Exception e) {
-                        log.debug("Skipping JavaParserTypeSolver for {}: {}", root, e.getMessage());
-                    }
-                }
-            }
-
-            // Strictly restrict reflection resolution to JRE types so ASTra's own runtime classpath never leaks into target repos.
+            // Resolve JDK types without probing the source index.
             ReflectionTypeSolver jreSolver = new ReflectionTypeSolver(true);
             addDistinctIdentity(trackedRootIdentities, jreSolver);
             combined.add(jreSolver);
             childSolvers.add(jreSolver);
+
+            IndexedJavaParserTypeSolver sourceSolver = new IndexedJavaParserTypeSolver(
+                    Objects.requireNonNull(sources), sharedParsedFilesCache, sharedFoundTypesCache);
+            addDistinctIdentity(trackedRootIdentities, sourceSolver);
+            combined.add(sourceSolver);
+            childSolvers.add(sourceSolver);
 
             outer = new CachingTypeSolver(combined, POSITIVE_TYPE_CACHE_LIMIT, NEGATIVE_TYPE_CACHE_LIMIT);
             addDistinctIdentity(trackedRootIdentities, outer);
@@ -450,7 +579,7 @@ public final class TypeSolverSupport {
         private final CachingTypeSolver typeSolver;
         private final CombinedTypeSolver combinedTypeSolver;
         private final DigestCapturingParsedFilesCache parsedFilesCache;
-        private final SoftSymbolReferenceCache<RootQualifiedTypeKey> foundTypesCache;
+        private final SoftSymbolReferenceCache<String> foundTypesCache;
         private final SoftSymbolReferenceCache<String> combinedTypeCache;
         private final List<TypeSolver> trackedRootIdentities;
         private final AtomicBoolean unsafeWarningLogged;
@@ -462,7 +591,7 @@ public final class TypeSolverSupport {
         private WorkerSolverHandle(CachingTypeSolver typeSolver,
                                    CombinedTypeSolver combinedTypeSolver,
                                    DigestCapturingParsedFilesCache parsedFilesCache,
-                                   SoftSymbolReferenceCache<RootQualifiedTypeKey> foundTypesCache,
+                                   SoftSymbolReferenceCache<String> foundTypesCache,
                                    SoftSymbolReferenceCache<String> combinedTypeCache,
                                    List<TypeSolver> trackedRootIdentities,
                                    AtomicBoolean unsafeWarningLogged,
@@ -491,6 +620,14 @@ public final class TypeSolverSupport {
 
         public int getPeakParsedFilesOccupancy() {
             return Math.max(peakParsedFilesOccupancy, parsedFilesCache.getPeakSize());
+        }
+
+        public int getParsedFilesOccupancy() {
+            return (int) parsedFilesCache.size();
+        }
+
+        public void trackParsedFiles(ParsedFilesMetrics metrics) {
+            parsedFilesCache.trackMetrics(metrics);
         }
 
         public int getLastEvictionCount() {
@@ -604,9 +741,6 @@ public final class TypeSolverSupport {
         }
     }
 
-    private record RootQualifiedTypeKey(int rootIndex, String typeName) {
-    }
-
     static final class SoftSymbolReferenceCache<K>
             implements Cache<K, SymbolReference<ResolvedReferenceTypeDeclaration>> {
         private final Map<K, Object> map;
@@ -689,58 +823,116 @@ public final class TypeSolverSupport {
         }
     }
 
-    private static final class RootQualifiedFoundTypesView
-            implements Cache<String, SymbolReference<ResolvedReferenceTypeDeclaration>> {
-        private final SoftSymbolReferenceCache<RootQualifiedTypeKey> delegate;
-        private final int rootIndex;
+    static final class IndexedJavaParserTypeSolver implements TypeSolver {
+        private final Stage2SourceIndex sources;
+        private final DigestCapturingParsedFilesCache parsedFiles;
+        private final SoftSymbolReferenceCache<String> foundTypes;
+        private TypeSolver parent;
 
-        private RootQualifiedFoundTypesView(SoftSymbolReferenceCache<RootQualifiedTypeKey> delegate, int rootIndex) {
-            this.delegate = delegate;
-            this.rootIndex = rootIndex;
+        private IndexedJavaParserTypeSolver(Stage2SourceIndex sources,
+                                            DigestCapturingParsedFilesCache parsedFiles,
+                                            SoftSymbolReferenceCache<String> foundTypes) {
+            this.sources = sources;
+            this.parsedFiles = parsedFiles;
+            this.foundTypes = foundTypes;
         }
 
         @Override
-        public void put(String key, SymbolReference<ResolvedReferenceTypeDeclaration> value) {
-            if (key != null) {
-                delegate.put(new RootQualifiedTypeKey(rootIndex, key), value);
+        public TypeSolver getParent() {
+            return parent;
+        }
+
+        @Override
+        public void setParent(TypeSolver parent) {
+            this.parent = parent;
+        }
+
+        @Override
+        public SymbolReference<ResolvedReferenceTypeDeclaration> tryToSolveType(String name) {
+            return foundTypes.get(name).orElseGet(() -> {
+                SymbolReference<ResolvedReferenceTypeDeclaration> result = solve(name, path -> true);
+                foundTypes.put(name, result);
+                return result;
+            });
+        }
+
+        private SymbolReference<ResolvedReferenceTypeDeclaration> solve(
+                String name, Predicate<Path> include) {
+            for (int end = name.length(); end >= 0; end = name.lastIndexOf('.', end - 1)) {
+                String outerFqn = name.substring(0, end);
+                List<Path> candidates = sources.canonicalFqnToPaths.get(outerFqn);
+                if (candidates != null) {
+                    int boundary = outerFqn.lastIndexOf('.') + 1;
+                    var resolved = resolveCandidates(candidates, name.substring(boundary),
+                            boundary == 0 ? "" : name.substring(0, boundary - 1), include);
+                    if (resolved.isSolved()) {
+                        return resolved;
+                    }
+                }
             }
-        }
 
-        @Override
-        public Optional<SymbolReference<ResolvedReferenceTypeDeclaration>> get(String key) {
-            return key != null ? delegate.get(new RootQualifiedTypeKey(rootIndex, key)) : Optional.empty();
-        }
-
-        @Override
-        public void remove(String key) {
-            if (key != null) {
-                delegate.remove(new RootQualifiedTypeKey(rootIndex, key));
+            for (int boundary = name.lastIndexOf('.'); boundary >= -1;
+                    boundary = boundary < 0 ? -2 : name.lastIndexOf('.', boundary - 1)) {
+                String pkg = boundary < 0 ? "" : name.substring(0, boundary);
+                if (!sources.packageToFiles.containsKey(pkg)) {
+                    continue;
+                }
+                String typeName = name.substring(boundary + 1);
+                int nested = typeName.indexOf('.');
+                String simpleName = nested < 0 ? typeName : typeName.substring(0, nested);
+                List<Path> candidates = sources.declarationsIn(pkg, parsedFiles).get(simpleName);
+                if (candidates != null) {
+                    var resolved = resolveCandidates(candidates, typeName, pkg, include);
+                    if (resolved.isSolved()) {
+                        return resolved;
+                    }
+                }
             }
+            return SymbolReference.unsolved();
+        }
+
+        private SymbolReference<ResolvedReferenceTypeDeclaration> resolveCandidates(
+                List<Path> candidates, String typeName, String pkg, Predicate<Path> include) {
+            for (Path candidate : candidates) {
+                if (!include.test(candidate)) {
+                    continue;
+                }
+                var declaration = parsedFiles.get(candidate).flatMap(parsed -> parsed)
+                        .filter(cu -> packageName(cu).equals(pkg))
+                        .flatMap(cu -> Navigator.findType(cu, typeName));
+                if (declaration.isPresent()) {
+                    return SymbolReference.solved(JavaParserFacade.get(getRoot()).getTypeDeclaration(declaration.get()));
+                }
+            }
+            return SymbolReference.unsolved();
         }
 
         @Override
-        public void removeAll() {
-            delegate.removeAll();
+        public SymbolReference<ResolvedReferenceTypeDeclaration> tryToSolveTypeInModule(
+                String moduleName, String simpleTypeName) {
+            for (ModulePackages exports : sources.exportedPackages(moduleName, parsedFiles)) {
+                for (String pkg : exports.packages()) {
+                    var result = solve(qualify(pkg, simpleTypeName), path -> path.startsWith(exports.root()));
+                    if (result.isSolved()) {
+                        return result;
+                    }
+                }
+            }
+            return SymbolReference.unsolved();
+        }
+    }
+
+    /** Aggregate live parsed-file LRU counts for the current extraction attempt. */
+    public static final class ParsedFilesMetrics {
+        private final AtomicInteger entries = new AtomicInteger();
+        private final AtomicLong evictions = new AtomicLong();
+
+        public int entries() {
+            return entries.get();
         }
 
-        @Override
-        public boolean contains(String key) {
-            return get(key).isPresent();
-        }
-
-        @Override
-        public long size() {
-            return delegate.size();
-        }
-
-        @Override
-        public boolean isEmpty() {
-            return delegate.isEmpty();
-        }
-
-        @Override
-        public CacheStats stats() {
-            return delegate.stats();
+        public long evictions() {
+            return evictions.get();
         }
     }
 
@@ -750,6 +942,7 @@ public final class TypeSolverSupport {
         private final Path normRoot;
         private final Consumer<WorkspaceFingerprint.FileEntry> solverDigestConsumer;
         private int peakSize = 0;
+        private ParsedFilesMetrics metrics;
 
         private DigestCapturingParsedFilesCache(int maxEntries,
                                                 JavaParser javaParser,
@@ -765,12 +958,27 @@ public final class TypeSolverSupport {
             return peakSize;
         }
 
+        private void trackMetrics(ParsedFilesMetrics metrics) {
+            if (this.metrics != null || delegate.size() != 0) {
+                throw new IllegalStateException("Attach parsed-file metrics before using the worker cache");
+            }
+            this.metrics = Objects.requireNonNull(metrics);
+        }
+
         @Override
         public void put(Path key, Optional<CompilationUnit> value) {
+            int before = (int) delegate.size();
+            long evictionsBefore = delegate.evictions;
             delegate.put(key.toAbsolutePath().normalize(), value);
-            int cur = (int) delegate.size();
-            if (cur > peakSize) {
-                peakSize = cur;
+            int size = (int) delegate.size();
+            peakSize = Math.max(peakSize, size);
+            if (metrics != null) {
+                if (size != before) {
+                    metrics.entries.addAndGet(size - before);
+                }
+                if (delegate.evictions != evictionsBefore) {
+                    metrics.evictions.addAndGet(delegate.evictions - evictionsBefore);
+                }
             }
         }
 
@@ -781,10 +989,19 @@ public final class TypeSolverSupport {
             if (cached.isPresent()) {
                 return cached;
             }
-            if (!Files.exists(absFile) || !Files.isRegularFile(absFile)) {
-                // An outer-empty cache result would allow the type solver to reopen the file.
+            if (!Files.isRegularFile(absFile)) {
                 return Optional.of(Optional.empty());
             }
+            Optional<CompilationUnit> parsed = parseCapturedBytes(absFile);
+            put(absFile, parsed);
+            return Optional.of(parsed);
+        }
+
+        private Optional<CompilationUnit> readForIndex(Path file) {
+            return delegate.get(file).orElseGet(() -> parseCapturedBytes(file));
+        }
+
+        private Optional<CompilationUnit> parseCapturedBytes(Path absFile) {
             try {
                 byte[] rawBytes = Files.readAllBytes(absFile);
                 if (solverDigestConsumer != null && normRoot != null && absFile.startsWith(normRoot)) {
@@ -796,7 +1013,8 @@ public final class TypeSolverSupport {
                 Optional<CompilationUnit> parsed;
                 synchronized (javaParser) {
                     try (ByteArrayInputStream bais = new ByteArrayInputStream(rawBytes)) {
-                        parsed = javaParser.parse(bais, encoding).getResult();
+                        ParseResult<CompilationUnit> result = javaParser.parse(bais, encoding);
+                        parsed = result.isSuccessful() ? result.getResult() : Optional.empty();
                     }
                 }
                 parsed.ifPresent(cu -> {
@@ -805,22 +1023,27 @@ public final class TypeSolverSupport {
                         JavaProjectParser.attachRelativePath(cu, absFile, normRoot);
                     }
                 });
-                put(absFile, parsed);
-                return Optional.of(parsed);
+                return parsed;
             } catch (IOException e) {
-                log.debug("Failed captured-bytes parse in JavaParserTypeSolver for {}: {}", absFile, e.getMessage());
-                put(absFile, Optional.empty());
-                return Optional.of(Optional.empty());
+                log.debug("Failed to read source for symbol resolution at {}: {}", absFile, e.getMessage());
+                return Optional.empty();
             }
         }
 
         @Override
         public void remove(Path key) {
+            int before = (int) delegate.size();
             delegate.remove(key.toAbsolutePath().normalize());
+            if (metrics != null && delegate.size() != before) {
+                metrics.entries.decrementAndGet();
+            }
         }
 
         @Override
         public void removeAll() {
+            if (metrics != null) {
+                metrics.entries.addAndGet(-(int) delegate.size());
+            }
             delegate.removeAll();
         }
 
@@ -847,12 +1070,17 @@ public final class TypeSolverSupport {
 
     private static final class BoundedSolverCache<K, V> implements Cache<K, V> {
         private final Map<K, V> map;
+        private long evictions;
 
         private BoundedSolverCache(int maxEntries) {
             this.map = new LinkedHashMap<>(16, 0.75f, true) {
                 @Override
                 protected boolean removeEldestEntry(Map.Entry<K, V> eldest) {
-                    return size() > maxEntries;
+                    if (size() > maxEntries) {
+                        evictions++;
+                        return true;
+                    }
+                    return false;
                 }
             };
         }
@@ -1581,7 +1809,7 @@ public final class TypeSolverSupport {
                                 }
                                 int done = completed.incrementAndGet();
                                 if (done % PROGRESS_LOG_INTERVAL == 0 || done == total) {
-                                    if (streamingMode) {
+                                    if (streamingMode && !opts.forceManagedExecutor()) {
                                         int pct = (int) Math.round(done * 100.0 / total);
                                         log.info("[STAGE-2 EXTRACT] repo='{}' progress={}/{} ({}%)",
                                                 repositoryId, done, total, pct);

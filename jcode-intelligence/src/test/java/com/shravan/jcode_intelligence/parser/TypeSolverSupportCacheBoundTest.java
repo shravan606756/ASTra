@@ -37,6 +37,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -112,15 +113,12 @@ class TypeSolverSupportCacheBoundTest {
             assertTrue(sharedCacheView.contains(files.get(13)), "Root file 13 must remain in MRU window of 192");
             assertTrue(sharedCacheView.contains(files.get(rootCount - 1)), "Most recent root file must remain cached");
 
-            // Confirm every JavaParserTypeSolver shares the exact same parsedFilesCache object identity
-            List<JavaParserTypeSolver> childSolvers = handle.trackedRootIdentities().stream()
-                    .filter(JavaParserTypeSolver.class::isInstance)
-                    .map(JavaParserTypeSolver.class::cast)
+            List<TypeSolverSupport.IndexedJavaParserTypeSolver> childSolvers = handle.trackedRootIdentities().stream()
+                    .filter(TypeSolverSupport.IndexedJavaParserTypeSolver.class::isInstance)
+                    .map(TypeSolverSupport.IndexedJavaParserTypeSolver.class::cast)
                     .toList();
-            assertEquals(rootCount, childSolvers.size());
-            for (JavaParserTypeSolver child : childSolvers) {
-                assertSame(sharedParsedCache, reflectField(child, "parsedFiles"));
-            }
+            assertEquals(1, childSolvers.size());
+            assertSame(sharedParsedCache, reflectField(childSolvers.getFirst(), "parsedFiles"));
         }
 
         // 2. Custom bound (e.g., 7) across 205 real source roots
@@ -145,8 +143,8 @@ class TypeSolverSupportCacheBoundTest {
     }
 
     @Test
-    @DisplayName("Root-qualified foundTypes avoids cross-root aliasing and non-canonical package fallback retains zero parsedDirectories lists")
-    void testRootQualifiedFoundTypesAndZeroParsedDirectoriesCaching() throws Exception {
+    @DisplayName("Duplicate FQNs honor source-root order and package fallback resolves secondary declarations")
+    void testRootOrderAndPackageFallback() throws Exception {
         Path project = tempDir.resolve("root-qualified");
         Path rootA = project.resolve("mod-a/src/main/java");
         Path rootB = project.resolve("mod-b/src/main/java");
@@ -180,39 +178,86 @@ class TypeSolverSupportCacheBoundTest {
 
         try (TypeSolverSupport.WorkerSolverHandle handle = TypeSolverSupport.createStage2SolverHandle(
                 orderedRoots, project, null, 32, new AtomicBoolean(false), new AtomicBoolean(false))) {
-            List<JavaParserTypeSolver> childSolvers = handle.trackedRootIdentities().stream()
-                    .filter(JavaParserTypeSolver.class::isInstance)
-                    .map(JavaParserTypeSolver.class::cast)
-                    .toList();
-            assertEquals(2, childSolvers.size());
-            JavaParserTypeSolver solverA = childSolvers.get(0);
-            JavaParserTypeSolver solverB = childSolvers.get(1);
+            var duplicate = handle.typeSolver().tryToSolveType("com.shared.DualType").getCorrespondingDeclaration();
+            assertTrue(duplicate.getDeclaredMethods().stream().anyMatch(m -> m.getName().equals("fromRootA")));
+            assertFalse(duplicate.getDeclaredMethods().stream().anyMatch(m -> m.getName().equals("fromRootB")));
+            assertTrue(handle.typeSolver().tryToSolveType("com.shared.SecondaryPackageFallback").isSolved());
+        }
+    }
 
-            ResolvedReferenceTypeDeclaration resolvedA = solverA.tryToSolveType("com.shared.DualType").getCorrespondingDeclaration();
-            ResolvedReferenceTypeDeclaration resolvedB = solverB.tryToSolveType("com.shared.DualType").getCorrespondingDeclaration();
-            assertNotSame(resolvedA, resolvedB);
-            assertTrue(resolvedA.getDeclaredMethods().stream().anyMatch(m -> m.getName().equals("fromRootA")));
-            assertFalse(resolvedA.getDeclaredMethods().stream().anyMatch(m -> m.getName().equals("fromRootB")));
-            assertTrue(resolvedB.getDeclaredMethods().stream().anyMatch(m -> m.getName().equals("fromRootB")));
-            assertFalse(resolvedB.getDeclaredMethods().stream().anyMatch(m -> m.getName().equals("fromRootA")));
-
-            // Re-lookup stays root-qualified without cross-root aliasing
-            assertTrue(solverA.tryToSolveType("com.shared.DualType").getCorrespondingDeclaration()
-                    .getDeclaredMethods().stream().anyMatch(m -> m.getName().equals("fromRootA")));
-            assertTrue(solverB.tryToSolveType("com.shared.DualType").getCorrespondingDeclaration()
-                    .getDeclaredMethods().stream().anyMatch(m -> m.getName().equals("fromRootB")));
-
-            // Non-canonical package fallback resolves declaration with zero cached parsedDirectories lists
-            SymbolReference<ResolvedReferenceTypeDeclaration> fallbackRef =
-                    handle.typeSolver().tryToSolveType("com.shared.SecondaryPackageFallback");
-            assertTrue(fallbackRef.isSolved());
-
-            for (JavaParserTypeSolver solver : childSolvers) {
-                Object parsedDirs = reflectField(solver, "parsedDirectories");
-                assertInstanceOf(NoCache.class, parsedDirs,
-                        "parsedDirectories must strictly be NoCache so directory CU lists are never retained");
-                assertEquals(0L, ((Cache<?, ?>) parsedDirs).size());
+    @Test
+    @SuppressWarnings("unchecked")
+    void splitPackageMissesDoNotReparseAcross205RootsOrWorkerRotations() throws Exception {
+        Path project = tempDir.resolve("split-package");
+        Set<Path> roots = new LinkedHashSet<>();
+        List<Path> files = new ArrayList<>();
+        int rootCount = 205;
+        for (int i = 0; i < rootCount; i++) {
+            Path root = project.resolve("module-" + i);
+            Path dir = Files.createDirectories(root.resolve("split/shared"));
+            Path file = dir.resolve("Item" + i + ".java");
+            Files.writeString(file, "package split.shared; class Item" + i + " { static class Nested {} }"
+                    + (i == rootCount - 1 ? " class Secondary { static class Nested {} }" : ""));
+            roots.add(root);
+            files.add(file);
+        }
+        var index = TypeSolverSupport.indexStage2Sources(roots, files);
+        int limit = TypeSolverSupport.DEFAULT_SOLVER_PARSED_FILES_CACHE_LIMIT;
+        String prefix = "split.shared.";
+        // Recreate the old Stage 2 children with the same read/digest path, 192-entry LRU
+        // and NoCache for directory AST lists. Distinct names bypass negative symbol caches.
+        AtomicInteger before = new AtomicInteger();
+        try (var handle = TypeSolverSupport.createIndexedStage2SolverHandle(
+                index, project, entry -> before.incrementAndGet(), limit, null, null)) {
+            Cache<Path, Optional<CompilationUnit>> oldParsedFiles =
+                    (Cache<Path, Optional<CompilationUnit>>) reflectField(handle, "parsedFilesCache");
+            CombinedTypeSolver old = new CombinedTypeSolver();
+            old.setParent(handle.typeSolver());
+            roots.forEach(root -> old.add(new JavaParserTypeSolver(root, new JavaParser(), oldParsedFiles,
+                    NoCache.create(), new TypeSolverSupport.SoftSymbolReferenceCache<>(16_384))));
+            for (int i = 0; i < 3; i++) {
+                assertFalse(old.tryToSolveType(prefix + "External" + i).isSolved());
             }
+            assertEquals(615, before.get());
+        }
+
+        Map<String, WorkspaceFingerprint.FileEntry> digests = new HashMap<>();
+        AtomicInteger reads = new AtomicInteger();
+        var after = TypeSolverSupport.createIndexedStage2SolverHandle(index, project, entry -> {
+            reads.incrementAndGet();
+            digests.put(entry.relativePath(), entry);
+        }, limit, null, null);
+        try (after) {
+            TypeSolver solver = after.typeSolver();
+            for (int i = 0; i < 3; i++) {
+                assertFalse(solver.tryToSolveType("unindexed.external.Type" + i).isSolved());
+            }
+            assertEquals(0, reads.get(), "Absent packages must cause no source reads");
+            for (int i = 0; i < 3; i++) {
+                assertFalse(solver.tryToSolveType(prefix + "External" + i).isSolved());
+            }
+            assertEquals(205, reads.get(), "One cold scan of a real split package; zero reparses on subsequent misses");
+            for (Path file : files) {
+                var expected = WorkspaceFingerprint.digestBytes(project, file, Files.readAllBytes(file));
+                assertEquals(expected, digests.get(expected.relativePath()));
+            }
+            assertEquals(0, after.getParsedFilesOccupancy(), "Declaration indexing must not fill the AST LRU");
+            assertEquals(prefix + "Item0", solver.solveType(prefix + "Item0").getQualifiedName());
+            assertEquals(prefix + "Item0.Nested", solver.solveType(prefix + "Item0.Nested").getQualifiedName());
+            assertEquals(prefix + "Secondary.Nested", solver.solveType(prefix + "Secondary.Nested").getQualifiedName());
+            assertEquals("java.lang.String", solver.solveType("java.lang.String").getQualifiedName());
+            assertTrue(after.getPeakParsedFilesOccupancy() <= limit);
+        }
+        assertEquals(1, after.getLastEvictionCount(), "The indexed solver facade must be evicted on retirement");
+        var instances = TypeSolverSupport.JavaParserFacadeCacheAdapter.resolveInstancesMapStrict(JavaParserFacade.class, "instances");
+        assertFalse(instances.containsKey(after.typeSolver()));
+
+        int readsBeforeReplacement = reads.get();
+        try (var replacement = TypeSolverSupport.createIndexedStage2SolverHandle(
+                index, project, entry -> reads.incrementAndGet(), limit, null, null)) {
+            assertFalse(replacement.typeSolver().tryToSolveType(prefix + "AnotherExternal").isSolved());
+            assertFalse(replacement.typeSolver().tryToSolveType("unindexed.external.Other").isSolved());
+            assertEquals(readsBeforeReplacement, reads.get(), "Replacing the worker must not rebuild package indexes");
         }
     }
 
@@ -322,7 +367,7 @@ class TypeSolverSupportCacheBoundTest {
             List<TypeSolver> children = handle.trackedRootIdentities().stream()
                     .filter(s -> s != outer && s != combined)
                     .toList();
-            assertTrue(children.stream().anyMatch(JavaParserTypeSolver.class::isInstance));
+            assertTrue(children.stream().anyMatch(TypeSolverSupport.IndexedJavaParserTypeSolver.class::isInstance));
             assertTrue(children.stream().anyMatch(ReflectionTypeSolver.class::isInstance));
             for (TypeSolver child : children) {
                 assertSame(combined, child.getParent());
@@ -524,6 +569,7 @@ class TypeSolverSupportCacheBoundTest {
         Map<String, String> digests = new ConcurrentHashMap<>();
         AtomicBoolean warnLogged = new AtomicBoolean(false);
         AtomicBoolean suppressed = new AtomicBoolean(false);
+        var sourceIndex = TypeSolverSupport.indexStage2Sources(Set.of(root), files);
 
         class RotatingHolder implements AutoCloseable {
             TypeSolverSupport.WorkerSolverHandle handle;
@@ -537,8 +583,8 @@ class TypeSolverSupportCacheBoundTest {
 
             void openFresh() {
                 contextsCreated.incrementAndGet();
-                this.handle = TypeSolverSupport.createStage2SolverHandle(
-                        Set.of(root),
+                this.handle = TypeSolverSupport.createIndexedStage2SolverHandle(
+                        sourceIndex,
                         project,
                         entry -> digests.put(entry.relativePath(), entry.sha256Hex()),
                         16,

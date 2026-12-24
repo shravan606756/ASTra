@@ -4,16 +4,23 @@ import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
+import com.github.javaparser.JavaParser;
 import com.github.javaparser.ParseResult;
+import com.github.javaparser.resolution.TypeSolver;
+import com.github.javaparser.symbolsolver.javaparsermodel.JavaParserFacade;
 import com.github.javaparser.Problem;
 import com.shravan.jcode_intelligence.config.EmbeddingQueueConfig;
 import com.shravan.jcode_intelligence.config.RetrievalConfig;
 import com.shravan.jcode_intelligence.dto.response.EnrichResponse;
 import com.shravan.jcode_intelligence.enrichment.RepositoryEnrichmentStateStore;
 import com.shravan.jcode_intelligence.enrichment.Stage1ChunkHydrator;
+import com.shravan.jcode_intelligence.enrichment.WorkspaceFingerprint;
 import com.shravan.jcode_intelligence.graph.CodeGraphExtractor;
 import com.shravan.jcode_intelligence.graph.CodeGraphService;
 import com.shravan.jcode_intelligence.graph.CodeGraphStore;
+import com.shravan.jcode_intelligence.model.enrichment.EnrichmentSourceType;
+import com.shravan.jcode_intelligence.model.enrichment.Stage1Provenance;
+import com.shravan.jcode_intelligence.parser.TypeSolverSupport;
 import com.shravan.jcode_intelligence.parser.CallSiteExtractor;
 import com.shravan.jcode_intelligence.parser.JavaSourceDiscovery;
 import com.shravan.jcode_intelligence.service.RepositoryConcurrencyManager;
@@ -22,17 +29,21 @@ import com.shravan.jcode_intelligence.sparse.mapper.LuceneDocumentMapper;
 import com.shravan.jcode_intelligence.sparse.query.LuceneQueryBuilder;
 import com.shravan.jcode_intelligence.sparse.store.CallSiteIndexStore;
 import com.shravan.jcode_intelligence.sparse.store.LuceneGenerationStore;
+import org.eclipse.jgit.api.Git;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.slf4j.LoggerFactory;
+import org.springframework.ai.document.Document;
 import org.springframework.ai.vectorstore.VectorStore;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -140,6 +151,77 @@ class StructuralEnrichmentDiagnosticsTest {
             callSiteStore.close();
             luceneStore.close();
             graphStore.shutdownSnapshotWarmer();
+        }
+    }
+
+    @Test
+    void reportsPinnedAndInlineStage1ReuseAndExtractionProgressAcrossDefaultRotation() throws Exception {
+        Path project = tempDir.resolve("progress-git");
+        Path pkg = Files.createDirectories(project.resolve("src/main/java/progress"));
+        int fileCount = TypeSolverSupport.DEFAULT_SOLVER_ROTATION_FILES + 1;
+        for (int i = 0; i < fileCount; i++) {
+            Files.writeString(pkg.resolve("Unit" + i + ".java"), "package progress; class Unit" + i + " {}");
+        }
+        String sha;
+        try (Git git = Git.init().setDirectory(project.toFile()).setInitialBranch("main").call()) {
+            git.add().addFilepattern(".").call();
+            sha = git.commit().setMessage("fixture").setAuthor("test", "test@example.invalid")
+                    .setCommitter("test", "test@example.invalid").call().getName();
+        }
+
+        String repoId = "repo-progress";
+        RetrievalConfig config = new RetrievalConfig();
+        config.setIndexDir(tempDir.resolve("sparse-progress").toString());
+        var mapper = new LuceneDocumentMapper();
+        var jdbc = new StructuralEnrichmentServiceTest.InMemoryJdbc();
+        var states = new RepositoryEnrichmentStateStore(jdbc, StructuralEnrichmentServiceTest.noopTxManager());
+        var logger = (Logger) LoggerFactory.getLogger(StructuralEnrichmentService.class);
+        ListAppender<ILoggingEvent> logs = new ListAppender<>();
+        logs.start();
+        logger.addAppender(logs);
+        try (var lucene = new LuceneGenerationStore(config, mapper, new LuceneQueryBuilder(config));
+             var calls = new CallSiteIndexStore(tempDir.resolve("calls-progress"), lucene)) {
+            var staging = lucene.stageGeneration(repoId, sha);
+            String generation = staging.getGenerationName();
+            staging.writeDocuments(List.of(new Document("stage1", "class Unit0 {}",
+                    Map.of("repositoryId", repoId, "generationId", generation, "filePath", "src/main/java/progress/Unit0.java"))));
+            String url = project.toUri().toString();
+            var provenance = new Stage1Provenance(generation, EnrichmentSourceType.GIT, url, "main", sha,
+                    WorkspaceFingerprint.compute(project).fingerprint(), fileCount, Instant.now());
+            lucene.publishGeneration(staging, provenance);
+            states.recordStage1Published(repoId, provenance);
+
+            var service = new StructuralEnrichmentService(new RepositoryConcurrencyManager(), states, lucene, null,
+                    new CallSiteExtractor(), calls, null, null, new GitServiceImpl(), new JavaSourceDiscovery()) {
+                @Override
+                JavaParser createWorkerJavaParser(TypeSolver solver) {
+                    JavaParserFacade.get(solver);
+                    return super.createWorkerJavaParser(solver);
+                }
+            };
+            service.setWorkerCount(1);
+
+            assertEquals("READY", service.enrich(repoId).getStatus());
+            assertEquals(1, service.getLastAttemptSolverMetrics().totalSolverRotations());
+            assertEquals(2, service.getLastAttemptSolverMetrics().totalFacadeEvictions());
+            List<String> messages = logs.list.stream().map(ILoggingEvent::getFormattedMessage).toList();
+            assertTrue(messages.stream().anyMatch(msg -> msg.contains("[STAGE-2 START]")
+                    && msg.contains("source=GIT_PINNED_COMMIT") && msg.contains("commit='" + sha + "'")
+                    && msg.contains("reusingStage1Gen='" + generation + "'") && msg.contains("reEmbedding=false")));
+            assertTrue(messages.stream().anyMatch(msg -> msg.contains("[STAGE-2 PROGRESS]")
+                    && msg.contains("completed=250/" + fileCount) && msg.contains("rateFilesPerSec=")));
+            assertTrue(messages.stream().anyMatch(msg -> msg.contains("[STAGE-2 PROGRESS]")
+                    && msg.contains("completed=" + fileCount + "/" + fileCount + " (100%)")
+                    && msg.contains("activeWorkers=") && msg.contains("cacheEntries=") && msg.contains("cacheEvictions=")
+                    && msg.contains("rotations=1") && msg.contains("writerQueueDepth=")));
+
+            logs.list.clear();
+            assertEquals("READY", service.enrichWithWorkspace(repoId, project).getStatus());
+            assertTrue(logs.list.stream().map(ILoggingEvent::getFormattedMessage).anyMatch(msg ->
+                    msg.contains("[STAGE-2 START]") && msg.contains("source=LOCAL_WORKSPACE")
+                            && msg.contains("reusingStage1Gen='" + generation + "'")));
+        } finally {
+            logger.detachAppender(logs);
         }
     }
 

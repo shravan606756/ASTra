@@ -225,6 +225,12 @@ class MethodFragmenterTest {
         MethodDeclaration method = cu.findFirst(MethodDeclaration.class).orElseThrow();
 
         List<CodeChunk> fragments = fragmenter.fragment(method, cu, "com.example.tight.enterprise.domain.TightOverheadProcessorService::CLASS");
+        // Document intentional fragment-budget exception: framing overhead alone exceeds maxFragmentChars,
+        // triggering the bounded fallback step instead of enforcing per-fragment size <= maxFragmentChars.
+        String firstBodyStripped = fragments.get(0).getContent().replace("String seedVar = \"seed\";\n", "");
+        assertTrue(firstBodyStripped.length() > maxFragmentChars,
+                "Fixture precondition: fragment framing overhead alone must exceed maxFragmentChars");
+
         // Without explicit no-fit guard, a 300-char line would explode to ~300 per-character fragments
         assertTrue(fragments.size() <= 10,
                 "Expected bounded fragment count when overhead leaves 0 body budget, got: " + fragments.size());
@@ -239,5 +245,137 @@ class MethodFragmenterTest {
             }
         }
         assertEquals(300, zCount, "100% of body payload must still be preserved across bounded fragments");
+    }
+
+    @Test
+    void whenOverheadFitsSingleLineSubFragmentationEnforcesPerFragmentBounds() {
+        int maxFragmentChars = 220;
+        int maxDocChars = 260;
+        ChunkingConfig chunkingConfig = new ChunkingConfig() {
+            @Override
+            public int getMaxMethodChars() {
+                return 100;
+            }
+
+            @Override
+            public int getMaxFragmentChars() {
+                return maxFragmentChars;
+            }
+
+            @Override
+            public int getMaxDocumentChars() {
+                return maxDocChars;
+            }
+        };
+        EmbeddingBudgetConfig budgetConfig = new EmbeddingBudgetConfig(260, 20);
+        ChunkBudgetEstimator estimator = new CharBasedBudgetEstimator(chunkingConfig, budgetConfig) {
+            @Override
+            public int estimateTokens(String content) {
+                return content == null ? 0 : content.length();
+            }
+        };
+        MethodFragmenter fragmenter = new MethodFragmenter(extractor, estimator);
+
+        String longPayload = "Q".repeat(260);
+        String code = """
+                package a;
+
+                public class C {
+                    public void m() {
+                        System.out.println("%s");
+                    }
+                }
+                """.formatted(longPayload);
+
+        CompilationUnit cu = javaParser.parse(code).getResult().orElseThrow();
+        MethodDeclaration method = cu.findFirst(MethodDeclaration.class).orElseThrow();
+
+        List<CodeChunk> fragments = fragmenter.fragment(method, cu, "a.C::CLASS");
+        assertTrue(fragments.size() > 1, "Expected oversized line to be split into multiple sub-fragments");
+        for (CodeChunk fragment : fragments) {
+            assertTrue(fragment.getContent().length() <= maxFragmentChars,
+                    "Every sub-fragment must stay within maxFragmentChars when overhead fits, got: "
+                            + fragment.getContent().length());
+            assertTrue(estimator.estimateTokens(fragment.getContent()) <= estimator.getMaxFragmentTokens(),
+                    "Every sub-fragment must stay within maxFragmentTokens when overhead fits");
+        }
+
+        String combined = fragments.stream()
+                .map(CodeChunk::getContent)
+                .reduce("", String::concat);
+        int qCount = 0;
+        for (int i = 0; i < combined.length(); i++) {
+            if (combined.charAt(i) == 'Q') {
+                qCount++;
+            }
+        }
+        assertEquals(260, qCount, "100% of body payload must be preserved across sub-fragments");
+    }
+
+    @Test
+    void reevaluatesStatementAfterNormalFlushAgainstRefreshedPreamble() {
+        int maxFragmentChars = 260;
+        int maxDocChars = 350;
+        ChunkingConfig chunkingConfig = new ChunkingConfig() {
+            @Override
+            public int getMaxMethodChars() {
+                return 80;
+            }
+
+            @Override
+            public int getMaxFragmentChars() {
+                return maxFragmentChars;
+            }
+
+            @Override
+            public int getMaxDocumentChars() {
+                return maxDocChars;
+            }
+        };
+        EmbeddingBudgetConfig budgetConfig = new EmbeddingBudgetConfig(350, 20);
+        ChunkBudgetEstimator estimator = new CharBasedBudgetEstimator(chunkingConfig, budgetConfig) {
+            @Override
+            public int estimateTokens(String content) {
+                return content == null ? 0 : content.length();
+            }
+        };
+        MethodFragmenter fragmenter = new MethodFragmenter(extractor, estimator);
+
+        // Frag 0 (~139 chars with seed) + stmt1 (~130 chars) > maxFragmentChars (260), so stmt1 triggers a normal flush.
+        // Alone with empty preamble, stmt1 (~194 chars) fits in 260, so only AFTER flush does the refreshed
+        // preamble (+123 chars) push stmt1 (~317 chars) over maxFragmentChars while leaving room for sub-fragment slices.
+        String payload = "X".repeat(115);
+        String code = """
+                package a;
+
+                public class C {
+                    public void m() {
+                        String seed = "preamble_padding_1234567890123456789012345678901234567890";
+                        runStep("%s");
+                    }
+                }
+                """.formatted(payload);
+
+        CompilationUnit cu = javaParser.parse(code).getResult().orElseThrow();
+        MethodDeclaration method = cu.findFirst(MethodDeclaration.class).orElseThrow();
+
+        List<CodeChunk> fragments = fragmenter.fragment(method, cu, "a.C::CLASS");
+        assertTrue(fragments.size() >= 3,
+                "Expected post-flush statement to be re-checked with refreshed preamble and sub-fragmented, got: "
+                        + fragments.size());
+        for (CodeChunk fragment : fragments) {
+            assertTrue(fragment.getContent().length() <= maxFragmentChars,
+                    "Fragment " + fragment.getFragmentIndex() + " exceeded maxFragmentChars ("
+                            + fragment.getContent().length() + " > " + maxFragmentChars + "):\n"
+                            + fragment.getContent());
+        }
+        String combined = fragments.stream().map(CodeChunk::getContent).reduce("", String::concat);
+        int xCount = 0;
+        for (int i = 0; i < combined.length(); i++) {
+            if (combined.charAt(i) == 'X') {
+                xCount++;
+            }
+        }
+        assertEquals(115, xCount, "Post-flush statement payload must be preserved completely");
     }
 }

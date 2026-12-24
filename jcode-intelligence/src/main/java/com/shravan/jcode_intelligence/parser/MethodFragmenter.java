@@ -163,6 +163,9 @@ public class MethodFragmenter implements CodeFragmenter {
                     currentFragmentText = new StringBuilder();
                     fragmentIndex++;
                     fragmentStartLine = extractor.getStartLine(stmt);
+                    // Re-evaluate stmt against the refreshed preamble; the buffer is now empty, so this cannot flush again.
+                    i--;
+                    continue;
                 }
             }
 

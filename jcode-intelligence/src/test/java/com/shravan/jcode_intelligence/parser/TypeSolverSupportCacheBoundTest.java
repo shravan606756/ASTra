@@ -178,10 +178,109 @@ class TypeSolverSupportCacheBoundTest {
 
         try (TypeSolverSupport.WorkerSolverHandle handle = TypeSolverSupport.createStage2SolverHandle(
                 orderedRoots, project, null, 32, new AtomicBoolean(false), new AtomicBoolean(false))) {
+            // Duplicate FQN in canonical Root 1 beats Root 2; Secondary in Root 2 resolves cleanly
             var duplicate = handle.typeSolver().tryToSolveType("com.shared.DualType").getCorrespondingDeclaration();
             assertTrue(duplicate.getDeclaredMethods().stream().anyMatch(m -> m.getName().equals("fromRootA")));
             assertFalse(duplicate.getDeclaredMethods().stream().anyMatch(m -> m.getName().equals("fromRootB")));
             assertTrue(handle.typeSolver().tryToSolveType("com.shared.SecondaryPackageFallback").isSolved());
+        }
+    }
+
+    @Test
+    @DisplayName("Earlier source root's secondary declaration is not shadowed by later root's canonical file")
+    void testEarlierRootSecondaryDeclarationNotShadowedByLaterRootCanonical() throws Exception {
+        Path project = tempDir.resolve("secondary-precedence");
+        Path root1 = project.resolve("mod-1/src/main/java");
+        Path root2 = project.resolve("mod-2/src/main/java");
+        Files.createDirectories(root1.resolve("pkg"));
+        Files.createDirectories(root2.resolve("pkg"));
+
+        // Root 1 defines pkg.Shared as a secondary declaration inside Container.java
+        Files.writeString(root1.resolve("pkg/Container.java"), """
+                package pkg;
+                public class Container {}
+                class Shared {
+                    public String fromFirstRootSecondary() { return "r1"; }
+                }
+                """, StandardCharsets.UTF_8);
+        // Root 2 defines pkg.Shared canonically in pkg/Shared.java
+        Files.writeString(root2.resolve("pkg/Shared.java"), """
+                package pkg;
+                public class Shared {
+                    public int fromSecondRootCanonical() { return 2; }
+                }
+                """, StandardCharsets.UTF_8);
+
+        Set<Path> root1First = new LinkedHashSet<>();
+        root1First.add(root1);
+        root1First.add(root2);
+        try (var handle = TypeSolverSupport.createStage2SolverHandle(
+                root1First, project, null, 16, new AtomicBoolean(false), new AtomicBoolean(false))) {
+            var resolved = handle.typeSolver().tryToSolveType("pkg.Shared").getCorrespondingDeclaration();
+            assertTrue(resolved.getDeclaredMethods().stream().anyMatch(m -> m.getName().equals("fromFirstRootSecondary")),
+                    "Root 1 secondary declaration must not be shadowed by Root 2 canonical file");
+            assertFalse(resolved.getDeclaredMethods().stream().anyMatch(m -> m.getName().equals("fromSecondRootCanonical")));
+        }
+
+        // Reversed root order selects Root 2's canonical declaration immediately
+        Set<Path> root2First = new LinkedHashSet<>();
+        root2First.add(root2);
+        root2First.add(root1);
+        try (var handle = TypeSolverSupport.createStage2SolverHandle(
+                root2First, project, null, 16, new AtomicBoolean(false), new AtomicBoolean(false))) {
+            var resolved = handle.typeSolver().tryToSolveType("pkg.Shared").getCorrespondingDeclaration();
+            assertTrue(resolved.getDeclaredMethods().stream().anyMatch(m -> m.getName().equals("fromSecondRootCanonical")));
+            assertFalse(resolved.getDeclaredMethods().stream().anyMatch(m -> m.getName().equals("fromFirstRootSecondary")));
+        }
+    }
+
+    @Test
+    @DisplayName("Stage 2 resolves dependencies in excluded .java files under source roots while preserving LRU bounds")
+    void testExcludedJavaDependenciesResolveWithoutEnteringExtraction() throws Exception {
+        Path project = tempDir.resolve("excluded-dep-proj");
+        Path srcRoot = project.resolve("src/main/java");
+        Path pkg = Files.createDirectories(srcRoot.resolve("com/dep"));
+        Path caller = pkg.resolve("Caller.java");
+        Path excludedDep = pkg.resolve("ExcludedDep.java");
+
+        Files.writeString(caller, """
+                package com.dep;
+                public class Caller {
+                    public String run(ExcludedDep dep) { return dep.greet(); }
+                }
+                """, StandardCharsets.UTF_8);
+        Files.writeString(excludedDep, """
+                package com.dep;
+                public class ExcludedDep {
+                    public String greet() { return "hello"; }
+                }
+                """, StandardCharsets.UTF_8);
+
+        List<Path> extractedFiles = List.of(caller);
+        Set<Path> inferredRoots = TypeSolverSupport.inferSourceRoots(project, extractedFiles);
+        var sources = TypeSolverSupport.indexStage2SourcesFromRoots(inferredRoots, extractedFiles);
+
+        Map<String, WorkspaceFingerprint.FileEntry> digested = new ConcurrentHashMap<>();
+        try (var handle = TypeSolverSupport.createIndexedStage2SolverHandle(
+                sources, project, entry -> digested.put(entry.relativePath(), entry),
+                192, new AtomicBoolean(false), new AtomicBoolean(false))) {
+            var resolved = handle.typeSolver().tryToSolveType("com.dep.ExcludedDep");
+            assertTrue(resolved.isSolved(), "Excluded .java dependency under sourceRoot must resolve");
+            assertTrue(resolved.getCorrespondingDeclaration().getDeclaredMethods().stream()
+                    .anyMatch(m -> m.getName().equals("greet")));
+
+            CallSiteExtractor extractor = new CallSiteExtractor();
+            var ctx = extractor.createContextWithSolver(
+                    project, handle.typeSolver(), "repo-excluded", "gen-1", "rev-1");
+            List<com.shravan.jcode_intelligence.model.calls.CallSiteRecord> records =
+                    extractor.extractFromFile(ctx, caller);
+            assertTrue(records.stream().anyMatch(r -> r.resolved()
+                            && "com.dep.ExcludedDep".equals(r.calleeOwnerFqn())
+                            && "greet".equals(r.calleeName())),
+                    "Caller invocation of ExcludedDep.greet() must resolve cleanly: " + records);
+            assertTrue(handle.getPeakParsedFilesOccupancy() <= 192);
+            assertTrue(digested.containsKey("src/main/java/com/dep/ExcludedDep.java"),
+                    "Resolving ExcludedDep must capture its byte digest for parity checks");
         }
     }
 

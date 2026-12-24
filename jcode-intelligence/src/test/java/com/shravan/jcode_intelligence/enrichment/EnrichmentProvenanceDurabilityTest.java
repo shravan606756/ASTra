@@ -309,13 +309,40 @@ class EnrichmentProvenanceDurabilityTest {
             luceneStore.publishGeneration(sGit);
             jdbc.injectRawStateRow(new RepositoryEnrichmentState(
                     repoUnverifiedGit, gGit, EnrichmentSourceType.GIT, "https://example.com/repo-c.git", "main", null,
-                    null, EnrichmentStatus.ABSENT, null, null, null, null, Instant.now()));
+                    "sha256:" + "a".repeat(64), EnrichmentStatus.ABSENT, null, null, null, null, Instant.now()));
 
             when(gitMock.cloneRepository("https://example.com/repo-c.git", "main"))
                     .thenThrow(new IOException("fixture branch unavailable"));
             assertThrows(EnrichmentSourceException.class, () -> enrichService.enrich(repoUnverifiedGit));
             verify(gitMock).cloneRepository("https://example.com/repo-c.git", "main");
             verify(gitMock, never()).cloneRepositoryAtCommit(any(), any(), any());
+
+            // Unpinned GIT state with NEITHER commitSha NOR workspaceFingerprint must fail fast in preflight without cloning or leaking lock
+            String repoUnverifiedNoFp = "repo-git-no-sha-no-fp";
+            var sGitNoFp = luceneStore.stageGeneration(repoUnverifiedNoFp);
+            String gGitNoFp = sGitNoFp.getGenerationName();
+            sGitNoFp.writeDocuments(List.of(new Document("d4", "class D {}", Map.of(
+                    "repositoryId", repoUnverifiedNoFp, "generationId", gGitNoFp,
+                    "filePath", "src/D.java", "className", "D", "elementName", "D", "type", "CLASS", "chunkId", "D::CLASS"))));
+            luceneStore.publishGeneration(sGitNoFp);
+            jdbc.injectRawStateRow(new RepositoryEnrichmentState(
+                    repoUnverifiedNoFp, gGitNoFp, EnrichmentSourceType.GIT, "https://example.com/repo-d.git", "main", null,
+                    null, EnrichmentStatus.ABSENT, null, null, null, null, Instant.now()));
+
+            RepositoryConcurrencyManager preflightLockMgr = new RepositoryConcurrencyManager();
+            StructuralEnrichmentService lockedCheckService = new StructuralEnrichmentService(
+                    preflightLockMgr, stateStore, luceneStore, hydrator,
+                    new CallSiteExtractor(), csStore, new CodeGraphExtractor(), graphService,
+                    gitMock, new JavaSourceDiscovery(), jdbc, new EmbeddingQueueConfig());
+            clearInvocations(gitMock);
+            EnrichmentSourceException noPinEx = assertThrows(EnrichmentSourceException.class,
+                    () -> lockedCheckService.enrich(repoUnverifiedNoFp));
+            assertTrue(noPinEx.getMessage().contains("commitSha") && noPinEx.getMessage().contains("workspaceFingerprint"),
+                    noPinEx.getMessage());
+            verify(gitMock, never()).cloneRepository(anyString(), any());
+            verify(gitMock, never()).cloneRepositoryAtCommit(any(), any(), any());
+            assertFalse(preflightLockMgr.isLocked(repoUnverifiedNoFp),
+                    "Preflight rejection must release repository lock cleanly");
         } finally {
             csStore.close();
             luceneStore.close();
@@ -947,9 +974,16 @@ class EnrichmentProvenanceDurabilityTest {
             if (sql.contains("attempt_status = 'FAILED'") && sql.contains("WHERE repository_id = ?")) {
                 RepositoryEnrichmentState cur = states.get((String) args[2]);
                 if (cur != null && args[3].equals(cur.sparseGenerationId())) {
-                    if (args.length == 5 && (!(cur.attemptStatus() == EnrichmentAttemptStatus.BUILDING)
-                            || !args[4].equals(buildingTokens.get(args[2])))) {
-                        return 0;
+                    String normSql = sql.replaceAll("\\s+", " ").trim().toLowerCase(java.util.Locale.ROOT);
+                    String whereClause = normSql.substring(normSql.indexOf(" where "));
+                    if (args.length == 5) {
+                        assertTrue(whereClause.contains("attempt_status = 'building'")
+                                        && whereClause.contains("building_attempt_token = ?"),
+                                "Expected SQL WHERE clause to enforce attempt_status='BUILDING' and building_attempt_token=?, got: " + sql);
+                        if (!(cur.attemptStatus() == EnrichmentAttemptStatus.BUILDING)
+                                || !args[4].equals(buildingTokens.get(args[2]))) {
+                            return 0;
+                        }
                     }
                     if (sql.contains("enrichment_status <> 'BUILDING'")
                             && ((cur.enrichmentStatus() == EnrichmentStatus.BUILDING) || (cur.attemptStatus() == EnrichmentAttemptStatus.BUILDING))) {

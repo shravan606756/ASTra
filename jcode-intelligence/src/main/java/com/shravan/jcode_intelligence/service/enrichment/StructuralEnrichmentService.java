@@ -1092,6 +1092,15 @@ public class StructuralEnrichmentService {
             }
             return;
         }
+        if (activeState.sourceType() == EnrichmentSourceType.GIT
+                && overrideProjectPath == null
+                && trimToNull(activeState.commitSha()) == null
+                && expectedFp == null) {
+            throw new EnrichmentSourceException(
+                    "Recorded GIT provenance for repository '" + safeRepoId
+                            + "' has neither commitSha nor workspaceFingerprint; refusing unpinned clone. "
+                            + "Re-index Stage 1 to restore provenance.");
+        }
         if (activeState.sourceType() == EnrichmentSourceType.LOCAL) {
             if (expectedFp == null) {
                 throw new EnrichmentParityException(
@@ -1356,6 +1365,13 @@ public class StructuralEnrichmentService {
                         "Recorded GIT source_location is empty for repository '" + safeRepoId + "'.");
             }
             String expectedSha = trimToNull(state.commitSha());
+            String expectedFp = trimToNull(state.workspaceFingerprint());
+            if (expectedSha == null && expectedFp == null) {
+                throw new EnrichmentSourceException(
+                        "Recorded GIT provenance for repository '" + safeRepoId
+                                + "' has neither commitSha nor workspaceFingerprint; refusing unpinned clone. "
+                                + "Re-index Stage 1 to restore provenance.");
+            }
             if (gitService == null) {
                 throw new EnrichmentSourceException(
                         "GitService is unavailable to clone repository '" + safeRepoId + "' from " + gitUrl);
@@ -1383,7 +1399,6 @@ public class StructuralEnrichmentService {
                             "Git commit SHA mismatch for repository '" + safeRepoId + "': expected '"
                                     + expectedSha + "' but checkout HEAD is '" + clonedSha + "'");
                 }
-                String expectedFp = trimToNull(state.workspaceFingerprint());
                 if (expectedFp != null) {
                     WorkspaceFingerprint.Result cloneFp =
                             WorkspaceFingerprint.compute(cloneDir, javaSourceDiscovery.discover(cloneDir));
@@ -1446,7 +1461,7 @@ public class StructuralEnrichmentService {
         final int attemptRotationFiles = this.solverRotationFiles;
 
         Set<Path> sourceRoots = TypeSolverSupport.inferSourceRoots(workspaceRoot, eligibleFiles);
-        TypeSolverSupport.Stage2SourceIndex sources = TypeSolverSupport.indexStage2Sources(sourceRoots, eligibleFiles);
+        TypeSolverSupport.Stage2SourceIndex sources = TypeSolverSupport.indexStage2SourcesFromRoots(sourceRoots, eligibleFiles);
         final int requestedWorkers = resolveStage2RequestedWorkerCap(
                 attemptConfiguredWorkerCount, attemptLargeRepoWorkerCap, sourceRoots.size(), eligibleFiles.size());
         final int actualWorkers = TypeSolverSupport.computeEffectiveWorkers(requestedWorkers, eligibleFiles.size());

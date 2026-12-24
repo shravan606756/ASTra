@@ -330,7 +330,40 @@ public final class TypeSolverSupport {
         }
         Comparator<Path> order = Comparator.<Path>comparingInt(fileOrder::get).thenComparing(Comparator.naturalOrder());
         moduleFiles.sort(order);
-        return new Stage2SourceIndex(freezePaths(canonical, order), freezePaths(packages, order), List.copyOf(moduleFiles));
+        return new Stage2SourceIndex(
+                freezePaths(canonical, order),
+                freezePaths(packages, order),
+                List.copyOf(moduleFiles),
+                Map.copyOf(fileOrder));
+    }
+
+    /**
+     * Indexes all regular {@code .java} source candidates under {@code roots} (independent of any
+     * Stage 2 extraction filter), plus any explicitly supplied files, while keeping excluded files out
+     * of Stage 2 extraction.
+     */
+    public static Stage2SourceIndex indexStage2SourcesFromRoots(Set<Path> roots) {
+        return indexStage2SourcesFromRoots(roots, List.of());
+    }
+
+    public static Stage2SourceIndex indexStage2SourcesFromRoots(Set<Path> roots, List<Path> additionalFiles) {
+        Set<Path> safeRoots = roots == null ? Set.of() : roots;
+        Set<Path> allJavaFiles = new LinkedHashSet<>();
+        for (Path root : safeRoots) {
+            if (root == null || !Files.isDirectory(root)) {
+                continue;
+            }
+            try (var tree = Files.walk(root)) {
+                tree.filter(file -> file.toString().endsWith(".java") && Files.isRegularFile(file))
+                        .forEach(allJavaFiles::add);
+            } catch (IOException | UncheckedIOException e) {
+                log.debug("Unable to index Java source root {}", root, e);
+            }
+        }
+        if (additionalFiles != null) {
+            allJavaFiles.addAll(additionalFiles);
+        }
+        return indexStage2Sources(safeRoots, List.copyOf(allJavaFiles));
     }
 
     private static Map<String, List<Path>> freezePaths(Map<String, List<Path>> paths, Comparator<Path> order) {
@@ -346,15 +379,34 @@ public final class TypeSolverSupport {
         private final Map<String, List<Path>> canonicalFqnToPaths;
         private final Map<String, List<Path>> packageToFiles;
         private final List<Path> moduleFiles;
+        private final Map<Path, Integer> fileToRootIndex;
         private final Map<String, Map<String, List<Path>>> packageDeclarations = new ConcurrentHashMap<>();
         private Map<String, List<ModulePackages>> modulePackages;
 
         private Stage2SourceIndex(Map<String, List<Path>> canonicalFqnToPaths,
                                   Map<String, List<Path>> packageToFiles,
-                                  List<Path> moduleFiles) {
+                                  List<Path> moduleFiles,
+                                  Map<Path, Integer> fileToRootIndex) {
             this.canonicalFqnToPaths = canonicalFqnToPaths;
             this.packageToFiles = packageToFiles;
             this.moduleFiles = moduleFiles;
+            this.fileToRootIndex = fileToRootIndex;
+        }
+
+        private int rootIndexOf(Path file) {
+            return fileToRootIndex.getOrDefault(file, Integer.MAX_VALUE);
+        }
+
+        private int earliestMatchingRootIndex(List<Path> files, Predicate<Path> include) {
+            if (files == null || files.isEmpty()) {
+                return Integer.MAX_VALUE;
+            }
+            for (Path file : files) {
+                if (include.test(file)) {
+                    return rootIndexOf(file);
+                }
+            }
+            return Integer.MAX_VALUE;
         }
 
         private Map<String, List<Path>> declarationsIn(String pkg, DigestCapturingParsedFilesCache parsedFiles) {
@@ -414,20 +466,7 @@ public final class TypeSolverSupport {
             AtomicBoolean unsafeFacadeWarningLogged,
             AtomicBoolean rotationSuppressed) {
         validateParsedFilesCacheLimit(parsedFilesCacheLimit);
-        Set<Path> roots = sourceRoots == null ? Set.of() : sourceRoots;
-        Set<Path> files = new LinkedHashSet<>();
-        for (Path root : roots) {
-            if (root == null || !Files.isDirectory(root)) {
-                continue;
-            }
-            try (var tree = Files.walk(root)) {
-                tree.filter(file -> file.toString().endsWith(".java") && Files.isRegularFile(file))
-                        .forEach(files::add);
-            } catch (IOException | UncheckedIOException e) {
-                log.debug("Unable to index Java source root {}", root, e);
-            }
-        }
-        return createIndexedStage2SolverHandle(indexStage2Sources(roots, List.copyOf(files)), workspaceRoot,
+        return createIndexedStage2SolverHandle(indexStage2SourcesFromRoots(sourceRoots), workspaceRoot,
                 solverDigestConsumer, parsedFilesCacheLimit, unsafeFacadeWarningLogged, rotationSuppressed);
     }
 
@@ -858,15 +897,26 @@ public final class TypeSolverSupport {
 
         private SymbolReference<ResolvedReferenceTypeDeclaration> solve(
                 String name, Predicate<Path> include) {
+            SymbolReference<ResolvedReferenceTypeDeclaration> best = SymbolReference.unsolved();
+            int bestRootIdx = Integer.MAX_VALUE;
+
             for (int end = name.length(); end >= 0; end = name.lastIndexOf('.', end - 1)) {
                 String outerFqn = name.substring(0, end);
                 List<Path> candidates = sources.canonicalFqnToPaths.get(outerFqn);
                 if (candidates != null) {
                     int boundary = outerFqn.lastIndexOf('.') + 1;
-                    var resolved = resolveCandidates(candidates, name.substring(boundary),
-                            boundary == 0 ? "" : name.substring(0, boundary - 1), include);
-                    if (resolved.isSolved()) {
-                        return resolved;
+                    MatchedCandidate match = resolveCandidates(
+                            candidates,
+                            name.substring(boundary),
+                            boundary == 0 ? "" : name.substring(0, boundary - 1),
+                            include,
+                            bestRootIdx);
+                    if (match != null) {
+                        best = match.declaration();
+                        bestRootIdx = match.rootIndex();
+                        if (bestRootIdx == 0) {
+                            return best;
+                        }
                     }
                 }
             }
@@ -874,7 +924,11 @@ public final class TypeSolverSupport {
             for (int boundary = name.lastIndexOf('.'); boundary >= -1;
                     boundary = boundary < 0 ? -2 : name.lastIndexOf('.', boundary - 1)) {
                 String pkg = boundary < 0 ? "" : name.substring(0, boundary);
-                if (!sources.packageToFiles.containsKey(pkg)) {
+                List<Path> pkgFiles = sources.packageToFiles.get(pkg);
+                if (pkgFiles == null || pkgFiles.isEmpty()) {
+                    continue;
+                }
+                if (best.isSolved() && sources.earliestMatchingRootIndex(pkgFiles, include) >= bestRootIdx) {
                     continue;
                 }
                 String typeName = name.substring(boundary + 1);
@@ -882,18 +936,34 @@ public final class TypeSolverSupport {
                 String simpleName = nested < 0 ? typeName : typeName.substring(0, nested);
                 List<Path> candidates = sources.declarationsIn(pkg, parsedFiles).get(simpleName);
                 if (candidates != null) {
-                    var resolved = resolveCandidates(candidates, typeName, pkg, include);
-                    if (resolved.isSolved()) {
-                        return resolved;
+                    MatchedCandidate match = resolveCandidates(candidates, typeName, pkg, include, bestRootIdx);
+                    if (match != null) {
+                        best = match.declaration();
+                        bestRootIdx = match.rootIndex();
+                        if (bestRootIdx == 0) {
+                            return best;
+                        }
                     }
                 }
             }
-            return SymbolReference.unsolved();
+            return best;
         }
 
-        private SymbolReference<ResolvedReferenceTypeDeclaration> resolveCandidates(
-                List<Path> candidates, String typeName, String pkg, Predicate<Path> include) {
+        private record MatchedCandidate(
+                SymbolReference<ResolvedReferenceTypeDeclaration> declaration,
+                int rootIndex) {}
+
+        private MatchedCandidate resolveCandidates(
+                List<Path> candidates,
+                String typeName,
+                String pkg,
+                Predicate<Path> include,
+                int maxRootExclusive) {
             for (Path candidate : candidates) {
+                int candidateRoot = sources.rootIndexOf(candidate);
+                if (candidateRoot >= maxRootExclusive) {
+                    break;
+                }
                 if (!include.test(candidate)) {
                     continue;
                 }
@@ -901,10 +971,12 @@ public final class TypeSolverSupport {
                         .filter(cu -> packageName(cu).equals(pkg))
                         .flatMap(cu -> Navigator.findType(cu, typeName));
                 if (declaration.isPresent()) {
-                    return SymbolReference.solved(JavaParserFacade.get(getRoot()).getTypeDeclaration(declaration.get()));
+                    return new MatchedCandidate(
+                            SymbolReference.solved(JavaParserFacade.get(getRoot()).getTypeDeclaration(declaration.get())),
+                            candidateRoot);
                 }
             }
-            return SymbolReference.unsolved();
+            return null;
         }
 
         @Override

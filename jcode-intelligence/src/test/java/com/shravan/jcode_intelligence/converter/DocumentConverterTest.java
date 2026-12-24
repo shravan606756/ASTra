@@ -134,4 +134,47 @@ class DocumentConverterTest {
         assertEquals(denseArray.toString(), reconstructedBody.toString(),
                 "100% of original body content must be preserved across child fragments");
     }
+
+    @Test
+    @DisplayName("Synthesized summaries keep parent [startLine, endLine] while verbatim sources narrow per fragment")
+    void refragmentingSynthesizedSummaryPreservesParentLineRangeAndNarrowsVerbatimSources() {
+        ChunkBudgetEstimator estimator = mock(ChunkBudgetEstimator.class);
+        when(estimator.getMaxDocumentBudget()).thenReturn(80);
+        when(estimator.getMaxDocumentTokens()).thenReturn(80);
+        when(estimator.estimateTokens(anyString())).thenAnswer(inv -> ((String) inv.getArgument(0)).length());
+
+        // 1. Synthesized CLASS summary: rendered multi-line summary (4 lines) spanning source lines 10..200
+        String summaryText = ("// Summary line " + "x".repeat(25) + "\n").repeat(4);
+        Document classSummaryDoc = new Document("class-doc-id", summaryText, Map.of(
+                "type", ChunkType.CLASS.name(),
+                "summarized", true,
+                "startLine", 10,
+                "endLine", 200,
+                "chunkId", "com.example.BigClass::CLASS"
+        ));
+        List<Document> summaryFrags = DocumentConverter.refragmentOversizedDocuments(List.of(classSummaryDoc), estimator);
+        assertEquals(4, summaryFrags.size());
+        for (Document child : summaryFrags) {
+            assertEquals(10, child.getMetadata().get("startLine"),
+                    "Synthesized CLASS summary child must retain parent startLine");
+            assertEquals(200, child.getMetadata().get("endLine"),
+                    "Synthesized CLASS summary child must retain parent endLine");
+        }
+
+        // 2. Verbatim METHOD source: multi-line body matching exact source lines 25..28
+        String methodText = ("System.out.println(\"line_" + "y".repeat(20) + "\");\n").repeat(4);
+        Document methodDoc = new Document("method-doc-id", methodText, Map.of(
+                "type", ChunkType.METHOD.name(),
+                "summarized", false,
+                "startLine", 25,
+                "endLine", 28,
+                "chunkId", "com.example.BigClass::CLASS::METHOD::run()"
+        ));
+        List<Document> methodFrags = DocumentConverter.refragmentOversizedDocuments(List.of(methodDoc), estimator);
+        assertEquals(4, methodFrags.size());
+        for (int i = 0; i < methodFrags.size(); i++) {
+            assertEquals(25 + i, methodFrags.get(i).getMetadata().get("startLine"));
+            assertEquals(25 + i, methodFrags.get(i).getMetadata().get("endLine"));
+        }
+    }
 }

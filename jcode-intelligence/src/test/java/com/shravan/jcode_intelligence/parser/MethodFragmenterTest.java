@@ -179,4 +179,65 @@ class MethodFragmenterTest {
         assertTrue(joined.contains("return table;"),
                 "Trailing statement after giant single-line literal must be preserved");
     }
+
+    @Test
+    void tightBudgetWithNoBodyRoomTerminatesBoundedlyWithoutPerCharExplosion() {
+        int maxFragmentChars = 90;
+        int maxDocChars = 150;
+        ChunkingConfig chunkingConfig = new ChunkingConfig() {
+            @Override
+            public int getMaxMethodChars() {
+                return 80;
+            }
+
+            @Override
+            public int getMaxFragmentChars() {
+                return maxFragmentChars;
+            }
+
+            @Override
+            public int getMaxDocumentChars() {
+                return maxDocChars;
+            }
+        };
+        EmbeddingBudgetConfig budgetConfig = new EmbeddingBudgetConfig(150, 20);
+        ChunkBudgetEstimator estimator = new CharBasedBudgetEstimator(chunkingConfig, budgetConfig) {
+            @Override
+            public int estimateTokens(String content) {
+                return content == null ? 0 : content.length();
+            }
+        };
+        MethodFragmenter fragmenter = new MethodFragmenter(extractor, estimator);
+
+        String longPayload = "Z".repeat(300);
+        String code = """
+                package com.example.tight.enterprise.domain;
+
+                public class TightOverheadProcessorService {
+                    public void processWithVeryLongMethodNameAndParameters(String firstLongParameterName, String secondLongParameterName) {
+                        String seedVar = "seed";
+                        System.out.println(seedVar + "%s");
+                    }
+                }
+                """.formatted(longPayload);
+
+        CompilationUnit cu = javaParser.parse(code).getResult().orElseThrow();
+        MethodDeclaration method = cu.findFirst(MethodDeclaration.class).orElseThrow();
+
+        List<CodeChunk> fragments = fragmenter.fragment(method, cu, "com.example.tight.enterprise.domain.TightOverheadProcessorService::CLASS");
+        // Without explicit no-fit guard, a 300-char line would explode to ~300 per-character fragments
+        assertTrue(fragments.size() <= 10,
+                "Expected bounded fragment count when overhead leaves 0 body budget, got: " + fragments.size());
+
+        String combined = fragments.stream()
+                .map(CodeChunk::getContent)
+                .reduce("", String::concat);
+        int zCount = 0;
+        for (int i = 0; i < combined.length(); i++) {
+            if (combined.charAt(i) == 'Z') {
+                zCount++;
+            }
+        }
+        assertEquals(300, zCount, "100% of body payload must still be preserved across bounded fragments");
+    }
 }

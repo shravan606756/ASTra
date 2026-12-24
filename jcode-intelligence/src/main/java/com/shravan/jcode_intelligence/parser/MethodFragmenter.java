@@ -272,6 +272,17 @@ public class MethodFragmenter implements CodeFragmenter {
                     int sliceLen = computeFittingLineSliceLength(
                             line, explicitContinuation, signature, contextPreamble,
                             currentFragmentIndex, enclosingClass, packageName, maxFragmentChars, maxFragmentTokens);
+                    if (sliceLen <= 0) {
+                        int fallbackStep = Math.max(64, maxFragmentChars);
+                        if (line.length() <= fallbackStep) {
+                            log.warn("Fragment overhead leaves no body budget for method '{}' (fragment {}); keeping remaining {}-char line whole to avoid per-code-point fragmentation",
+                                    methodName, currentFragmentIndex, line.length());
+                            break;
+                        }
+                        sliceLen = codePointBoundary(line, Math.min(line.length() - 1, fallbackStep));
+                        log.warn("Fragment overhead leaves no body budget for method '{}' (fragment {}); slicing at bounded {}-char fallback step",
+                                methodName, currentFragmentIndex, sliceLen);
+                    }
                     String sliceText = line.substring(0, sliceLen);
                     line = line.substring(sliceLen);
 
@@ -399,6 +410,9 @@ public class MethodFragmenter implements CodeFragmenter {
             maxBodyChars = maxFragmentChars;
         }
         int hi = Math.min(line.length() - 1, Math.max(1, maxBodyChars));
+        if (hi < 1) {
+            return 0;
+        }
         // If repeated context alone exceeds the fragment token target, use the document
         // limit to choose a safe body slice. The converter can refragment oversized context.
         if (overheadTokens >= maxFragmentTokens) {
@@ -406,6 +420,9 @@ public class MethodFragmenter implements CodeFragmenter {
         }
 
         int safeHi = codePointBoundary(line, hi);
+        if (safeHi > line.length()) {
+            safeHi = line.length();
+        }
         String candidateHi = formatFragmentContent(signature, contextPreamble,
                 line.substring(0, safeHi) + continuation, fragmentIndex, enclosingClass, packageName);
         if (candidateHi.length() <= maxFragmentChars && budgetEstimator.estimateTokens(candidateHi) <= maxFragmentTokens) {
@@ -413,7 +430,7 @@ public class MethodFragmenter implements CodeFragmenter {
         }
 
         int lo = 1;
-        int best = codePointBoundary(line, 1);
+        int best = 0;
         while (lo <= hi) {
             int mid = lo + (hi - lo) / 2;
             int safeMid = codePointBoundary(line, mid);

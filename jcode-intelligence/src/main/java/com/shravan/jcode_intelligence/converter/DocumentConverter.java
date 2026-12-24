@@ -235,6 +235,7 @@ public class DocumentConverter {
 
         String prefix = headerPrefix;
         String sourceBody = body;
+        boolean sourceAligned = isSourceAlignedDocument(baseMeta);
         return IntStream.range(0, fragmentCount).mapToObj(idx -> {
             BodySlice slice = slices.get(idx);
             String childText = prefix + sourceBody.substring(slice.start(), slice.end());
@@ -261,7 +262,8 @@ public class DocumentConverter {
                 childMeta.put("chunkType", baseMeta.get("type"));
             }
 
-            if (baseMeta.get("startLine") instanceof Number startLine
+            if (sourceAligned
+                    && baseMeta.get("startLine") instanceof Number startLine
                     && baseMeta.get("endLine") instanceof Number endLine) {
                 int parentStart = startLine.intValue();
                 int parentEnd = endLine.intValue();
@@ -270,6 +272,33 @@ public class DocumentConverter {
             }
             return new Document(childDocId, childText, childMeta);
         });
+    }
+
+    /**
+     * Only verbatim source chunks (methods, constructors, fragments, non-summarized fields) have
+     * line numbers that correspond 1:1 with newline offsets in their text. Synthesized summaries
+     * (CLASS/INTERFACE/ENUM/RECORD/PACKAGE or summarized fields) must keep the parent range intact.
+     */
+    private static boolean isSourceAlignedDocument(Map<String, Object> metadata) {
+        if (metadata == null || metadata.isEmpty()) {
+            return true;
+        }
+        if (Boolean.TRUE.equals(metadata.get("summarized"))) {
+            return false;
+        }
+        Object rawType = metadata.get("type");
+        if (rawType == null) {
+            rawType = metadata.get("chunkType");
+        }
+        if (rawType == null) {
+            return true;
+        }
+        String type = String.valueOf(rawType);
+        return !"CLASS".equals(type)
+                && !"INTERFACE".equals(type)
+                && !"ENUM".equals(type)
+                && !"RECORD".equals(type)
+                && !"PACKAGE".equals(type);
     }
 
     private static String extractHeaderPrefix(String text) {

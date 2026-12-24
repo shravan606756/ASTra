@@ -71,6 +71,17 @@ public interface GitService {
     Path cloneRepository(String gitUrl, String branch) throws IOException;
 
     /**
+     * Checks out a full commit ID with detached HEAD. The branch identifies the history
+     * to fetch if the remote refuses a direct request for the commit.
+     *
+     * @throws IllegalArgumentException if the commit ID is malformed
+     * @throws IOException if the exact commit cannot be checked out
+     */
+    default Path cloneRepositoryAtCommit(String gitUrl, String branch, String commitSha) throws IOException {
+        throw new IOException("Pinned Git checkout is unavailable in this Git service");
+    }
+
+    /**
      * Recursively and safely removes the specified repository directory from disk,
      * ensuring read-only attributes are cleared before file deletion.
      *

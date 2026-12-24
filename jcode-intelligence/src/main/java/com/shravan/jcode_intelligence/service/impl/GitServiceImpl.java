@@ -5,19 +5,34 @@ import com.shravan.jcode_intelligence.service.GitService;
 import org.eclipse.jgit.api.CloneCommand;
 import org.eclipse.jgit.api.Git;
 import org.eclipse.jgit.api.Status;
+import org.eclipse.jgit.api.errors.GitAPIException;
+import org.eclipse.jgit.api.errors.JGitInternalException;
+import org.eclipse.jgit.api.errors.TransportException;
+import org.eclipse.jgit.dircache.DirCache;
+import org.eclipse.jgit.dircache.DirCacheCheckout;
 import org.eclipse.jgit.lib.Constants;
 import org.eclipse.jgit.lib.ObjectId;
 import org.eclipse.jgit.lib.Ref;
+import org.eclipse.jgit.lib.RefUpdate;
 import org.eclipse.jgit.lib.Repository;
+import org.eclipse.jgit.revwalk.RevCommit;
+import org.eclipse.jgit.revwalk.RevWalk;
 import org.eclipse.jgit.storage.file.FileRepositoryBuilder;
+import org.eclipse.jgit.transport.TagOpt;
+import org.eclipse.jgit.transport.URIish;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
-import org.springframework.util.FileSystemUtils;
 
+import java.io.EOFException;
 import java.io.IOException;
+import java.net.URISyntaxException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.regex.Pattern;
 
 /**
  * Implementation of {@link GitService} leveraging Eclipse JGit for local repository operations.
@@ -29,6 +44,7 @@ import java.nio.file.Path;
 @Service
 public class GitServiceImpl implements GitService {
 
+    private static final Pattern FULL_COMMIT_SHA = Pattern.compile("^[0-9a-fA-F]{40}([0-9a-fA-F]{24})?$");
     private static final Logger log = LoggerFactory.getLogger(GitServiceImpl.class);
 
     /**
@@ -56,6 +72,7 @@ public class GitServiceImpl implements GitService {
      */
     @Override
     public Path cloneRepository(String gitUrl, String branch) throws IOException {
+        Stage1Provenance.rejectEmbeddedCredentials(gitUrl);
         Path tempDir = Files.createTempDirectory("astra-repo-");
         return cloneRepository(gitUrl, branch, tempDir);
     }
@@ -108,6 +125,111 @@ public class GitServiceImpl implements GitService {
             String branchInfo = (branch != null && !branch.isBlank()) ? " (branch: " + branch.trim() + ")" : "";
             throw new IOException("Failed to clone git repository: " + gitUrl + branchInfo, e);
         }
+    }
+
+    @Override
+    public Path cloneRepositoryAtCommit(String gitUrl, String branch, String commitSha) throws IOException {
+        String sha = commitSha == null ? "" : commitSha.trim();
+        if (!FULL_COMMIT_SHA.matcher(sha).matches()) {
+            throw new IllegalArgumentException("Commit SHA must contain exactly 40 or 64 hexadecimal characters.");
+        }
+        sha = sha.toLowerCase(Locale.ROOT);
+        Stage1Provenance.rejectEmbeddedCredentials(gitUrl);
+        if (!ObjectId.isId(sha)) {
+            throw new IOException("The bundled JGit transport does not support SHA-256 repository checkout.");
+        }
+
+        Path tempDir = Files.createTempDirectory("astra-repo-");
+        boolean complete = false;
+        try {
+            try {
+                try (Git git = Git.init().setDirectory(tempDir.toFile()).call()) {
+                    git.remoteAdd().setName("origin").setUri(new URIish(gitUrl)).call();
+                    fetchExactCommit(git, sha);
+                    checkoutExactCommit(git, sha);
+                }
+            } catch (TransportException e) {
+                if (!exactFetchRejected(e)) {
+                    throw e;
+                }
+                log.info("Exact shallow fetch unavailable for commit {}; fetching selected ref history", sha);
+                cleanupRepository(tempDir, true);
+                if (Files.exists(tempDir)) {
+                    throw new IOException("Could not clean temporary checkout before fetching branch history", e);
+                }
+                tempDir = Files.createTempDirectory("astra-repo-");
+                try {
+                    Map<String, Ref> remoteRefs = Git.lsRemoteRepository().setRemote(gitUrl).callAsMap();
+                    String selectedRef = resolveTargetRef(remoteRefs, branch, gitUrl);
+                    try (Git git = Git.cloneRepository().setURI(gitUrl).setDirectory(tempDir.toFile())
+                            .setCloneAllBranches(false).setNoTags().setNoCheckout(true)
+                            .setBranch(selectedRef).setBranchesToClone(List.of(selectedRef)).call()) {
+                        checkoutExactCommit(git, sha);
+                    }
+                } catch (GitAPIException | IOException fallbackFailure) {
+                    fallbackFailure.addSuppressed(e);
+                    throw fallbackFailure;
+                }
+            }
+            complete = true;
+            return tempDir;
+        } catch (GitAPIException | JGitInternalException | URISyntaxException | IOException e) {
+            throw new IOException("Failed to check out Git commit " + sha + " from " + gitUrl, e);
+        } finally {
+            if (!complete) {
+                cleanupRepository(tempDir, true);
+            }
+        }
+    }
+
+    void fetchExactCommit(Git git, String sha) throws GitAPIException {
+        git.fetch().setRemote("origin").setRefSpecs(sha).setDepth(1).setTagOpt(TagOpt.NO_TAGS).call();
+    }
+
+    private static void checkoutExactCommit(Git git, String sha) throws IOException {
+        Repository repo = git.getRepository();
+        ObjectId expected = ObjectId.fromString(sha);
+        try (RevWalk walk = new RevWalk(repo)) {
+            // Parse the object ID directly so branch names or tag peeling cannot redirect it.
+            RevCommit commit = walk.parseCommit(expected);
+            if (!expected.equals(commit.getId())) {
+                throw new IOException("Object " + sha + " is not a commit");
+            }
+            DirCache index = repo.lockDirCache();
+            try {
+                // Populate the fresh index from one tree, even after a no-checkout clone.
+                new DirCacheCheckout(repo, index, commit.getTree()).checkout();
+            } finally {
+                index.unlock();
+            }
+        }
+        RefUpdate update = repo.updateRef(Constants.HEAD, true);
+        update.setNewObjectId(expected);
+        update.forceUpdate();
+        Ref head = repo.exactRef(Constants.HEAD);
+        if (head == null || head.isSymbolic() || !expected.equals(head.getObjectId())) {
+            throw new IOException("Git checkout did not produce detached HEAD at " + sha);
+        }
+    }
+
+    private static boolean exactFetchRejected(TransportException failure) {
+        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            // Older upload-pack servers may close the stream on a rejected want.
+            if (cause instanceof EOFException) {
+                return true;
+            }
+            String message = cause.getMessage();
+            if (message == null) {
+                continue;
+            }
+            String lower = message.toLowerCase(Locale.ROOT);
+            if (lower.contains("not our ref") || lower.contains("unadvertised object")
+                    || lower.contains("server does not support shallow")
+                    || (lower.contains("want ") && lower.contains(" not valid"))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private String resolveTargetRef(java.util.Map<String, org.eclipse.jgit.lib.Ref> remoteRefs,

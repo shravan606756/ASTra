@@ -15,14 +15,15 @@ permissions:
   contents: read
 
 jobs:
-  build:
-    name: Build & Test (${{ matrix.os }})
+  test:
+    name: Test (${{ matrix.os }} / shard ${{ matrix.shard }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
+        shard: [1, 2, 3]
 
     steps:
       - name: Checkout repository
@@ -36,24 +37,59 @@ jobs:
           cache: 'maven'
           cache-dependency-path: 'jcode-intelligence/pom.xml'
 
-      - name: Build and Test with Maven
+      - name: Generate Surefire shard include files
         shell: bash
         working-directory: ./jcode-intelligence
+        env:
+          SHARD_COUNT: 3
         run: |
           if command -v mvn >/dev/null 2>&1; then
-            mvn -B clean verify
+            MVN=mvn
           elif [ "$RUNNER_OS" == "Windows" ]; then
-            ./mvnw.cmd -B clean verify
+            MVN=./mvnw.cmd
           else
             chmod +x ./mvnw
-            ./mvnw -B clean verify
+            MVN=./mvnw
           fi
+          "$MVN" -B -DskipTests -Dtest.shards.generate=true clean test-compile exec:java \
+            -Dexec.classpathScope=test \
+            -Dexec.mainClass=com.shravan.jcode_intelligence.util.SurefireTestShardGenerator \
+            -Dexec.args="target/test-classes ../.ci-test-shards ${SHARD_COUNT} src/test/resources/test-durations.csv"
+
+      - name: Build and test shard with Maven
+        shell: bash
+        working-directory: ./jcode-intelligence
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          if command -v mvn >/dev/null 2>&1; then
+            MVN=mvn
+          elif [ "$RUNNER_OS" == "Windows" ]; then
+            MVN=./mvnw.cmd
+          else
+            chmod +x ./mvnw
+            MVN=./mvnw
+          fi
+          "$MVN" -B clean verify "-Dsurefire.includesFile=../.ci-test-shards/shard-${SHARD}.includes"
 
       - name: Upload Surefire Test Reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: surefire-reports-${{ matrix.os }}
+          name: surefire-reports-${{ matrix.os }}-shard-${{ matrix.shard }}
           path: jcode-intelligence/target/surefire-reports/
           retention-days: 7
+          if-no-files-found: ignore
+
+  aggregate:
+    name: CI Status
+    if: always()
+    needs: [test]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require every test shard to pass
+        if: ${{ needs.test.result != 'success' }}
+        run: exit 1
+      - name: Report successful test matrix
+        run: echo "All Ubuntu and Windows test shards passed."
 

@@ -54,6 +54,27 @@ class TypeSolverSupportTest {
     }
 
     @Test
+    void inferSourceRootsRejectsCandidatesOutsideProjectRoot() throws Exception {
+        Path project = tempDir.resolve("bounded-project").toAbsolutePath().normalize();
+        Path shallowMisplaced = project.resolve("Loose.java");
+        Path validInProject = project.resolve("src/main/java/com/ok/Valid.java");
+        Files.createDirectories(validInProject.getParent());
+        Files.writeString(shallowMisplaced, "package com.outside.deep;\npublic class Loose {}\n");
+        Files.writeString(validInProject, "package com.ok;\npublic class Valid {}\n");
+
+        // shallowMisplaced's declared 3-segment package walks 4 parents above project -> outside project
+        Set<Path> rootsOnlyShallow = TypeSolverSupport.inferSourceRoots(project, List.of(shallowMisplaced));
+        assertTrue(rootsOnlyShallow.stream().allMatch(r -> r.startsWith(project)),
+                "Inferred roots must never escape projectRoot: " + rootsOnlyShallow);
+        assertTrue(rootsOnlyShallow.contains(project.resolve("src/main/java")));
+
+        Set<Path> rootsWithValid = TypeSolverSupport.inferSourceRoots(project, List.of(shallowMisplaced, validInProject));
+        assertTrue(rootsWithValid.stream().allMatch(r -> r.startsWith(project)),
+                "All inferred roots must remain inside projectRoot: " + rootsWithValid);
+        assertTrue(rootsWithValid.contains(project.resolve("src/main/java")));
+    }
+
+    @Test
     void mapFilesPreservesOrderUsesPerWorkerContextsAndPropagatesErrors() {
         List<Path> inputs = List.of(
                 Path.of("a.java"),

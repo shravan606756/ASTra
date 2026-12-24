@@ -34,6 +34,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -125,10 +126,14 @@ public final class TypeSolverSupport {
                 if (candidate == null) {
                     continue;
                 }
-                if (isIgnoredSolverPath(candidate, abs, absProjectRoot)) {
-                    fallbackRoots.add(candidate);
+                Path normCandidate = candidate.toAbsolutePath().normalize();
+                if (absProjectRoot != null && !normCandidate.startsWith(absProjectRoot)) {
+                    continue;
+                }
+                if (isIgnoredSolverPath(normCandidate, abs, absProjectRoot)) {
+                    fallbackRoots.add(normCandidate);
                 } else {
-                    roots.add(candidate);
+                    roots.add(normCandidate);
                 }
             }
         }
@@ -301,40 +306,52 @@ public final class TypeSolverSupport {
             }
         }
 
-        Map<String, List<Path>> canonical = new HashMap<>();
-        Map<String, List<Path>> packages = new HashMap<>();
-        List<Path> moduleFiles = new ArrayList<>();
-        Map<Path, Integer> fileOrder = new HashMap<>();
+        Map<String, List<IndexedCandidate>> canonical = new HashMap<>();
+        Map<String, List<IndexedCandidate>> packages = new HashMap<>();
+        List<IndexedCandidate> moduleFiles = new ArrayList<>();
+        Set<Path> seenFiles = new HashSet<>();
         for (Path candidate : files) {
             Path file = candidate.toAbsolutePath().normalize();
+            if (!seenFiles.add(file)) {
+                continue;
+            }
             String filename = file.getFileName().toString();
             if (!filename.endsWith(".java") || filename.equals("package-info.java")) {
                 continue;
             }
             Path directory = file.getParent();
-            Path root = directory;
-            while (root != null && !rootOrder.containsKey(root)) {
-                root = root.getParent();
-            }
-            if (root == null || fileOrder.putIfAbsent(file, rootOrder.get(root)) != null) {
-                continue;
-            }
             if (filename.equals("module-info.java")) {
-                moduleFiles.add(file);
+                int minModuleRoot = Integer.MAX_VALUE;
+                for (Path root = directory; root != null; root = root.getParent()) {
+                    Integer idx = rootOrder.get(root);
+                    if (idx != null && idx < minModuleRoot) {
+                        minModuleRoot = idx;
+                    }
+                }
+                if (minModuleRoot != Integer.MAX_VALUE) {
+                    moduleFiles.add(new IndexedCandidate(file, minModuleRoot));
+                }
                 continue;
             }
-            String pkg = root.relativize(directory).toString().replace(root.getFileSystem().getSeparator(), ".");
             String simpleName = filename.substring(0, filename.length() - ".java".length());
-            canonical.computeIfAbsent(qualify(pkg, simpleName), ignored -> new ArrayList<>()).add(file);
-            packages.computeIfAbsent(pkg, ignored -> new ArrayList<>()).add(file);
+            String separator = directory != null ? directory.getFileSystem().getSeparator() : "/";
+            for (Path root = directory; root != null; root = root.getParent()) {
+                Integer rootIdx = rootOrder.get(root);
+                if (rootIdx == null) {
+                    continue;
+                }
+                String pkg = root.relativize(directory).toString().replace(separator, ".");
+                IndexedCandidate entry = new IndexedCandidate(file, rootIdx);
+                canonical.computeIfAbsent(qualify(pkg, simpleName), ignored -> new ArrayList<>()).add(entry);
+                packages.computeIfAbsent(pkg, ignored -> new ArrayList<>()).add(entry);
+            }
         }
-        Comparator<Path> order = Comparator.<Path>comparingInt(fileOrder::get).thenComparing(Comparator.naturalOrder());
-        moduleFiles.sort(order);
+        moduleFiles.sort(Comparator.naturalOrder());
+        List<Path> sortedModules = moduleFiles.stream().map(IndexedCandidate::file).toList();
         return new Stage2SourceIndex(
-                freezePaths(canonical, order),
-                freezePaths(packages, order),
-                List.copyOf(moduleFiles),
-                Map.copyOf(fileOrder));
+                freezeCandidates(canonical),
+                freezeCandidates(packages),
+                sortedModules);
     }
 
     /**
@@ -366,59 +383,60 @@ public final class TypeSolverSupport {
         return indexStage2Sources(safeRoots, List.copyOf(allJavaFiles));
     }
 
-    private static Map<String, List<Path>> freezePaths(Map<String, List<Path>> paths, Comparator<Path> order) {
-        paths.replaceAll((key, values) -> values.stream().sorted(order).toList());
-        return Map.copyOf(paths);
+    private static Map<String, List<IndexedCandidate>> freezeCandidates(Map<String, List<IndexedCandidate>> entries) {
+        entries.replaceAll((key, values) -> values.stream().distinct().sorted().toList());
+        return Map.copyOf(entries);
     }
 
     private static String qualify(String pkg, String name) {
         return pkg.isEmpty() ? name : pkg + "." + name;
     }
 
+    private record IndexedCandidate(Path file, int rootIndex) implements Comparable<IndexedCandidate> {
+        @Override
+        public int compareTo(IndexedCandidate other) {
+            int cmp = Integer.compare(this.rootIndex, other.rootIndex);
+            return cmp != 0 ? cmp : this.file.compareTo(other.file);
+        }
+    }
+
     public static final class Stage2SourceIndex {
-        private final Map<String, List<Path>> canonicalFqnToPaths;
-        private final Map<String, List<Path>> packageToFiles;
+        private final Map<String, List<IndexedCandidate>> canonicalFqnToPaths;
+        private final Map<String, List<IndexedCandidate>> packageToFiles;
         private final List<Path> moduleFiles;
-        private final Map<Path, Integer> fileToRootIndex;
-        private final Map<String, Map<String, List<Path>>> packageDeclarations = new ConcurrentHashMap<>();
+        private final Map<String, Map<String, List<IndexedCandidate>>> packageDeclarations = new ConcurrentHashMap<>();
         private Map<String, List<ModulePackages>> modulePackages;
 
-        private Stage2SourceIndex(Map<String, List<Path>> canonicalFqnToPaths,
-                                  Map<String, List<Path>> packageToFiles,
-                                  List<Path> moduleFiles,
-                                  Map<Path, Integer> fileToRootIndex) {
+        private Stage2SourceIndex(Map<String, List<IndexedCandidate>> canonicalFqnToPaths,
+                                  Map<String, List<IndexedCandidate>> packageToFiles,
+                                  List<Path> moduleFiles) {
             this.canonicalFqnToPaths = canonicalFqnToPaths;
             this.packageToFiles = packageToFiles;
             this.moduleFiles = moduleFiles;
-            this.fileToRootIndex = fileToRootIndex;
         }
 
-        private int rootIndexOf(Path file) {
-            return fileToRootIndex.getOrDefault(file, Integer.MAX_VALUE);
-        }
-
-        private int earliestMatchingRootIndex(List<Path> files, Predicate<Path> include) {
-            if (files == null || files.isEmpty()) {
+        private int earliestMatchingRootIndex(List<IndexedCandidate> candidates, Predicate<Path> include) {
+            if (candidates == null || candidates.isEmpty()) {
                 return Integer.MAX_VALUE;
             }
-            for (Path file : files) {
-                if (include.test(file)) {
-                    return rootIndexOf(file);
+            for (IndexedCandidate candidate : candidates) {
+                if (include.test(candidate.file())) {
+                    return candidate.rootIndex();
                 }
             }
             return Integer.MAX_VALUE;
         }
 
-        private Map<String, List<Path>> declarationsIn(String pkg, DigestCapturingParsedFilesCache parsedFiles) {
+        private Map<String, List<IndexedCandidate>> declarationsIn(String pkg, DigestCapturingParsedFilesCache parsedFiles) {
             return packageDeclarations.computeIfAbsent(pkg, key -> {
-                Map<String, List<Path>> declarations = new HashMap<>();
-                for (Path file : packageToFiles.get(key)) {
+                Map<String, List<IndexedCandidate>> declarations = new HashMap<>();
+                for (IndexedCandidate candidate : packageToFiles.get(key)) {
                     // Use a cached AST if present. Otherwise scan one file at a time
                     // without filling the worker's LRU or keeping a directory of ASTs.
-                    parsedFiles.readForIndex(file).ifPresent(cu -> {
+                    parsedFiles.readForIndex(candidate.file()).ifPresent(cu -> {
                         if (packageName(cu).equals(key)) {
                             cu.getTypes().forEach(type -> declarations
-                                    .computeIfAbsent(type.getNameAsString(), ignored -> new ArrayList<>()).add(file));
+                                    .computeIfAbsent(type.getNameAsString(), ignored -> new ArrayList<>()).add(candidate));
                         }
                     });
                 }
@@ -902,7 +920,7 @@ public final class TypeSolverSupport {
 
             for (int end = name.length(); end >= 0; end = name.lastIndexOf('.', end - 1)) {
                 String outerFqn = name.substring(0, end);
-                List<Path> candidates = sources.canonicalFqnToPaths.get(outerFqn);
+                List<IndexedCandidate> candidates = sources.canonicalFqnToPaths.get(outerFqn);
                 if (candidates != null) {
                     int boundary = outerFqn.lastIndexOf('.') + 1;
                     MatchedCandidate match = resolveCandidates(
@@ -924,7 +942,7 @@ public final class TypeSolverSupport {
             for (int boundary = name.lastIndexOf('.'); boundary >= -1;
                     boundary = boundary < 0 ? -2 : name.lastIndexOf('.', boundary - 1)) {
                 String pkg = boundary < 0 ? "" : name.substring(0, boundary);
-                List<Path> pkgFiles = sources.packageToFiles.get(pkg);
+                List<IndexedCandidate> pkgFiles = sources.packageToFiles.get(pkg);
                 if (pkgFiles == null || pkgFiles.isEmpty()) {
                     continue;
                 }
@@ -934,7 +952,7 @@ public final class TypeSolverSupport {
                 String typeName = name.substring(boundary + 1);
                 int nested = typeName.indexOf('.');
                 String simpleName = nested < 0 ? typeName : typeName.substring(0, nested);
-                List<Path> candidates = sources.declarationsIn(pkg, parsedFiles).get(simpleName);
+                List<IndexedCandidate> candidates = sources.declarationsIn(pkg, parsedFiles).get(simpleName);
                 if (candidates != null) {
                     MatchedCandidate match = resolveCandidates(candidates, typeName, pkg, include, bestRootIdx);
                     if (match != null) {
@@ -954,20 +972,20 @@ public final class TypeSolverSupport {
                 int rootIndex) {}
 
         private MatchedCandidate resolveCandidates(
-                List<Path> candidates,
+                List<IndexedCandidate> candidates,
                 String typeName,
                 String pkg,
                 Predicate<Path> include,
                 int maxRootExclusive) {
-            for (Path candidate : candidates) {
-                int candidateRoot = sources.rootIndexOf(candidate);
+            for (IndexedCandidate candidate : candidates) {
+                int candidateRoot = candidate.rootIndex();
                 if (candidateRoot >= maxRootExclusive) {
                     break;
                 }
-                if (!include.test(candidate)) {
+                if (!include.test(candidate.file())) {
                     continue;
                 }
-                var declaration = parsedFiles.get(candidate).flatMap(parsed -> parsed)
+                var declaration = parsedFiles.get(candidate.file()).flatMap(parsed -> parsed)
                         .filter(cu -> packageName(cu).equals(pkg))
                         .flatMap(cu -> Navigator.findType(cu, typeName));
                 if (declaration.isPresent()) {

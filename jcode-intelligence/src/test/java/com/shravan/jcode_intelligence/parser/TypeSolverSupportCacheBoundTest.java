@@ -285,6 +285,46 @@ class TypeSolverSupportCacheBoundTest {
     }
 
     @Test
+    @DisplayName("Overlapping source roots retain package-qualified and packageless candidates (no-package file inside package dir)")
+    void testOverlappingSourceRootsRetainAllRootCandidates() throws Exception {
+        Path project = tempDir.resolve("overlapping-roots");
+        Path srcMain = project.resolve("src/main/java");
+        Path pDir = Files.createDirectories(srcMain.resolve("p"));
+        Path loose = pDir.resolve("Loose.java");
+        Path target = pDir.resolve("Target.java");
+        Path container = pDir.resolve("Container.java");
+
+        Files.writeString(loose, "public class Loose {}\n", StandardCharsets.UTF_8);
+        Files.writeString(target, """
+                package p;
+                public class Target {
+                    public String ping() { return "ok"; }
+                }
+                """, StandardCharsets.UTF_8);
+        Files.writeString(container, """
+                package p;
+                public class Container {}
+                class SecondaryInP {}
+                """, StandardCharsets.UTF_8);
+
+        List<Path> files = List.of(loose, target, container);
+        Set<Path> inferred = TypeSolverSupport.inferSourceRoots(project, files);
+        assertTrue(inferred.contains(srcMain.toAbsolutePath().normalize()));
+        assertTrue(inferred.contains(pDir.toAbsolutePath().normalize()));
+
+        var index = TypeSolverSupport.indexStage2SourcesFromRoots(inferred, files);
+        try (var handle = TypeSolverSupport.createIndexedStage2SolverHandle(
+                index, project, null, 32, new AtomicBoolean(false), new AtomicBoolean(false))) {
+            assertTrue(handle.typeSolver().tryToSolveType("p.Target").isSolved(),
+                    "Overlapping nested no-package root must not shadow p.Target under src/main/java");
+            assertTrue(handle.typeSolver().tryToSolveType("p.SecondaryInP").isSolved(),
+                    "Secondary declaration in package p must still resolve via package fallback");
+            assertTrue(handle.typeSolver().tryToSolveType("Loose").isSolved(),
+                    "Packageless Loose.java under nested root must still resolve");
+        }
+    }
+
+    @Test
     @SuppressWarnings("unchecked")
     void splitPackageMissesDoNotReparseAcross205RootsOrWorkerRotations() throws Exception {
         Path project = tempDir.resolve("split-package");

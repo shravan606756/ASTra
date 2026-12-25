@@ -801,9 +801,9 @@ public class StructuralEnrichmentService {
                     ? (double) coveredFiles / totalEligibleFiles
                     : 1.0;
             String coveragePct = String.format(java.util.Locale.ROOT, "%.1f%%", coverageRatio * 100.0);
-            boolean coverageBelowThreshold = (missedFiles > 0 || partialDegraded.get())
-                    && coverageRatio < attemptMinReadyCoverageRatio;
-            boolean zeroUsableGraphOnNonEmptyRepo = totalEligibleFiles > 0
+            boolean partialFailure = missedFiles > 0 || partialDegraded.get();
+            boolean coverageBelowThreshold = partialFailure && coverageRatio < attemptMinReadyCoverageRatio;
+            boolean zeroUsableGraphOnFailure = partialFailure
                     && codeGraphService != null
                     && graphPublished
                     && graphNodeCount == 0
@@ -819,7 +819,7 @@ public class StructuralEnrichmentService {
 
             EnrichmentStatus finalStatus = (callSiteRequiredAndFailed
                     || graphRequiredAndFailed
-                    || zeroUsableGraphOnNonEmptyRepo
+                    || zeroUsableGraphOnFailure
                     || coverageBelowThreshold)
                     ? EnrichmentStatus.DEGRADED
                     : EnrichmentStatus.READY;

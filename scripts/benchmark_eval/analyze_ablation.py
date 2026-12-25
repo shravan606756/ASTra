@@ -166,11 +166,13 @@ def exclusive(left,right):
 
 
 def paired(runs, arms, comparison=0, comparison_b=None):
-    """One folder per repository, or two singleton exports for a split-arm comparison."""
+    """Pair per-query metrics and costs across arms for one or more compatible repository runs."""
     a,b = [name.strip() for name in arms.split(",")]
     require(comparison>=0 and (comparison_b is None or comparison_b>=0),"Negative comparison index")
     split = len(runs)==2 and runs[0][0]["before"]["repositoryId"] == runs[1][0]["before"]["repositoryId"]
     output = dict(pairs=defaultdict(dict), costs={}, exclusive={}, provenance={}, missing={})
+    pooled_anchor = None
+    pooled_options = None
     for left,right in ([runs] if split else [(run,run) for run in runs]):
         first, second = left[1][comparison], right[1][comparison if comparison_b is None else comparison_b]
         compatible((left[0],first[0]), (right[0],second[0]))
@@ -178,6 +180,16 @@ def paired(runs, arms, comparison=0, comparison_b=None):
         for dimension in ("scoringMode","productionDepth","fixedTraversal"):
             if comparison_b is None:
                 require(first[0]["options"][dimension]==second[0]["options"][dimension], "Unmatched "+dimension)
+        run_options = tuple((d, (first[0]["options"].get(d), second[0]["options"].get(d)))
+                            for d in ("scoringMode","productionDepth","fixedTraversal"))
+        if pooled_anchor is None:
+            pooled_anchor = (left[0], first[0])
+            pooled_options = dict(run_options)
+        else:
+            compatible(pooled_anchor, (left[0], first[0]), across=True)
+            for dimension, pair_vals in run_options:
+                require(pooled_options[dimension] == pair_vals,
+                        f"Mismatched {dimension} across pooled runs: {pooled_options[dimension]!r} vs {pair_vals!r}")
         repo = left[0]["before"]["repositoryId"]
         require(repo not in output["provenance"], "Duplicate repo")
         x,y = first[1][a],second[1][b]
@@ -237,6 +249,7 @@ def ratio(cost,delta):
 
 
 def analyze(dataset, seed, families, nim=None, tol=1e-12, selected=None, localization=None):
+    """Run paired inference, Holm-Bonferroni family adjustment, and incremental cost ratios."""
     pairs = dataset["pairs"]
     keys = sorted(selected or pairs)
     require(keys, "No paired measurements")
@@ -282,7 +295,9 @@ def analyze(dataset, seed, families, nim=None, tol=1e-12, selected=None, localiz
     }, metrics=tables, **{k:v for k,v in dataset.items() if k!="pairs"})
 
 
-def markdown(result):
+def markdown(result, displayed=None):
+    """Render the paired comparison, cost, exclusivity, and sensitivity tables in Markdown."""
+    displayed_keys = list(displayed) if displayed is not None else list(result["metrics"])
     lines = ["# Paired retrieval analysis", "", f"Seed: {result['seed']}. B minus A. Absolute changes are signed. Relative changes are fractions.",
              "", "Each repeated query contributes one mean pair. Micro pools queries. Macro gives each repository one vote.",
              "Macro intervals resample repository blocks; micro intervals assume independent queries. Few repositories limit generalization.",
@@ -291,7 +306,8 @@ def markdown(result):
              "", "|Scope|Metric|N|A|B|Change|95% CI|p|Holm|W/L/T|NI|", "|---|---|---:|---:|---:|---:|---|---:|---|---|---|"]
     def fmt(x):
         return "—" if x is None else f"{x:.6g}"
-    for key,table in result["metrics"].items():
+    for key in displayed_keys:
+        table = result["metrics"][key]
         for label,row in [*table["repositories"].items(),("macro",table["macro"]),("micro",table["micro"])]:
             lines.append("|"+"|".join(map(str,[label,key,row["n"],fmt(row["A"]),fmt(row["B"]),fmt(row["mean"]),
                 " to ".join(map(fmt,row["ci"])),fmt(row["p"]),", ".join(f"{k}: {fmt(v)}" for k,v in row.get("holm",{}).items()),
@@ -309,13 +325,15 @@ def markdown(result):
         for s in STAGES:
             lines.append(f"|{repo}|{s}|{obs['totals'].get(s+'.BOnly',0)}|{obs['totals'].get(s+'.AOnly',0)}|")
     lines += ["","## Incremental cost per unit quality","","|Metric|Scope|Cost|Change|Per unit|","|---|---|---|---:|---:|"]
-    for metric,table in result["metrics"].items():
+    for metric in displayed_keys:
+        table = result["metrics"][metric]
         for scope in ("macro","micro"):
             for cost,record in table[scope].get("incrementalCost",{}).items():
                 lines.append(f"|{metric}|{scope}|{cost}|{fmt(record['costChange'])}|{fmt(record['perUnit'])}|")
     lines += ["", "## Sensitivity", "", "The JSON contains each deletion, including rank and significance flips.", "",
               "|Metric|Agreement|Positive influence|Negative influence|","|---|---:|---|---|"]
-    for key,table in result["metrics"].items():
+    for key in displayed_keys:
+        table = result["metrics"][key]
         row = table["micro"]
         lines.append(f"|{key}|{fmt(table['agreement'])}|{', '.join(row.get('positive',[]))}|{', '.join(row.get('negative',[]))}|")
     return "\n".join(lines)+"\n"
@@ -390,20 +408,17 @@ def main(argv=None):
         data=paired(exports,args.arms,args.comparison,args.comparison_b)
         selected = args.metrics.split(",") if args.metrics else None
         localization = args.localization.split(",") if args.localization else None
-        if args.output is None:
-            if selected is None:
-                selected = (sorted(data["pairs"]) if args.all_metrics else
-                            [key for key in HEADLINES if key in data["pairs"]])
-            require(selected, "No headline metrics available; try --all-metrics")
-            # Hidden family members still contribute to the prespecified Holm correction.
-            tested = list(dict.fromkeys(selected + [key for keys in families.values() for key in keys]))
-            if not families:
-                families = {"displayed": tested}
-            if localization is None:
-                localization = [k for k in tested if not k.startswith("ms.") and k not in COSTS
-                                and k not in ("fusionRerankLossCount", "queryLatencyMs")]
-        else:
-            tested = selected
+        if selected is None:
+            selected = (sorted(data["pairs"]) if args.all_metrics else
+                        [key for key in HEADLINES if key in data["pairs"]]) if args.output is None else sorted(data["pairs"])
+        require(selected, "No headline metrics available; try --all-metrics")
+        # Hidden family members still contribute to the prespecified Holm correction in both modes.
+        tested = list(dict.fromkeys(selected + [key for keys in families.values() for key in keys]))
+        if not families:
+            families = {"displayed": tested}
+        if localization is None:
+            localization = [k for k in tested if not k.startswith("ms.") and k not in COSTS
+                            and k not in ("fusionRerankLossCount", "queryLatencyMs")]
         result = analyze(data, args.seed, families, args.nim, args.tol, tested, localization)
         result["settings"] = vars(args)
         if args.output is None:
@@ -411,7 +426,7 @@ def main(argv=None):
             return
         args.output.mkdir(parents=True,exist_ok=True)
         (args.output/"analysis.json").write_text(json.dumps(result,indent=2,sort_keys=True,default=str,allow_nan=False)+"\n",encoding="utf8")
-        (args.output/"analysis.md").write_text(markdown(result),encoding="utf8")
+        (args.output/"analysis.md").write_text(markdown(result, selected),encoding="utf8")
     except (OSError,KeyError,ValueError,IndexError,TypeError,AttributeError) as exc:
         parser.error(str(exc))
 

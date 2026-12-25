@@ -339,6 +339,61 @@ class Contract(unittest.TestCase):
         with self.assertRaises(ValueError):
             vm.verify([self.root])
 
+    def test_file_mode_excludes_costs_from_default_ni_and_preserves_holm_family(self):
+        out = self.root / "out-subset"
+        run = self.run_cli("analyze_ablation", "--output", str(out),
+                           "--metrics", "recall@10,ms.endToEnd",
+                           "--family", "test=recall@10,mrr", "--nim", ".02")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        data = json.loads((out / "analysis.json").read_text())
+        self.assertIn("verdict", data["metrics"]["recall@10"]["micro"])
+        self.assertNotIn("verdict", data["metrics"]["ms.endToEnd"]["micro"])
+        self.assertEqual(data["metrics"]["recall@10"]["micro"]["holm"]["test"], 1.0)
+        self.assertIn("mrr", data["metrics"])
+        md = (out / "analysis.md").read_text()
+        self.assertIn("|recall@10|", md)
+        self.assertIn("|ms.endToEnd|", md)
+        self.assertNotIn("|mrr|", md)
+
+        out_all = self.root / "out-all"
+        run_all = self.run_cli("analyze_ablation", "--output", str(out_all), "--nim", ".02")
+        self.assertEqual(run_all.returncode, 0, run_all.stderr)
+        all_data = json.loads((out_all / "analysis.json").read_text())
+        self.assertIn("verdict", all_data["metrics"]["recall@10"]["micro"])
+        self.assertNotIn("verdict", all_data["metrics"]["ms.endToEnd"]["micro"])
+        self.assertNotIn("verdict", all_data["metrics"]["sampledPeakHeapBytes"]["micro"])
+        self.assertNotIn("verdict", all_data["metrics"]["queryLatencyMs"]["micro"])
+
+    def test_failed_row_zeros_quality_but_retains_latency(self):
+        m, r = fixture()
+        row = copy.deepcopy(r["armResults"][0]["queryResults"][0])
+        row["status"] = "FAILED"
+        row["operationalMetrics"]["totalLatencyMs"] = 77
+        metrics = vm.query_metrics(row)
+        self.assertEqual(metrics["queryLatencyMs"], 77.0)
+        self.assertEqual(metrics["recall@10"], 0.0)
+        self.assertEqual(metrics["mrr"], 0.0)
+        perf = aa.performance([row])
+        self.assertEqual(perf["queryLatencyMs"]["mean"], 77.0)
+        self.assertEqual(perf["queryLatencyMs"]["peak"], 77.0)
+
+    def test_pooled_runs_reject_heterogeneous_options(self):
+        for dim, mutated in [("scoringMode", "LEGACY"), ("fixedTraversal", False), ("productionDepth", True)]:
+            with self.subTest(dim=dim):
+                m2, r2 = fixture()
+                for obj in (m2["before"], m2["after"], m2["comparisons"][0]["invariants"], m2["request"], r2["invariants"]):
+                    obj["repositoryId"] = "second"
+                r2["repositoryId"] = "second"
+                m2["comparisons"][0]["options"][dim] = mutated
+                for arm_name, pol in m2["comparisons"][0]["policies"].items():
+                    key = "heuristicRankingMode" if dim == "scoringMode" else dim
+                    pol[key] = mutated
+                dir2 = self.root / f"run-{dim}"
+                save(dir2, m2, r2)
+                runs = vm.verify([self.root, dir2], multi=True)
+                with self.assertRaises(ValueError):
+                    aa.paired(runs, "A6,A9")
+
 
 if __name__ == "__main__":
     unittest.main()

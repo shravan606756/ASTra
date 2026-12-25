@@ -173,13 +173,22 @@ def validate_projections(row):
 
 
 def query_metrics(row):
+    """Extract numeric quality, trace, and latency metrics for one query row.
+
+    Failed rows zero all populated quality metrics while retaining measured
+    total operational latency when available.
+    """
     quality = row.get("qualityMetrics") or {}
     values = {k+"@"+n:v for n,cut in quality.get("cutoffMetrics",{}).items()
               for k,v in cut.items() if v is not None}
     values.update({k:v for k,v in quality.items() if k in ALIASES.values() or k=="contextRecall"})
     values.update({alias: quality.get(key) for alias, key in ALIASES.items()})
     if row["status"] == "FAILED":
-        return {k:0 for k,v in values.items() if v is not None}
+        failed = {k: 0. for k, v in values.items() if v is not None}
+        latency = (row.get("operationalMetrics") or {}).get("totalLatencyMs")
+        if latency is not None:
+            failed["queryLatencyMs"] = float(latency)
+        return failed
     o = row["observation"]
     values.update({k:o.get(k) for k in TRACE_METRICS})
     values["fusionRerankLossCount"] = len(o["fusionRerankEvidenceLoss"])

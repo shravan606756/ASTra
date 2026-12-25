@@ -1809,6 +1809,123 @@ Following initial branch integration, five coordinated upgrades hardened AST ext
 - **Test Coverage & Full Verify**: Verified via `BenchmarkDatasetProviderTest`, `RetrievalBenchmarkTest`, `AblationBenchmarkRunnerTest`, `UnenrichedGuardrailRegressionTest`, `RetrievalEvaluatorTest`, and `BenchmarkCommandTest`, with `./mvnw -B clean verify` completing cleanly (`1004 run, 0 failures, 0 errors, 17 pre-existing skipped`).
 - **Deferred Issue #81 Follow-Ups**: Issue #81 items outside PR #84 scope are tracked separately in follow-up PRs: **(a)** bare-RRF/A4–A10 isolation & live `jpAftGraphImpl` execution artifacts, **(b)** required evidence groups, alternative paths & populated graph-edge annotations, **(c)** store/generation provenance manifests across every `BenchmarkResponse` & `RetrievedChunkDTO`, **(d)** a live paired `--graph`/`--no-graph` baseline run artifact, and **(e)** fine-grained per-stage retrieval trace collectors for hop/edge filter drops and RRF/rerank deltas.
 
+---
+
+## 28. Structured Graph RAG Planning, Provenance Traversal, and Additive Reranking (`feat/structured-graph-ranking`, PR #85)
+
+### 28.1 Structural Query Planning & Configuration (`QualifiedTarget`, `StructuralQueryPlan`, `StructuralQueryPlanner`, `SymbolExtractor`, `RetrievalConfig`, `IntentRetrievalConfig`)
+
+- **Immutable Query Plan & Target Extraction**: `QualifiedTarget` couples `(owner, member, entityKind, erasedSignature)` across qualified and overloaded references extracted by `SymbolExtractor.extractTargets(...)`. `StructuralQueryPlanner` builds an immutable `StructuralQueryPlan` containing typed `RelationshipClause` entries (`CALLERS`, `CALLEES`, `IMPLEMENTATIONS`, `INHERITANCE`, `WORKFLOW`, `LOCALIZATION`, `UNCERTAIN`), expected answer entity kinds, directionality, and coordinated multi-target bindings, while skipping unnecessary database lookups on plain-prose or already-qualified queries.
+- **Activation & Additive Scoring Config**: `RetrievalConfig` introduces `GraphActivation` (`OFF`, `SELECTIVE`, `ON`), opt-in `HeuristicRankingMode` (`LEGACY` default; `STRUCTURED` opt-in via `astra.retrieval.heuristic-ranking-mode:LEGACY` and request-scoped `ThreadLocal` overrides), and structured pool budgets (`astra.retrieval.structured.reserved-graph-share:0.25`, `protected-baseline-share:0.50`, `max-graph-only-slots:8`, `verified-tier-ceiling:2`). `IntentRetrievalConfig` binds structural rerank weights (`w-structural-relation:0.14`, `w-structural-path:0.12`, `w-structural-seed-support:0.08`, `w-structural-role:0.08`, `w-structural-call-site:0.10`, `w-structural-redundancy:0.08`).
+
+### 28.2 Path Provenance, Weighted Seed Frontier, and Traversal Parity (`GraphPath`, `GraphPathStep`, `WeightedGraphSeed`, `EdgeTraversalProfile`, `CodeGraphService`, `CodeGraphStore`)
+
+- **Structured Path Provenance**: `GraphPathStep` and `GraphPath` record edge IDs, `GraphEdgeKind`, traversal directions, resolution modes, confidence tiers, stored edge weights, node IDs, and canonical bindings—separating pure `pathConfidence` from degree/direction-adjusted `traversalScore`, deriving `pathTier` as the weakest step tier, and rendering prompt triplets directly from retained steps.
+- **Weighted Seed Frontier & Traversal Parity**: `EdgeTraversalProfile` adds `TraversalRelationPolicy` conditioned on plan clauses, and `WeightedGraphSeed` computes full cache keys (`canonicalCacheToken` incorporating seed identity, symbol, target, owner, origin, weight, and `explicitQueryAnchor`). `CodeGraphService` and `CodeGraphStore` enforce the 2-hop cap, relax hub damping strictly for explicit query anchors, retain independent terminal seed witnesses prior to dominance pruning, and preserve parallel-edge and adjacency parity between SQL fallback queries and in-memory cached graph snapshots.
+
+### 28.3 Evidence Merging, Additive Reranking, and Graph-Off Parity (`GraphEvidenceMerger`, `StructuralEvidenceAssessment`, `CallSiteEvidence`, `RetrievalStrategySelector`, `RetrievalReranker`, `PromptBuilder`, `BenchmarkCommand`)
+
+- **Request-Local Evidence Merging & Verification**: `CallSiteEvidence` distinguishes verified direct answers (`CONFIRMED_CALL`, verified `INTERFACE_DISPATCH`) from supporting/unresolved references. `GraphEvidenceMerger` merges `GraphPath`s, `pathConfidence`, `edge_tier`, and call-site occurrences across equivalent entities (including cross-doc-ID aliases) inside request-local metadata while enforcing repository/generation compatibility. `StructuralEvidenceAssessment` centralizes verified path compatibility (including enforcing interface-only answer eligibility on outgoing `IMPLEMENTATIONS` while permitting `EXTENDS` intermediate hops), tier ceilings, and independent multi-seed corroboration for both pool admission and reranking.
+- **Bounded Pool Admission, Additive Rerank & Graph-Off Parity**: `RetrievalServiceImpl` builds `StructuralQueryPlan` once per request and threads it through `RetrievalStrategySelector` and `RetrievalReranker`. When `GraphActivation == OFF` or graph evidence is absent, retrieval executes identically to `LEGACY`; otherwise, `RetrievalStrategySelector` constructs the graph-independent baseline reference pool first and admits verified graph-only candidates up to `structuredMaxGraphOnlySlots`. `RetrievalReranker` scores structured candidates additively atop the frozen baseline `S_hybrid` score without double-counting baseline symbol bonuses or penalizing anchor chunks, while `PromptBuilder` renders inline owner context and `BenchmarkRequest` / `BenchmarkCommand` (`--ranking-mode`) expose opt-in `heuristicRankingMode` toggles.
+
+---
+
+## 29. Streaming Indexing Failure Fencing, Generation-Safe Rollback, and Context-400 Isolation (`fix/streaming-failure-fence-and-400-isolation`, PR #89)
+
+### 29.1 Per-Job Failure Fencing, Future Cancellation & Atomic Unresolved State (`EmbeddingQueue`, `PgVectorBulkWriter`, `StreamingIndexingService`)
+
+- **Explicit Job Fencing & Tombstones**: `EmbeddingQueue` tracks explicit per-job lifecycle state (`ACTIVE`, `FAILED_FENCED`, `SETTLED`, `UNRESOLVED_FENCED`) registered before pass dispatch and removes the `computeIfAbsent` resurrection hole in `submitAll(...)`, dropping or rejecting submissions for unregistered, fenced, or cleaned-up jobs without blocking healthy concurrent jobs for other repositories.
+- **Atomic Sticky `UNRESOLVED_FENCED` & Tombstone Enumeration**: `JobTracker` stores state in an `AtomicReference<JobState>` so `UNRESOLVED_FENCED` is atomically sticky and cannot be overwritten back to `FAILED_FENCED` by concurrent worker failure paths. Unresolved job tombstones are retained and enumerated via `getUnresolvedFencedJobIds()` alongside active trackers.
+- **Worker Future Tracking & Settlement**: `StreamingIndexingService` tracks submitted worker `Future<?>` instances and cancels active producers on job failure before waiting for `EmbeddingQueue` settlement, while `PgVectorBulkWriter` validates fence state and fallback writes cleanly.
+
+### 29.2 Generation-Safe Rollback & Context-Length 400 Batch Bisection (`RepositoryManagementServiceImpl`, `BatchEmbeddingHelper`, `EmbeddingBatchContext`)
+
+- **Generation-Safe Staged Vector Promotion & Rollback**: `RepositoryManagementServiceImpl` maintains `repository_dense_promotion_pending` to track staged `vector_store` writes until promotion (`promoteStagedVectors(...)`) commits and cleans obsolete generations atomically. `StreamingIndexingService` distinguishes confirmed settlement from post-publish errors (preserving prior published state and rolling back only confirmed unsettled writes while retaining `UNRESOLVED_FENCED` strictly when termination or persistence settlement is unknown).
+- **HTTP 400 Context-Length Bisection & Structured Attribution**: `BatchEmbeddingHelper` pairs `EmbeddingBatchContext` metadata (`repo`, `job`, `pass`, slice offsets) with a narrow HTTP-400 context-length classifier (`isContextLengthError`, excluding non-context 400s and auth errors), recursively bisecting failing embedding batches down to isolate offending chunks and logging structured `[EMBEDDING_CONTEXT_OVERFLOW]` telemetry with chunk/slice coordinates.
+
+---
+
+## 30. Model-Aware Token Budgeting, Code-Aware Chunking, and Memory-Pressure Hysteresis (`feat/model-aware-token-budget-and-pressure-hysteresis`, PR #90)
+
+### 30.1 Model-Aware Budget Configuration & Ollama Options (`EmbeddingBudgetConfig`, `OllamaEmbeddingConfiguration`, `application-example.properties`)
+
+- **Embedding Budget Configuration (`astra.embedding.*`)**: `EmbeddingBudgetConfig` binds `context-tokens` (default `2048`), `reserved-tokens` (default `128`, yielding `1920` usable tokens), `token-estimator` (`CODE_AWARE` / `CHAR_APPROX`), and `context-overflow-policy` (`REFRAGMENT` / `FAIL`).
+- **Explicit Ollama Options Wiring (`OllamaEmbeddingConfiguration`)**: Builds `OllamaEmbeddingOptions` explicitly with configured `model`, `truncate` (`astra.embedding.ollama.truncate:false`), optional `keep-alive` and `num-ctx` (`astra.embedding.ollama.num-ctx`), overriding Spring AI defaults consistently for `OllamaEmbeddingModel`.
+
+### 30.2 Code-Aware Token Estimation & Inclusive Refragmentation (`CodeAwareTokenEstimator`, `CharBasedBudgetEstimator`, `MethodFragmenter`, `DocumentConverter`, `EmbeddingBudgetValidator`)
+
+- **Token Estimation & Line-Safe Fragmentation**: Added `TokenEstimator` / `ChunkBudgetEstimator` SPIs implemented by `CodeAwareTokenEstimator` and updated `CharBasedBudgetEstimator`. `MethodFragmenter` splits oversized callables inclusively at statement boundaries, re-checks post-flush statements against the refreshed preamble, and bounds single-statement splits.
+- **Line-Range & Summary Preservation**: `DocumentConverter` preserves parent line bounds on synthesized summaries and excludes `METHOD_FRAGMENT` synthetic headers from newline-offset narrowing while bounding newline scans to the current slice window and respecting UTF-16 surrogate boundaries. `EmbeddingBudgetValidator` enforces character and token limits pre-staging and accumulates slice metrics via `AuditAccumulator` into a single end-of-job `INFO` summary (moving top-20 document tables to `DEBUG`).
+
+### 30.3 Memory-Pressure Hysteresis & Bounded Slice Backpressure (`LargeRepoIndexingConfig`, `MemoryPressureController`, `StreamingIndexingService`)
+
+- **Hysteresis Pressure Thresholds (`LargeRepoIndexingConfig`, `MemoryPressureController`)**: Replaced single-threshold headroom triggering with `enter-pressure-headroom-fraction`, `exit-pressure-headroom-fraction`, `critical-pressure-headroom-fraction`, `min-pressure-flush-chunks:100`, `pressure-flush-cooldown-ms:2000`, `pressure-log-cooldown-ms:5000`, `batch-size:2000`, and `max-pass-chunks:4000`, while deriving coherent legacy defaults when deprecated `safety-headroom-fraction` is supplied.
+- **Bounded Slice Backpressure**: `StreamingIndexingService` applies bounded worker permits before preparing each slice, exits cleanly after the final batch without acquiring an extra permit, and uses `PackageSummaryGenerator` allocation optimizations alongside `EmbeddingQueue` backpressure and stage/worker progress logging.
+
+---
+
+## 31. Stage 2 AST Retention Bounds, Pinned Checkout, and Indexed Solver (`fix/stage2-ast-retention-and-worker-lifecycle`, PR #93)
+
+### 31.1 Stage 2 Termination Barrier & Worker AST Retention Bounds (`StructuralEnrichmentService`, `RepositoryEnrichmentStateStore`, `MetadataExtractor`, `CodeGraphService`)
+
+- **Attempt Control, Termination Barrier & Publication Fence**: `StructuralEnrichmentService` coordinates workers and the writer thread under a shared attempt control and deterministic termination barrier, captures the first fatal `Throwable` before signalling cancellation, binds `RepositoryEnrichmentStateStore` attempt tokens, and validates pre-publication generation coherence so interrupted runs or `VirtualMachineError` failures never leak partial Stage 2 state or lingering worker threads.
+- **Adaptive Worker Cap & Bounded Writer Queue**: Defaults `astra.enrichment.writer-queue-capacity:16` (in file units), keeps `astra.enrichment.worker-count:4`, and applies `astra.enrichment.large-repo-worker-cap:2` when `sourceRoots > 64` or `eligibleFiles > 5000`.
+- **Soft AST & Cycle Safety**: `MetadataExtractor` converts `PARSED_CU_CACHE` entries to bounded `SoftReference` caches, and `CodeGraphService` passes cyclic-inheritance Stage 2 regression gates without unbounded stack recursion.
+
+### 31.2 Pinned Shallow Commit Checkout & O(1) Indexed Type Solver (`GitService`, `GitServiceImpl`, `TypeSolverSupport`)
+
+- **Pinned Revision Shallow Checkout**: `GitService.cloneRepositoryAtCommit(...)` / `GitServiceImpl` fetches only the Stage 1 pinned `commitSha` shallowly (narrowing unpinned ref fallback strictly to server `want` rejections), verifies detached `HEAD` and `WorkspaceFingerprint`, and rejects unpinned branch checkouts lacking both `commitSha` and `workspaceFingerprint` in preflight.
+- **Indexed Solver & Bounded Worker Caches (`TypeSolverSupport`)**:
+  - Replaces per-root `parsedDirectories` caching with an attempt-wide `Stage2SourceIndex` + `IndexedJavaParserTypeSolver` preserving excluded source dependencies and overlapping root precedence while rejecting out-of-tree roots in `inferSourceRoots(...)`.
+  - Shares a single bounded per-worker parsed-file LRU (`astra.enrichment.solver-parsed-files-cache-limit:192`) across all roots owned by that worker, softens symbol-resolution caches, rotates solvers every `astra.enrichment.solver-rotation-files:500` files, evicts version-pinned `JavaParserFacade` roots on rotation/close, and reports real `ParseResult` counts and line/column locations.
+
+---
+
+## 32. Parallel CI Test Sharding, Guarded Python Eval CI, and Call-Site Lease Synchronization (`feat/parallel-test-sharding`, PR #94)
+
+### 32.1 Duration-Balanced Surefire Sharding & Exact Class Matching (`SurefireTestShardGenerator`, `pom.xml`, `.github/workflows/ci.yml`)
+
+- **Duration-Balanced Shard Generator (`SurefireTestShardGenerator`)**: Discovers compiled top-level test classes under `target/test-classes`, pairs each with historical execution timings from [test-durations.csv](jcode-intelligence/src/test/resources/test-durations.csv) (`DEFAULT_DURATION_MILLIS = 1000` fallback), balances longest-first across `shardCount` buckets, and writes `shard-<N>.includes`.
+  - Emits `%regex[^<escaped-package>[/\\]<Class>\.(?:class|java)$]` patterns anchored at start/end across Linux `/` and Windows `\` separators so package-prefix variants never match inadvertently.
+  - Writes `EMPTY_SHARD_INCLUDE_PATTERN` (`%regex[^__EMPTY_SHARD_NO_MATCH__$]`) when a shard receives zero tests so Surefire never falls back to running the full suite.
+- **Maven Profiles & Multi-OS CI Workflow (`pom.xml`, `.github/workflows/ci.yml`)**:
+  - `pom.xml` adds `test-shard-generation` (`exec-maven-plugin` `3.5.0`) and `sharded-surefire-tests` (`<includesFile>${surefire.includesFile}</includesFile>`).
+  - `.github/workflows/ci.yml` derives both `SHARD_COUNT` and the `shards` JSON matrix array from a single `plan` job, generates includes once in `clean test-compile`, executes `"$MVN" -B verify` without a redundant second `clean`, runs guarded `python-eval-tests` across `[ubuntu-latest, windows-latest]` (`hashFiles('scripts/benchmark_eval/**/test_*.py') != ''` with `actions/setup-python@v7` `3.13`), and gates `aggregate` (`CI Status`) on both `test` and `python-eval-tests`.
+
+### 32.2 Synchronized Call-Site `CURRENT` Inspection & Lease Acquisition (`CallSiteIndexStore`, `CallSiteIndexStoreTest`)
+
+- **Eliminated `LOOKUP_FAILED` Concurrency Race**: `CallSiteIndexStore.inspectAndLeaseSearcher(...)` and `getCurrentGeneration(...)` now hold `synchronized (lockForRepo(safeRepo))` atomically across reading `CURRENT`, checking and loading `manifest.properties`, validating schema/sparse generation lockstep, and calling `acquireSearcherForGenerationLocked(...)` before releasing the lock to run `executeSearch(...)` under the pinned `SearcherHolder` lease. This prevents concurrent `publishGeneration(...)` swaps and `cleanupOldGenerations(...)` deletions (`RETAINED_GENERATIONS = 2`) from causing `NoSuchFileException`, missing manifest lookups, or bounded-retry exhaustion (`LOOKUP_FAILED`) on Windows and POSIX runners, with `WARN` context preserved on I/O errors and verified by `CallSiteIndexStoreTest`.
+
+---
+
+## 33. Multi-Repo Graph RAG Validation Harness, Suites, and Statistical Evaluation Workflow (`feat/graph-rag-multi-repo-validation`, PR #95)
+
+> **Scope Notice**: PR #95 delivers the benchmark datasets, generation-pinned ablation harness, terminal-first CLI/REST workflow, large-graph traversal/cache optimizations, and offline statistical evaluation tooling; held-out experimental conclusions depend on executing the frozen post-merge multi-repo run against those artifacts.
+
+### 33.1 Generation-Pinned Ablation Harness & Per-Query Telemetry (`AblationExperimentService`, `AblationBenchmarkRunner`, `EvaluationScope`, `GenerationPin`, `QueryObservation`, `RetrievalEvaluator`)
+
+- **Experiment Harness & Provenance Pinning**: `AblationExperimentService` (`POST /api/v1/benchmark/ablation/compare` via `BenchmarkController`) validates repository generations before and after execution using `GenerationPin` (sparse, call-site, graph, commit SHA, dirty-tree flag) across configurable arm subsets (`A4`, `A5`, `A6`, `A9`, and single-mechanism isolation arms in `AblationArm` / `AblationRunOptions`) and `EvaluationScope` worker propagation (preserving null arms for observation-only scopes and isolating raw `ThreadLocal` overrides in `RetrievalConfig` / `RetrievalStrategySelector`). `AblationBenchmarkRunner` reads the active embedding model from `${spring.ai.ollama.embedding.options.model:#{null}}`.
+- **Stage Telemetry & V2.1 Evidence Evaluation**: `QueryObservation` captures per-stage timings (`ms.endToEnd`, `ms.graphTraversal`, `ms.graphHydration`, `fusionRerankLossCount`), heap/graph-cache high-water marks, rendered context lengths (`PromptBuilder` including empty-context paths), `ExpectedQueryPlan` parity, and `RequiredEvidenceGroup` / path coverage. `BenchmarkDatasetProvider` enforces primary `expectedEdges` validation even without alternative paths, and `RetrievalEvaluator.scoreEvidence` verifies consecutive endpoint identity across structured `GraphPathStep`s and fallback triplets for `completePathSuccess`.
+
+### 33.2 Standardized 3-Repo Benchmark Suites & Large-Graph Optimizations (`CodeGraphStore`, `ArchitectureContextBuilder`, `dataset-spec-v1.md`, `*.json` suites)
+
+- **Three 30-Query Benchmark Suites**: Consolidated five legacy suites into three versioned v2 suites under `jcode-intelligence/src/main/resources/benchmarks/`, each containing 30 queries (`12` `RELATIONSHIP`, `10` `WORKFLOW`, `8` `ARCHITECTURE`) checked out with enforced LF line endings via `.gitattributes` (`*.json text eol=lf`):
+  - `javaparser-graph-rag.json` (`204` judgments, pinned revision `6b7c17ec4b97509f36a88e651f6c95272164227c`)
+  - `resilience4j-graph-rag.json` (`209` judgments, pinned revision `2671d78c7b9852f9947199a932b26e050c0c6d65`)
+  - `ghidra-graph-rag.json` (`213` judgments, pinned revision `5cf2bde4c2de5dcbd386e259a25d49e812e56846`)
+  - Documented with SHA-256 digests and tracked Java exclusions in [dataset-spec-v1.md](docs/benchmarks/graph-rag-validation/dataset-spec-v1.md) and [ghidra-inventory-exclusions.txt](docs/benchmarks/graph-rag-validation/ghidra-inventory-exclusions.txt).
+- **Large-Graph Traversal & Stats Caching**:
+  - `CodeGraphStore` rewrites paginated `edge_page` and `degrees` SQL queries to split `source_node_id = ANY(?)` and `target_node_id = ANY(?)` into index-backed `UNION ALL` branches (`idx_code_graph_edges_source`, `idx_code_graph_edges_target`) deduplicated with `SELECT DISTINCT ON (edge_id)`, eliminating slow `OR` primary-key scans on 1.5M-edge Ghidra graphs.
+  - `ArchitectureContextBuilder` adds a synchronized bounded 64-entry LRU chunk-type statistics cache keyed by `(repositoryId, activeSparseGenerationId)` with a 30s unpinned TTL fallback, bypasses cache reads/writes whenever `repository_dense_promotion_pending` has an active marker for the repository/generation, and invalidates entries via `invalidateChunkTypeStatsCache(...)` after staged vector promotion in `RepositoryManagementServiceImpl` and `StreamingIndexingService`.
+
+### 33.3 Terminal-First CLI & Statistical Evaluation Scripts (`BenchmarkCommand`, `BenchmarkController`, `ApiClient`, `scripts/benchmark_eval/*.py`)
+
+- **CLI & Client Integration**: `BenchmarkCommand` adds `benchmark ablation` plus terminal-first local subcommands (`benchmark verify [--multi-repo]`, `benchmark analyze`, `benchmark power`) executing Python scripts with `python3 -B` without mutating the working tree unless `--output` is passed, while `ApiClient` separates configurable `ablationTimeout` (default `30` minutes) from standard `benchmarkTimeout`.
+- **Offline Python Evaluation Toolkit (`scripts/benchmark_eval/`)**:
+  - `verify_manifests.py`: Validates SHA-256 report integrity, balanced execution ordering, reconstructed per-cutoff/summary metrics, provenance equality, and retains measured `queryLatencyMs` on `FAILED` query rows while zeroing quality scores.
+  - `analyze_ablation.py`: Implements pooled pairing (enforcing cross-repo parity on `scoringMode`, `fixedTraversal`, and `productionDepth`), paired sign-flip permutation tests, Holm-Bonferroni adjustment across full prespecified families (preserving family size when displaying subsets in terminal or Markdown output and excluding cost metrics from default non-inferiority testing in both modes), 95% paired percentile bootstrap CIs, incremental cost ratios, and leave-one-query-out sensitivity.
+  - `power_analysis.py` & `tests/test_analysis.py`: Provides Student-t paired sample-size estimation and offline Python unit tests (`__pycache__/`, `*.pyc`, and generated `pilot/`/`power-analysis.*` outputs excluded in `.gitignore`).
+
 
 
 

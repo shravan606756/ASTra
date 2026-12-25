@@ -15,15 +15,32 @@ permissions:
   contents: read
 
 jobs:
+  plan:
+    name: Plan Test Shards
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      shard_count: ${{ steps.shards.outputs.shard_count }}
+      shards: ${{ steps.shards.outputs.shards }}
+    steps:
+      - id: shards
+        env:
+          SHARD_COUNT: 3
+        run: |
+          shards=$(python3 -c 'import json, os; print(json.dumps(list(range(1, int(os.environ["SHARD_COUNT"]) + 1))))')
+          echo "shard_count=${SHARD_COUNT}" >> "$GITHUB_OUTPUT"
+          echo "shards=${shards}" >> "$GITHUB_OUTPUT"
+
   test:
     name: Test (${{ matrix.os }} / shard ${{ matrix.shard }})
+    needs: [plan]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        shard: [1, 2, 3]
+        shard: ${{ fromJson(needs.plan.outputs.shards) }}
 
     steps:
       - name: Checkout repository
@@ -41,7 +58,7 @@ jobs:
         shell: bash
         working-directory: ./jcode-intelligence
         env:
-          SHARD_COUNT: 3
+          SHARD_COUNT: ${{ needs.plan.outputs.shard_count }}
         run: |
           if command -v mvn >/dev/null 2>&1; then
             MVN=mvn
@@ -70,7 +87,7 @@ jobs:
             chmod +x ./mvnw
             MVN=./mvnw
           fi
-          "$MVN" -B clean verify "-Dsurefire.includesFile=../.ci-test-shards/shard-${SHARD}.includes"
+          "$MVN" -B verify "-Dsurefire.includesFile=../.ci-test-shards/shard-${SHARD}.includes"
 
       - name: Upload Surefire Test Reports
         if: always()
@@ -81,15 +98,38 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
+  python-eval-tests:
+    name: Python Eval Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        if: ${{ hashFiles('scripts/benchmark_eval/**/test_*.py') != '' }}
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+
+      - name: Run Python evaluation unit tests
+        if: ${{ hashFiles('scripts/benchmark_eval/**/test_*.py') != '' }}
+        run: python -m unittest discover -s scripts/benchmark_eval -p "test_*.py" -v
+
   aggregate:
     name: CI Status
     if: always()
-    needs: [test]
+    needs: [test, python-eval-tests]
     runs-on: ubuntu-latest
     steps:
-      - name: Require every test shard to pass
-        if: ${{ needs.test.result != 'success' }}
+      - name: Require every test shard and Python eval job to pass
+        if: ${{ needs.test.result != 'success' || needs.python-eval-tests.result != 'success' }}
         run: exit 1
       - name: Report successful test matrix
-        run: echo "All Ubuntu and Windows test shards passed."
+        run: echo "All Ubuntu and Windows test shards and Python eval tests passed."
 

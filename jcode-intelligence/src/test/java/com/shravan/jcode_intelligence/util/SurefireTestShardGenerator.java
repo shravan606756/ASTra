@@ -13,15 +13,29 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
+/**
+ * Discovers Maven Surefire test classes, balances them across a configured number of shards using
+ * historical execution durations, and writes anchored {@code .includes} files for CI workers.
+ */
 public final class SurefireTestShardGenerator {
 
     static final long DEFAULT_DURATION_MILLIS = 1_000L;
+    static final String EMPTY_SHARD_INCLUDE_PATTERN = "%regex[^__EMPTY_SHARD_NO_MATCH__$]";
+    private static final Pattern REGEX_METACHARACTERS = Pattern.compile("[\\\\.^$|?*+()\\[\\]{}]");
 
     private SurefireTestShardGenerator() {
     }
 
+    /**
+     * Generates balanced Surefire shard include files from compiled test classes and optional CSV
+     * duration history.
+     *
+     * @param args {@code <test-classes-dir> <output-dir> <shard-count> <durations-file>}
+     * @throws IOException if reading classes/durations or writing include files fails
+     */
     public static void main(String[] args) throws IOException {
         if (args.length != 4) {
             throw new IllegalArgumentException(
@@ -39,6 +53,10 @@ public final class SurefireTestShardGenerator {
         System.out.printf("Generated %d Surefire shards for %d test classes.%n", shards.size(), testClasses.size());
     }
 
+    /**
+     * Loads historical test durations from {@code durationsFile}, returning an empty map when the
+     * file does not exist.
+     */
     static Map<String, Long> loadDurations(Path durationsFile) throws IOException {
         if (!Files.isRegularFile(durationsFile)) {
             return Map.of();
@@ -46,6 +64,10 @@ public final class SurefireTestShardGenerator {
         return parseDurations(Files.readAllLines(durationsFile, StandardCharsets.UTF_8));
     }
 
+    /**
+     * Parses CSV lines formatted as {@code fully.qualified.TestClass,durationMillis}, ignoring blank
+     * lines and {@code #} comments.
+     */
     static Map<String, Long> parseDurations(List<String> lines) {
         Map<String, Long> durations = new LinkedHashMap<>();
         for (int lineIndex = 0; lineIndex < lines.size(); lineIndex++) {
@@ -76,6 +98,10 @@ public final class SurefireTestShardGenerator {
         return Map.copyOf(durations);
     }
 
+    /**
+     * Walks {@code testClassesDirectory} for top-level Surefire test classes and pairs each with
+     * its recorded or default duration.
+     */
     static List<TestClass> discoverTestClasses(Path testClassesDirectory, Map<String, Long> durations)
             throws IOException {
         if (!Files.isDirectory(testClassesDirectory)) {
@@ -116,6 +142,10 @@ public final class SurefireTestShardGenerator {
                 || simpleName.endsWith("TestCase"));
     }
 
+    /**
+     * Assigns each test class to the lightest shard in longest-duration-first order so every class
+     * executes in exactly one shard.
+     */
     static List<Shard> balance(List<TestClass> testClasses, int shardCount) {
         if (shardCount < 1) {
             throw new IllegalArgumentException("Shard count must be at least one");
@@ -155,6 +185,11 @@ public final class SurefireTestShardGenerator {
                 .toList();
     }
 
+    /**
+     * Writes one sorted {@code shard-<N>.includes} file per shard, emitting
+     * {@link #EMPTY_SHARD_INCLUDE_PATTERN} when a shard has no assigned tests so Surefire never
+     * falls back to running the full suite.
+     */
     static void writeIncludeFiles(List<Shard> shards, Path outputDirectory) throws IOException {
         Files.createDirectories(outputDirectory);
         for (Shard shard : shards) {
@@ -162,14 +197,30 @@ public final class SurefireTestShardGenerator {
                     .map(testClass -> includePattern(testClass.className()))
                     .sorted()
                     .toList();
+            if (includes.isEmpty()) {
+                includes = List.of(EMPTY_SHARD_INCLUDE_PATTERN);
+            }
             Path includeFile = outputDirectory.resolve("shard-" + (shard.index() + 1) + ".includes");
             Files.write(includeFile, includes, StandardCharsets.UTF_8,
                     StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
         }
     }
 
+    /**
+     * Formats an anchored, regex-escaped Surefire {@code %regex[...]} pattern matching the exact
+     * relative class path across POSIX and Windows path separators.
+     */
     static String includePattern(String className) {
-        return "**/" + className.replace('.', '/') + ".java";
+        String[] segments = className.split("\\.", -1);
+        StringBuilder pathRegex = new StringBuilder("^");
+        for (int i = 0; i < segments.length; i++) {
+            if (i > 0) {
+                pathRegex.append("[/\\\\]");
+            }
+            pathRegex.append(REGEX_METACHARACTERS.matcher(segments[i]).replaceAll("\\\\$0"));
+        }
+        pathRegex.append("\\.(?:class|java)$");
+        return "%regex[" + pathRegex + "]";
     }
 
     record TestClass(String className, long durationMillis) {

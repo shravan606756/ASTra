@@ -8,10 +8,13 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class SurefireTestShardGeneratorTest {
 
@@ -72,8 +75,34 @@ class SurefireTestShardGeneratorTest {
     }
 
     @Test
-    void createsSurefireIncludePatternsForFullyQualifiedClassNames() {
-        assertEquals("**/com/example/FastTest.java",
-                SurefireTestShardGenerator.includePattern("com.example.FastTest"));
+    void createsAnchoredEscapedSurefireRegexIncludePatternsForFullyQualifiedClassNames() {
+        String pattern = SurefireTestShardGenerator.includePattern("com.example.FastTest");
+        assertEquals("%regex[^com[/\\\\]example[/\\\\]FastTest\\.(?:class|java)$]", pattern);
+
+        String regexBody = pattern.substring("%regex[".length(), pattern.length() - 1);
+        Pattern compiled = Pattern.compile(regexBody);
+        assertTrue(compiled.matcher("com/example/FastTest.class").matches());
+        assertTrue(compiled.matcher("com\\example\\FastTest.class").matches());
+        assertTrue(compiled.matcher("com/example/FastTest.java").matches());
+        assertFalse(compiled.matcher("prefix/com/example/FastTest.class").matches());
+        assertFalse(compiled.matcher("com/example/FastTest2.class").matches());
+        assertFalse(compiled.matcher("comXexampleYFastTest.class").matches());
+    }
+
+    @Test
+    void writesExplicitNoMatchPatternForEmptyShards() throws Exception {
+        List<SurefireTestShardGenerator.Shard> shards = SurefireTestShardGenerator.balance(
+                List.of(new SurefireTestShardGenerator.TestClass("com.example.OnlyTest", 500)), 3);
+
+        Path outputDir = tempDirectory.resolve("shards");
+        SurefireTestShardGenerator.writeIncludeFiles(shards, outputDir);
+
+        assertEquals(List.of(SurefireTestShardGenerator.includePattern("com.example.OnlyTest")),
+                Files.readAllLines(outputDir.resolve("shard-1.includes")));
+        assertEquals(List.of(SurefireTestShardGenerator.EMPTY_SHARD_INCLUDE_PATTERN),
+                Files.readAllLines(outputDir.resolve("shard-2.includes")));
+        assertEquals(List.of(SurefireTestShardGenerator.EMPTY_SHARD_INCLUDE_PATTERN),
+                Files.readAllLines(outputDir.resolve("shard-3.includes")));
+        assertFalse(Files.readString(outputDir.resolve("shard-2.includes")).isBlank());
     }
 }

@@ -1,20 +1,30 @@
 package com.shravan.jcode_intelligence.service.evaluation.ablation;
 
+import com.shravan.jcode_intelligence.service.ArchitectureAnalyzer;
+import com.shravan.jcode_intelligence.service.ArchitectureContextBuilder;
 import com.shravan.jcode_intelligence.service.BenchmarkDatasetProvider;
 import com.shravan.jcode_intelligence.service.RetrievalEvaluator;
 import com.shravan.jcode_intelligence.service.RetrievalService;
+import com.shravan.jcode_intelligence.llm.PromptBuilder;
 import com.shravan.jcode_intelligence.llm.PromptContextResult;
+import com.shravan.jcode_intelligence.llm.PromptRouter;
+import com.shravan.jcode_intelligence.llm.PromptTemplateLoader;
 import com.shravan.jcode_intelligence.model.benchmark.*;
+import com.shravan.jcode_intelligence.graph.GraphEdgeKind;
+import com.shravan.jcode_intelligence.graph.GraphPath;
+import com.shravan.jcode_intelligence.graph.GraphPathStep;
 import com.shravan.jcode_intelligence.graph.GraphTraversalHit;
 import com.shravan.jcode_intelligence.graph.GraphNodeRecord;
 import com.shravan.jcode_intelligence.model.QueryIntent;
 import com.shravan.jcode_intelligence.model.StructuralQueryPlan;
+import com.shravan.jcode_intelligence.service.RetrievalConstants;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.junit.jupiter.api.Test;
 import org.springframework.ai.document.Document;
 import java.util.*;
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.*;
 
 class AblationEvidenceTest {
     private final RetrievalEvaluator evaluator = new RetrievalEvaluator();
@@ -123,5 +133,63 @@ private static Document declaration(String symbol) {
             assertTrue(obs.delivered().answerIds().isEmpty());
             assertEquals(5, obs.deliveredCharacters());
         }
+    }
+
+    @Test void promptBuilderRecordsRenderedContextCharsOnEmptyCandidates() {
+        var router = mock(PromptRouter.class);
+        var loader = mock(PromptTemplateLoader.class);
+        when(router.route(QueryIntent.CLASS)).thenReturn("class.st");
+        when(loader.getTemplate(anyString())).thenReturn("{{repository}} {{question}} {{context}}");
+        var builder = new PromptBuilder(router, loader,
+                mock(ArchitectureContextBuilder.class), new ArchitectureAnalyzer());
+
+        try (var scope = new EvaluationScope(new AblationRunOptions(1, 10, 50, false, false, null), 10, 500, 0)) {
+            scope.select(AblationArm.A9, 0.25);
+            scope.trace = new EvaluationScope.Trace();
+            var result = builder.buildBenchmarkPromptContext("q", List.of(), "repo", QueryIntent.CLASS, true);
+            assertTrue(result.suppliedDocuments().isEmpty());
+            assertTrue(scope.trace.renderedContextChars > 0);
+            assertTrue(result.promptText().contains("No relevant code chunks were found in the indexed repository."));
+        }
+
+        try (var tightScope = new EvaluationScope(new AblationRunOptions(1, 10, 50, false, false, null), 10, 10, 0)) {
+            tightScope.select(AblationArm.A9, 0.25);
+            tightScope.trace = new EvaluationScope.Trace();
+            tightScope.trace.renderedContextChars = 99;
+            var zeroResult = builder.buildBenchmarkPromptContext("q", List.of(), "repo", QueryIntent.CLASS, true);
+            assertEquals(0, tightScope.trace.renderedContextChars);
+            assertFalse(zeroResult.promptText().contains("No relevant code chunks were found"));
+        }
+    }
+
+    @Test void completePathSuccessRejectsDisconnectedStructuredPaths() {
+        var q = new BenchmarkQueryDefinition();
+        q.setRelevantChunks(List.of(judgment("Foo", EvidenceRole.ANCHOR), judgment("Bar", EvidenceRole.ANSWER)));
+        q.setExpectedEdges(List.of(
+                new ExpectedEdgeDefinition("Foo.run", "CALLS", "step"),
+                new ExpectedEdgeDefinition("step", "CALLS", "Bar.end")));
+
+        var disconnectedStep1 = new GraphPathStep("e1", GraphEdgeKind.CALLS, "OUTGOING", "DIRECT", 1, 0.9,
+                "nFoo", "nB1", "Foo.run", "Alpha.step");
+        var disconnectedStep2 = new GraphPathStep("e2", GraphEdgeKind.CALLS, "OUTGOING", "DIRECT", 1, 0.9,
+                "nB2", "nBar", "Beta.step", "Bar.end");
+        var disconnectedPath = GraphPath.of("nFoo", "EXPLICIT", 1.0, "gen",
+                List.of(disconnectedStep1, disconnectedStep2), 0.9, 0.85);
+        var docDisconnected = new Document("class Bar {}", Map.of(
+                "filePath", "Bar.java", "chunkId", "p.Bar::CLASS", "className", "Bar",
+                "elementName", "Bar", "type", "CLASS", "summarized", true,
+                RetrievalConstants.METADATA_GRAPH_PATHS, List.of(disconnectedPath)));
+        assertFalse(evaluator.scoreEvidence(q, List.of(docDisconnected), null).completePathSuccess());
+
+        var connectedStep2 = new GraphPathStep("e3", GraphEdgeKind.CALLS, "OUTGOING", "DIRECT", 1, 0.9,
+                "nB1", "nBar", "Alpha.step", "Bar.end");
+        var connectedPath = GraphPath.of("nFoo", "EXPLICIT", 1.0, "gen",
+                List.of(disconnectedStep1, connectedStep2), 0.9, 0.85);
+        var docConnected = new Document("class Bar {}", Map.of(
+                "filePath", "Bar.java", "chunkId", "p.Bar::CLASS", "className", "Bar",
+                "elementName", "Bar", "type", "CLASS", "summarized", true,
+                RetrievalConstants.METADATA_GRAPH_PATHS, List.of(connectedPath)));
+        assertTrue(evaluator.scoreEvidence(q, List.of(docConnected), null).completePathSuccess());
+        assertFalse(evaluator.scoreEvidence(q, List.of(docConnected), List.of(disconnectedStep1.toTriplet())).completePathSuccess());
     }
 }

@@ -108,7 +108,7 @@ public class AblationBenchmarkRunner {
             CodeGraphStore codeGraphStore,
             GenerationBenchmarkRunner generationBenchmarkRunner,
             LuceneGenerationStore luceneGenerationStore,
-            @org.springframework.beans.factory.annotation.Value("${astra.embedding.model:unknown}") String configuredEmbeddingModel,
+            @org.springframework.beans.factory.annotation.Value("${spring.ai.ollama.embedding.options.model:#{null}}") String configuredEmbeddingModel,
             RepositoryEnrichmentStateStore repositoryEnrichmentStateStore
     ) {
         this.retrievalService = Objects.requireNonNull(retrievalService, "retrievalService must not be null");
@@ -1172,8 +1172,8 @@ public class AblationBenchmarkRunner {
                     rc.getStrategy(),
                     rc.isCallSitesEnabled(),
                     rc.isGraphEnabled(),
-                    rc.getCallSitesEnabledOverride(),
-                    rc.getGraphEnabledOverride(),
+                    rc.getStoredCallSitesEnabledOverride(),
+                    rc.getStoredGraphEnabledOverride(),
                     rc.getGraphMaxHops(),
                     rc.getGraphMaxTier(),
                     rc.getGraphMinScoreThreshold(),

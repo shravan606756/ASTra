@@ -22,6 +22,7 @@ import com.shravan.jcode_intelligence.parser.IndexingStatisticsAccumulator;
 import com.shravan.jcode_intelligence.parser.JavaProjectParser;
 import com.shravan.jcode_intelligence.parser.PackageSummaryGenerator;
 import com.shravan.jcode_intelligence.parser.spi.ChunkBudgetEstimator;
+import com.shravan.jcode_intelligence.service.ArchitectureContextBuilder;
 import com.shravan.jcode_intelligence.service.BatchEmbeddingHelper;
 import com.shravan.jcode_intelligence.service.EmbeddingBatchContext;
 import com.shravan.jcode_intelligence.service.EmbeddingQueue;
@@ -154,6 +155,7 @@ public class StreamingIndexingService {
     private final MemoryClassificationConfig memoryClassificationConfig;
     private final LuceneGenerationStore luceneGenerationStore;
     private final RepositoryEnrichmentStateStore repositoryEnrichmentStateStore;
+    private final ArchitectureContextBuilder architectureContextBuilder;
     private final ThreadLocal<PendingOrigin> pendingOrigin = new ThreadLocal<>();
 
     private record PendingOrigin(
@@ -180,7 +182,8 @@ public class StreamingIndexingService {
             @Autowired(required = false) CallSiteExtractor callSiteExtractor,
             @Autowired(required = false) CallSiteIndexStore callSiteIndexStore,
             @Autowired(required = false) CodeGraphService codeGraphService,
-            @Autowired(required = false) RepositoryEnrichmentStateStore repositoryEnrichmentStateStore) {
+            @Autowired(required = false) RepositoryEnrichmentStateStore repositoryEnrichmentStateStore,
+            @Autowired(required = false) ArchitectureContextBuilder architectureContextBuilder) {
         this.parser = Objects.requireNonNull(parser, "parser must not be null");
         this.converter = Objects.requireNonNull(converter, "converter must not be null");
         this.budgetValidator = Objects.requireNonNull(budgetValidator, "budgetValidator must not be null");
@@ -195,6 +198,31 @@ public class StreamingIndexingService {
         this.memoryClassificationConfig = memoryClassificationConfig;
         this.luceneGenerationStore = luceneGenerationStore;
         this.repositoryEnrichmentStateStore = repositoryEnrichmentStateStore;
+        this.architectureContextBuilder = architectureContextBuilder;
+    }
+
+    public StreamingIndexingService(
+            JavaProjectParser parser,
+            DocumentConverter converter,
+            EmbeddingBudgetValidator budgetValidator,
+            PackageSummaryGenerator packageSummaryGenerator,
+            LargeRepoIndexingConfig largeRepoConfig,
+            ChunkingConfig chunkingConfig,
+            EmbeddingQueue embeddingQueue,
+            ObjectProvider<EmbeddingModel> embeddingModelProvider,
+            RepositoryManagementService repositoryManagementService,
+            BatchEmbeddingHelper batchEmbeddingHelper,
+            MemoryClassificationConfig memoryClassificationConfig,
+            LuceneGenerationStore luceneGenerationStore,
+            CallSiteExtractor callSiteExtractor,
+            CallSiteIndexStore callSiteIndexStore,
+            CodeGraphService codeGraphService,
+            RepositoryEnrichmentStateStore repositoryEnrichmentStateStore) {
+        this(parser, converter, budgetValidator, packageSummaryGenerator,
+                largeRepoConfig, chunkingConfig, embeddingQueue, embeddingModelProvider,
+                repositoryManagementService, batchEmbeddingHelper, memoryClassificationConfig,
+                luceneGenerationStore, callSiteExtractor, callSiteIndexStore, codeGraphService,
+                repositoryEnrichmentStateStore, null);
     }
 
     public StreamingIndexingService(
@@ -769,6 +797,9 @@ public class StreamingIndexingService {
 
             if (useStagedVectorWrites) {
                 int promoted = repositoryManagementService.promoteStagedVectors(repoId, stagedSparseGenId);
+                if (promoted > 0 && architectureContextBuilder != null) {
+                    architectureContextBuilder.invalidateChunkTypeStatsCache(repoId);
+                }
                 log.info("[STREAMING VECTOR PROMOTE] Promoted {} staged dense vector(s) for repository '{}' generation '{}'",
                         promoted, repoId, stagedSparseGenId);
             }
@@ -780,6 +811,9 @@ public class StreamingIndexingService {
                 if (!obsoleteVectorIds.isEmpty()) {
                     try {
                         int cleaned = repositoryManagementService.deleteVectorsByIds(obsoleteVectorIds);
+                        if (cleaned > 0 && architectureContextBuilder != null) {
+                            architectureContextBuilder.invalidateChunkTypeStatsCache(repoId);
+                        }
                         log.info("[STREAMING REINDEX CLEANUP] Cleaned up {} obsolete/stale dense vector(s) for re-indexed repository '{}'",
                                 cleaned, repoId);
                     } catch (Exception cleanEx) {

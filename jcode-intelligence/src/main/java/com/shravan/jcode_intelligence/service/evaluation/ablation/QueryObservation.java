@@ -8,6 +8,10 @@ import com.shravan.jcode_intelligence.llm.PromptContextResult;
 import org.springframework.ai.document.Document;
 import java.util.*;
 
+/**
+ * Per-query retrieval, ranking, prompt-delivery, latency, and memory telemetry captured during an
+ * {@link EvaluationScope} ablation run.
+ */
 public record QueryObservation(
         int returnedDepth, int requestedDepth, int rawPoolSize, int candidateCount, int candidateCap, int rerankPairCount, long rerankMs,
         int deliveredCharacters, int estimatedTokens, int contextCharacters, int estimatedContextTokens, int requestedHops, int requestedTier,
@@ -40,6 +44,10 @@ public record QueryObservation(
         return answers.isEmpty() ? null : answers.stream().filter(present::contains).count() / (double) answers.size();
     }
 
+    /**
+     * Aggregates stage-by-stage evidence scores, answer losses, planner match, timings, and heap
+     * telemetry for a single evaluated query execution.
+     */
     public static QueryObservation measure(RetrievalEvaluator evaluator, BenchmarkQueryDefinition query,
                                             RetrievalDiagnostics diag, List<Document> rankedDocs,
                                             PromptContextResult prompt, int tokens, EvaluationScope.Trace trace) {

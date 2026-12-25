@@ -401,7 +401,7 @@ public class BenchmarkDatasetProvider {
                 }
             }
         }
-        if (query.getAlternativeExpectedEdgePaths() != null && query.getExpectedEdges() != null) {
+        if (query.getExpectedEdges() != null) {
             for (var edge : query.getExpectedEdges()) {
                 require(edge != null && hasText(edge.sourceSymbol()) && hasText(edge.targetSymbol())
                         && hasText(edge.edgeKind()), context, "invalid primary edge");

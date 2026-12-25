@@ -380,22 +380,42 @@ public class ArchitectureContextBuilder {
         return stats;
     }
 
+    /**
+     * Invalidates cached chunk-type counts for {@code repositoryId} (and the cross-repository
+     * aggregate entry). When {@code repositoryId} is null or blank, clears the entire stats cache.
+     */
+    public void invalidateChunkTypeStatsCache(String repositoryId) {
+        if (repositoryId == null || repositoryId.isBlank()) {
+            chunkTypeStatsCache.clear();
+            return;
+        }
+        String normalized = repositoryId.trim();
+        synchronized (chunkTypeStatsCache) {
+            chunkTypeStatsCache.keySet().removeIf(k -> k.repoKey().equals(normalized) || k.repoKey().equals(ALL_REPOS_KEY));
+        }
+    }
+
     private CachedChunkTypeCounts getOrComputeChunkTypeCounts(String repositoryId) {
         String normalizedRepo = (repositoryId != null && !repositoryId.isBlank()) ? repositoryId.trim() : null;
         String repoKey = normalizedRepo != null ? normalizedRepo : ALL_REPOS_KEY;
         String activeGenerationId = resolveActiveSparseGenerationId(normalizedRepo);
         boolean pinned = activeGenerationId != null;
+        boolean promotionPending = hasPendingDensePromotion(normalizedRepo, activeGenerationId);
         String generationKey = pinned ? activeGenerationId : UNPINNED_GENERATION_KEY;
         StatsCacheKey key = new StatsCacheKey(repoKey, generationKey);
         long now = nanoTimeSupplier.getAsLong();
 
         synchronized (chunkTypeStatsCache) {
-            CachedChunkTypeCounts cached = chunkTypeStatsCache.get(key);
-            if (cached != null) {
-                if (cached.pinnedToGeneration() || (now - cached.cachedAtNanos() < unpinnedTtlNanos)) {
-                    return cached;
+            if (promotionPending) {
+                chunkTypeStatsCache.keySet().removeIf(k -> k.repoKey().equals(repoKey));
+            } else {
+                CachedChunkTypeCounts cached = chunkTypeStatsCache.get(key);
+                if (cached != null) {
+                    if (cached.pinnedToGeneration() || (now - cached.cachedAtNanos() < unpinnedTtlNanos)) {
+                        return cached;
+                    }
+                    chunkTypeStatsCache.remove(key);
                 }
-                chunkTypeStatsCache.remove(key);
             }
         }
 
@@ -428,12 +448,13 @@ public class ArchitectureContextBuilder {
                 ? queriedCounts.getOrDefault("PACKAGE", 0)
                 : fetchPackageCount(normalizedRepo);
         Map<String, Integer> immutableCounts = Collections.unmodifiableMap(new LinkedHashMap<>(queriedCounts));
+        boolean cacheable = querySucceeded && !promotionPending;
         CachedChunkTypeCounts computed = new CachedChunkTypeCounts(immutableCounts, packageCount, pinned, now);
 
-        if (querySucceeded) {
+        if (cacheable) {
             synchronized (chunkTypeStatsCache) {
-                // Keep only pinned generation entries when a repository has an active generation,
-                // evicting any stale unpinned or superseded generation entry for the same repoKey.
+                // Re-check pending status defensively before writing cache entry so we never freeze
+                // pre-promotion counts under the new generation ID.
                 if (pinned) {
                     chunkTypeStatsCache.keySet().removeIf(k -> k.repoKey().equals(repoKey) && !k.equals(key));
                 }
@@ -441,6 +462,34 @@ public class ArchitectureContextBuilder {
             }
         }
         return computed;
+    }
+
+    /**
+     * Checks whether staged dense-vector promotion is currently pending for {@code normalizedRepo}
+     * (and {@code activeGenerationId} when known) so stale pre-promotion counts are never cached.
+     */
+    private boolean hasPendingDensePromotion(String normalizedRepo, String activeGenerationId) {
+        if (jdbcTemplate == null || normalizedRepo == null) {
+            return false;
+        }
+        try {
+            List<Integer> rows;
+            if (activeGenerationId != null) {
+                rows = jdbcTemplate.query(
+                        "SELECT 1 FROM repository_dense_promotion_pending WHERE repository_id = ? AND generation_id = ? LIMIT 1",
+                        new Object[]{normalizedRepo, activeGenerationId},
+                        (rs, rowNum) -> 1);
+            } else {
+                rows = jdbcTemplate.query(
+                        "SELECT 1 FROM repository_dense_promotion_pending WHERE repository_id = ? LIMIT 1",
+                        new Object[]{normalizedRepo},
+                        (rs, rowNum) -> 1);
+            }
+            return rows != null && !rows.isEmpty();
+        } catch (Exception e) {
+            log.debug("Unable to check pending dense promotion for repo='{}': {}", normalizedRepo, e.getMessage());
+            return false;
+        }
     }
 
     private String resolveActiveSparseGenerationId(String normalizedRepo) {

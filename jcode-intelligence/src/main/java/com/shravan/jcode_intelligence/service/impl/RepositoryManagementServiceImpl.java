@@ -3,6 +3,7 @@ package com.shravan.jcode_intelligence.service.impl;
 import com.shravan.jcode_intelligence.config.EmbeddingQueueConfig;
 import com.shravan.jcode_intelligence.enrichment.RepositoryEnrichmentStateStore;
 import com.shravan.jcode_intelligence.graph.CodeGraphService;
+import com.shravan.jcode_intelligence.service.ArchitectureContextBuilder;
 import com.shravan.jcode_intelligence.sparse.store.CallSiteIndexStore;
 import com.shravan.jcode_intelligence.service.RepositoryConcurrencyManager;
 import com.shravan.jcode_intelligence.service.RepositoryManagementService;
@@ -36,6 +37,7 @@ public class RepositoryManagementServiceImpl implements RepositoryManagementServ
     private final CallSiteIndexStore callSiteIndexStore;
     private final CodeGraphService codeGraphService;
     private final RepositoryEnrichmentStateStore repositoryEnrichmentStateStore;
+    private final ArchitectureContextBuilder architectureContextBuilder;
     private final EmbeddingQueueConfig config;
     private final String targetTableName;
 
@@ -78,6 +80,17 @@ public class RepositoryManagementServiceImpl implements RepositoryManagementServ
         this(jdbcTemplate, concurrencyManager, luceneGenerationStore, config, callSiteIndexStore, codeGraphService, null);
     }
 
+    public RepositoryManagementServiceImpl(JdbcTemplate jdbcTemplate,
+            RepositoryConcurrencyManager concurrencyManager,
+            LuceneGenerationStore luceneGenerationStore,
+            EmbeddingQueueConfig config,
+            CallSiteIndexStore callSiteIndexStore,
+            CodeGraphService codeGraphService,
+            RepositoryEnrichmentStateStore repositoryEnrichmentStateStore) {
+        this(jdbcTemplate, concurrencyManager, luceneGenerationStore, config, callSiteIndexStore,
+                codeGraphService, repositoryEnrichmentStateStore, null);
+    }
+
     @Autowired
     public RepositoryManagementServiceImpl(JdbcTemplate jdbcTemplate,
             @Autowired(required = false) RepositoryConcurrencyManager concurrencyManager,
@@ -85,13 +98,15 @@ public class RepositoryManagementServiceImpl implements RepositoryManagementServ
             @Autowired(required = false) EmbeddingQueueConfig config,
             @Autowired(required = false) CallSiteIndexStore callSiteIndexStore,
             @Autowired(required = false) CodeGraphService codeGraphService,
-            @Autowired(required = false) RepositoryEnrichmentStateStore repositoryEnrichmentStateStore) {
+            @Autowired(required = false) RepositoryEnrichmentStateStore repositoryEnrichmentStateStore,
+            @Autowired(required = false) ArchitectureContextBuilder architectureContextBuilder) {
         this.jdbcTemplate = jdbcTemplate;
         this.concurrencyManager = concurrencyManager != null ? concurrencyManager : new RepositoryConcurrencyManager();
         this.luceneGenerationStore = luceneGenerationStore;
         this.callSiteIndexStore = callSiteIndexStore;
         this.codeGraphService = codeGraphService;
         this.repositoryEnrichmentStateStore = repositoryEnrichmentStateStore;
+        this.architectureContextBuilder = architectureContextBuilder;
         this.config = config != null ? config : new EmbeddingQueueConfig();
         this.targetTableName = this.config.getQualifiedTableName();
     }
@@ -513,13 +528,37 @@ public class RepositoryManagementServiceImpl implements RepositoryManagementServ
                 SELECT EXISTS(SELECT 1 FROM repository_dense_promotion_pending
                     WHERE repository_id = ? AND generation_id = ?)
                 """, Boolean.class, safeRepoId, safeGenId));
+        int deletedObsolete = 0;
         if (pending) {
-            jdbcTemplate.update("DELETE FROM " + targetTableName
+            deletedObsolete = jdbcTemplate.update("DELETE FROM " + targetTableName
                     + " WHERE metadata->>'repositoryId' = ? AND metadata->>'generationId' IS DISTINCT FROM ?",
                     safeRepoId, safeGenId);
             discardStagedVectors(safeRepoId, safeGenId);
         }
+        if (promoted > 0 || deletedObsolete > 0) {
+            invalidateArchitectureStatsCache(safeRepoId);
+        }
         return promoted;
+    }
+
+    /**
+     * Invalidates cached chunk-type statistics for {@code repositoryId} once the surrounding
+     * transaction commits (or immediately if no transaction synchronization is active).
+     */
+    private void invalidateArchitectureStatsCache(String repositoryId) {
+        if (architectureContextBuilder == null) {
+            return;
+        }
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    architectureContextBuilder.invalidateChunkTypeStatsCache(repositoryId);
+                }
+            });
+        } else {
+            architectureContextBuilder.invalidateChunkTypeStatsCache(repositoryId);
+        }
     }
 
     @Override

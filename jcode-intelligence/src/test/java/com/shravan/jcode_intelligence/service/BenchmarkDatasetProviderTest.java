@@ -510,6 +510,29 @@ class BenchmarkDatasetProviderTest {
         assertEquals(1, validIsolated.getSuite("legacy-unversioned").getQueries().size());
     }
 
+    @Test
+    void rejectsBlankPrimaryExpectedEdgesEvenWithoutAlternativePaths() {
+        BenchmarkSuite blankPrimary = v2Suite(List.of(validV2Annotation()));
+        blankPrimary.setVersion("2.1.0");
+        blankPrimary.getQueries().getFirst().setAlternativeExpectedEdgePaths(null);
+        blankPrimary.getQueries().getFirst().setExpectedEdges(List.of(
+                new ExpectedEdgeDefinition("  ", "CALLS", "Target.work")));
+        IllegalArgumentException blankSrcErr = assertThrows(IllegalArgumentException.class,
+                () -> provider.registerSuite(blankPrimary));
+        assertTrue(blankSrcErr.getMessage().contains("invalid primary edge"), blankSrcErr.getMessage());
+
+        blankPrimary.getQueries().getFirst().setExpectedEdges(List.of(
+                new ExpectedEdgeDefinition("Source.run", "CALLS", "")));
+        IllegalArgumentException blankTgtErr = assertThrows(IllegalArgumentException.class,
+                () -> provider.registerSuite(blankPrimary));
+        assertTrue(blankTgtErr.getMessage().contains("invalid primary edge"), blankTgtErr.getMessage());
+
+        blankPrimary.getQueries().getFirst().setExpectedEdges(List.of(
+                new ExpectedEdgeDefinition("Source.run", "CALLS", "Target.work")));
+        BenchmarkDatasetProvider isolated = new BenchmarkDatasetProvider(new ObjectMapper());
+        assertDoesNotThrow(() -> isolated.registerSuite(blankPrimary));
+    }
+
     private static BenchmarkQueryDefinition query(BenchmarkSuite suite, String id) {
         return suite.getQueries().stream().filter(q -> id.equals(q.getQueryId())).findFirst().orElseThrow();
     }

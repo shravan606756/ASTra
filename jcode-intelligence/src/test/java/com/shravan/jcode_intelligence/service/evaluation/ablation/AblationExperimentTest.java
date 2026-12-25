@@ -225,4 +225,69 @@ class AblationExperimentTest {
         assertEquals(75, report.at("/armResults/0/queryResults/0/observation/candidateCap").asInt());
         assertThrows(IllegalArgumentException.class, () -> AblationExperimentService.confined(directory, "../escape"));
     }
+
+    @Test void observationOnlyScopeForksCleanlyAndClosesThroughPropagate() throws Exception {
+        var options = new AblationRunOptions(1, 83, 50, false, false, null);
+        var defaults = EvaluationScope.mechanisms();
+        try (var scope = new EvaluationScope(options, 10, 5000, 0)) {
+            scope.threshold = 0.42;
+            scope.trace = new EvaluationScope.Trace();
+            var executor = java.util.concurrent.Executors.newSingleThreadExecutor();
+            try {
+                var workerSeen = java.util.concurrent.CompletableFuture.supplyAsync(
+                        EvaluationScope.propagate(() -> {
+                            var current = EvaluationScope.current();
+                            assertNotNull(current);
+                            assertNull(current.arm);
+                            assertEquals(defaults, EvaluationScope.mechanisms());
+                            assertEquals(0.42, current.threshold, 1e-9);
+                            assertSame(scope.trace, EvaluationScope.trace());
+                            return EvaluationScope.mechanisms();
+                        }), executor).join();
+                assertEquals(defaults, workerSeen);
+                assertNull(java.util.concurrent.CompletableFuture.supplyAsync(EvaluationScope::current, executor).join(),
+                        "Worker thread scope must close cleanly after propagate()");
+            } finally {
+                executor.shutdownNow();
+            }
+        }
+        assertNull(EvaluationScope.current());
+    }
+
+    @Test void ablationRunnerReadsActiveOllamaPropertyAndFallsBackWhenUnconfigured() throws Exception {
+        var autowiredCtor = Arrays.stream(AblationBenchmarkRunner.class.getDeclaredConstructors())
+                .filter(c -> c.isAnnotationPresent(org.springframework.beans.factory.annotation.Autowired.class))
+                .findFirst().orElseThrow();
+        var valueAnnotation = Arrays.stream(autowiredCtor.getParameterAnnotations())
+                .flatMap(Arrays::stream)
+                .filter(org.springframework.beans.factory.annotation.Value.class::isInstance)
+                .map(org.springframework.beans.factory.annotation.Value.class::cast)
+                .filter(v -> v.value().contains("embedding"))
+                .findFirst().orElseThrow();
+        assertTrue(valueAnnotation.value().contains("spring.ai.ollama.embedding.options.model"),
+                valueAnnotation.value());
+        assertFalse(valueAnnotation.value().contains("unknown"), valueAnnotation.value());
+
+        var service = mock(RetrievalService.class);
+        when(service.retrieveWithDiagnostics(anyString(), eq(75), eq(50), eq("sample"),
+                eq(ChatMode.AUTO), any(RetrievalStrategy.class), eq("heuristic")))
+                .thenReturn(new RetrievalService.RetrievalDiagnostics(List.of(), List.of(), Map.of(),
+                        QueryIntent.CLASS, RetrievalStrategy.HYBRID, "heuristic", 10, 5, 5));
+        var builder = mock(PromptBuilder.class);
+        when(builder.buildBenchmarkPromptContext(anyString(), anyList(), eq("sample"), any(), eq(true)))
+                .thenReturn(new PromptContextResult("context", List.of(), List.of()));
+        var runner = new AblationBenchmarkRunner(service, new RetrievalEvaluator(), builder,
+                new RetrievalConfig(), new IntentRetrievalConfig(), null, null, null, null, null);
+        var suite = new BenchmarkSuite();
+        suite.setSuiteName("unit");
+        var q = new BenchmarkQueryDefinition();
+        q.setQueryId("fixture");
+        q.setQuery("fixture");
+        suite.setQueries(List.of(q));
+        var inv = new ArmInvariantConfig("sample", "digest", "heuristic", 50, 10, 10000, 0,
+                null, null, "custom-embed-model", null, null, WarmColdState.COLD, 0, 0, false);
+        var report = runner.runArms(suite, List.of(AblationArm.A4), inv,
+                new AblationRunOptions(1, 1, 75, true, false, null));
+        assertEquals("custom-embed-model", report.armResults().getFirst().pinnedMetadata().embeddingModel());
+    }
 }

@@ -34,6 +34,8 @@ import java.util.Map;
  */
 public class ApiClient {
 
+    private static final Duration DEFAULT_ABLATION_TIMEOUT = Duration.ofMinutes(30);
+
     private final String baseUrl;
     private final HttpClient httpClient;
     private final Gson gson;
@@ -42,16 +44,28 @@ public class ApiClient {
     private final Duration benchmarkTimeout;
     private final Duration generationBenchmarkTimeout;
     private final Duration enrichTimeout;
+    private final Duration ablationTimeout;
 
     public ApiClient(String baseUrl) {
-        this(baseUrl, Duration.ofSeconds(30), Duration.ofMinutes(25), Duration.ofMinutes(10), Duration.ofMinutes(30), Duration.ofMinutes(25));
+        this(baseUrl, Duration.ofSeconds(30), Duration.ofMinutes(25), Duration.ofMinutes(10),
+                Duration.ofMinutes(30), Duration.ofMinutes(25), DEFAULT_ABLATION_TIMEOUT);
     }
 
     public ApiClient(String baseUrl, Duration requestTimeout, Duration indexTimeout, Duration benchmarkTimeout, Duration generationBenchmarkTimeout) {
-        this(baseUrl, requestTimeout, indexTimeout, benchmarkTimeout, generationBenchmarkTimeout, Duration.ofMinutes(25));
+        this(baseUrl, requestTimeout, indexTimeout, benchmarkTimeout, generationBenchmarkTimeout,
+                Duration.ofMinutes(25), DEFAULT_ABLATION_TIMEOUT);
     }
 
     public ApiClient(String baseUrl, Duration requestTimeout, Duration indexTimeout, Duration benchmarkTimeout, Duration generationBenchmarkTimeout, Duration enrichTimeout) {
+        this(baseUrl, requestTimeout, indexTimeout, benchmarkTimeout, generationBenchmarkTimeout,
+                enrichTimeout, DEFAULT_ABLATION_TIMEOUT);
+    }
+
+    /**
+     * Constructs an API client with explicit per-endpoint HTTP timeouts.
+     */
+    public ApiClient(String baseUrl, Duration requestTimeout, Duration indexTimeout, Duration benchmarkTimeout,
+                     Duration generationBenchmarkTimeout, Duration enrichTimeout, Duration ablationTimeout) {
         this.baseUrl = baseUrl.replaceAll("/$", "");
         this.httpClient = HttpClient.newBuilder()
                 .connectTimeout(Duration.ofSeconds(5))
@@ -62,10 +76,18 @@ public class ApiClient {
         this.benchmarkTimeout = (benchmarkTimeout != null) ? benchmarkTimeout : Duration.ofMinutes(10);
         this.generationBenchmarkTimeout = (generationBenchmarkTimeout != null) ? generationBenchmarkTimeout : Duration.ofMinutes(30);
         this.enrichTimeout = (enrichTimeout != null) ? enrichTimeout : Duration.ofMinutes(25);
+        this.ablationTimeout = (ablationTimeout != null) ? ablationTimeout : DEFAULT_ABLATION_TIMEOUT;
     }
 
     public Duration getEnrichTimeout() {
         return enrichTimeout;
+    }
+
+    /**
+     * Returns the HTTP request timeout used for synchronous ablation comparison calls.
+     */
+    public Duration getAblationTimeout() {
+        return ablationTimeout;
     }
 
     /**
@@ -221,6 +243,11 @@ public class ApiClient {
         return summaries.getOrDefault(export, List.of());
     }
 
+    /**
+     * Submits a synchronous multi-arm ablation comparison request using {@link #ablationTimeout}.
+     *
+     * @throws ApiException if suite upload fails or the backend returns an error
+     */
     public AblationComparison compareAblation(AblationRequest request) {
         String upload = null;
         if (request.datasetPath() != null) {
@@ -236,7 +263,7 @@ public class ApiClient {
             }
         }
         return post("/api/v1/benchmark/ablation/compare", new ComparisonRequest(request, upload),
-                AblationComparison.class, benchmarkTimeout);
+                AblationComparison.class, ablationTimeout);
     }
 
 

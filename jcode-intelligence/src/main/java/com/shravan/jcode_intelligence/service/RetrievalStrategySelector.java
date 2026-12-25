@@ -1205,10 +1205,10 @@ public class RetrievalStrategySelector {
 
             case HYBRID -> {
                 final Boolean callerGraphOverride = (retrievalConfig != null)
-                        ? retrievalConfig.getGraphEnabledOverride()
+                        ? retrievalConfig.getStoredGraphEnabledOverride()
                         : null;
                 final Boolean callerCallSitesOverride = (retrievalConfig != null)
-                        ? retrievalConfig.getCallSitesEnabledOverride()
+                        ? retrievalConfig.getStoredCallSitesEnabledOverride()
                         : null;
                 final RetrievalConfig.HeuristicRankingMode callerRankingModeOverride = (retrievalConfig != null)
                         ? retrievalConfig.getHeuristicRankingModeOverride()
@@ -1235,10 +1235,10 @@ public class RetrievalStrategySelector {
                 var evaluation = EvaluationScope.snapshot();
                 yield denseFuture.thenCombine(sparseFuture, (denseRes, sparseRes) -> {
                     Boolean previousWorkerOverride = (retrievalConfig != null)
-                            ? retrievalConfig.getGraphEnabledOverride()
+                            ? retrievalConfig.getStoredGraphEnabledOverride()
                             : null;
                     Boolean previousWorkerCallSitesOverride = (retrievalConfig != null)
-                            ? retrievalConfig.getCallSitesEnabledOverride()
+                            ? retrievalConfig.getStoredCallSitesEnabledOverride()
                             : null;
                     RetrievalConfig.HeuristicRankingMode previousWorkerRankingMode = (retrievalConfig != null)
                             ? retrievalConfig.getHeuristicRankingModeOverride()
@@ -1737,10 +1737,10 @@ public class RetrievalStrategySelector {
 
         final boolean allowCallSiteLookup = shouldLookupCallSitesForPlan(graphRequest.plan(), graphRequest.policy());
         final Boolean callerCallSitesOverride = (retrievalConfig != null)
-                ? retrievalConfig.getCallSitesEnabledOverride()
+                ? retrievalConfig.getStoredCallSitesEnabledOverride()
                 : null;
         final Boolean callerGraphOverride = (retrievalConfig != null)
-                ? retrievalConfig.getGraphEnabledOverride()
+                ? retrievalConfig.getStoredGraphEnabledOverride()
                 : null;
         final RetrievalConfig.HeuristicRankingMode callerRankingMode = (retrievalConfig != null)
                 ? retrievalConfig.getHeuristicRankingModeOverride()
@@ -1749,10 +1749,10 @@ public class RetrievalStrategySelector {
                 ? CompletableFuture.supplyAsync(EvaluationScope.propagate(
                         () -> {
                             Boolean prevCallSitesOverride = (retrievalConfig != null)
-                                    ? retrievalConfig.getCallSitesEnabledOverride()
+                                    ? retrievalConfig.getStoredCallSitesEnabledOverride()
                                     : null;
                             Boolean prevGraphOverride = (retrievalConfig != null)
-                                    ? retrievalConfig.getGraphEnabledOverride()
+                                    ? retrievalConfig.getStoredGraphEnabledOverride()
                                     : null;
                             RetrievalConfig.HeuristicRankingMode prevRankingMode = (retrievalConfig != null)
                                     ? retrievalConfig.getHeuristicRankingModeOverride()

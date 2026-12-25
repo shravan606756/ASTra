@@ -268,8 +268,8 @@ public class RetrievalBenchmark {
         }
 
         long startTime = System.currentTimeMillis();
-        Boolean previousGraphOverride = (retrievalConfig != null) ? retrievalConfig.getGraphEnabledOverride() : null;
-        Boolean previousCallSitesOverride = (retrievalConfig != null) ? retrievalConfig.getCallSitesEnabledOverride() : null;
+        Boolean previousGraphOverride = (retrievalConfig != null) ? retrievalConfig.getStoredGraphEnabledOverride() : null;
+        Boolean previousCallSitesOverride = (retrievalConfig != null) ? retrievalConfig.getStoredCallSitesEnabledOverride() : null;
         HeuristicRankingMode previousRankingModeOverride =
                 (retrievalConfig != null) ? retrievalConfig.getHeuristicRankingModeOverride() : null;
         boolean forceNoGraphForSingleBranch =

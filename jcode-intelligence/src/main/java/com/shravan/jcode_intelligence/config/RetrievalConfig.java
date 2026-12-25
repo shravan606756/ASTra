@@ -593,6 +593,11 @@ public class RetrievalConfig {
         return graphEnabledThreadOverride.get();
     }
 
+    /** Returns the raw thread-local graph override without reading an active {@link EvaluationScope} arm. */
+    public Boolean getStoredGraphEnabledOverride() {
+        return graphEnabledThreadOverride.get();
+    }
+
     public void setGraphEnabledOverride(Boolean override) {
         if (override == null) {
             graphEnabledThreadOverride.remove();
@@ -619,6 +624,11 @@ public class RetrievalConfig {
     public Boolean getCallSitesEnabledOverride() {
         var evaluation = EvaluationScope.current();
         if (evaluation != null && evaluation.arm != null) return evaluation.arm.isCallSitesEnabled();
+        return callSitesEnabledThreadOverride.get();
+    }
+
+    /** Returns the raw thread-local call-sites override without reading an active {@link EvaluationScope} arm. */
+    public Boolean getStoredCallSitesEnabledOverride() {
         return callSitesEnabledThreadOverride.get();
     }
 

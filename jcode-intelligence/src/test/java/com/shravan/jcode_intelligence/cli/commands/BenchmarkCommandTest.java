@@ -1387,4 +1387,68 @@ class BenchmarkCommandTest {
             System.setOut(origOut);
         }
     }
+
+    @Test
+    @DisplayName("ApiClient uses separate configurable timeout for compareAblation while preserving benchmarkTimeout")
+    void testApiClientSeparateAblationTimeout() throws Exception {
+        com.sun.net.httpserver.HttpServer server = com.sun.net.httpserver.HttpServer.create(
+                new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        try {
+            server.createContext("/api/v1/benchmark/run", exchange -> {
+                try {
+                    Thread.sleep(250);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                byte[] resp = "{}".getBytes(StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().set("Content-Type", "application/json");
+                exchange.sendResponseHeaders(200, resp.length);
+                try (var os = exchange.getResponseBody()) {
+                    os.write(resp);
+                }
+            });
+            server.createContext("/api/v1/benchmark/ablation/compare", exchange -> {
+                try {
+                    Thread.sleep(250);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                byte[] resp = "{\"export\":{\"directory\":\"runs/ablation\",\"executionOrder\":0,\"files\":0},\"rows\":[]}"
+                        .getBytes(StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().set("Content-Type", "application/json");
+                exchange.sendResponseHeaders(200, resp.length);
+                try (var os = exchange.getResponseBody()) {
+                    os.write(resp);
+                }
+            });
+            server.start();
+
+            String baseUrl = "http://127.0.0.1:" + server.getAddress().getPort();
+            ApiClient defaultClient = new ApiClient(baseUrl);
+            assertEquals(java.time.Duration.ofMinutes(30), defaultClient.getAblationTimeout());
+
+            ApiClient client = new ApiClient(
+                    baseUrl,
+                    java.time.Duration.ofSeconds(5),
+                    java.time.Duration.ofMinutes(25),
+                    java.time.Duration.ofMillis(80),
+                    java.time.Duration.ofMinutes(30),
+                    java.time.Duration.ofMinutes(25),
+                    java.time.Duration.ofSeconds(5));
+            assertEquals(java.time.Duration.ofSeconds(5), client.getAblationTimeout());
+
+            BenchmarkRequest benchReq = new BenchmarkRequest("repo", "javaparser-graph-rag", 5, "HYBRID_RRF", false);
+            ApiException timeoutEx = assertThrows(ApiException.class, () -> client.runBenchmark(benchReq));
+            assertTrue(timeoutEx.getMessage().contains("timed out"), timeoutEx.getMessage());
+
+            var ablationReq = new com.shravan.jcode_intelligence.service.evaluation.ablation.AblationRequest(
+                    "repo", "unit", null, "A6,A9", null, 1, 1L, null, null, null, null, null, null, null, null);
+            var ablationResp = client.compareAblation(ablationReq);
+            assertNotNull(ablationResp);
+            assertNotNull(ablationResp.export());
+            assertEquals("runs/ablation", ablationResp.export().directory());
+        } finally {
+            server.stop(0);
+        }
+    }
 }

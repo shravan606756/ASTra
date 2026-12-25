@@ -5,6 +5,8 @@ import com.shravan.jcode_intelligence.dto.response.CutoffMetricsDTO;
 import com.shravan.jcode_intelligence.dto.response.QueryBenchmarkResultDTO;
 import com.shravan.jcode_intelligence.dto.response.QueryBenchmarkResultDTO.QueryQualityMetricsDTO;
 import com.shravan.jcode_intelligence.dto.response.QueryBenchmarkResultDTO.RetrievedChunkDTO;
+import com.shravan.jcode_intelligence.graph.GraphPath;
+import com.shravan.jcode_intelligence.graph.GraphPathStep;
 import com.shravan.jcode_intelligence.model.benchmark.BenchmarkQueryDefinition;
 import com.shravan.jcode_intelligence.model.benchmark.ExpectedEdgeDefinition;
 import com.shravan.jcode_intelligence.model.benchmark.EvidenceRole;
@@ -517,8 +519,7 @@ public class RetrievalEvaluator {
                 && query.getExpectedEdges().stream().noneMatch(Objects::isNull)) paths.add(query.getExpectedEdges());
         if (query.getAlternativeExpectedEdgePaths() != null) paths.addAll(query.getAlternativeExpectedEdgePaths());
         List<String> triples = renderedTriplets == null ? extractPredictedTriplets(shown, null) : renderedTriplets;
-        Boolean success = paths.isEmpty() ? null : paths.stream().anyMatch(path ->
-                !path.isEmpty() && path.stream().allMatch(edge -> triples.stream().anyMatch(edge::matchesTriplet)));
+        Boolean success = evaluateCompletePathSuccess(paths, shown, renderedTriplets, triples);
         // Compare precision/recall to the best matching valid path (F1, then original order).
         Double precision = null;
         Double recall = null;
@@ -536,6 +537,157 @@ public class RetrievalEvaluator {
             }
         }
         return new EvidenceScore(evidence, answers, coverage, success, precision, recall);
+    }
+
+    private record PredictedEdge(
+            String key,
+            String triplet,
+            String sourceNodeId,
+            String targetNodeId,
+            String sourceEndpoint,
+            String targetEndpoint
+    ) {}
+
+    /**
+     * Evaluates whether at least one expected path is satisfied by a connected chain of predicted
+     * edges, preferring structured {@link GraphPath} steps from retrieved documents (filtered by
+     * {@code renderedTriplets} when present) and falling back to parsed triplet strings.
+     */
+    private static Boolean evaluateCompletePathSuccess(List<List<ExpectedEdgeDefinition>> paths,
+                                                       List<Document> shown,
+                                                       List<String> renderedTriplets,
+                                                       List<String> triples) {
+        if (paths == null || paths.isEmpty()) {
+            return null;
+        }
+        Set<String> renderedFilter = null;
+        if (renderedTriplets != null) {
+            renderedFilter = new HashSet<>();
+            for (String t : renderedTriplets) {
+                if (t != null && !t.isBlank()) {
+                    renderedFilter.add(t.trim());
+                }
+            }
+        }
+        Map<String, PredictedEdge> structured = new LinkedHashMap<>();
+        boolean hasStructuredPaths = false;
+        if (shown != null) {
+            for (Document doc : shown) {
+                if (doc == null || doc.getMetadata() == null) {
+                    continue;
+                }
+                List<GraphPath> graphPaths = GraphEvidenceMerger.extractPaths(doc.getMetadata());
+                if (!graphPaths.isEmpty()) {
+                    hasStructuredPaths = true;
+                }
+                for (GraphPath gp : graphPaths) {
+                    for (GraphPathStep step : gp.steps()) {
+                        String triplet = step.toTriplet();
+                        if (renderedFilter != null && !renderedFilter.contains(triplet.trim())) {
+                            continue;
+                        }
+                        String sourceEndpoint = firstNonBlank(step.sourceBinding(), step.sourceLabel());
+                        String targetEndpoint = firstNonBlank(step.targetBinding(), step.targetLabel());
+                        String key = step.edgeId() + "|" + step.sourceNodeId() + "|" + step.targetNodeId() + "|" + triplet;
+                        structured.putIfAbsent(key, new PredictedEdge(
+                                key,
+                                triplet,
+                                step.sourceNodeId(),
+                                step.targetNodeId(),
+                                sourceEndpoint,
+                                targetEndpoint
+                        ));
+                    }
+                }
+            }
+        }
+        List<PredictedEdge> predictedEdges;
+        if (hasStructuredPaths) {
+            predictedEdges = List.copyOf(structured.values());
+        } else {
+            List<PredictedEdge> parsedTriplets = new ArrayList<>();
+            if (triples != null) {
+                for (String t : triples) {
+                    ExpectedEdgeDefinition parsed = ExpectedEdgeDefinition.parseTriplet(t);
+                    if (parsed != null) {
+                        parsedTriplets.add(new PredictedEdge(
+                                t, t, "", "", parsed.sourceSymbol(), parsed.targetSymbol()));
+                    }
+                }
+            }
+            predictedEdges = parsedTriplets;
+        }
+        if (predictedEdges.isEmpty()) {
+            return false;
+        }
+        return paths.stream().anyMatch(path ->
+                path != null && !path.isEmpty() && matchesConnectedChain(path, 0, null, predictedEdges, new boolean[predictedEdges.size()]));
+    }
+
+    /**
+     * Verifies recursively that consecutive predicted edges matching {@code expectedPath} connect at
+     * identical endpoints without reusing the same edge entry.
+     */
+    private static boolean matchesConnectedChain(List<ExpectedEdgeDefinition> expectedPath,
+                                                 int index,
+                                                 PredictedEdge previous,
+                                                 List<PredictedEdge> predictedEdges,
+                                                 boolean[] used) {
+        if (index == expectedPath.size()) {
+            return true;
+        }
+        ExpectedEdgeDefinition expected = expectedPath.get(index);
+        if (expected == null) {
+            return false;
+        }
+        for (int i = 0; i < predictedEdges.size(); i++) {
+            if (used[i]) {
+                continue;
+            }
+            PredictedEdge candidate = predictedEdges.get(i);
+            if (!expected.matchesTriplet(candidate.triplet())) {
+                continue;
+            }
+            if (previous != null && !consecutiveEndpointsMatch(previous, candidate)) {
+                continue;
+            }
+            used[i] = true;
+            if (matchesConnectedChain(expectedPath, index + 1, candidate, predictedEdges, used)) {
+                return true;
+            }
+            used[i] = false;
+        }
+        return false;
+    }
+
+    /**
+     * Compares the target endpoint of {@code previous} and the source endpoint of {@code next},
+     * preferring graph node IDs when both are non-blank and otherwise requiring exact normalized
+     * binding/label equality.
+     */
+    private static boolean consecutiveEndpointsMatch(PredictedEdge previous, PredictedEdge next) {
+        String prevNode = previous.targetNodeId();
+        String nextNode = next.sourceNodeId();
+        if (prevNode != null && !prevNode.isBlank() && nextNode != null && !nextNode.isBlank()) {
+            return prevNode.trim().equals(nextNode.trim());
+        }
+        String prevSymbol = normalizeEndpoint(previous.targetEndpoint());
+        String nextSymbol = normalizeEndpoint(next.sourceEndpoint());
+        return !prevSymbol.isEmpty() && prevSymbol.equals(nextSymbol);
+    }
+
+    private static String normalizeEndpoint(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return "";
+        }
+        return raw.trim().replace('#', '.').replaceAll("\\s+", "").toLowerCase(Locale.ROOT);
+    }
+
+    private static String firstNonBlank(String primary, String fallback) {
+        if (primary != null && !primary.isBlank()) {
+            return primary;
+        }
+        return fallback != null ? fallback : "";
     }
 
     static List<String> extractPredictedTriplets(List<Document> docs, List<String> renderedTriplets) {

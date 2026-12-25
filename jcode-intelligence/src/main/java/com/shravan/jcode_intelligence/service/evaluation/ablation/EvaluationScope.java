@@ -88,9 +88,17 @@ public final class EvaluationScope implements AutoCloseable {
     /** Snapshot the request before asynchronous completion, including exceptional timeouts. */
     public record Snapshot(AblationRunOptions options, int docs, int chars, int reserve,
                            AblationArm arm, double threshold, Trace trace) {
+        /**
+         * Forks a worker {@link EvaluationScope} from this snapshot, preserving {@code null} arm
+         * and default mechanisms for observation-only scopes.
+         */
         public EvaluationScope fork() {
             var worker = new EvaluationScope(options, docs, chars, reserve);
-            worker.select(arm, threshold);
+            if (arm != null) {
+                worker.select(arm, threshold);
+            } else {
+                worker.threshold = threshold;
+            }
             worker.trace = trace;
             return worker;
         }
@@ -102,6 +110,10 @@ public final class EvaluationScope implements AutoCloseable {
                 scope.arm, scope.threshold, scope.trace);
     }
 
+    /**
+     * Wraps {@code work} so it executes under a forked snapshot of the caller's {@link EvaluationScope}
+     * and closes the worker scope cleanly on completion.
+     */
     public static <T> Supplier<T> propagate(Supplier<T> work) {
         var caller = snapshot();
         if (caller == null) return work;

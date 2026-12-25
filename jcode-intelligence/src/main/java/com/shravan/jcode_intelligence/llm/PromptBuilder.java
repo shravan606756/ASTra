@@ -442,6 +442,9 @@ public class PromptBuilder {
                     .replace("{{repository}}", fallbackRepoId)
                     .replace("{{question}}", query != null ? query : "")
                     .replace("{{context}}", emptyCtx);
+            if (EvaluationScope.trace() != null) {
+                EvaluationScope.trace().renderedContextChars = emptyCtx.length();
+            }
             return new PromptContextResult(promptText, List.of(), List.copyOf(candidates));
         }
 

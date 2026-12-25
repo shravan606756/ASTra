@@ -967,6 +967,55 @@ class RetrievalEvaluatorTest {
     }
 
     @Test
+    void completePathSuccessRequiresConsecutiveEndpointIdentityAcrossTripletsAndStructuredPaths() {
+        BenchmarkQueryDefinition query = new BenchmarkQueryDefinition();
+        query.setRelevantChunks(List.of(v2("src/Foo.java", "p.Foo", "Foo", "CLASS", null, "DECLARATION")));
+        query.setExpectedEdges(List.of(
+                new ExpectedEdgeDefinition("Foo.run", "CALLS", "step"),
+                new ExpectedEdgeDefinition("step", "CALLS", "Bar.end")));
+
+        Document doc = declaration("src/Foo.java", "p.Foo", "Foo", "CLASS");
+
+        // Independent triplet matching would pass suffix check ("step" matches both Alpha.step and Beta.step),
+        // but the chain is disconnected because Alpha.step != Beta.step.
+        var disconnectedTriplets = evaluator.scoreEvidence(query, List.of(doc),
+                List.of("p.Foo.run -[CALLS]-> p.Alpha.step", "p.Beta.step -[CALLS]-> p.Bar.end"));
+        assertFalse(disconnectedTriplets.completePathSuccess());
+
+        // Same canonical endpoint (Alpha.step == Alpha.step) connects the chain cleanly.
+        var connectedTriplets = evaluator.scoreEvidence(query, List.of(doc),
+                List.of("p.Foo.run -[CALLS]-> p.Alpha.step", "p.Alpha.step -[CALLS]-> p.Bar.end"));
+        assertTrue(connectedTriplets.completePathSuccess());
+
+        // Structured GraphPathSteps with identical human labels but distinct targetNodeId vs sourceNodeId must fail.
+        var s1 = new com.shravan.jcode_intelligence.graph.GraphPathStep(
+                "e1", com.shravan.jcode_intelligence.graph.GraphEdgeKind.CALLS, "OUTGOING", "DIRECT", 1, 0.9,
+                "nFoo", "nB1", "Foo.run", "Helper.step");
+        var s2MismatchNode = new com.shravan.jcode_intelligence.graph.GraphPathStep(
+                "e2", com.shravan.jcode_intelligence.graph.GraphEdgeKind.CALLS, "OUTGOING", "DIRECT", 1, 0.9,
+                "nB2", "nBar", "Helper.step", "Bar.end");
+        var disconnectedGraphDoc = new Document("class Foo {}", Map.of(
+                "filePath", "src/Foo.java", "chunkId", "p.Foo::CLASS", "className", "Foo",
+                "elementName", "Foo", "type", "CLASS", "summarized", true,
+                RetrievalConstants.METADATA_GRAPH_PATHS, List.of(
+                        com.shravan.jcode_intelligence.graph.GraphPath.of("nFoo", "EXPLICIT", 1.0, "g1",
+                                List.of(s1, s2MismatchNode), 0.9, 0.85))));
+        assertFalse(evaluator.scoreEvidence(query, List.of(disconnectedGraphDoc), null).completePathSuccess());
+
+        // INCOMING traversal stores steps from target back to caller; matching consecutive targetNodeId -> sourceNodeId still succeeds.
+        var s2SameNode = new com.shravan.jcode_intelligence.graph.GraphPathStep(
+                "e3", com.shravan.jcode_intelligence.graph.GraphEdgeKind.CALLS, "INCOMING", "DIRECT", 1, 0.9,
+                "nB1", "nBar", "Helper.step", "Bar.end");
+        var incomingOrderDoc = new Document("class Foo {}", Map.of(
+                "filePath", "src/Foo.java", "chunkId", "p.Foo::CLASS", "className", "Foo",
+                "elementName", "Foo", "type", "CLASS", "summarized", true,
+                RetrievalConstants.METADATA_GRAPH_PATHS, List.of(
+                        com.shravan.jcode_intelligence.graph.GraphPath.of("nBar", "EXPLICIT", 1.0, "g1",
+                                List.of(s2SameNode, s1), 0.9, 0.85))));
+        assertTrue(evaluator.scoreEvidence(query, List.of(incomingOrderDoc), null).completePathSuccess());
+    }
+
+    @Test
     void legacyEdgeMetricsStillUseExpectedEdgeDefinitions() {
         Document doc = createDocument("src/Outer.java", "Outer", "work");
         var expected = List.of(new ExpectedEdgeDefinition("Outer.work", "CALLS", "Helper.run"));

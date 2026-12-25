@@ -61,8 +61,10 @@ class JavaParserCrossEncoderCalibrationTest {
         System.out.printf("  Available Processors (vCPUs): %d%n", cpus);
         System.out.printf("  JVM: %s (%s)%n", jvmVersion, System.getProperty("java.vm.name"));
         System.out.printf("  Max Heap (-Xmx): %d MB%n", maxHeapMb);
-        System.out.println("Repository: javaparser (pinned commit: d8c5f6e80b435b6dfaa79148db9d6d34bbf37c68, tag: javaparser-parent-3.28.2)");
-        System.out.println("Suite: javaparser-graph-rag (30 curated ground-truth queries, topK=5)");
+        System.out.println("Repository: " + (suite.getDefaultRepositoryId() != null ? suite.getDefaultRepositoryId() : "javaparser")
+                + " (suite sourceRevision: " + suite.getSourceRevision() + ", synthetic in-memory corpus)");
+        System.out.println("Suite: " + suite.getSuiteName() + " (" + suite.getQueries().size()
+                + " curated ground-truth queries, topK=5; synthetic corpus built from suite annotations)");
         System.out.println("Candidate Limits Evaluated: N = 10, 20, 30 (fetching at least 30 candidates)");
         System.out.println("Primary Candidate Model: ms-marco-MiniLM-L-6-v2 (ONNX)");
         System.out.println("Optional Comparison Model: bge-reranker-base (ONNX)");

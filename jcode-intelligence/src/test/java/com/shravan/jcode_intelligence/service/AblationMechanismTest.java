@@ -4,6 +4,11 @@ import com.shravan.jcode_intelligence.graph.*;
 import com.shravan.jcode_intelligence.model.*;
 import com.shravan.jcode_intelligence.service.evaluation.ablation.*;
 import com.shravan.jcode_intelligence.config.IntentRetrievalConfig;
+import com.shravan.jcode_intelligence.config.RetrievalConfig;
+import com.shravan.jcode_intelligence.sparse.store.CallSiteIndexStore;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.springframework.ai.vectorstore.VectorStore;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.junit.jupiter.api.Test;
 
 import java.util.*;
@@ -66,5 +71,53 @@ class AblationMechanismTest {
             assertEquals(original - 0.14, reranker.structuredScore(0.1, assessment, 0.0), 1e-9);
         }
         assertEquals(original, reranker.structuredScore(0.1, assessment, 0.0));
+    }
+
+    @Test void asyncStrategyExecutionRestoresStoredOverridesWithoutLeakingArmFlags() throws Exception {
+        var rc = new RetrievalConfig();
+        rc.setGraphEnabled(true);
+        rc.setCallSitesEnabled(false);
+        var executor = java.util.concurrent.Executors.newSingleThreadExecutor();
+        try {
+            var selector = new RetrievalStrategySelector(
+                    mock(VectorStore.class),
+                    mock(JdbcTemplate.class),
+                    new SymbolExtractor(),
+                    new IntentRetrievalConfig(),
+                    mock(ArchitectureContextBuilder.class),
+                    new ObjectMapper(),
+                    executor,
+                    null,
+                    null,
+                    rc,
+                    null,
+                    null,
+                    mock(CallSiteIndexStore.class),
+                    null,
+                    null
+            );
+
+            try (var scope = scope(AblationArm.A6)) {
+                var docs = selector.fetchCandidatesAsync(
+                        "Who calls Parser.parse()?", 5, "repo", RetrievalStrategy.HYBRID, QueryIntent.RELATIONSHIP).join();
+                assertNotNull(docs);
+                assertNull(rc.getStoredGraphEnabledOverride(), "A6 graph=false must not leak into caller ThreadLocal");
+                assertNull(rc.getStoredCallSitesEnabledOverride(), "A6 callSites=true must not leak into caller ThreadLocal");
+            }
+
+            assertNull(rc.getStoredGraphEnabledOverride());
+            assertNull(rc.getStoredCallSitesEnabledOverride());
+            assertNull(rc.getGraphEnabledOverride());
+            assertNull(rc.getCallSitesEnabledOverride());
+
+            Boolean workerGraph = java.util.concurrent.CompletableFuture.supplyAsync(
+                    rc::getStoredGraphEnabledOverride, executor).join();
+            Boolean workerCallSites = java.util.concurrent.CompletableFuture.supplyAsync(
+                    rc::getStoredCallSitesEnabledOverride, executor).join();
+            assertNull(workerGraph, "Executor worker thread must not retain arm graph override");
+            assertNull(workerCallSites, "Executor worker thread must not retain arm callSites override");
+        } finally {
+            executor.shutdownNow();
+        }
     }
 }

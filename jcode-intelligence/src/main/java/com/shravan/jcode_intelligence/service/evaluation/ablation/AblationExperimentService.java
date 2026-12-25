@@ -14,6 +14,10 @@ import java.nio.file.*;
 import java.time.Instant;
 import java.util.*;
 
+/**
+ * Runs generation-pinned multi-arm ablation experiments and writes manifest and per-comparison
+ * query exports under the configured output root.
+ */
 @Service
 public class AblationExperimentService {
     private final AblationBenchmarkRunner runner;
@@ -78,6 +82,10 @@ public class AblationExperimentService {
                 : HeuristicRankingMode.valueOf(mode.toUpperCase(Locale.ROOT)));
     }
 
+    /**
+     * Executes all requested comparison configurations against a validated benchmark suite while
+     * verifying that repository index/enrichment generations remain unchanged throughout the run.
+     */
     public synchronized Export run(AblationRequest request) throws IOException {
         Dataset dataset = load(request);
         var suite = dataset.suite();

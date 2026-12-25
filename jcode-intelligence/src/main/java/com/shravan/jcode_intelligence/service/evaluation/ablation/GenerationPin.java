@@ -8,6 +8,10 @@ import com.shravan.jcode_intelligence.sparse.store.LuceneGenerationStore.Generat
 import org.springframework.stereotype.Component;
 import java.util.Objects;
 
+/**
+ * Immutable snapshot of live sparse, call-site, and code-graph generation identifiers and commit
+ * provenance captured to ensure reproducible ablation runs.
+ */
 public record GenerationPin(String repositoryId, String commitSha, String sparseGenerationId,
                             String callSitesGenerationId, String graphGenerationId, String enrichmentStatus) {
     public void assertSame(GenerationPin observed) {
@@ -18,6 +22,10 @@ public record GenerationPin(String repositoryId, String commitSha, String sparse
     @Component
     public record Reader(RepositoryEnrichmentStateStore states, LuceneGenerationStore sparse,
                          CallSiteIndexStore calls, CodeGraphStore graph) {
+        /**
+         * Captures and cross-validates the active sparse, call-site, and code-graph generations for
+         * {@code repo}, throwing if stores disagree or enrichment is unavailable.
+         */
         public GenerationPin capture(String repo) {
             var state = states.findByRepositoryId(repo).orElseThrow(() -> new IllegalStateException("Missing enrichment state"));
             var active = sparse.readActiveProvenance(repo)

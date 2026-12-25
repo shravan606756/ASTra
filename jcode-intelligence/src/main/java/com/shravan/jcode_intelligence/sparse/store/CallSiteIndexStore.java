@@ -343,11 +343,13 @@ public class CallSiteIndexStore implements AutoCloseable {
             return java.util.Optional.empty();
         }
         String safeRepo = LuceneGenerationStore.validateRepositoryId(repositoryId);
-        try {
-            return java.util.Optional.ofNullable(readCurrentDirNameLocked(baseDir.resolve(safeRepo)));
-        } catch (IOException e) {
-            log.debug("Failed to read CURRENT generation for '{}': {}", safeRepo, e.getMessage());
-            return java.util.Optional.empty();
+        synchronized (lockForRepo(safeRepo)) {
+            try {
+                return java.util.Optional.ofNullable(readCurrentDirNameLocked(baseDir.resolve(safeRepo)));
+            } catch (IOException e) {
+                log.debug("Failed to read CURRENT generation for '{}': {}", safeRepo, e.getMessage());
+                return java.util.Optional.empty();
+            }
         }
     }
 
@@ -451,20 +453,16 @@ public class CallSiteIndexStore implements AutoCloseable {
 
         Path repoDir = baseDir.resolve(safeRepo);
         Path currentFile = repoDir.resolve(CURRENT_FILE);
-        final int maxLeaseAttempts = 3;
-        for (int attempt = 0; attempt < maxLeaseAttempts; attempt++) {
-            String liveSparseGen = safeGetSparseGeneration(safeRepo);
-            boolean sparseExists = safeHasSparseIndex(safeRepo);
-            boolean legacyHint = Boolean.TRUE.equals(knownInVectorStore) || sparseExists;
+        String liveSparseGen = safeGetSparseGeneration(safeRepo);
+        boolean sparseExists = safeHasSparseIndex(safeRepo);
 
+        String currentGenDirName = null;
+        synchronized (lockForRepo(safeRepo)) {
             try {
-                String currentGenDirName;
-                synchronized (lockForRepo(safeRepo)) {
-                    if (!Files.exists(currentFile)) {
-                        currentGenDirName = null;
-                    } else {
-                        currentGenDirName = readCurrentPointerWithRetry(currentFile);
-                    }
+                if (!Files.exists(currentFile)) {
+                    currentGenDirName = null;
+                } else {
+                    currentGenDirName = readCurrentPointerWithRetry(currentFile);
                 }
                 if (currentGenDirName == null) {
                     if (sparseExists || (liveSparseGen != null && !liveSparseGen.isBlank())) {
@@ -523,6 +521,8 @@ public class CallSiteIndexStore implements AutoCloseable {
                 Path genDir = repoDir.resolve(currentGenDirName);
                 Path manifestFile = genDir.resolve(MANIFEST_FILE);
                 if (!Files.isDirectory(genDir) || !Files.exists(manifestFile)) {
+                    log.warn("Call-site index generation directory or manifest is missing for '{}' (generation='{}', dirExists={}, manifestExists={})",
+                            safeRepo, currentGenDirName, Files.isDirectory(genDir), Files.exists(manifestFile));
                     return new InspectedSearcher(new IndexInspection(
                             IndexStatus.LOOKUP_FAILED,
                             safeRepo,
@@ -583,9 +583,20 @@ public class CallSiteIndexStore implements AutoCloseable {
                     ), null);
                 }
 
-                SearcherHolder holder = acquireSearcherForGeneration(safeRepo, currentGenDirName, genDir);
+                SearcherHolder holder = acquireSearcherForGenerationLocked(safeRepo, currentGenDirName, genDir);
                 if (holder == null) {
-                    continue;
+                    log.warn("Failed to lease active call-site searcher for '{}' (generation='{}')",
+                            safeRepo, currentGenDirName);
+                    return new InspectedSearcher(new IndexInspection(
+                            IndexStatus.LOOKUP_FAILED,
+                            safeRepo,
+                            generationId,
+                            manifestSparseGen.isBlank() ? null : manifestSparseGen,
+                            schemaVersion,
+                            revision.isBlank() ? null : revision,
+                            recordCount,
+                            "Call-site reader lease unavailable for '" + safeRepo + "' (generation " + generationId + ")."
+                    ), null);
                 }
                 IndexInspection ready = new IndexInspection(
                         IndexStatus.READY,
@@ -603,11 +614,12 @@ public class CallSiteIndexStore implements AutoCloseable {
                 }
                 return new InspectedSearcher(ready, holder);
             } catch (Exception e) {
-                log.warn("Call-site index inspection failed for '{}': {}", safeRepo, e.getMessage());
+                log.warn("Call-site index inspection failed for '{}' (generation='{}'): {}",
+                        safeRepo, currentGenDirName, e.getMessage(), e);
                 return new InspectedSearcher(new IndexInspection(
                         IndexStatus.LOOKUP_FAILED,
                         safeRepo,
-                        null,
+                        currentGenDirName,
                         liveSparseGen,
                         0,
                         null,
@@ -616,16 +628,6 @@ public class CallSiteIndexStore implements AutoCloseable {
                 ), null);
             }
         }
-        return new InspectedSearcher(new IndexInspection(
-                IndexStatus.LOOKUP_FAILED,
-                safeRepo,
-                null,
-                safeGetSparseGeneration(safeRepo),
-                0,
-                null,
-                0,
-                "Call-site index generation changed concurrently during inspection for '" + safeRepo + "'."
-        ), null);
     }
 
     // ── Bounded Structured Lookup ─────────────────────────────
@@ -1497,43 +1499,41 @@ public class CallSiteIndexStore implements AutoCloseable {
         return deleted;
     }
 
-    private SearcherHolder acquireSearcherForGeneration(String repoId, String expectedGenDirName, Path genDir)
+    /**
+     * Acquires or opens a {@link SearcherHolder} lease for {@code expectedGenDirName} while the caller
+     * holds {@code lockForRepo(repoId)}, preventing concurrent generation swaps or directory cleanup
+     * between pointer read, manifest load, and reader open.
+     */
+    private SearcherHolder acquireSearcherForGenerationLocked(String repoId, String expectedGenDirName, Path genDir)
             throws IOException {
         SearcherHolder existing = searcherCache.get(repoId);
         if (existing != null && existing.generationDirName.equals(expectedGenDirName) && existing.tryAcquire()) {
             return existing;
         }
-        Object lock = lockForRepo(repoId);
-        synchronized (lock) {
-            String currentOnDisk = readCurrentDirNameLocked(baseDir.resolve(repoId));
-            if (!expectedGenDirName.equals(currentOnDisk)) {
+        String currentOnDisk = readCurrentDirNameLocked(baseDir.resolve(repoId));
+        if (!expectedGenDirName.equals(currentOnDisk)) {
+            return null;
+        }
+        Directory dir = FSDirectory.open(genDir);
+        try {
+            DirectoryReader reader = DirectoryReader.open(dir);
+            IndexSearcher searcher = new IndexSearcher(reader);
+            SearcherHolder next = new SearcherHolder(expectedGenDirName, dir, reader, searcher);
+            if (!next.tryAcquire()) {
+                next.retire();
                 return null;
             }
-            existing = searcherCache.get(repoId);
-            if (existing != null && existing.generationDirName.equals(expectedGenDirName) && existing.tryAcquire()) {
-                return existing;
+            searcherCache.put(repoId, next);
+            if (existing != null) {
+                existing.retire();
             }
-            Directory dir = FSDirectory.open(genDir);
+            return next;
+        } catch (IOException | RuntimeException openEx) {
             try {
-                DirectoryReader reader = DirectoryReader.open(dir);
-                IndexSearcher searcher = new IndexSearcher(reader);
-                SearcherHolder next = new SearcherHolder(expectedGenDirName, dir, reader, searcher);
-                if (!next.tryAcquire()) {
-                    next.retire();
-                    return null;
-                }
-                searcherCache.put(repoId, next);
-                if (existing != null) {
-                    existing.retire();
-                }
-                return next;
-            } catch (IOException | RuntimeException openEx) {
-                try {
-                    dir.close();
-                } catch (IOException ignored) {
-                }
-                throw openEx;
+                dir.close();
+            } catch (IOException ignored) {
             }
+            throw openEx;
         }
     }
 

@@ -12,12 +12,21 @@ if not defined VTL_ENABLED (
 )
 
 REM FUTURE READY LAUNCHER
-REM In the future, when the CLI is packaged into a standalone JAR, 
+REM In the future, when the CLI is packaged into a standalone JAR,
 REM simply replace the 'call .\mvnw.cmd' line below with:
-REM java -jar target\astra-cli.jar %*
+REM java --enable-native-access=ALL-UNNAMED -jar target\astra-cli.jar %*
 
 REM Change directory to the location of this script so Maven finds the pom.xml
 pushd "%~dp0"
+
+echo %MAVEN_OPTS% | findstr /C:"--enable-native-access=ALL-UNNAMED" >nul 2>&1
+if errorlevel 1 (
+    if defined MAVEN_OPTS (
+        set "MAVEN_OPTS=--enable-native-access=ALL-UNNAMED %MAVEN_OPTS%"
+    ) else (
+        set "MAVEN_OPTS=--enable-native-access=ALL-UNNAMED"
+    )
+)
 
 call .\mvnw.cmd -q compile exec:java -Dexec.mainClass="com.shravan.jcode_intelligence.cli.AstraCli"
 

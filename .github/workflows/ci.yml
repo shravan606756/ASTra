@@ -15,14 +15,32 @@ permissions:
   contents: read
 
 jobs:
-  build:
-    name: Build & Test (${{ matrix.os }})
+  plan:
+    name: Plan Test Shards
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      shard_count: ${{ steps.shards.outputs.shard_count }}
+      shards: ${{ steps.shards.outputs.shards }}
+    steps:
+      - id: shards
+        env:
+          SHARD_COUNT: 3
+        run: |
+          shards=$(python3 -c 'import json, os; print(json.dumps(list(range(1, int(os.environ["SHARD_COUNT"]) + 1))))')
+          echo "shard_count=${SHARD_COUNT}" >> "$GITHUB_OUTPUT"
+          echo "shards=${shards}" >> "$GITHUB_OUTPUT"
+
+  test:
+    name: Test (${{ matrix.os }} / shard ${{ matrix.shard }})
+    needs: [plan]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
+        shard: ${{ fromJson(needs.plan.outputs.shards) }}
 
     steps:
       - name: Checkout repository
@@ -36,24 +54,82 @@ jobs:
           cache: 'maven'
           cache-dependency-path: 'jcode-intelligence/pom.xml'
 
-      - name: Build and Test with Maven
+      - name: Generate Surefire shard include files
         shell: bash
         working-directory: ./jcode-intelligence
+        env:
+          SHARD_COUNT: ${{ needs.plan.outputs.shard_count }}
         run: |
           if command -v mvn >/dev/null 2>&1; then
-            mvn -B clean verify
+            MVN=mvn
           elif [ "$RUNNER_OS" == "Windows" ]; then
-            ./mvnw.cmd -B clean verify
+            MVN=./mvnw.cmd
           else
             chmod +x ./mvnw
-            ./mvnw -B clean verify
+            MVN=./mvnw
           fi
+          "$MVN" -B -DskipTests -Dtest.shards.generate=true clean test-compile exec:java \
+            -Dexec.classpathScope=test \
+            -Dexec.mainClass=com.shravan.jcode_intelligence.util.SurefireTestShardGenerator \
+            -Dexec.args="target/test-classes ../.ci-test-shards ${SHARD_COUNT} src/test/resources/test-durations.csv"
+
+      - name: Build and test shard with Maven
+        shell: bash
+        working-directory: ./jcode-intelligence
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          if command -v mvn >/dev/null 2>&1; then
+            MVN=mvn
+          elif [ "$RUNNER_OS" == "Windows" ]; then
+            MVN=./mvnw.cmd
+          else
+            chmod +x ./mvnw
+            MVN=./mvnw
+          fi
+          "$MVN" -B verify "-Dsurefire.includesFile=../.ci-test-shards/shard-${SHARD}.includes"
 
       - name: Upload Surefire Test Reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: surefire-reports-${{ matrix.os }}
+          name: surefire-reports-${{ matrix.os }}-shard-${{ matrix.shard }}
           path: jcode-intelligence/target/surefire-reports/
           retention-days: 7
+          if-no-files-found: ignore
+
+  python-eval-tests:
+    name: Python Eval Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        if: ${{ hashFiles('scripts/benchmark_eval/**/test_*.py') != '' }}
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+
+      - name: Run Python evaluation unit tests
+        if: ${{ hashFiles('scripts/benchmark_eval/**/test_*.py') != '' }}
+        run: python -m unittest discover -s scripts/benchmark_eval -p "test_*.py" -v
+
+  aggregate:
+    name: CI Status
+    if: always()
+    needs: [test, python-eval-tests]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require every test shard and Python eval job to pass
+        if: ${{ needs.test.result != 'success' || needs.python-eval-tests.result != 'success' }}
+        run: exit 1
+      - name: Report successful test matrix
+        run: echo "All Ubuntu and Windows test shards and Python eval tests passed."
 

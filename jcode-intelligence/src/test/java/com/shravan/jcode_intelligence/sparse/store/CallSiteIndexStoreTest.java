@@ -398,7 +398,8 @@ class CallSiteIndexStoreTest {
                 readerFutures.add(pool.submit(() -> {
                     while (running.get()) {
                         CallSiteIndexStore.SearchResult sr = store.search(repoId, target, 10);
-                        assertEquals(CallSiteIndexStore.IndexStatus.READY, sr.inspection().status());
+                        assertEquals(CallSiteIndexStore.IndexStatus.READY, sr.inspection().status(),
+                                () -> "Expected READY during concurrent publish, got: " + sr.inspection().message());
                         assertFalse(sr.confirmedCalls().isEmpty());
                     }
                     return null;
@@ -623,6 +624,59 @@ class CallSiteIndexStoreTest {
                 sweeper.interrupt();
                 sweeper.join(1000);
             }
+        }
+    }
+
+    @Test
+    @DisplayName("Concurrent inspectRepository and search stay READY across rapid publishes deleting superseded generations")
+    void testConcurrentInspectAndSearchAcrossRapidGenerationEvictionsNeverReturnsLookupFailed() throws Exception {
+        String repoId = "repo-rapid-eviction-lease";
+        var initial = store.stageGeneration(repoId, "g0", null, "rev0");
+        store.addRecords(initial, List.of(callRecord(
+                CallKind.METHOD_CALL, repoId, "src/A.java", 1, "A", "run",
+                "b.ping()", "ping", "com.example.B", "B", List.of(), List.of(), false, true)));
+        store.publishGeneration(initial);
+
+        CallTarget target = CallTargetParser.parse("com.example.B.ping");
+        java.util.concurrent.ExecutorService readers = java.util.concurrent.Executors.newFixedThreadPool(4);
+        java.util.concurrent.atomic.AtomicBoolean running = new java.util.concurrent.atomic.AtomicBoolean(true);
+        java.util.concurrent.CountDownLatch readersStarted = new java.util.concurrent.CountDownLatch(4);
+        List<java.util.concurrent.Future<?>> futures = new ArrayList<>();
+        try {
+            for (int i = 0; i < 4; i++) {
+                boolean inspectOnly = (i % 2 == 0);
+                futures.add(readers.submit(() -> {
+                    readersStarted.countDown();
+                    while (running.get()) {
+                        if (inspectOnly) {
+                            var inspection = store.inspectRepository(repoId);
+                            assertEquals(CallSiteIndexStore.IndexStatus.READY, inspection.status(),
+                                    () -> "Unexpected inspectRepository status: " + inspection.message());
+                        } else {
+                            var result = store.search(repoId, target, 5);
+                            assertEquals(CallSiteIndexStore.IndexStatus.READY, result.inspection().status(),
+                                    () -> "Unexpected search status: " + result.inspection().message());
+                            assertFalse(result.confirmedCalls().isEmpty());
+                        }
+                    }
+                    return null;
+                }));
+            }
+            assertTrue(readersStarted.await(5, java.util.concurrent.TimeUnit.SECONDS));
+            for (int gen = 1; gen <= 15; gen++) {
+                var next = store.stageGeneration(repoId, "g" + gen, null, "rev" + gen);
+                store.addRecords(next, List.of(callRecord(
+                        CallKind.METHOD_CALL, repoId, "src/A.java", gen * 10, "A", "run",
+                        "b.ping()", "ping", "com.example.B", "B", List.of(), List.of(), false, true)));
+                store.publishGeneration(next);
+            }
+            running.set(false);
+            for (var f : futures) {
+                f.get(10, java.util.concurrent.TimeUnit.SECONDS);
+            }
+        } finally {
+            running.set(false);
+            readers.shutdownNow();
         }
     }
 }

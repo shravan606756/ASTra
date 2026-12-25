@@ -1,0 +1,344 @@
+"""Reference examples; the fixture deliberately does not call the code under test to fill summaries."""
+import copy
+import hashlib
+import json
+import math
+import random
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+import analyze_ablation as aa
+import power_analysis as power
+import verify_manifests as vm
+
+
+class NumericalTests(unittest.TestCase):
+    def test_exact(self):
+        self.assertEqual(aa.flip([1]*4, 6), .125)
+        self.assertEqual(aa.flip([1,-1,2,-2], 6), 1)
+        self.assertEqual(aa.flip([1,0,1,0], 6), .5)
+        self.assertEqual(aa.flip([1]*16, 6, True), 1/65536)
+
+    def test_randomization(self):
+        d = [1.]*17
+        self.assertEqual(aa.flip(d, 71), aa.flip(d, 71))
+        self.assertGreaterEqual(aa.flip(d, 71), 1/100001)
+        self.assertLess(aa.flip(d, 71), .001)
+
+    def test_bootstrap(self):
+        self.assertEqual(aa.bootstrap([2.]*7, 3), [2.,2.])
+        self.assertEqual(aa.bootstrap([0,1], 6), [0,1])
+        # For a 2-point sample the empirical bootstrap mean masses are .25/.5/.25.
+        self.assertEqual(aa.bootstrap([-3,3], 4), [-3,3])
+
+    def test_shift(self):
+        draw = random.Random(42).gauss
+        d = [draw(.2,.03) for _ in range(60)]
+        lo,hi = aa.bootstrap(d, 9)
+        self.assertEqual([lo,hi], aa.bootstrap(d,9))
+        self.assertLess(lo,.2)
+        self.assertGreater(hi,.2)
+        self.assertAlmostEqual(hi-lo, 3.92*.03/math.sqrt(60), delta=.012)
+
+    def test_holm(self):
+        self.assertEqual(aa.holm([.9,.01,.6]), [1,.03,1])
+        self.assertEqual(aa.holm([.021,.01,.02,.4]), [.06,.04,.06,.4])
+        self.assertEqual(aa.holm([.1,.1]), [.2,.2])
+
+    def test_non_inferiority(self):
+        for shift,expected in [(0,"NON_INFERIOR"),(-.02,"INCONCLUSIVE"),(-.04,"INFERIOR")]:
+            r = aa.compare({str(i):(0,shift) for i in range(6)}, 91, .02, 0, False)
+            self.assertEqual(r["verdict"], expected)
+            self.assertEqual(r["niP"], 1/64 if shift==0 else 1.)
+        self.assertEqual(aa.compare({"a":(0,-1),"b":(0,1)},4,.02,0)["verdict"],"INCONCLUSIVE")
+
+    def test_loqo(self):
+        pairs = dict(S02=(0,1),Q18=(1,.2),X=(.4,.4))
+        r = aa.compare(pairs,11)
+        self.assertEqual(r["positive"], ["S02"])
+        self.assertEqual(r["negative"][0], "Q18")
+        self.assertTrue(r["loqo"]["S02"]["rankFlip"])
+        self.assertEqual(r["loqo"]["S02"]["p"], 1.)
+        self.assertTrue(aa.compare({str(i):(0,1) for i in range(6)},2)["loqo"]["0"]["significanceFlip"])
+
+    def test_zero_denominator_and_ties(self):
+        x = aa.compare({"r":(0,1e-13)},4)
+        self.assertIsNone(x["relative"])
+        self.assertEqual(x["ties"],1)
+        self.assertFalse(x.get("loqo"))
+
+    def test_repo_weights(self):
+        table = aa.aggregate({"A/0":(0,1),"B/0":(1,0),"C/0":(0,1),"C/1":(0,1)},3,None,1e-12)
+        self.assertAlmostEqual(table["macro"]["mean"],1/3)
+        self.assertEqual(table["micro"]["mean"],.5)
+        self.assertAlmostEqual(table["agreement"],2/3)
+        self.assertEqual(table["loro"]["C"]["micro"]["mean"],0)
+        self.assertEqual(table["loro"]["B"]["macro"]["mean"],1)
+        self.assertAlmostEqual(table["loro"]["A"]["micro"]["mean"],1/3)
+
+    def test_t_reference_and_power(self):
+        self.assertAlmostEqual(power.t_quantile(.975,1),12.706205,places=5)
+        self.assertAlmostEqual(power.t_quantile(.975,9),2.262157,places=5)
+        self.assertEqual(power.size(1,1,1),8)
+        self.assertEqual(power.size(1,1,1,True),10)
+        self.assertGreater(power.size(.2,.4,5,True),power.size(.2,.4,1,True))
+        with self.assertRaises(ValueError):
+            power.size(0,1)
+
+    def test_quantiles(self):
+        r = aa.percentiles([10,30,40,20])
+        self.assertTrue(r["smallN"])
+        self.assertEqual(list(r["nearestRank"].values()),[20,40,40])
+        for x,y in zip(r["linear"].values(), [25,38.5,39.7]):
+            self.assertAlmostEqual(x,y)
+        self.assertFalse(aa.percentiles(range(100))["smallN"])
+
+
+# Independent export fixture. Two arms, two complete rotations, one success per slot.
+# Candidate 1 is an anchor, 2 an answer. Both executions of a query are identical.
+def sample(arm):
+    graph = arm == "A9"
+    ids = [1,2] if graph else [1]
+    answers = [2] if graph else []
+    delay = 12 if graph else 10
+    score = dict(evidenceIds=ids,answerIds=answers,requiredEvidenceGroupCoverage=float(graph),
+                 completePathSuccess=graph,edgePrecision=float(graph),edgeRecall=float(graph),allGroupsHit=graph)
+    times = dict(dense=1,sparse=2,rrf=1,parent=0,callSite=0,graphTraversal=int(graph),
+                 graphHydration=int(graph),admission=0,promptAssembly=1,rerank=2,fusionRerank=3,endToEnd=delay)
+    plan = dict(targets=["A"],clauses=[dict(anchors=["A"],relation="CALLERS",direction="INCOMING")])
+    obs = dict(returnedDepth=len(ids),requestedDepth=50,rawPoolSize=2,candidateCount=2,candidateCap=75,
+               rerankPairCount=0,rerankMs=2,deliveredCharacters=40,estimatedTokens=10,
+               contextCharacters=8,estimatedContextTokens=2,requestedHops=2*graph,requestedTier=2*graph,
+               effectiveHops=2*graph,effectiveTier=2*graph,effectiveCandidateLimit=30*graph,effectiveVisitLimit=60*graph,
+               effectivePolicy=None,expectedPlan=plan,predictedPlan=plan,planCorrect=True,
+               preHydrationAnswerIds=answers,postHydrationAnswerIds=answers,
+               preHydrationGraphRecall=float(graph),postHydrationGraphRecall=float(graph),
+               postFusionRerankRecall=float(graph),fusionRerankEvidenceLoss=[],fusionInput=score,
+               candidates=score,ranked=score,delivered=score,candidateVsRankedVsDelivered={
+                   str(i):dict(candidate=i in ids,ranked=i in ids,delivered=i in ids) for i in (1,2)},
+               latencyMs=times,usedHeapBytes=80,sampledPeakHeapBytes=100,estimatedGraphCacheBytes=50*graph,
+               cachedSnapshots=int(graph),oversizedSnapshot=False,candidateToRankingLoss=[],graphToRankingLoss=[])
+    cuts = {str(k):dict(hitRate=1.,recall=len(ids)/2,precision=len(ids)/k,reciprocalRank=1.,
+                         ndcg=1. if graph else 1/(1+1/math.log2(3)),averagePrecision=len(ids)/2,
+                         answerHitRate=float(graph),answerReciprocalRank=.5*graph,
+                         answerNdcg=graph/math.log2(3),anchorOnlyMrr=1.) for k in (3,5,10,20,25,50)}
+    q = dict(cutoffMetrics=cuts,reciprocalRank=1.,averagePrecision=len(ids)/2,contextPrecision=1.,
+             contextRecall=len(ids)/2,suppliedSpanFraction=len(ids)/2,suppliedAllEvidenceHit=float(graph),
+             allEvidenceHit=float(graph),edgePrecision=float(graph),edgeRecall=float(graph),signatureOnlyMatchedCount=0)
+    row = dict(queryId="S02",query="Who calls A?",category="Structural",expectedIntent="RELATIONSHIP",
+               classifiedIntent="RELATIONSHIP",intentMatch=True,hasGroundTruth=True,status="SUCCESS",
+               graphStatus="COHERENT" if graph else "DISABLED",qualityMetrics=q,
+               operationalMetrics=dict(totalLatencyMs=delay,embeddingLatencyMs=0,vectorSearchLatencyMs=6,
+                   rerankingLatencyMs=2,retrievedChunkCount=len(ids),candidateCount=2),
+               retrievedChunks=[],returnedDepth=len(ids),promptTokens=10,observation=obs)
+    aggregate = {k:{name:round(val,4) for name,val in values.items()} for k,values in cuts.items()}
+    summary = dict(recallAt5=len(ids)/2,recallAt10=len(ids)/2,recallAt20=len(ids)/2,mrr=1.,
+                   ndcgAt10=aggregate["10"]["ndcg"],suppliedSpanFraction=len(ids)/2,
+                   allEvidenceHitRate=float(graph),suppliedAllEvidenceHitRate=float(graph),
+                   contextPrecision=1.,edgePrecision=float(graph),edgeRecall=float(graph),
+                   faithfulness=None,citationPrecision=None,citationRecall=None,p50LatencyMs=delay,p95LatencyMs=delay,
+                   totalPromptTokens=20,avgPromptTokens=10.,indexTimeMs=0,peakHeapBytes=0,
+                   signatureOnlyMatchedCount=0,citationCorrectness=None,map=len(ids)/2,cutoffMetrics=aggregate)
+    return dict(arm=arm,metrics=summary,queryResults=[row,copy.deepcopy(row)],
+                stageLatencyMs={k:dict(p50=v,p95=v,p99=v) for k,v in times.items()},
+                memoryHighWater=dict(sampledHeapBytes=100,estimatedGraphCacheBytes=50*graph),
+                failuresAndFallbacks=dict(failedQueries=0,timeoutQueries=0,failedGenerations=0,
+                degradedDenseFallbacks=0,degradedSparseFallbacks=0,graphFallbacks=0,rerankerFallbacks=0,
+                skippedCitations=0,graphNotRunCount=0))
+
+
+def fixture():
+    repo = "example"
+    pin = dict(repositoryId=repo,commitSha="a"*40,sparseGenerationId="g1",callSitesGenerationId="c2",
+               graphGenerationId="g2",enrichmentStatus="READY")
+    inv = dict(repositoryId=repo,indexedContentDigest="c"*64,rerankingStrategy="heuristic",finalTopK=50,
+               maxContextDocuments=10,maxContextSize=10000,reservedResponseSize=0,sourceRoot=None,
+               sourceRevision=pin["commitSha"],embeddingModel="unit",generationModel=None,judgeSettings=None,
+               warmColdState="WARM",indexTimeMs=0,peakHeapBytes=0,evaluateGeneration=False)
+    opts = dict(cycles=1,seed=83,candidateCap=75,fixedTraversal=True,productionDepth=False,scoringMode="STRUCTURED")
+    policies = {}
+    results = [sample("A6"),sample("A9")]
+    for arm in results:
+        name = arm["arm"]
+        settings = {k:v for k,v in inv.items() if k!="repositoryId"}
+        arm["pinnedMetadata"] = dict(settings,armId=name,armDescription=name,policyChecksum="d"*64,
+                                    revisionStatus=None,hardware={},generationModel=None)
+        policies[name] = dict(settings,arm=name,graphEnabled=name=="A9",heuristicRankingMode="STRUCTURED",
+                              fixedTraversal=True,productionDepth=False,candidateCap=75,strategy="HYBRID")
+    order = [dict(armId=arm,queryId="S02",executionIndex=i,rawLatencyMs=12 if arm=="A9" else 10)
+             for i,arm in enumerate(("A6","A9","A9","A6"))]
+    report = dict(suiteName="unit",repositoryId=repo,invariants=inv,executionOrder=order,
+                  armResults=results,tier3ComparisonStatus=None,graphExclusiveAnswers=[
+                      dict(queryId="S02",sampleIndex=i,baseline="A6",candidates=[2],ranked=[2],delivered=[2])
+                      for i in range(2)])
+    entry = dict(report="queries-0.json",invariants=inv,options=opts,policies=policies,executionOrder=order)
+    manifest = dict(astraGitSha="b"*40,dirtyTree=False,datasetSha256="e"*64,datasetVersion="2.1.0",
+                    suiteName="unit",before=pin,after=copy.deepcopy(pin),generationsEqual=True,
+                    comparisons=[entry],request=dict(repositoryId=repo,cacheMode="WARM",cycles=1,seed=83,
+                        topK=50,contextCharacters=10000,contextDocuments=10,candidateCap=75,arms="A6,A9"))
+    return manifest,report
+
+
+def save(root,manifest,report):
+    root.mkdir(exist_ok=True)
+    raw = json.dumps(report).encode()
+    (root/"queries-0.json").write_bytes(raw)
+    manifest["comparisons"][0]["fileSha256"] = hashlib.sha256(raw).hexdigest()
+    (root/"experiment-manifest.json").write_text(json.dumps(manifest))
+
+
+class Contract(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.manifest,self.report = fixture()
+        save(self.root,self.manifest,self.report)
+
+    def run_cli(self, program, *options):
+        args = [sys.executable, str(ROOT / (program + ".py"))]
+        if program != "power_analysis":
+            args.append(str(self.root))
+        else:
+            args.extend(["--delta", "0.1", "--sd", "0.3", "--m", "2"])
+        return subprocess.run([*args, "--seed", "7", *options], cwd=self.root, capture_output=True, text=True)
+
+    def test_terminal_defaults_leave_tree_untouched(self):
+        def snapshot():
+            return {f.relative_to(self.root): f.read_bytes() if f.is_file() else None
+                    for f in self.root.rglob("*")}
+        before = snapshot()
+        for program, heading in [("verify_manifests", "PASS"), ("analyze_ablation", "95%"),
+                                 ("power_analysis", "Paired t")]:
+            with self.subTest(program=program):
+                run = self.run_cli(program)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertEqual(snapshot(), before)
+                self.assertIn(heading, run.stdout)
+                self.assertNotIn("observationMeans", run.stdout)
+                self.assertNotIn("{", run.stdout)
+                if program == "verify_manifests":
+                    for item in ["example", "a"*40, "g1", "c2", "g2", self.manifest["datasetSha256"],
+                                 "Comparisons: 1", "A6", "A9"]:
+                        self.assertIn(item, run.stdout)
+                if program == "analyze_ablation":
+                    for item in (*aa.HEADLINES, "Holm", "W/L/T", "p50/p95", "MiB"):
+                        self.assertIn(item, run.stdout)
+                    self.assertNotIn("precision@50", run.stdout)
+
+    def test_verify_json_modes_and_failure(self):
+        verbose = self.run_cli("verify_manifests", "--verbose")
+        self.assertEqual(verbose.returncode, 0, verbose.stderr)
+        full = json.loads(verbose.stdout)
+        self.assertIn("observationMeans", full["verified"][0])
+        output = self.root / "verification.json"
+        result = self.run_cli("verify_manifests", "--output", str(output))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(output.read_text()), full)
+        with (self.root / "queries-0.json").open("ab") as f:
+            f.write(b" ")
+        failure = self.run_cli("verify_manifests")
+        self.assertNotEqual(failure.returncode, 0)
+        self.assertIn("FAIL", failure.stdout)
+        self.assertNotIn("Traceback", failure.stderr)
+
+    def test_metric_display_preserves_holm_family(self):
+        subset = self.run_cli("analyze_ablation", "--metrics", "recall@10",
+                              "--family", "test=recall@10,mrr", "--nim", ".02")
+        self.assertEqual(subset.returncode, 0, subset.stderr)
+        self.assertIn("| recall@10 |", subset.stdout)
+        self.assertNotIn("| mrr |", subset.stdout)
+        self.assertIn("INCONCLUSIVE", subset.stdout)
+        full = self.run_cli("analyze_ablation", "--all-metrics")
+        self.assertEqual(full.returncode, 0, full.stderr)
+        self.assertIn("| precision@50 |", full.stdout)
+
+    def test_power_single_file(self):
+        for ext in ("md", "json"):
+            path = self.root / ext / ("pilot." + ext)
+            run = self.run_cli("power_analysis", "--output", str(path))
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual(list(path.parent.iterdir()), [path])
+            if ext == "md":
+                self.assertIn("Paired t", path.read_text())
+            else:
+                self.assertEqual(json.loads(path.read_text())["seed"], 7)
+
+    def test_round_trip(self):
+        out = self.root/"out"
+        for program,extra in [("verify_manifests",[]),("analyze_ablation",[
+                "--output",str(out),"--metrics","answerHitRate@5,recall@10,mrr",
+                "--family","primary=answerHitRate@5,recall@10,mrr"])]:
+            cmd = [sys.executable,"-B",str(ROOT/(program+".py")),str(self.root),"--seed","7",*extra]
+            run = subprocess.run(cmd,capture_output=True,text=True)
+            self.assertEqual(run.returncode,0,run.stderr)
+        r = json.loads((out/"analysis.json").read_text())
+        self.assertEqual(r["seed"],7)
+        self.assertEqual({f.name for f in out.iterdir()}, {"analysis.md", "analysis.json"})
+        self.assertIn("recall@10", (out/"analysis.md").read_text())
+        table = r["metrics"]["recall@10"]["micro"]
+        self.assertEqual(table["holm"]["primary"],1.)
+        self.assertEqual(table["n"],1)
+        self.assertEqual(r["exclusive"]["example"]["totals"]["ranked.BOnly"],2)
+        self.assertEqual(table["incrementalCost"]["ms.endToEnd"]["perUnit"],4)
+
+    def test_pair(self):
+        result = aa.paired(vm.verify([self.root]),"A9,A6")
+        self.assertEqual(result["pairs"]["ranked.requiredEvidenceGroupCoverage"]["example/S02"],(1,0))
+        self.assertEqual(result["exclusive"]["example"]["totals"]["delivered.AOnly"],2)
+        self.assertEqual(result["pairs"]["ranked.completePathSuccess"]["example/S02"],(1,0))
+
+    def test_provenance(self):
+        for key in ("astraGitSha","datasetSha256","sparseGenerationId","callSitesGenerationId",
+                    "graphGenerationId","commitSha"):
+            with self.subTest(key=key):
+                m,r=fixture()
+                if key in m:
+                    m[key]="f"*len(m[key])
+                else:
+                    m["before"][key]="f"*len(m["before"][key])
+                    m["after"][key]=m["before"][key]
+                save(self.root/"other",m,r)
+                with self.assertRaises(ValueError):
+                    vm.verify([self.root,self.root/"other"])
+
+    def test_metric_tamper(self):
+        for key in ("mrr","map","suppliedSpanFraction","avgPromptTokens","edgeRecall","p95LatencyMs",
+                    "contextPrecision","ndcgAt10","anchorOnlyMrr","answerReciprocalRank"):
+            with self.subTest(key=key):
+                m,r=fixture()
+                metrics=r["armResults"][0]["metrics"]
+                if key in vm.FIELDS:
+                    metrics=metrics["cutoffMetrics"]["50"]
+                metrics[key]+=1e-5
+                save(self.root,m,r)
+                with self.assertRaises(ValueError):
+                    vm.verify([self.root])
+
+    def test_invalid_budget(self):
+        self.report["armResults"][0]["queryResults"][0]["observation"]["candidateCap"] += 1
+        save(self.root,self.manifest,self.report)
+        with self.assertRaises(ValueError):
+            vm.verify([self.root])
+
+    def test_digest(self):
+        with (self.root/"queries-0.json").open("ab") as f:
+            f.write(b" ")
+        with self.assertRaises(ValueError):
+            vm.verify([self.root])
+
+    def test_latency_tamper(self):
+        self.report["armResults"][0]["stageLatencyMs"]["dense"]["p99"] += 1e-5
+        save(self.root,self.manifest,self.report)
+        with self.assertRaises(ValueError):
+            vm.verify([self.root])
+
+
+if __name__ == "__main__":
+    unittest.main()

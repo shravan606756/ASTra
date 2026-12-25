@@ -1,0 +1,442 @@
+"""Read the retrieval-only AblationExperimentService export and check each execution."""
+import argparse
+import hashlib
+import json
+import math
+import re
+from collections import Counter, defaultdict
+from pathlib import Path
+
+CUTOFFS = ("3", "5", "10", "20", "25", "50")
+FIELDS = ("hitRate", "recall", "precision", "reciprocalRank", "ndcg", "averagePrecision",
+          "answerHitRate", "answerReciprocalRank", "answerNdcg", "anchorOnlyMrr")
+STAGES = ("candidates", "ranked", "delivered")
+BUDGETS = ("finalTopK", "maxContextDocuments", "maxContextSize", "reservedResponseSize")
+TRACE_METRICS = ("preHydrationGraphRecall", "postHydrationGraphRecall", "postFusionRerankRecall", "planCorrect")
+COSTS = ("usedHeapBytes", "sampledPeakHeapBytes", "estimatedGraphCacheBytes", "cachedSnapshots",
+         "deliveredCharacters", "estimatedTokens", "contextCharacters", "estimatedContextTokens",
+         "candidateCount", "rawPoolSize", "rerankPairCount", "rerankMs", "returnedDepth")
+ALIASES = {"mrr": "reciprocalRank", "map": "averagePrecision", "allEvidenceHitRate": "allEvidenceHit",
+           "suppliedAllEvidenceHitRate": "suppliedAllEvidenceHit", "contextPrecision": "contextPrecision",
+           "suppliedSpanFraction": "suppliedSpanFraction", "edgePrecision": "edgePrecision", "edgeRecall": "edgeRecall"}
+GATES = ("NOT_APPLICABLE_FOR_INTENT", "SKIPPED_BY_INTENT", "COHERENT", "DISABLED")
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def number(value):
+    require(type(value) in (int, float) and math.isfinite(value), f"Invalid number {value!r}")
+    return value
+
+
+def equal(actual, expected, name):
+    if type(expected) in (float, int):
+        ok = abs(number(actual) - expected) <= 1e-9
+    else:
+        ok = actual == expected
+    require(ok, f"{name}: reported {actual!r}, reconstructed {expected!r}")
+
+
+def read_json(data):
+    def unique(pairs):
+        obj = dict(pairs)
+        require(len(obj) == len(pairs), "Duplicate JSON key")
+        return obj
+
+    def invalid(value):
+        raise ValueError("Nonfinite number: " + value)
+    return json.loads(data, object_pairs_hook=unique, parse_constant=invalid)
+
+
+def java_mean(values):
+    # Java DoubleStream.average, including the compensation at the last sample.
+    total = correction = 0.
+    count = 0
+    for value in values:
+        if value is None:
+            continue
+        y = number(value) - correction
+        updated = total + y
+        correction = (updated - total) - y
+        total = updated
+        count += 1
+    return math.floor((total - correction) / count * 10000 + .5) / 10000 if count else None
+
+
+def nearest(values, p):
+    return sorted(values)[math.ceil(len(values) * p / 100) - 1]
+
+
+def reconstruct(rows, invariants):
+    """Recreate ArmEvaluationMetrics, incl. failure denominators and role-specific nulls."""
+    annotated, qualities, observations, times = [], [], [], []
+    for row in rows:
+        qm = row.get("qualityMetrics") or {}
+        failed = row["status"] != "SUCCESS"
+        if failed:
+            has_roles = qm.get("answerHitRateAt3") is not None or any(
+                t.get("role") for t in row.get("unmatchedGroundTruths", []))
+            qm = {k: 0. for k in ALIASES.values() if k not in
+                  ("suppliedSpanFraction", "suppliedAllEvidenceHit", "edgePrecision", "edgeRecall")
+                  or qm.get(k) is not None}
+            qm["cutoffMetrics"] = {k: {key: 0. for key in FIELDS[:10 if has_roles else 6]} for k in CUTOFFS}
+        if row["hasGroundTruth"]:
+            cuts = qm["cutoffMetrics"]
+            equal(set(cuts), set(CUTOFFS), "query cutoffs")
+            for k, values in cuts.items():
+                require(all(values.get(key) is not None for key in FIELDS[:6]), f"Missing metrics @{k}")
+                for key, value in values.items():
+                    if value is not None:
+                        require(key in FIELDS and 0 <= number(value) <= 1, "Invalid " + key)
+            annotated.append(qm)
+        qualities.append(qm)
+        times.append(row["operationalMetrics"]["totalLatencyMs"])
+        if row.get("observation") is not None:
+            observations.append(row["observation"])
+    cuts = {k: {field: java_mean(q["cutoffMetrics"][k].get(field) for q in annotated)
+                for field in FIELDS} for k in CUTOFFS}
+    metrics = {key: java_mean(q.get(field) for q in (qualities if key.startswith("edge") else annotated))
+               for key, field in ALIASES.items()}
+    for k in ("5", "10", "20"):
+        metrics["recallAt" + k] = cuts[k]["recall"]
+    tokens = sum(q.get("promptTokens") or 0 for q in rows)
+    metrics.update(cutoffMetrics=cuts if annotated else None, ndcgAt10=cuts["10"]["ndcg"],
+                   p50LatencyMs=nearest(times, 50), p95LatencyMs=nearest(times, 95),
+                   totalPromptTokens=tokens, avgPromptTokens=java_mean(q.get("promptTokens") or 0 for q in rows),
+                   signatureOnlyMatchedCount=sum(q.get("signatureOnlyMatchedCount") or 0 for q in qualities),
+                   indexTimeMs=invariants["indexTimeMs"], peakHeapBytes=invariants["peakHeapBytes"],
+                   faithfulness=None, citationPrecision=None, citationRecall=None, citationCorrectness=None)
+    stages = defaultdict(list)
+    for o in observations:
+        for stage, value in o["latencyMs"].items():
+            require(number(value) >= 0, "Negative latency")
+            stages[stage].append(value)
+    return dict(metrics=metrics, stageLatencyMs={
+        k: {"p"+str(p): nearest(v, p) for p in (50, 95, 99)} for k, v in stages.items()},
+        memoryHighWater={key: max((r[field] for r in observations), default=0) for key, field in
+                         [("sampledHeapBytes", "sampledPeakHeapBytes"), ("estimatedGraphCacheBytes", "estimatedGraphCacheBytes")]})
+
+
+def check_tree(actual, expected, name):
+    if isinstance(expected, dict):
+        require(isinstance(actual, dict), name + " missing object")
+        require(not actual.keys() - expected.keys(), f"{name}: unknown metrics {actual.keys()-expected.keys()}")
+        for key, value in expected.items():
+            check_tree(actual.get(key), value, name + "." + key)
+    else:
+        equal(actual, expected, name)
+
+
+def evidence(row):
+    obs = row["observation"]
+    answers = {}
+    for stage in (*STAGES, "fusionInput"):
+        score = obs[stage]
+        ids = score["answerIds"]
+        require(len(set(ids)) == len(ids) and set(ids) <= set(score["evidenceIds"])
+                and all(type(i) is int and i > 0 for i in ids), "Invalid answer IDs")
+        answers[stage] = set(ids)
+        coverage = score.get("requiredEvidenceGroupCoverage")
+        equal(score.get("allGroupsHit"), None if coverage is None else coverage == 1, stage + ".allGroupsHit")
+    lost = (set(obs["postHydrationAnswerIds"]) | answers["fusionInput"] | answers["candidates"]) - answers["ranked"]
+    equal(set(obs["fusionRerankEvidenceLoss"]), lost, "fusionRerankEvidenceLoss")
+    if obs.get("expectedPlan") is not None:
+        equal(obs["planCorrect"], obs["expectedPlan"] == obs.get("predictedPlan"), "planCorrect")
+    for key, flags in obs["candidateVsRankedVsDelivered"].items():
+        for stage, flag in zip(STAGES, ("candidate", "ranked", "delivered")):
+            equal(flags[flag], int(key) in obs[stage]["evidenceIds"], key + "." + flag)
+    return answers
+
+
+def validate_projections(row):
+    quality = row.get("qualityMetrics") or {}
+    for k, cut in quality.get("cutoffMetrics", {}).items():
+        for field in FIELDS:
+            alias = field + "At" + k
+            if alias in quality:
+                equal(quality[alias], cut.get(field), alias)
+    obs = row["observation"]
+    for score in (*STAGES, "fusionInput"):
+        for key in ("requiredEvidenceGroupCoverage", "edgePrecision", "edgeRecall"):
+            if obs[score].get(key) is not None:
+                require(0 <= number(obs[score][key]) <= 1, score+"."+key)
+    for prefix in ("preHydration", "postHydration"):
+        ids = obs[prefix+"AnswerIds"]
+        require(len(set(ids)) == len(ids) and all(type(i) is int and i>0 for i in ids), prefix)
+    for field, answer_ids in (("candidateToRankingLoss", obs["candidates"]["answerIds"]),
+                              ("graphToRankingLoss", obs["postHydrationAnswerIds"])):
+        if field in obs:
+            equal(set(obs[field]), set(answer_ids)-set(obs["ranked"]["answerIds"]), field)
+
+
+def query_metrics(row):
+    quality = row.get("qualityMetrics") or {}
+    values = {k+"@"+n:v for n,cut in quality.get("cutoffMetrics",{}).items()
+              for k,v in cut.items() if v is not None}
+    values.update({k:v for k,v in quality.items() if k in ALIASES.values() or k=="contextRecall"})
+    values.update({alias: quality.get(key) for alias, key in ALIASES.items()})
+    if row["status"] == "FAILED":
+        return {k:0 for k,v in values.items() if v is not None}
+    o = row["observation"]
+    values.update({k:o.get(k) for k in TRACE_METRICS})
+    values["fusionRerankLossCount"] = len(o["fusionRerankEvidenceLoss"])
+    for stage in ("fusionInput", *STAGES):
+        for k,v in o[stage].items():
+            if v is not None and isinstance(v,(bool,int,float)):
+                values[stage+"."+k] = float(v)
+        values[stage+".answers"] = len(o[stage]["answerIds"])
+        values[stage+".evidence"] = len(o[stage]["evidenceIds"])
+    if o.get("expectedPlan") is not None:
+        prediction = o.get("predictedPlan") or {}
+        for field in ("targets","clauses"):
+            values["plan."+field] = float(o["expectedPlan"][field] == prediction.get(field))
+    for key in ("preHydrationAnswerIds", "postHydrationAnswerIds", "candidateToRankingLoss", "graphToRankingLoss"):
+        if key in o:
+            values[key + ".count"] = len(o[key])
+    values["intentCorrect"] = float(row.get("intentMatch",False))
+    for src,dest in (("candidates","ranked"),("ranked","delivered"),("candidates","delivered")):
+        ids = set(o[src]["evidenceIds"])
+        if ids:
+            values[src+"To"+dest.title()+"Retention"] = len(ids.intersection(o[dest]["evidenceIds"]))/len(ids)
+    for k,v in o["latencyMs"].items():
+        values["ms."+k] = v
+    values.update({k:o.get(k) for k in COSTS})
+    values["queryLatencyMs"] = row["operationalMetrics"]["totalLatencyMs"]
+    return {k:float(v) for k,v in values.items() if v is not None}
+
+
+def observation_means(rows):
+    samples = {}
+    for row in rows:
+        if row["status"] == "SUCCESS":
+            for key, value in query_metrics(row).items():
+                samples.setdefault(key, []).append(value)
+    return {key: math.fsum(values) / len(values) for key, values in samples.items()}
+
+
+def verify_arm(arm, policy, inv, cap):
+    name = arm["arm"]
+    pinned = arm["pinnedMetadata"]
+    equal(pinned["armId"], name, "armId")
+    for key in (*BUDGETS, "indexedContentDigest", "sourceRevision", "rerankingStrategy", "warmColdState"):
+        equal(pinned[key], inv[key], key)
+    for key in BUDGETS:
+        equal(policy[key], inv[key], key)
+    equal(policy["arm"], name, "policy arm")
+    equal(policy["candidateCap"], cap, "candidateCap")
+    rows = arm["queryResults"]
+    require(rows, "No query rows")
+    for row in rows:
+        require(row["queryId"] and row["query"], "Blank query")
+        if row["status"] == "FAILED":
+            continue
+        equal(row["status"], "SUCCESS", "query status")
+        o = row["observation"]
+        equal(o["candidateCap"], cap, "candidateCap")
+        require(0 <= o["candidateCount"] <= cap, "Candidate cap exceeded")
+        require(o["contextCharacters"] <= inv["maxContextSize"] - inv["reservedResponseSize"], "Context overflow")
+        evidence(row)
+        require(o["returnedDepth"] == row["returnedDepth"] and o["returnedDepth"] <= cap, "Returned depth")
+        require(o["estimatedTokens"] == row["promptTokens"], "Prompt token mismatch")
+        equal(o["estimatedContextTokens"], (o["contextCharacters"]+3)//4, "context tokens")
+        require(not inv["evaluateGeneration"], "Generation results are outside the retrieval export")
+        for k in TRACE_METRICS[:-1]:
+            if o.get(k) is not None:
+                require(0 <= number(o[k]) <= 1, k)
+        validate_projections(row)
+
+    for field, value in reconstruct(rows, inv).items():
+        check_tree(arm[field], value, name+"."+field)
+    for key, value in observation_means(rows).items():
+        if key in arm:
+            equal(arm[key], value, name + "." + key)
+    counts = arm["failuresAndFallbacks"]
+    failures = [q for q in rows if q["status"] == "FAILED"]
+    equal(counts["failedQueries"], len(failures), "failedQueries")
+    equal(counts["timeoutQueries"], sum(any(t in (q.get("errorMessage") or "").lower()
+                                           for t in ("timeout", "timed out")) for q in failures), "timeoutQueries")
+    for key in ("failedGenerations", "skippedCitations"):
+        equal(counts[key], 0, key)
+    for key in ("degradedDenseFallbacks", "degradedSparseFallbacks", "rerankerFallbacks"):
+        equal(counts[key], 0, key + " (nonzero count cannot be verified from the exported DTO)")
+    active = [q["graphStatus"] for q in rows if q["status"] == "SUCCESS"]
+    equal(counts["graphFallbacks"], sum(s not in GATES for s in active), "graphFallbacks")
+    equal(counts["graphNotRunCount"], active.count("NOT_RUN"), "graphNotRunCount")
+    return rows
+
+
+def publication(m):
+    for key, size in (("astraGitSha", 40), ("datasetSha256", 64)):
+        require(re.fullmatch(f"[0-9a-fA-F]{{{size}}}", m[key]), "Invalid " + key)
+    require(m["generationsEqual"] is True, "Publication changed")
+    pin = m["before"]
+    equal(m["after"], pin, "publication")
+    require(re.fullmatch("[0-9a-fA-F]{40}", pin["commitSha"]), "Missing source SHA")
+    for key in ("repositoryId", "sparseGenerationId", "callSitesGenerationId", "graphGenerationId"):
+        require(isinstance(pin[key], str) and pin[key].strip(), "Missing " + key)
+    equal(m["request"]["repositoryId"], pin["repositoryId"], "repositoryId")
+    return pin
+
+
+def read_run(path):
+    path = Path(path)
+    root = path if path.is_dir() else path.parent
+    m = read_json((root / "experiment-manifest.json").read_bytes())
+    pin = publication(m)
+    reports = []
+    for i, entry in enumerate(m["comparisons"]):
+        file = entry["report"]
+        equal(file, f"queries-{i}.json", "report name")
+        raw = (root / file).read_bytes()
+        equal(hashlib.sha256(raw).hexdigest(), entry["fileSha256"], file)
+        report = read_json(raw)
+        equal(report["invariants"], entry["invariants"], "invariants")
+        equal(report["executionOrder"], entry["executionOrder"], "executionOrder")
+        inv = report["invariants"]
+        for repo in (report["repositoryId"], inv["repositoryId"]):
+            equal(repo, pin["repositoryId"], "repositoryId")
+        equal(report["suiteName"], m["suiteName"], "suite")
+        equal(inv["sourceRevision"], pin["commitSha"], "commit")
+        require(not inv["evaluateGeneration"], "Expected retrieval-only export")
+        opts = entry["options"]
+        cap = opts["candidateCap"]
+        require(cap > 0, "Missing candidate cap")
+        req = m["request"]
+        equal(opts["seed"], req["seed"], "order seed")
+        equal(opts["cycles"], req["cycles"], "cycles")
+        if req.get("candidateCap") is not None:
+            equal(cap, req["candidateCap"], "input budget")
+        equal(inv["finalTopK"], req["topK"], "finalTopK")
+        equal(inv["warmColdState"], req["cacheMode"], "cacheMode")
+        require(inv["maxContextDocuments"] <= req["contextDocuments"] and
+                inv["maxContextSize"] <= req["contextCharacters"], "Budget mismatch")
+        require(not inv["evaluateGeneration"], "Expected retrieval-only export")
+        require(type(opts["cycles"]) is int and opts["cycles"] > 0, "Invalid cycles")
+        arms = {}
+        for result in report["armResults"]:
+            name = result["arm"]
+            require(name not in arms, "Duplicate arm")
+            arms[name] = verify_arm(result, entry["policies"][name], inv, cap)
+        equal(set(arms), set(entry["policies"]), "policy arms")
+        require(arms, "Empty report")
+        for name in arms:
+            mode = opts.get("scoringMode")
+            if mode is not None:
+                equal(entry["policies"][name]["heuristicRankingMode"], mode, "scoringMode")
+            for flag in ("fixedTraversal", "productionDepth"):
+                equal(entry["policies"][name][flag], opts[flag], flag)
+
+        first = next(iter(arms.values()))
+        for rows in arms.values():
+            equal([(r["queryId"], r["query"]) for r in rows], [(r["queryId"], r["query"]) for r in first], "paired IDs")
+        order = report["executionOrder"]
+        block = len(arms) * opts["cycles"]
+        frequencies = Counter(q["queryId"] for q in first)
+        require(set(frequencies.values()) == {block}, "Missing repetitions")
+        slots = Counter()
+        occurrences = Counter()
+        for i, event in enumerate(order):
+            key = (event["armId"], event["queryId"])
+            slots[key, i % len(arms)] += 1
+            row = arms[key[0]][i//len(arms)]
+            equal(event["queryId"], row["queryId"], "query order")
+            occurrences[key] += 1
+        require(all(slots[(a,q),j] == opts["cycles"] for a in arms for q in frequencies
+                    for j in range(len(arms))), "Unbalanced execution order")
+
+        require(len(order) == len(arms)*len(first), "Incomplete order")
+        for i, execution in enumerate(order):
+            equal(execution["executionIndex"], i, "execution index")
+            equal(execution["queryId"], arms[execution["armId"]][i//len(arms)]["queryId"], "execution query")
+        if "graphExclusiveAnswers" in report:
+            expected = []
+            for baseline in ("A5", "A6"):
+                if "A9" not in arms or baseline not in arms:
+                    continue
+                for i, (a,b) in enumerate(zip(arms[baseline], arms["A9"])):
+                    if a.get("observation") and b.get("observation"):
+                        expected.append(dict(queryId=a["queryId"], sampleIndex=i, baseline=baseline, **{
+                            s: sorted(set(b["observation"][s]["answerIds"])-set(a["observation"][s]["answerIds"]))
+                            for s in STAGES}))
+            equal(report["graphExclusiveAnswers"], expected, "exclusive discoveries")
+        reports.append((entry, arms))
+    require(reports, "Empty comparisons")
+    return m, reports
+
+
+def compatible(left, right, across=False):
+    a, ca = left
+    b, cb = right
+    for key in ("astraGitSha", "dirtyTree"):
+        equal(a[key], b[key], key)
+    if not across:
+        for key in ("datasetSha256", "before", "suiteName", "datasetVersion"):
+            equal(a[key], b[key], key)
+    for key in (*BUDGETS, "rerankingStrategy", "warmColdState"):
+        equal(ca["invariants"][key], cb["invariants"][key], key)
+    for key in ("seed", "cycles", "candidateCap"):
+        equal(ca["options"][key], cb["options"][key], key)
+
+
+def verify(paths, multi=False):
+    seen = {}
+    runs = []
+    for path in paths:
+        m, reports = read_run(path)
+        for comparison, arms in reports:
+            repo = m["before"]["repositoryId"]
+            if seen:
+                compatible(seen.get(repo, next(iter(seen.values()))), (m,comparison), multi and repo not in seen)
+            seen[repo] = (m,comparison)
+        runs.append((m,reports))
+    return runs
+
+
+def summary(runs):
+    lines = ["Verification: PASS"]
+    for manifest, reports in runs:
+        pin = manifest["before"]
+        arms = sorted({name for _, results in reports for name in results})
+        lines.extend([
+            f"Repository: {pin['repositoryId']}  Commit: {pin['commitSha']}",
+            f"Sparse: {pin['sparseGenerationId']}  Call sites: {pin['callSitesGenerationId']}",
+            f"Graph: {pin['graphGenerationId']}",
+            f"Dataset SHA-256: {manifest['datasetSha256']}",
+            f"Comparisons: {len(reports)}  Verified arms: {', '.join(arms)}",
+        ])
+    return "\n".join(lines)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("runs", nargs="+")
+    parser.add_argument("--seed", type=int, required=True)
+    parser.add_argument("--multi-repo", action="store_true")
+    parser.add_argument("--verbose", action="store_true", help="Print the full verification JSON")
+    parser.add_argument("--output", type=Path, help="Write full JSON to this file")
+    args = parser.parse_args(argv)
+    try:
+        runs = verify(args.runs, args.multi_repo)
+        if not args.verbose and not args.output:
+            print(summary(runs))
+            return
+        payload = dict(seed=args.seed, verified=[dict(repository=m["before"], comparisons=len(reports),
+                       observationMeans=[{name: observation_means(rows)
+                                          for name, rows in arms.items()} for _, arms in reports],
+                       dataset=m["datasetSha256"], git=m["astraGitSha"]) for m, reports in runs])
+        content = json.dumps(payload, sort_keys=True, indent=2, allow_nan=False)
+        if args.output:
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            args.output.write_text(content + "\n", encoding="utf-8")
+        if args.verbose:
+            print(content)
+    except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError) as exc:
+        print(f"Verification: FAIL ({', '.join(args.runs)}) - {exc}")
+        raise SystemExit(1) from None
+
+
+if __name__ == "__main__":
+    main()

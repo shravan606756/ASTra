@@ -9,6 +9,12 @@ import com.google.gson.JsonSyntaxException;
 import com.shravan.jcode_intelligence.dto.request.EnrichRequest;
 import com.shravan.jcode_intelligence.dto.response.EnrichResponse;
 
+import com.shravan.jcode_intelligence.service.evaluation.ablation.AblationRequest;
+import com.shravan.jcode_intelligence.controller.BenchmarkController.AblationComparison;
+import com.shravan.jcode_intelligence.controller.BenchmarkController.ArmComparison;
+import com.shravan.jcode_intelligence.service.evaluation.ablation.AblationExperimentService.Export;
+import com.shravan.jcode_intelligence.controller.BenchmarkController.ComparisonRequest;
+
 import java.io.IOException;
 import java.net.ConnectException;
 import java.net.URI;
@@ -199,6 +205,40 @@ public class ApiClient {
         return post("/api/v1/benchmark/run", request,
                 com.shravan.jcode_intelligence.dto.response.BenchmarkResponse.class, timeout);
     }
+
+    public Export runAblation(AblationRequest request) {
+        var result = compareAblation(request);
+        if (result == null || result.export() == null) throw new ApiException("Missing ablation export");
+        summaries.put(result.export(), result.rows());
+        return result.export();
+    }
+
+    // Preserve runAblation's Export contract for existing callers without a second HTTP request.
+    private final Map<Export, List<ArmComparison>> summaries =
+            java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
+
+    public List<ArmComparison> comparisonRows(Export export) {
+        return summaries.getOrDefault(export, List.of());
+    }
+
+    public AblationComparison compareAblation(AblationRequest request) {
+        String upload = null;
+        if (request.datasetPath() != null) {
+            var path = java.nio.file.Path.of(request.datasetPath());
+            if (java.nio.file.Files.isRegularFile(path)) {
+                try {
+                    if (java.nio.file.Files.size(path) > 64L * 1024 * 1024)
+                        throw new IllegalArgumentException("Suite exceeds 64 MiB");
+                    upload = java.util.Base64.getEncoder().encodeToString(java.nio.file.Files.readAllBytes(path));
+                } catch (IOException e) {
+                    throw new ApiException("Cannot read suite: " + path, e);
+                }
+            }
+        }
+        return post("/api/v1/benchmark/ablation/compare", new ComparisonRequest(request, upload),
+                AblationComparison.class, benchmarkTimeout);
+    }
+
 
     /**
      * Reusable GET helper.

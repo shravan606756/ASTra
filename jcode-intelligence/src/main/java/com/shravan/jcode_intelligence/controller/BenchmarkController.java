@@ -3,10 +3,19 @@ package com.shravan.jcode_intelligence.controller;
 import com.shravan.jcode_intelligence.dto.request.BenchmarkRequest;
 import com.shravan.jcode_intelligence.dto.response.BenchmarkResponse;
 import com.shravan.jcode_intelligence.service.RetrievalBenchmark;
+import com.shravan.jcode_intelligence.service.evaluation.ablation.AblationExperimentService;
+import com.shravan.jcode_intelligence.service.evaluation.ablation.AblationRequest;
 import jakarta.validation.Valid;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.shravan.jcode_intelligence.service.BenchmarkDatasetProvider;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
 import java.time.LocalDateTime;
 import java.util.HashMap;
 import java.util.Map;
@@ -19,7 +28,7 @@ import java.util.Map;
  *   POST /api/v1/benchmark/run
  *   Body: {
  *     "repositoryId": "javaparser",
- *     "suiteName": "default",
+ *     "suiteName": "javaparser-graph-rag",
  *     "topK": 5,
  *     "retrievalConfiguration": "DENSE_ONLY",
  *     "async": false
@@ -31,13 +40,120 @@ import java.util.Map;
 public class BenchmarkController {
 
     private final RetrievalBenchmark benchmark;
+    private final BenchmarkDatasetProvider datasets;
 
     public BenchmarkController(RetrievalBenchmark benchmark) {
+        this(benchmark, null);
+    }
+
+    public BenchmarkController(RetrievalBenchmark benchmark, AblationExperimentService experiments) {
+        this(benchmark, experiments, null);
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public BenchmarkController(RetrievalBenchmark benchmark, AblationExperimentService experiments,
+                               BenchmarkDatasetProvider datasets) {
+        this.datasets = datasets;
         this.benchmark = benchmark;
+        this.experiments = experiments;
+    }
+
+    private final AblationExperimentService experiments;
+
+    @ExceptionHandler(IllegalArgumentException.class)
+    public ResponseEntity<Map<String, Object>> invalidParameters(IllegalArgumentException error) {
+        return ResponseEntity.badRequest().body(Map.of("message", String.valueOf(error.getMessage())));
+    }
+
+    @PostMapping("/ablation/run")
+    public AblationExperimentService.Export runAblation(@RequestBody AblationRequest request)
+            throws java.io.IOException {
+        return experiments.run(request);
+    }
+
+    public record ArmComparison(String arm, Double answerMrr, Double hit5, Double ndcg10,
+                                Double recall25, Long p50, Long p95) {}
+    public record AblationComparison(AblationExperimentService.Export export, List<ArmComparison> rows) {}
+    public record ComparisonRequest(AblationRequest request, String datasetBase64) {}
+
+    @PostMapping("/ablation/compare")
+    public AblationComparison compare(@RequestBody ComparisonRequest input) throws Exception {
+        var request = input.request();
+        if (request == null) throw new IllegalArgumentException("Missing ablation request");
+        if (input.datasetBase64() == null) return summarize(runAblation(request));
+        String key = "upload-" + java.util.UUID.randomUUID();
+        var uploaded = new AblationRequest(request.repositoryId(), key, null, request.arms(),
+                request.cacheMode(), request.cycles(), request.seed(), request.candidateCap(), request.topK(),
+                request.contextDocuments(), request.contextCharacters(), request.outputDirectory(),
+                request.scoring(), request.traversal(), request.depth());
+        return datasets.withUploadedSuite(key, java.util.Base64.getDecoder().decode(input.datasetBase64()),
+                () -> summarize(runAblation(uploaded)));
+    }
+
+    private static AblationComparison summarize(AblationExperimentService.Export export) throws java.io.IOException {
+        var rows = new ArrayList<ArmComparison>();
+        var mapper = new ObjectMapper();
+        Path directory = Path.of(export.directory());
+        var manifest = mapper.readTree(directory.resolve("experiment-manifest.json").toFile());
+        int index = 0;
+        for (var comparison : manifest.required("comparisons")) {
+            var report = mapper.readTree(directory.resolve("queries-" + index++ + ".json").toFile());
+            for (var arm : report.required("armResults")) {
+                String label = arm.required("arm").asText();
+                if (manifest.path("comparisons").size() > 1) {
+                    var options = comparison.path("options");
+                    label += "/" + options.path("scoringMode").asText()
+                            + (options.path("fixedTraversal").asBoolean() ? "/fixed" : "/policy")
+                            + (options.path("productionDepth").asBoolean() ? "/production" : "/fixed");
+                }
+                rows.add(comparisonRow(label, arm));
+            }
+        }
+        return new AblationComparison(export, rows);
+    }
+
+    /** Prefer the exported arm means. Do not substitute the first query's metrics for a missing mean. */
+    public static ArmComparison comparisonRow(String label, JsonNode arm) {
+        var metrics = arm.path("metrics");
+        var cutoffs = metrics.path("cutoffMetrics");
+        var latencies = new ArrayList<Long>();
+        for (var row : arm.required("queryResults")) {
+            var ms = row.path("operationalMetrics").path("totalLatencyMs");
+            if (ms.isNumber()) latencies.add(ms.longValue());
+        }
+        latencies.sort(null);
+        return new ArmComparison(label,
+                metric(metrics.path("answerMrrAt10"), cutoffs.path("10").path("answerReciprocalRank")),
+                metric(metrics.path("hitRateAt5"), cutoffs.path("5").path("hitRate")),
+                metric(metrics.path("ndcgAt10"), cutoffs.path("10").path("ndcg")),
+                metric(metrics.path("recallAt25"), cutoffs.path("25").path("recall")),
+                percentile(latencies, .50), percentile(latencies, .95));
+    }
+
+    private static Double metric(JsonNode aggregate, JsonNode cutoff) {
+        if (aggregate.isNumber()) return aggregate.doubleValue();
+        return cutoff.isNumber() ? cutoff.doubleValue() : null;
+    }
+
+    private static Long percentile(List<Long> sorted, double fraction) {
+        return sorted.isEmpty() ? null : sorted.get((int) Math.ceil(fraction * sorted.size()) - 1);
     }
 
     @PostMapping("/run")
     public ResponseEntity<BenchmarkResponse> runBenchmark(@Valid @RequestBody BenchmarkRequest request) {
+        if (request.getSuiteBase64() != null) {
+            String key = "upload-" + java.util.UUID.randomUUID();
+            byte[] bytes = java.util.Base64.getDecoder().decode(request.getSuiteBase64());
+            request.setSuiteBase64(null);
+            request.setSuiteName(key);
+            try {
+                return datasets.withUploadedSuite(key, bytes, () -> ResponseEntity.ok(benchmark.runBenchmark(request)));
+            } catch (RuntimeException e) {
+                throw e;
+            } catch (Exception e) {
+                throw new IllegalArgumentException("Cannot load benchmark suite: " + e.getMessage(), e);
+            }
+        }
         BenchmarkResponse response = benchmark.runBenchmark(request);
         return ResponseEntity.ok(response);
     }

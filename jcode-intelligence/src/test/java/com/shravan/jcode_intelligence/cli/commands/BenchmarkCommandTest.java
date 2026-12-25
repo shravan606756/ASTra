@@ -24,6 +24,13 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
+import com.shravan.jcode_intelligence.controller.BenchmarkController.AblationComparison;
+import com.shravan.jcode_intelligence.controller.BenchmarkController.ArmComparison;
+import com.shravan.jcode_intelligence.service.evaluation.ablation.AblationRequest;
+import com.shravan.jcode_intelligence.service.evaluation.ablation.AblationExperimentService.Export;
+import java.nio.file.Path;
+import java.nio.file.Files;
+import org.junit.jupiter.api.io.TempDir;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
@@ -45,6 +52,182 @@ class BenchmarkCommandTest {
     void setUp() {
         context = new ShellContext();
         consoleUI = new ConsoleUI();
+    }
+
+    private String outputOf(BenchmarkCommand cmd, String... args) {
+        var bytes = new ByteArrayOutputStream();
+        var original = System.out;
+        try {
+            System.setOut(new PrintStream(bytes, true, StandardCharsets.UTF_8));
+            assertEquals(CommandResult.SUCCESS, cmd.execute(List.of(args)));
+        } finally {
+            System.setOut(original);
+        }
+        return bytes.toString(StandardCharsets.UTF_8);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"core,'A4,A5,A6,A9'", "standard,standard", "mechanisms,mechanisms",
+                "legacy-vs-structured,scoring", "'a6, A9','A6,A9'"})
+    void ablationControls(String preset, String expected) {
+        var captured = new AtomicReference<AblationRequest>();
+        var client = new ApiClient("http://localhost:8080") {
+            @Override public AblationComparison compareAblation(AblationRequest request) {
+                captured.set(request);
+                return new AblationComparison(new Export("runs/example", 1, 2), List.of(
+                        new ArmComparison("A6", .4375, .6, .23, .8, 12L, 51L),
+                        new ArmComparison("A9", .8125, .7, .3, .9, 13L, 77L)));
+            }
+        };
+        var cmd = new BenchmarkCommand(client, context, consoleUI);
+        String table = outputOf(cmd, "ablation", "--repo", "sample", "--suite", "javaparser-graph-rag",
+                "--arms", preset, "--cycles", "2", "--seed", "101", "--matched-budget", "--uniform-context",
+                "--scoring", "both", "--depth-mode", "production", "--cache-mode", "cold", "--output", "pilot");
+        assertEquals(new AblationRequest("sample", "javaparser-graph-rag", null, expected,
+                com.shravan.jcode_intelligence.service.evaluation.ablation.AblationReport.WarmColdState.COLD,
+                2, 101L, 100, 50, 20, 16000, "pilot", "BOTH", "policy", "production"), captured.get());
+        for (var token : List.of("Answer MRR", "Hit@5", "NDCG@10", "Recall@25", "p50", "p95",
+                "A6", "A9", "0.4375", "0.8125", "77", "runs/example")) assertTrue(table.contains(token), table);
+    }
+
+    @Test
+    void exportSummaryUsesAnswerRankAndNearestRankPercentiles() {
+        var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+        var arm = mapper.createObjectNode();
+        var cuts = arm.putObject("metrics").putObject("cutoffMetrics");
+        cuts.putObject("5").put("hitRate", .6);
+        cuts.putObject("10").put("answerReciprocalRank", .125).put("reciprocalRank", .99).put("ndcg", .33);
+        cuts.putObject("25").put("recall", .8);
+        var queries = arm.putArray("queryResults");
+        for (long ms : List.of(19L, 7L, 4L, 113L)) {
+            queries.addObject().putObject("operationalMetrics").put("totalLatencyMs", ms);
+        }
+        assertEquals(new ArmComparison("A6", .125, .6, .33, .8, 7L, 113L),
+                com.shravan.jcode_intelligence.controller.BenchmarkController.comparisonRow("A6", arm));
+    }
+
+    @Test
+    void suitePathsAndDefaults() {
+        var captured = new AtomicReference<AblationRequest>();
+        var client = new ApiClient("http://localhost:8080") {
+            @Override public AblationComparison compareAblation(AblationRequest request) {
+                captured.set(request);
+                return new AblationComparison(new Export("runs", 1, 1), List.of());
+            }
+        };
+        var cmd = new BenchmarkCommand(client, context, consoleUI);
+        for (var suite : List.of("javaparser-graph-rag", "javaparser", "javaparser-graph-rag.json")) {
+            cmd.execute(List.of("ablation", "--repo", "repo", "--suite", suite));
+            assertEquals(suite, captured.get().suiteName());
+            assertNull(captured.get().datasetPath());
+        }
+        for (var path : List.of("custom.json", "/tmp/my suite.json", "../datasets/a.json")) {
+            cmd.execute(List.of("ablation", "--repo", "repo", "--suite", path));
+            assertEquals(path, captured.get().datasetPath());
+            assertNull(captured.get().suiteName());
+        }
+        cmd.execute(List.of("ablation", "--repo", "repo", "--arms", "legacy-vs-structured"));
+        assertEquals("both", captured.get().scoring());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"verify,verify_manifests.py", "analyze,analyze_ablation.py", "power,power_analysis.py"})
+    void offlineCommands(String mode, String script, @TempDir Path root) throws Exception {
+        Path run = Files.createDirectory(root.resolve("pilot data"));
+        Path module = Files.createDirectory(root.resolve("module"));
+        Path scripts = Files.createDirectories(root.resolve("scripts/benchmark_eval"));
+        Path file = Files.createFile(scripts.resolve(script));
+        assertEquals(file, BenchmarkCommand.resolveScript(root, null, null, script));
+        assertEquals(file, BenchmarkCommand.resolveScript(module, null, null, script));
+        assertEquals(file, BenchmarkCommand.resolveScript(module, null, scripts.toString(), script));
+        assertEquals(file, BenchmarkCommand.resolveScript(module, scripts.toString(), "missing", script));
+        var calls = new ArrayList<List<String>>();
+        var cmd = new BenchmarkCommand(null, context, consoleUI, new Scanner(""), command -> {
+            calls.add(command);
+            return 7;
+        });
+        var args = new ArrayList<>(List.of(mode, "--dir", run.toString(), "--scripts-dir", scripts.toString()));
+        if (!mode.equals("verify")) args.addAll(List.of("--baseline", "A4", "--candidate", "A6"));
+        assertTrue(outputOf(cmd, args.toArray(String[]::new)).contains("code 7"));
+        var expected = new ArrayList<>(List.of("python3", "-B", file.toString(), run.toString(), "--seed", "42"));
+        if (!mode.equals("verify")) expected.addAll(List.of("--arms", "A4,A6"));
+        if (mode.equals("analyze")) expected.addAll(List.of("--nim", "0.02"));
+        if (mode.equals("power")) expected.addAll(List.of("--m", "1"));
+        assertEquals(List.of(expected), calls);
+        assertTrue(outputOf(cmd, mode).contains("--dir"));
+        assertTrue(outputOf(cmd, mode, "--dir", root.resolve("missing").toString()).contains("--dir"));
+        assertTrue(outputOf(cmd, mode, "--dir", run.toString(), "--scripts-dir", module.toString()).contains(script));
+        assertEquals(1, calls.size());
+        var missing = new BenchmarkCommand(null, context, consoleUI, new Scanner(""), command -> {
+            throw new java.io.IOException("not found");
+        });
+        assertTrue(outputOf(missing, args.toArray(String[]::new)).contains("python3"));
+    }
+
+    @Test
+    void offlineMultiRepositoryAnalysisPreservesFamiliesAndPaths(@TempDir Path dir) throws Exception {
+        var script = Files.createFile(dir.resolve("analyze_ablation.py"));
+        var second = Files.createDirectory(dir.resolve("second"));
+        var commands = new ArrayList<List<String>>();
+        var cmd = new BenchmarkCommand(null, context, consoleUI, new Scanner(""), command -> {
+            commands.add(command);
+            return 0;
+        });
+        String output = outputOf(cmd, "analyze", "--scripts-dir", dir.toString(), "--dir", dir.toString(),
+                "--dir", second.toString(), "--seed", "17", "--nim", "0.01", "--family", "one=recall",
+                "--family", "two=ndcg", "--output", "analysis results");
+        assertTrue(output.contains("analysis results"));
+        assertEquals(List.of(List.of("python3", "-B", script.toString(), dir.toString(), second.toString(),
+                "--seed", "17", "--family", "one=recall", "--family", "two=ndcg", "--arms", "A6,A9",
+                "--nim", "0.01", "--output", "analysis results")), commands);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"verify,verify_manifests.py,PASS", "analyze,analyze_ablation.py,Delta", "power,power_analysis.py,Power"})
+    void offlineDefaultsStreamWithoutReports(String action, String script, String heading, @TempDir Path dir)
+            throws Exception {
+        Files.createFile(dir.resolve(script));
+        var cmd = new BenchmarkCommand(null, context, consoleUI, new Scanner(""), command -> {
+            assertFalse(command.contains("--output"));
+            assertTrue(command.contains("-B"));
+            System.out.println(heading);
+            return 0;
+        });
+        String output = outputOf(cmd, action, "--scripts-dir", dir.toString(), "--dir", dir.toString());
+        assertEquals(heading, output.strip());
+        try (var files = Files.list(dir)) {
+            assertEquals(List.of(dir.resolve(script)), files.toList());
+        }
+    }
+
+    @Test
+    void offlineReportOptionsGoDirectlyToPython(@TempDir Path dir) throws Exception {
+        var commands = new ArrayList<List<String>>();
+        var cmd = new BenchmarkCommand(null, context, consoleUI, new Scanner(""), command -> {
+            commands.add(command);
+            return 0;
+        });
+        for (String name : List.of("verify_manifests.py", "analyze_ablation.py", "power_analysis.py")) {
+            Files.createFile(dir.resolve(name));
+        }
+        outputOf(cmd, "verify", "--scripts-dir", dir.toString(), "--dir", dir.toString(), "--verbose");
+        assertTrue(commands.getLast().contains("--verbose"));
+        assertFalse(commands.getLast().contains("--output"));
+        outputOf(cmd, "analyze", "--scripts-dir", dir.toString(), "--dir", dir.toString(), "--all-metrics");
+        assertTrue(commands.getLast().contains("--all-metrics"));
+        assertFalse(commands.getLast().contains("--output"));
+        for (String action : List.of("verify", "analyze", "power")) {
+            var file = dir.resolve(action + " results" + switch (action) {
+                case "verify" -> ".json";
+                case "power" -> ".md";
+                default -> "";
+            });
+            String output = outputOf(cmd, action, "--scripts-dir", dir.toString(), "--dir", dir.toString(),
+                    "--output", file.toString());
+            assertTrue(output.contains(file.toString()));
+            var command = commands.getLast();
+            assertEquals(List.of("--output", file.toString()), command.subList(command.size() - 2, command.size()));
+        }
     }
 
     @Test
@@ -104,12 +287,12 @@ class BenchmarkCommandTest {
 
         BenchmarkCommand cmd = new BenchmarkCommand(mockClient, context, consoleUI,
                 new Scanner(new ByteArrayInputStream(new byte[0])));
-        CommandResult result = cmd.execute(List.of("javaparser", "--suite", "default"));
+        CommandResult result = cmd.execute(List.of("javaparser", "--suite", "javaparser-graph-rag"));
 
         assertEquals(CommandResult.SUCCESS, result);
         assertNotNull(capturedRequest.get());
         assertEquals("javaparser", capturedRequest.get().getRepositoryName());
-        assertEquals("default", capturedRequest.get().getSuiteName());
+        assertEquals("javaparser-graph-rag", capturedRequest.get().getSuiteName());
         assertTrue(capturedRequest.get().getQuestions().isEmpty());
     }
 
@@ -132,14 +315,14 @@ class BenchmarkCommandTest {
 
         // Inputs:
         // 1. Repo name: "javaparser"
-        // 2. Mode: "3" (custom)
+        // 2. Mode: "2" (custom)
         // 3. Question 1: "Where is NodeList?"
         // 4. Blank line to terminate question input
         // 5. topK: "10"
         // 6. strategy: "" (default HYBRID_RRF)
         String simulatedInput = String.join("\n",
                 "javaparser",
-                "3",
+                "2",
                 "Where is NodeList?",
                 "",
                 "10",
@@ -172,7 +355,7 @@ class BenchmarkCommandTest {
                 BenchmarkSummaryDTO summary = new BenchmarkSummaryDTO();
                 summary.setTotalQueries(50);
                 summary.setSuccessfulQueries(50);
-                return new BenchmarkResponse(request.getRepositoryName(), "default", "DENSE_ONLY", 5, summary,
+                return new BenchmarkResponse(request.getRepositoryName(), "javaparser-graph-rag", "DENSE_ONLY", 5, summary,
                         List.of());
             }
         };
@@ -196,7 +379,7 @@ class BenchmarkCommandTest {
         assertEquals(CommandResult.SUCCESS, result);
         assertNotNull(capturedRequest.get());
         assertEquals("active-repo-123", capturedRequest.get().getRepositoryName());
-        assertEquals("default-v2", capturedRequest.get().getSuiteName());
+        assertEquals("javaparser-graph-rag", capturedRequest.get().getSuiteName());
     }
 
     @Test
@@ -211,7 +394,7 @@ class BenchmarkCommandTest {
 
         BenchmarkCommand cmd = new BenchmarkCommand(failingClient, context, consoleUI,
                 new Scanner(new ByteArrayInputStream(new byte[0])));
-        CommandResult result = cmd.execute(List.of("javaparser", "--suite", "default"));
+        CommandResult result = cmd.execute(List.of("javaparser", "--suite", "javaparser-graph-rag"));
 
         assertEquals(CommandResult.SUCCESS, result);
     }
@@ -227,13 +410,13 @@ class BenchmarkCommandTest {
                 BenchmarkSummaryDTO summary = new BenchmarkSummaryDTO();
                 summary.setTotalQueries(1);
                 summary.setSuccessfulQueries(1);
-                return new BenchmarkResponse(request.getRepositoryName(), "default", "DENSE_ONLY", 5, summary, List.of());
+                return new BenchmarkResponse(request.getRepositoryName(), "javaparser-graph-rag", "DENSE_ONLY", 5, summary, List.of());
             }
         };
 
         BenchmarkCommand cmd = new BenchmarkCommand(mockClient, context, consoleUI,
                 new Scanner(new ByteArrayInputStream(new byte[0])));
-        CommandResult result = cmd.execute(List.of("javaparser", "--suite", "default", "--generate", "--source-root", "C:/repos/javaparser"));
+        CommandResult result = cmd.execute(List.of("javaparser", "--suite", "javaparser-graph-rag", "--generate", "--source-root", "C:/repos/javaparser"));
 
         assertEquals(CommandResult.SUCCESS, result);
         assertNotNull(capturedRequest.get());
@@ -252,7 +435,7 @@ class BenchmarkCommandTest {
                 BenchmarkSummaryDTO summary = new BenchmarkSummaryDTO();
                 summary.setTotalQueries(1);
                 summary.setSuccessfulQueries(1);
-                return new BenchmarkResponse(request.getRepositoryName(), "default", "DENSE_ONLY", 5, summary, List.of());
+                return new BenchmarkResponse(request.getRepositoryName(), "javaparser-graph-rag", "DENSE_ONLY", 5, summary, List.of());
             }
         };
 
@@ -288,7 +471,7 @@ class BenchmarkCommandTest {
                 BenchmarkSummaryDTO summary = new BenchmarkSummaryDTO();
                 summary.setTotalQueries(1);
                 summary.setSuccessfulQueries(1);
-                return new BenchmarkResponse(request.getRepositoryName(), "default", "DENSE_ONLY", 5, summary, List.of());
+                return new BenchmarkResponse(request.getRepositoryName(), "javaparser-graph-rag", "DENSE_ONLY", 5, summary, List.of());
             }
         };
 
@@ -366,7 +549,7 @@ class BenchmarkCommandTest {
         citeVal.setRevisionStatus("MATCHED");
         qr.setCitationValidation(citeVal);
 
-        BenchmarkResponse response = new BenchmarkResponse("javaparser", "default", "DENSE_ONLY", 5, summary, List.of(qr));
+        BenchmarkResponse response = new BenchmarkResponse("javaparser", "javaparser-graph-rag", "DENSE_ONLY", 5, summary, List.of(qr));
 
         ApiClient mockClient = new ApiClient("http://localhost:8080") {
             @Override
@@ -382,7 +565,7 @@ class BenchmarkCommandTest {
         CommandResult result;
         try {
             System.setOut(new PrintStream(baos, true, StandardCharsets.UTF_8));
-            result = cmd.execute(List.of("javaparser", "--suite", "default", "--generate", "--details"));
+            result = cmd.execute(List.of("javaparser", "--suite", "javaparser-graph-rag", "--generate", "--details"));
         } finally {
             System.setOut(origOut);
         }
@@ -428,7 +611,7 @@ class BenchmarkCommandTest {
         );
         qr.setHasGroundTruth(true);
 
-        BenchmarkResponse response = new BenchmarkResponse("javaparser", "default", "HYBRID", 50, summary, List.of(qr));
+        BenchmarkResponse response = new BenchmarkResponse("javaparser", "javaparser-graph-rag", "HYBRID", 50, summary, List.of(qr));
 
         ApiClient mockClient = new ApiClient("http://localhost:8080") {
             @Override
@@ -446,7 +629,7 @@ class BenchmarkCommandTest {
         CommandResult result;
         try {
             System.setOut(new PrintStream(baos, true, StandardCharsets.UTF_8));
-            result = cmd.execute(List.of("javaparser", "--suite", "default", "--top-k", "50", "--details"));
+            result = cmd.execute(List.of("javaparser", "--suite", "javaparser-graph-rag", "--top-k", "50", "--details"));
         } finally {
             System.setOut(origOut);
         }
@@ -497,7 +680,7 @@ class BenchmarkCommandTest {
         );
         q18.setHasGroundTruth(true);
 
-        BenchmarkResponse response = new BenchmarkResponse("jp2", "default", "HYBRID_RRF", 50, summary, List.of(q1, q18));
+        BenchmarkResponse response = new BenchmarkResponse("jp2", "javaparser-graph-rag", "HYBRID_RRF", 50, summary, List.of(q1, q18));
 
         ApiClient mockClient = new ApiClient("http://localhost:8080") {
             @Override
@@ -514,7 +697,7 @@ class BenchmarkCommandTest {
         CommandResult result;
         try {
             System.setOut(new PrintStream(baos, true, StandardCharsets.UTF_8));
-            result = cmd.execute(List.of("jp2", "--suite", "default", "--top-k", "50", "--details"));
+            result = cmd.execute(List.of("jp2", "--suite", "javaparser-graph-rag", "--top-k", "50", "--details"));
         } finally {
             System.setOut(origOut);
         }
@@ -539,7 +722,7 @@ class BenchmarkCommandTest {
                 BenchmarkSummaryDTO summary = new BenchmarkSummaryDTO();
                 summary.setTotalQueries(1);
                 summary.setSuccessfulQueries(1);
-                return new BenchmarkResponse(request.getRepositoryName(), "default", "HYBRID_RRF", 5, summary, List.of());
+                return new BenchmarkResponse(request.getRepositoryName(), "javaparser-graph-rag", "HYBRID_RRF", 5, summary, List.of());
             }
         };
 
@@ -580,14 +763,14 @@ class BenchmarkCommandTest {
                 BenchmarkSummaryDTO summary = new BenchmarkSummaryDTO();
                 summary.setTotalQueries(1);
                 summary.setSuccessfulQueries(1);
-                return new BenchmarkResponse(request.getRepositoryName(), "default",
+                return new BenchmarkResponse(request.getRepositoryName(), "javaparser-graph-rag",
                         request.getRetrievalConfiguration(), request.getTopK(), summary, List.of());
             }
         };
 
         BenchmarkCommand cmdNoGraph = new BenchmarkCommand(mockClient, context, consoleUI,
                 new Scanner(new ByteArrayInputStream(new byte[0])));
-        cmdNoGraph.execute(List.of("repo-a", "--suite", "default", "--top-k", "15", "--no-graph"));
+        cmdNoGraph.execute(List.of("repo-a", "--suite", "javaparser-graph-rag", "--top-k", "15", "--no-graph"));
         assertEquals("HYBRID_RRF", captured.get().getRetrievalConfiguration());
         assertEquals(Boolean.FALSE, captured.get().getGraphEnabled());
         assertEquals(15, captured.get().getTopK());
@@ -595,14 +778,14 @@ class BenchmarkCommandTest {
 
         BenchmarkCommand cmdGraph = new BenchmarkCommand(mockClient, context, consoleUI,
                 new Scanner(new ByteArrayInputStream(new byte[0])));
-        cmdGraph.execute(List.of("repo-a", "--suite", "default", "--strategy", "HYBRID_RRF", "--graph"));
+        cmdGraph.execute(List.of("repo-a", "--suite", "javaparser-graph-rag", "--strategy", "HYBRID_RRF", "--graph"));
         assertEquals("HYBRID_RRF", captured.get().getRetrievalConfiguration());
         assertEquals(Boolean.TRUE, captured.get().getGraphEnabled());
         assertNull(captured.get().getHeuristicRankingMode());
 
         BenchmarkCommand cmdStructured = new BenchmarkCommand(mockClient, context, consoleUI,
                 new Scanner(new ByteArrayInputStream(new byte[0])));
-        cmdStructured.execute(List.of("repo-a", "--suite", "default", "--strategy", "HYBRID_RRF", "--graph", "--ranking-mode", "STRUCTURED"));
+        cmdStructured.execute(List.of("repo-a", "--suite", "javaparser-graph-rag", "--strategy", "HYBRID_RRF", "--graph", "--ranking-mode", "STRUCTURED"));
         assertEquals("STRUCTURED", captured.get().getHeuristicRankingMode());
 
         String interactiveStructured = String.join("\n", "repo-a", "1", "10", "HYBRID_RRF", "y", "n", "STRUCTURED") + "\n";
@@ -687,7 +870,7 @@ class BenchmarkCommandTest {
         summary.setHasGroundTruth(true);
         summary.setHitRateAt5(0.5);
 
-        BenchmarkResponse response = new BenchmarkResponse("repo-x", "default", "HYBRID_RRF", 5, summary, results);
+        BenchmarkResponse response = new BenchmarkResponse("repo-x", "javaparser-graph-rag", "HYBRID_RRF", 5, summary, results);
         response.setGraphEnabled(true);
 
         ApiClient mockClient = new ApiClient("http://localhost:8080") {
@@ -703,7 +886,7 @@ class BenchmarkCommandTest {
             System.setOut(new PrintStream(baos, true, StandardCharsets.UTF_8));
             BenchmarkCommand cmd = new BenchmarkCommand(mockClient, context, consoleUI,
                     new Scanner(new ByteArrayInputStream(new byte[0])));
-            cmd.execute(List.of("repo-x", "--suite", "default", "--strategy", "HYBRID_RRF", "--graph"));
+            cmd.execute(List.of("repo-x", "--suite", "javaparser-graph-rag", "--strategy", "HYBRID_RRF", "--graph"));
 
             String collapsedOut = baos.toString(StandardCharsets.UTF_8);
             assertTrue(collapsedOut.contains("12 total, collapsed preview: first 5"));
@@ -741,7 +924,7 @@ class BenchmarkCommandTest {
         summary.setSuccessfulQueries(6);
         summary.setHasGroundTruth(false);
 
-        BenchmarkResponse response = new BenchmarkResponse("results", "default", "HYBRID_RRF", 5, summary, results);
+        BenchmarkResponse response = new BenchmarkResponse("results", "javaparser-graph-rag", "HYBRID_RRF", 5, summary, results);
         response.setEffectiveStrategy("HYBRID");
         response.setGraphEnabled(true);
         response.setGraphStatus("NOT_INDEXED");
@@ -764,7 +947,7 @@ class BenchmarkCommandTest {
         ByteArrayOutputStream baos = new ByteArrayOutputStream();
         try {
             System.setOut(new PrintStream(baos, true, StandardCharsets.UTF_8));
-            CommandResult res = cmd.execute(List.of("results", "--suite", "default", "--strategy", "HYBRID_RRF", "--graph"));
+            CommandResult res = cmd.execute(List.of("results", "--suite", "javaparser-graph-rag", "--strategy", "HYBRID_RRF", "--graph"));
             assertEquals(CommandResult.SUCCESS, res);
             assertEquals("results", captured.get().getRepositoryName());
             assertEquals("next-shell-command", sharedScanner.nextLine(),
@@ -775,7 +958,7 @@ class BenchmarkCommandTest {
             assertTrue(out.contains("Graph RAG fallback (NOT_INDEXED): No active graph"));
 
             baos.reset();
-            assertEquals(CommandResult.SUCCESS, cmd.execute(List.of("--repo", "details", "--suite", "default")));
+            assertEquals(CommandResult.SUCCESS, cmd.execute(List.of("--repo", "details", "--suite", "javaparser-graph-rag")));
             assertEquals("details", captured.get().getRepositoryName());
 
             baos.reset();
@@ -818,7 +1001,7 @@ class BenchmarkCommandTest {
                 BenchmarkSummaryDTO summary = new BenchmarkSummaryDTO();
                 summary.setTotalQueries(1);
                 summary.setSuccessfulQueries(1);
-                return new BenchmarkResponse(request.getRepositoryName(), "default", "HYBRID_RRF", 5, summary, List.of());
+                return new BenchmarkResponse(request.getRepositoryName(), "javaparser-graph-rag", "HYBRID_RRF", 5, summary, List.of());
             }
         };
 
@@ -855,7 +1038,7 @@ class BenchmarkCommandTest {
             System.setOut(new PrintStream(baos, true, StandardCharsets.UTF_8));
             BenchmarkCommand cmd = new BenchmarkCommand(client, context, consoleUI,
                     new Scanner(new ByteArrayInputStream(new byte[0])));
-            assertEquals(CommandResult.SUCCESS, cmd.execute(List.of("repo-s1", "--suite", "default", "--graph")));
+            assertEquals(CommandResult.SUCCESS, cmd.execute(List.of("repo-s1", "--suite", "javaparser-graph-rag", "--graph")));
         } finally {
             System.setOut(origOut);
         }
@@ -877,8 +1060,8 @@ class BenchmarkCommandTest {
             System.setOut(new PrintStream(baos, true, StandardCharsets.UTF_8));
             BenchmarkCommand cmd = new BenchmarkCommand(nonEnrichClient, context, consoleUI,
                     new Scanner(new ByteArrayInputStream(new byte[0])));
-            cmd.execute(List.of("repo-s1", "--suite", "default", "--graph"));
-            cmd.execute(List.of("repo-s1", "--suite", "default", "--no-graph"));
+            cmd.execute(List.of("repo-s1", "--suite", "javaparser-graph-rag", "--graph"));
+            cmd.execute(List.of("repo-s1", "--suite", "javaparser-graph-rag", "--no-graph"));
         } finally {
             System.setOut(origOut);
         }
@@ -909,13 +1092,13 @@ class BenchmarkCommandTest {
                     new Scanner(new ByteArrayInputStream(new byte[0])));
 
             // 1. useGraph=true and SKIPPED_UNENRICHED -> prints tip on a new line
-            BenchmarkResponse skippedResp = new BenchmarkResponse("repo-s1", "structural", "HYBRID_RRF", 20, summary, List.of());
+            BenchmarkResponse skippedResp = new BenchmarkResponse("repo-s1", "javaparser-graph-rag", "HYBRID_RRF", 20, summary, List.of());
             skippedResp.setEffectiveStrategy("HYBRID");
             skippedResp.setGraphEnabled(true);
             skippedResp.setGraphStatus("SKIPPED_UNENRICHED");
             skippedResp.setGraphFallbackReason("Stage 2 enrichment absent");
             responseRef.set(skippedResp);
-            cmd.execute(List.of("repo-s1", "--suite", "structural", "--graph"));
+            cmd.execute(List.of("repo-s1", "--suite", "javaparser-graph-rag", "--graph"));
             String skippedOut = baos.toString(StandardCharsets.UTF_8);
             assertTrue(skippedOut.contains("Tip: Run 'enrich repo-s1' first, or re-run with '--no-graph'."));
             int tipIdx = skippedOut.indexOf("Tip: Run 'enrich repo-s1'");
@@ -926,12 +1109,12 @@ class BenchmarkCommandTest {
 
             // 2. useGraph=true and Enabled (COHERENT) -> does NOT print tip
             baos.reset();
-            BenchmarkResponse coherentResp = new BenchmarkResponse("repo-s1", "structural", "HYBRID_RRF", 20, summary, List.of());
+            BenchmarkResponse coherentResp = new BenchmarkResponse("repo-s1", "javaparser-graph-rag", "HYBRID_RRF", 20, summary, List.of());
             coherentResp.setEffectiveStrategy("HYBRID");
             coherentResp.setGraphEnabled(true);
             coherentResp.setGraphStatus("COHERENT");
             responseRef.set(coherentResp);
-            cmd.execute(List.of("repo-s1", "--suite", "structural", "--graph"));
+            cmd.execute(List.of("repo-s1", "--suite", "javaparser-graph-rag", "--graph"));
             String coherentOut = baos.toString(StandardCharsets.UTF_8);
             assertTrue(coherentOut.contains("Enabled (COHERENT)"));
             assertFalse(coherentOut.contains("Tip: Run 'enrich repo-s1'"));
@@ -939,7 +1122,7 @@ class BenchmarkCommandTest {
             // 3. --no-graph (useGraph=false) even with SKIPPED_UNENRICHED -> does NOT print tip
             baos.reset();
             responseRef.set(skippedResp);
-            cmd.execute(List.of("repo-s1", "--suite", "structural", "--no-graph"));
+            cmd.execute(List.of("repo-s1", "--suite", "javaparser-graph-rag", "--no-graph"));
             assertFalse(baos.toString(StandardCharsets.UTF_8).contains("Tip: Run 'enrich repo-s1'"));
         } finally {
             System.setOut(origOut);
@@ -947,7 +1130,7 @@ class BenchmarkCommandTest {
     }
 
     @Test
-    @DisplayName("Supports structural suite selection via --suite, --dataset, and interactive mode option [2]")
+    @DisplayName("Supports structural suite selection via --suite, --dataset, and interactive mode option [1]")
     void testStructuralSuiteCliAndInteractiveSelection() {
         AtomicReference<BenchmarkRequest> captured = new AtomicReference<>();
         ApiClient mockClient = new ApiClient("http://localhost:8080") {
@@ -962,28 +1145,28 @@ class BenchmarkCommandTest {
             }
         };
 
-        // 1. CLI --suite structural
+        // 1. CLI --suite javaparser-graph-rag
         BenchmarkCommand cliSuiteCmd = new BenchmarkCommand(mockClient, context, consoleUI,
                 new Scanner(new ByteArrayInputStream(new byte[0])));
         assertEquals(CommandResult.SUCCESS,
-                cliSuiteCmd.execute(List.of("jpAftGraphImpl", "--suite", "structural", "--top-k", "20", "--graph")));
+                cliSuiteCmd.execute(List.of("jpAftGraphImpl", "--suite", "javaparser-graph-rag", "--top-k", "20", "--graph")));
         assertEquals("jpAftGraphImpl", captured.get().getRepositoryName());
-        assertEquals("structural", captured.get().getSuiteName());
+        assertEquals("javaparser-graph-rag", captured.get().getSuiteName());
         assertEquals(20, captured.get().getTopK());
         assertEquals(Boolean.TRUE, captured.get().getGraphEnabled());
 
-        // 2. CLI --dataset structural
+        // 2. CLI --dataset javaparser
         BenchmarkCommand cliDatasetCmd = new BenchmarkCommand(mockClient, context, consoleUI,
                 new Scanner(new ByteArrayInputStream(new byte[0])));
         assertEquals(CommandResult.SUCCESS,
-                cliDatasetCmd.execute(List.of("jpAftGraphImpl", "--dataset", "structural", "--no-graph")));
-        assertEquals("structural", captured.get().getSuiteName());
+                cliDatasetCmd.execute(List.of("jpAftGraphImpl", "--dataset", "javaparser", "--no-graph")));
+        assertEquals("javaparser", captured.get().getSuiteName());
         assertEquals(Boolean.FALSE, captured.get().getGraphEnabled());
 
-        // 3. Interactive mode [2] Structural multi-hop suite
+        // 3. Interactive mode [1] JavaParser Graph RAG
         String interactiveInput = String.join("\n",
                 "jpAftGraphImpl",
-                "2",
+                "1",
                 "20",
                 "HYBRID_RRF",
                 "y",
@@ -992,7 +1175,7 @@ class BenchmarkCommandTest {
                 new Scanner(new ByteArrayInputStream(interactiveInput.getBytes(StandardCharsets.UTF_8))));
         assertEquals(CommandResult.SUCCESS, interactiveCmd.execute(List.of()));
         assertEquals("jpAftGraphImpl", captured.get().getRepositoryName());
-        assertEquals("structural-v2", captured.get().getSuiteName());
+        assertEquals("javaparser-graph-rag", captured.get().getSuiteName());
         assertEquals(20, captured.get().getTopK());
         assertEquals("HYBRID_RRF", captured.get().getRetrievalConfiguration());
         assertEquals(Boolean.TRUE, captured.get().getGraphEnabled());
@@ -1003,18 +1186,17 @@ class BenchmarkCommandTest {
         BenchmarkSummaryDTO summary = new BenchmarkSummaryDTO();
         summary.setHasGroundTruth(false);
         CommandCapture interactive = runBenchmarkCommand(List.of(), "repo\n\n\n\n\n\n", summary);
-        assertEquals("default-v2", interactive.request().getSuiteName());
+        assertEquals("javaparser-graph-rag", interactive.request().getSuiteName());
         assertEquals("HYBRID_RRF", interactive.request().getRetrievalConfiguration());
-        assertTrue(interactive.output().contains("[1] Default suite (default-v2.json - 50 questions)"));
-        assertTrue(interactive.output().contains("[2] Structural multi-hop suite (structural-v2.json - 30 questions)"));
-        assertTrue(interactive.output().contains("[3] Custom questions"));
+        assertTrue(interactive.output().contains("[1] JavaParser Graph RAG (javaparser-graph-rag.json - 30 questions)"));
+        assertTrue(interactive.output().contains("[2] Custom questions"));
 
         CommandCapture nonInteractive = runBenchmarkCommand(List.of("repo", "--top-k", "10"), "", summary);
-        assertEquals("default-v2", nonInteractive.request().getSuiteName());
+        assertEquals("javaparser-graph-rag", nonInteractive.request().getSuiteName());
         assertEquals("HYBRID_RRF", nonInteractive.request().getRetrievalConfiguration());
         assertEquals(10, nonInteractive.request().getTopK());
         assertFalse(nonInteractive.output().contains("Select benchmark mode:"));
-        for (String suite : List.of("default-v2", "structural-v2", "default", "structural")) {
+        for (String suite : List.of("javaparser-graph-rag", "javaparser")) {
             CommandCapture explicit = runBenchmarkCommand(List.of("repo", "--suite", suite), "", summary);
             assertEquals(suite, explicit.request().getSuiteName());
             assertEquals("HYBRID_RRF", explicit.request().getRetrievalConfiguration());
@@ -1039,7 +1221,7 @@ class BenchmarkCommandTest {
 
             CommandCapture flag = runBenchmarkCommand(List.of("repo", "--strategy", choice), "", summary);
             assertEquals(expected, flag.request().getRetrievalConfiguration(), choice);
-            assertEquals("default-v2", flag.request().getSuiteName());
+            assertEquals("javaparser-graph-rag", flag.request().getSuiteName());
             assertFalse(flag.output().contains("Select retrieval strategy:"));
         });
         assertEquals("EXPLAIN_CLASS", runBenchmarkCommand(List.of("repo", "--mode", "explain_class"), "", summary)
@@ -1051,15 +1233,15 @@ class BenchmarkCommandTest {
         BenchmarkSummaryDTO summary = new BenchmarkSummaryDTO();
         summary.setHasGroundTruth(false);
         CommandCapture interactive = runBenchmarkCommand(List.of(), "repo\n9\n\ninvalid\n\n\n", summary);
-        assertEquals("default-v2", interactive.request().getSuiteName());
+        assertEquals("javaparser-graph-rag", interactive.request().getSuiteName());
         assertEquals("HYBRID_RRF", interactive.request().getRetrievalConfiguration());
         assertTrue(interactive.output().contains("Invalid benchmark selection '9'"));
         assertTrue(interactive.output().contains("Invalid retrieval strategy 'invalid'"));
         CommandCapture flag = runBenchmarkCommand(List.of("repo", "--strategy", "99"), "", summary);
         assertEquals("HYBRID_RRF", flag.request().getRetrievalConfiguration());
         assertTrue(flag.output().contains("Invalid retrieval strategy '99'"));
-        CommandCapture missing = runBenchmarkCommand(List.of("repo", "--strategy", "--suite", "structural"), "", summary);
-        assertEquals("structural", missing.request().getSuiteName());
+        CommandCapture missing = runBenchmarkCommand(List.of("repo", "--strategy", "--suite", "javaparser-graph-rag"), "", summary);
+        assertEquals("javaparser-graph-rag", missing.request().getSuiteName());
         assertEquals("HYBRID_RRF", missing.request().getRetrievalConfiguration());
         assertTrue(missing.output().contains("Missing retrieval strategy"));
     }
@@ -1071,7 +1253,7 @@ class BenchmarkCommandTest {
         summary.setCutoffMetrics(Map.of(
                 5, new CutoffMetricsDTO(0.9, 0.7, 0.4, 0.6, 0.8, 0.1234, 0.75, 0.2345, 0.3456),
                 20, new CutoffMetricsDTO(1.0, 0.8, 0.2, 0.6, 0.9, 0.4321, 0.95, 0.5432, 0.6543)));
-        String output = runBenchmarkCommand(List.of("repo", "--suite", "default-v2"), "", summary).output();
+        String output = runBenchmarkCommand(List.of("repo", "--suite", "javaparser-graph-rag"), "", summary).output();
         assertTrue(metricRow(output, "MAP@K").contains("0.1234"));
         assertTrue(metricRow(output, "MAP@K").contains("0.4321"));
         assertTrue(metricRow(output, "Answer-only Hit Rate").contains("75.0%"));
@@ -1082,12 +1264,15 @@ class BenchmarkCommandTest {
         assertTrue(metricRow(output, "Answer-only NDCG").contains("0.6543"));
         assertTrue(metricRow(output, "MAP@K").contains("N/A"));
 
+        assertTrue(output.contains("@50"));
+        assertTrue(output.contains("Anchor-only MRR"));
+
         BenchmarkSummaryDTO legacy = new BenchmarkSummaryDTO();
         legacy.setHasGroundTruth(true);
         legacy.setHitRateAt5(1.0);
-        String legacyOutput = runBenchmarkCommand(List.of("repo", "--suite", "default"), "", legacy).output();
+        String legacyOutput = runBenchmarkCommand(List.of("repo", "--suite", "javaparser-graph-rag"), "", legacy).output();
         for (String metric : List.of("MAP@K", "Answer-only Hit Rate", "Answer-only MRR", "Answer-only NDCG")) {
-            assertEquals(5, metricRow(legacyOutput, metric).split("N/A", -1).length - 1, metric);
+            assertEquals(6, metricRow(legacyOutput, metric).split("N/A", -1).length - 1, metric);
         }
     }
 
@@ -1105,11 +1290,11 @@ class BenchmarkCommandTest {
             System.setOut(original);
         }
         String text = output.toString(StandardCharsets.UTF_8);
-        assertTrue(text.contains("default-v2"));
-        assertTrue(text.contains("structural-v2"));
-        assertTrue(text.contains("Legacy suites"));
+        assertTrue(text.contains("javaparser-graph-rag"));
+        assertTrue(text.contains("javaparser"));
+        assertTrue(text.contains("<name>-graph-rag.json"));
         assertTrue(text.contains("HYBRID_RRF (default)"));
-        assertTrue(text.contains("benchmark <repository> --suite structural-v2 --strategy hybrid"));
+        assertTrue(text.contains("benchmark <repository> --suite javaparser --strategy hybrid"));
     }
 
     private static String metricRow(String output, String label) {
@@ -1168,7 +1353,7 @@ class BenchmarkCommandTest {
                 BenchmarkSummaryDTO summary = new BenchmarkSummaryDTO();
                 summary.setTotalQueries(1);
                 summary.setSuccessfulQueries(1);
-                return new BenchmarkResponse(request.getRepositoryName(), "default", "HYBRID_RRF", 5, summary, List.of());
+                return new BenchmarkResponse(request.getRepositoryName(), "javaparser-graph-rag", "HYBRID_RRF", 5, summary, List.of());
             }
         };
 

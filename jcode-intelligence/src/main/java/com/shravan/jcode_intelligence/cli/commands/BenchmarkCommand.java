@@ -22,10 +22,20 @@ import com.shravan.jcode_intelligence.dto.response.QueryBenchmarkResultDTO.Retri
 import com.shravan.jcode_intelligence.dto.response.QueryGenerationResultDTO;
 import com.shravan.jcode_intelligence.dto.response.RepositoryStatsDTO;
 
+import com.shravan.jcode_intelligence.service.BenchmarkDatasetProvider;
+import com.shravan.jcode_intelligence.service.evaluation.ablation.AblationRunOptions;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Map;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Scanner;
+import com.shravan.jcode_intelligence.service.evaluation.ablation.AblationRequest;
+import com.shravan.jcode_intelligence.service.evaluation.ablation.AblationReport.WarmColdState;
 import java.util.Set;
 
 /**
@@ -39,19 +49,26 @@ public class BenchmarkCommand implements Command {
     private static final int COLLAPSED_PREVIEW_LIMIT = 5;
     private static final int MAX_PREVIEW_QUERY_CHARS = 42;
     private static final String DETAILS_SUBCOMMAND = "details";
-    private static final String DEFAULT_SUITE = "default-v2";
+    private static final String DEFAULT_SUITE = BenchmarkDatasetProvider.DEFAULT_SUITE;
     private static final String DEFAULT_STRATEGY = "HYBRID_RRF";
 
     private final ApiClient apiClient;
     private final ShellContext context;
     private final ConsoleUI consoleUI;
     private final Scanner scanner;
+    private final ProcessExecutor executor;
 
     public BenchmarkCommand(ApiClient apiClient, ShellContext context, ConsoleUI consoleUI) {
         this(apiClient, context, consoleUI, new Scanner(System.in));
     }
 
     public BenchmarkCommand(ApiClient apiClient, ShellContext context, ConsoleUI consoleUI, Scanner scanner) {
+        this(apiClient, context, consoleUI, scanner, BenchmarkCommand::runProcess);
+    }
+
+    BenchmarkCommand(ApiClient apiClient, ShellContext context, ConsoleUI consoleUI, Scanner scanner,
+                     ProcessExecutor executor) {
+        this.executor = executor;
         this.apiClient = apiClient;
         this.context = context;
         this.consoleUI = consoleUI;
@@ -70,6 +87,30 @@ public class BenchmarkCommand implements Command {
 
     @Override
     public CommandResult execute(List<String> args) {
+        if (!args.isEmpty()) {
+            String action = args.getFirst().toLowerCase(Locale.ROOT);
+            boolean subcommand = "ablation".equals(action) || SCRIPTS.containsKey(action);
+            if ("help".equals(action) || "--help".equals(action) || "-h".equals(action)
+                    || (subcommand && (args.contains("--help") || args.contains("-h")))) {
+                printUsage();
+                return CommandResult.SUCCESS;
+            }
+            if (subcommand) {
+                var options = args.subList(1, args.size());
+                try {
+                    if ("ablation".equals(action)) executeAblation(options);
+                    else offline(action, options);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    consoleUI.printError("Benchmark interrupted.");
+                } catch (IOException e) {
+                    consoleUI.printError("Check python3 on PATH and output permissions: " + e.getMessage());
+                } catch (IllegalArgumentException | ApiException e) {
+                    consoleUI.printError("Benchmark " + action + " failed: " + e.getMessage());
+                }
+                return CommandResult.SUCCESS;
+            }
+        }
         if (!args.isEmpty() && DETAILS_SUBCOMMAND.equalsIgnoreCase(args.get(0))
                 && (args.size() == 1 || (args.size() == 2 && !isBenchmarkOption(args.get(1))))) {
             String selector = args.size() > 1 ? args.get(1) : "all";
@@ -93,11 +134,6 @@ public class BenchmarkCommand implements Command {
 
         // Parse command line arguments if provided
         if (!args.isEmpty()) {
-            if ("--help".equalsIgnoreCase(args.get(0)) || "-h".equalsIgnoreCase(args.get(0))) {
-                printUsage();
-                return CommandResult.SUCCESS;
-            }
-
             int i = 0;
             while (i < args.size()) {
                 String arg = args.get(i);
@@ -217,12 +253,11 @@ public class BenchmarkCommand implements Command {
         // Explicit execution options use the default suite unless another was supplied.
         if (promptForSuite) {
             consoleUI.printInfo("Select benchmark mode:");
-            consoleUI.printInfo("  [1] Default suite (default-v2.json - 50 questions)");
-            consoleUI.printInfo("  [2] Structural multi-hop suite (structural-v2.json - 30 questions)");
-            consoleUI.printInfo("  [3] Custom questions");
-            String modeChoice = prompt("Selection [1/2/3] (default: 1): ");
+            consoleUI.printInfo("  [1] JavaParser Graph RAG (javaparser-graph-rag.json - 30 questions)");
+            consoleUI.printInfo("  [2] Custom questions");
+            String modeChoice = prompt("Selection [1/2] (default: 1): ");
 
-            if ("3".equals(modeChoice)) {
+            if ("2".equals(modeChoice)) {
                 consoleUI.printInfo("Enter custom questions (one per line, press Enter on an empty line to finish):");
                 while (true) {
                     String q = prompt("? ");
@@ -236,8 +271,6 @@ public class BenchmarkCommand implements Command {
                     consoleUI.printError("No questions entered. Aborting benchmark.");
                     return CommandResult.SUCCESS;
                 }
-            } else if ("2".equals(modeChoice)) {
-                suiteName = "structural-v2";
             } else {
                 if (!modeChoice.isBlank() && !"1".equals(modeChoice)) {
                     consoleUI.printWarning("Invalid benchmark selection '" + modeChoice + "', using default 1.");
@@ -352,12 +385,23 @@ public class BenchmarkCommand implements Command {
         consoleUI.startProgressAnimation(BunnyState.THINKING, new String[] { "Running retrieval benchmark..." });
 
         try {
+            if (suiteName != null && BenchmarkDatasetProvider.isDatasetPath(suiteName)) {
+                Path file = Path.of(suiteName);
+                if (!Files.isRegularFile(file) || !Files.isReadable(file))
+                    throw new IllegalArgumentException("Cannot read benchmark suite: " + file);
+                if (Files.size(file) > 64L * 1024 * 1024)
+                    throw new IllegalArgumentException("Suite exceeds 64 MiB");
+                request.setSuiteBase64(java.util.Base64.getEncoder().encodeToString(Files.readAllBytes(file)));
+            }
             BenchmarkResponse response = apiClient.runBenchmark(request);
             consoleUI.stopProgressAnimation();
             if (context != null) {
                 context.setLastBenchmarkResponse(response);
             }
             displayBenchmarkResults(response, showDetails, interactiveRun, Boolean.TRUE.equals(graphEnabled));
+        } catch (IOException | IllegalArgumentException e) {
+            consoleUI.stopProgressAnimation();
+            consoleUI.printError("Cannot load benchmark suite: " + e.getMessage());
         } catch (ApiException e) {
             consoleUI.stopProgressAnimation();
             consoleUI.printError("Benchmark execution failed: " + e.getMessage());
@@ -491,16 +535,42 @@ public class BenchmarkCommand implements Command {
 
     private void printUsage() {
         consoleUI.printInfo("Usage:");
+        System.out.print("""
+                  benchmark ablation --repo ID [--suite NAME|PATH] [--output DIR]
+                    --repo defaults to the current repository. Output is relative to the server export root (runs).
+                    --suite javaparser-graph-rag (default), javaparser, another repository name,
+                            a local JSON file, or --dataset PATH under the server dataset root
+                    --arms core (A4,A5,A6,A9), standard (default), mechanisms, legacy-vs-structured,
+                           matched (A5,A6,A9), or a comma-separated list such as A6,A9
+                    --scoring STRUCTURED|LEGACY|BOTH (default: configured, both for legacy-vs-structured)
+                    --cache-mode WARM|COLD (default WARM)  --cycles 1..100 (default 1)  --seed N (default 83)
+                    --matched-budget  Share a candidate cap (100 unless --candidate-cap N overrides it)
+                    --uniform-context Share context limits (20 documents, 16000 characters)
+                    --candidate-cap 1..10000  --top-k 1..1000 (default 50)
+                    --context-documents 1..20  --context-characters 1..16000
+                    --depth-mode PRODUCTION|FIXED|BOTH (default FIXED)  --traversal policy|fixed|both (default policy)
+                    Aliases: --cache, --depth. The table uses answer MRR@10 and overall hit, NDCG and recall.
+                  Local evaluation (no backend):
+                    benchmark verify --dir RUN [--verbose] [--output FILE] [--multi-repo]   Terminal status; --verbose prints JSON
+                    benchmark analyze --dir RUN [--nim 0.02] [--metrics CSV | --all-metrics] [--output DIR]
+                      Terminal highlights by default; --output writes analysis.json and analysis.md
+                      [--family NAME=metric,metric] [--families FILE] [--tol N] [--comparison-b N] [--localization CSV]
+                    benchmark power --dir RUN [--m 1] [--metric NAME] [--output FILE.md|FILE.json]
+                      Terminal table by default; --output writes only the selected file
+                    Analyze and power: --baseline A6 --candidate A9 --comparison 0 (defaults)
+                    Repeat --dir for verify/analyze and --family for multiple hypothesis families.
+                    All local commands: --seed 42 (default), --scripts-dir DIR or ASTRA_BENCHMARK_SCRIPTS_DIR.
+                """);
         consoleUI.printInfo("  benchmark                                                    Interactive execution");
         consoleUI.printInfo("  benchmark <repository>                                       Interactive execution for repository");
         consoleUI.printInfo("  benchmark <repository> --suite <name> [--generate]            Run predefined suite");
-        consoleUI.printInfo("  benchmark <repository> --strategy hybrid                     Run default-v2 without prompts");
+        consoleUI.printInfo("  benchmark <repository> --strategy hybrid                     Run JavaParser Graph RAG without prompts");
         consoleUI.printInfo("  benchmark <repository> \"<q1>\" [\"<q2>\" ...] [--generate]           Run custom questions");
         consoleUI.printInfo("  benchmark details [all|<#>|<start-end>]                          Inspect Question Results from last run");
         consoleUI.printInfo("  Options:");
         consoleUI.printInfo("    --repo, --repository <id>  Target repository name (disambiguates from subcommands)");
-        consoleUI.printInfo("    --suite, --dataset <name>  default-v2 (50) or structural-v2 (30); default: default-v2");
-        consoleUI.printInfo("                              Legacy suites: default, structural");
+        consoleUI.printInfo("    --suite, --dataset <name|path>  javaparser-graph-rag (default, 30 queries) or javaparser");
+        consoleUI.printInfo("                              Loads <name>.json or <name>-graph-rag.json from benchmarks/ or a local JSON path.");
         consoleUI.printInfo("    --strategy, --mode <mode>  1/hybrid/HYBRID_RRF (default), 2/dense/DENSE_ONLY, 3/sparse/SPARSE_ONLY");
         consoleUI.printInfo("                              AUTO or ChatMode also accepted");
         consoleUI.printInfo("    --graph / --no-graph       Enable or disable Code Graph expansion (HYBRID_RRF/AUTO)");
@@ -509,6 +579,176 @@ public class BenchmarkCommand implements Command {
         consoleUI.printInfo("    --details                  Expand all Question Results tables immediately");
         consoleUI.printInfo("    --generate                 Opt-in generation and citation evaluation");
         consoleUI.printInfo("    --source-root <path>       Repository source root directory for citation validation");
+    }
+
+    private static final Map<String, String> SCRIPTS = Map.of(
+            "verify", "verify_manifests.py", "analyze", "analyze_ablation.py", "power", "power_analysis.py");
+    private static final Map<String, String> ALIASES = Map.of(
+            "--cache-mode", "--cache", "--depth-mode", "--depth");
+    private static final Set<String> SWITCHES = Set.of("--matched-budget", "--uniform-context", "--multi-repo", "--verbose", "--all-metrics");
+
+    @FunctionalInterface
+    interface ProcessExecutor {
+        int run(List<String> command) throws IOException, InterruptedException;
+    }
+
+    private static int runProcess(List<String> command) throws IOException, InterruptedException {
+        Process process = new ProcessBuilder(command).redirectErrorStream(true).start();
+        try (var output = process.getInputStream()) {
+            output.transferTo(System.out);
+            return process.waitFor();
+        } finally {
+            if (process.isAlive()) process.destroy();
+        }
+    }
+
+    private static Map<String, String> options(List<String> args, Set<String> allowed) {
+        return options(args, allowed, Map.of());
+    }
+
+    private static Map<String, String> options(List<String> args, Set<String> allowed,
+                                                Map<String, List<String>> repeated) {
+        var flags = new HashMap<String, String>();
+        for (int i = 0; i < args.size(); i++) {
+            String key = args.get(i);
+            if (!allowed.contains(key)) throw new IllegalArgumentException("Unknown option: " + key);
+            key = ALIASES.getOrDefault(key, key);
+            if (flags.containsKey(key)) throw new IllegalArgumentException("Duplicate option: " + key);
+            if (SWITCHES.contains(key)) {
+                flags.put(key, "true");
+            } else {
+                if (++i >= args.size() || args.get(i).isBlank() || args.get(i).startsWith("--"))
+                    throw new IllegalArgumentException("Missing value for " + key);
+                if (repeated.containsKey(key)) repeated.get(key).add(args.get(i));
+                else flags.put(key, args.get(i));
+            }
+        }
+        return flags;
+    }
+
+    private void executeAblation(List<String> args) {
+        var flags = options(args, Set.of("--repo", "--suite", "--dataset", "--arms", "--cache", "--cache-mode",
+                "--cycles", "--seed", "--candidate-cap", "--top-k", "--context-documents", "--context-characters",
+                "--output", "--scoring", "--traversal", "--depth", "--depth-mode", "--matched-budget", "--uniform-context"));
+        String repo = flags.getOrDefault("--repo", context == null ? null : context.getCurrentRepository());
+        if (repo == null || repo.isBlank()) throw new IllegalArgumentException("Specify --repo <id>");
+        String suite = flags.get("--suite");
+        String file = flags.get("--dataset");
+        if (suite != null && file != null) throw new IllegalArgumentException("Select either --suite or --dataset");
+        if (suite != null && BenchmarkDatasetProvider.isDatasetPath(suite)) {
+            file = suite;
+            suite = null;
+        }
+        String arms = flags.getOrDefault("--arms", "standard").trim().toUpperCase(Locale.ROOT);
+        arms = switch (arms) {
+            case "CORE" -> "A4,A5,A6,A9";
+            case "STANDARD", "MECHANISMS", "LEGACY-VS-STRUCTURED", "MATCHED", "SCORING" ->
+                    arms.toLowerCase(Locale.ROOT);
+            default -> String.join(",", java.util.Arrays.stream(arms.split(",", -1)).map(String::trim).toList());
+        };
+        AblationRunOptions.arms(arms);
+        String scoring = flags.get("--scoring");
+        if (scoring != null) {
+            scoring = scoring.toUpperCase(Locale.ROOT);
+            if (!Set.of("STRUCTURED", "LEGACY", "BOTH").contains(scoring))
+                throw new IllegalArgumentException("Choose STRUCTURED, LEGACY or BOTH for --scoring");
+        }
+        if (flags.containsKey("--matched-budget")) flags.putIfAbsent("--candidate-cap", "100");
+        if (flags.containsKey("--uniform-context")) {
+            flags.putIfAbsent("--context-documents", "20");
+            flags.putIfAbsent("--context-characters", "16000");
+        }
+        var request = new AblationRequest(repo, suite, file, arms,
+                WarmColdState.valueOf(flags.getOrDefault("--cache", "WARM").toUpperCase(Locale.ROOT)),
+                number(flags, "--cycles"), Long.valueOf(flags.getOrDefault("--seed", "83")),
+                number(flags, "--candidate-cap"), number(flags, "--top-k"),
+                number(flags, "--context-documents"), number(flags, "--context-characters"),
+                flags.get("--output"), scoring, flags.get("--traversal"), flags.get("--depth"));
+        request.fixedTraversalModes();
+        request.productionDepthModes();
+        var report = apiClient.runAblation(request);
+        var rows = apiClient.comparisonRows(report);
+        if (rows == null || rows.isEmpty()) {
+            System.out.println("Export: " + report.directory() + " (no comparison rows returned)");
+            return;
+        }
+        var table = new TableRenderer("Arm", "Answer MRR@10", "Hit@5", "NDCG@10", "Recall@25", "p50 ms", "p95 ms");
+        for (var row : rows) {
+            table.addRow(row.arm(), formatNum(row.answerMrr()), formatNum(row.hit5()), formatNum(row.ndcg10()),
+                    formatNum(row.recall25()), row.p50() == null ? "-" : row.p50().toString(),
+                    row.p95() == null ? "-" : row.p95().toString());
+        }
+        consoleUI.printTable(table);
+        System.out.println("Export: " + report.directory());
+    }
+
+    static Path resolveScript(Path cwd, String override, String environment, String script) {
+        String directory = override != null ? override : environment;
+        var roots = new ArrayList<Path>();
+        if (directory != null && !directory.isBlank()) {
+            roots.add(cwd.resolve(directory));
+        } else {
+            roots.add(cwd.resolve("scripts/benchmark_eval"));
+            if (cwd.getParent() != null) roots.add(cwd.getParent().resolve("scripts/benchmark_eval"));
+        }
+        for (Path root : roots) {
+            var file = root.resolve(script).normalize();
+            if (Files.isRegularFile(file) && Files.isReadable(file)) return file;
+        }
+        throw new IllegalArgumentException("Cannot find " + script + ". Set --scripts-dir or ASTRA_BENCHMARK_SCRIPTS_DIR.");
+    }
+
+    private void offline(String action, List<String> args) throws IOException, InterruptedException {
+        var allowed = new HashSet<>(List.of("--dir", "--scripts-dir", "--seed", "--output"));
+        if ("verify".equals(action)) allowed.addAll(List.of("--multi-repo", "--verbose"));
+        else allowed.addAll(List.of("--baseline", "--candidate", "--comparison"));
+        if ("analyze".equals(action)) allowed.addAll(List.of("--nim", "--tol", "--metrics", "--all-metrics", "--comparison-b",
+                "--family", "--families", "--localization"));
+        if ("power".equals(action)) allowed.addAll(List.of("--m", "--metric"));
+        var directories = new ArrayList<String>();
+        var families = new ArrayList<String>();
+        var flags = options(args, allowed, Map.of("--dir", directories, "--family", families));
+        if (directories.isEmpty()) throw new IllegalArgumentException("Specify --dir <existing run directory>");
+        if ("power".equals(action) && directories.size() != 1)
+            throw new IllegalArgumentException("Power accepts a single --dir");
+        for (String directory : directories) {
+            if (!Files.isDirectory(Path.of(directory)))
+                throw new IllegalArgumentException("Missing --dir directory: " + directory);
+        }
+        Path script = resolveScript(Path.of("").toAbsolutePath(), flags.get("--scripts-dir"),
+                System.getenv("ASTRA_BENCHMARK_SCRIPTS_DIR"), SCRIPTS.get(action));
+        var command = new ArrayList<>(List.of("python3", "-B", script.toString()));
+        command.addAll(directories);
+        command.addAll(List.of("--seed", flags.getOrDefault("--seed", "42")));
+        for (var family : families) command.addAll(List.of("--family", family));
+        if (!"verify".equals(action)) {
+            String baseline = flags.getOrDefault("--baseline", "A6");
+            String candidate = flags.getOrDefault("--candidate", "A9");
+            if (baseline.equalsIgnoreCase(candidate) || baseline.contains(",") || candidate.contains(","))
+                throw new IllegalArgumentException("Select two distinct single arms");
+            command.addAll(List.of("--arms", baseline + "," + candidate));
+        }
+        if ("analyze".equals(action)) command.addAll(List.of("--nim", flags.getOrDefault("--nim", "0.02")));
+        if ("power".equals(action)) command.addAll(List.of("--m", flags.getOrDefault("--m", "1")));
+        for (var key : List.of("--metric", "--metrics", "--tol", "--comparison", "--comparison-b",
+                "--families", "--localization")) {
+            if (flags.containsKey(key)) command.addAll(List.of(key, flags.get(key)));
+        }
+        for (var key : List.of("--multi-repo", "--verbose", "--all-metrics")) {
+            if (flags.containsKey(key)) command.add(key);
+        }
+        String output = flags.get("--output");
+        if (output != null) command.addAll(List.of("--output", output));
+        int exit = executor.run(List.copyOf(command));
+        if (exit != 0) {
+            consoleUI.printError("benchmark " + action + " exited with code " + exit);
+        } else if (output != null && !flags.containsKey("--verbose")) {
+            System.out.println("Output: " + output);
+        }
+    }
+
+    private static Integer number(java.util.Map<String, String> options, String key) {
+        return options.containsKey(key) ? Integer.valueOf(options.get(key)) : null;
     }
 
     private CommandResult handleDetailsSubcommand(String selector) {
@@ -954,18 +1194,29 @@ public class BenchmarkCommand implements Command {
     }
 
     private void printCutoffMetrics(BenchmarkSummaryDTO summary) {
-        TableRenderer metrics = new TableRenderer("Metric", "@3", "@5", "@10", "@20", "@25");
+        var at50 = summary.getCutoffMetrics() == null ? null : summary.getCutoffMetrics().get(50);
+        TableRenderer metrics = new TableRenderer("Metric", "@3", "@5", "@10", "@20", "@25", "@50");
         metrics.addRow("MAP@K", formatNum(mapAt(summary, 3)), formatNum(mapAt(summary, 5)),
-                formatNum(mapAt(summary, 10)), formatNum(mapAt(summary, 20)), formatNum(mapAt(summary, 25)));
+                formatNum(mapAt(summary, 10)), formatNum(mapAt(summary, 20)), formatNum(mapAt(summary, 25)), formatNum(mapAt(summary, 50)));
         metrics.addRow("Answer-only Hit Rate", formatPct(summary.getAnswerHitRateAt3()),
                 formatPct(summary.getAnswerHitRateAt5()), formatPct(summary.getAnswerHitRateAt10()),
-                formatPct(summary.getAnswerHitRateAt20()), formatPct(summary.getAnswerHitRateAt25()));
+                formatPct(summary.getAnswerHitRateAt20()), formatPct(summary.getAnswerHitRateAt25()),
+                formatPct(at50 == null ? null : at50.answerHitRate()));
         metrics.addRow("Answer-only MRR", formatNum(summary.getAnswerMrrAt3()),
                 formatNum(summary.getAnswerMrrAt5()), formatNum(summary.getAnswerMrrAt10()),
-                formatNum(summary.getAnswerMrrAt20()), formatNum(summary.getAnswerMrrAt25()));
+                formatNum(summary.getAnswerMrrAt20()), formatNum(summary.getAnswerMrrAt25()),
+                formatNum(at50 == null ? null : at50.answerReciprocalRank()));
         metrics.addRow("Answer-only NDCG", formatNum(summary.getAnswerNdcgAt3()),
                 formatNum(summary.getAnswerNdcgAt5()), formatNum(summary.getAnswerNdcgAt10()),
-                formatNum(summary.getAnswerNdcgAt20()), formatNum(summary.getAnswerNdcgAt25()));
+                formatNum(summary.getAnswerNdcgAt20()), formatNum(summary.getAnswerNdcgAt25()),
+                formatNum(at50 == null ? null : at50.answerNdcg()));
+        var anchors = new ArrayList<String>();
+        anchors.add("Anchor-only MRR");
+        for (int k : List.of(3, 5, 10, 20, 25, 50)) {
+            var value = summary.getCutoffMetrics() == null ? null : summary.getCutoffMetrics().get(k);
+            anchors.add(formatNum(value == null ? null : value.anchorOnlyMrr()));
+        }
+        metrics.addRow(anchors.toArray(String[]::new));
         consoleUI.printTable(metrics);
     }
 

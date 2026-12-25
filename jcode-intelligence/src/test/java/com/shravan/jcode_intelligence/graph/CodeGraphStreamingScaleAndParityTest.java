@@ -1267,7 +1267,7 @@ class CodeGraphStreamingScaleAndParityTest {
                                     .thenComparing(GraphEdgeRecord::edgeId))
                             .toList();
                     if (sql.contains("AND edge_id > ?")) {
-                        String cursor = (String) params.get(5);
+                        String cursor = (String) params.get(sql.contains("UNION ALL") ? 4 : 5);
                         matched = matched.stream().filter(e -> e.edgeId().compareTo(cursor) > 0)
                                 .sorted(Comparator.comparing(GraphEdgeRecord::edgeId)).limit(512).toList();
                     }

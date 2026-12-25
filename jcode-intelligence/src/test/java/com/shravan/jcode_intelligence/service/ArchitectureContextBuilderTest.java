@@ -1,15 +1,25 @@
 package com.shravan.jcode_intelligence.service;
 
+import com.shravan.jcode_intelligence.sparse.store.LuceneGenerationStore;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.ai.document.Document;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.RowCallbackHandler;
 import org.springframework.jdbc.core.RowMapper;
 
 import java.lang.reflect.Method;
+import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.util.*;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 class ArchitectureContextBuilderTest {
 
@@ -120,6 +130,136 @@ class ArchitectureContextBuilderTest {
         Map<String, Object> malformed = (Map<String, Object>) m.invoke(builder, "not json");
         assertNotNull(malformed);
         assertTrue(malformed.isEmpty());
+    }
+
+    @Test
+    @DisplayName("Chunk-type counts cache hits within same generation and invalidates on re-index")
+    void testChunkTypeStatsCacheGenerationPinningAndInvalidation() {
+        StatsCountingJdbcTemplate jdbc = new StatsCountingJdbcTemplate(Map.of(
+                "PACKAGE", 12,
+                "CLASS", 40,
+                "METHOD", 250
+        ));
+        LuceneGenerationStore lucene = mock(LuceneGenerationStore.class);
+        AtomicReference<String> currentGen = new AtomicReference<>("gen-1");
+        when(lucene.getCurrentGeneration("repo-a")).thenAnswer(inv -> Optional.ofNullable(currentGen.get()));
+
+        AtomicLong nowNanos = new AtomicLong(1_000L);
+        ArchitectureContextBuilder builder = new ArchitectureContextBuilder(
+                jdbc, lucene, TimeUnit.SECONDS.toNanos(30), nowNanos::get);
+
+        // First call populates cache for (repo-a, gen-1) with a single GROUP BY scan
+        Map<String, Integer> first = builder.fetchRepositoryStatisticsSnapshot("repo-a");
+        assertEquals(12, first.get("Packages"));
+        assertEquals(40, first.get("CLASSs"));
+        assertEquals(250, first.get("METHODs"));
+        assertEquals(1, jdbc.groupByCount.get());
+        assertEquals(0, jdbc.packageCountQueryCount.get());
+
+        // Repeated calls on the same generation hit cache even after well past unpinned TTL
+        nowNanos.addAndGet(TimeUnit.HOURS.toNanos(1));
+        Map<String, Integer> second = builder.fetchRepositoryStatisticsSnapshot("repo-a");
+        assertEquals(first, second);
+        builder.buildBudgetedContext("repo-a", List.of());
+        builder.buildContext("repo-a");
+        assertEquals(1, jdbc.groupByCount.get(), "Repeated queries on active gen-1 must not rescan vector_store");
+
+        // Mutating caller map must not corrupt cached snapshot
+        second.put("METHODs", 99999);
+        assertEquals(250, builder.fetchRepositoryStatisticsSnapshot("repo-a").get("METHODs"));
+
+        // Re-index advances active sparse generation ID -> automatic cache miss & refresh
+        jdbc.typeCounts = Map.of("PACKAGE", 15, "CLASS", 55, "METHOD", 310);
+        currentGen.set("gen-2");
+        Map<String, Integer> refreshed = builder.fetchRepositoryStatisticsSnapshot("repo-a");
+        assertEquals(15, refreshed.get("Packages"));
+        assertEquals(55, refreshed.get("CLASSs"));
+        assertEquals(310, refreshed.get("METHODs"));
+        assertEquals(2, jdbc.groupByCount.get());
+
+        // Subsequent calls on gen-2 reuse the refreshed cache
+        assertEquals(refreshed, builder.fetchRepositoryStatisticsSnapshot("repo-a"));
+        assertEquals(2, jdbc.groupByCount.get());
+    }
+
+    @Test
+    @DisplayName("Chunk-type stats cache uses short TTL when generation unavailable or repository blank, and never caches SQL failures")
+    void testChunkTypeStatsCacheUnpinnedTtlAndFailureSafety() {
+        StatsCountingJdbcTemplate jdbc = new StatsCountingJdbcTemplate(Map.of("CLASS", 10, "METHOD", 25));
+        AtomicLong nowNanos = new AtomicLong(100_000L);
+        ArchitectureContextBuilder builder = new ArchitectureContextBuilder(
+                jdbc, null, TimeUnit.SECONDS.toNanos(30), nowNanos::get);
+
+        // Simulated transient failure must NOT poison cache
+        jdbc.failNextGroupBy = true;
+        Map<String, Integer> failed = builder.fetchRepositoryStatisticsSnapshot(null);
+        assertEquals(0, failed.get("Packages"));
+        assertFalse(failed.containsKey("CLASSs"));
+        assertEquals(1, jdbc.groupByCount.get());
+
+        // Next call retries immediately and succeeds, caching under (__ALL__, __UNPINNED__)
+        Map<String, Integer> initial = builder.fetchRepositoryStatisticsSnapshot("  ");
+        assertEquals(10, initial.get("CLASSs"));
+        assertEquals(25, initial.get("METHODs"));
+        assertEquals(2, jdbc.groupByCount.get());
+
+        // Within 30s TTL -> cached
+        nowNanos.addAndGet(TimeUnit.SECONDS.toNanos(10));
+        assertEquals(initial, builder.fetchRepositoryStatisticsSnapshot(null));
+        assertEquals(2, jdbc.groupByCount.get());
+
+        // Past 30s TTL -> refreshes
+        nowNanos.addAndGet(TimeUnit.SECONDS.toNanos(25));
+        jdbc.typeCounts = Map.of("CLASS", 14, "METHOD", 33);
+        Map<String, Integer> expiredRefresh = builder.fetchRepositoryStatisticsSnapshot(null);
+        assertEquals(14, expiredRefresh.get("CLASSs"));
+        assertEquals(33, expiredRefresh.get("METHODs"));
+        assertEquals(3, jdbc.groupByCount.get());
+    }
+
+    private static class StatsCountingJdbcTemplate extends JdbcTemplate {
+        final AtomicInteger groupByCount = new AtomicInteger();
+        final AtomicInteger packageCountQueryCount = new AtomicInteger();
+        Map<String, Integer> typeCounts;
+        boolean failNextGroupBy;
+
+        StatsCountingJdbcTemplate(Map<String, Integer> typeCounts) {
+            this.typeCounts = typeCounts;
+        }
+
+        @Override
+        public void query(String sql, Object[] args, RowCallbackHandler rch) {
+            if (sql != null && sql.contains("GROUP BY metadata->>'type'")) {
+                groupByCount.incrementAndGet();
+                if (failNextGroupBy) {
+                    failNextGroupBy = false;
+                    throw new RuntimeException("Simulated transient vector_store timeout");
+                }
+                for (Map.Entry<String, Integer> entry : typeCounts.entrySet()) {
+                    try {
+                        ResultSet rs = mock(ResultSet.class);
+                        when(rs.getString("type")).thenReturn(entry.getKey());
+                        when(rs.getInt("cnt")).thenReturn(entry.getValue());
+                        rch.processRow(rs);
+                    } catch (SQLException e) {
+                        throw new RuntimeException(e);
+                    }
+                }
+            }
+        }
+
+        @Override
+        public <T> T queryForObject(String sql, Object[] args, Class<T> requiredType) {
+            if (sql != null && sql.contains("metadata->>'type' = 'PACKAGE'")) {
+                packageCountQueryCount.incrementAndGet();
+            }
+            return requiredType.cast(typeCounts.getOrDefault("PACKAGE", 0));
+        }
+
+        @Override
+        public <T> List<T> query(String sql, Object[] args, RowMapper<T> rowMapper) {
+            return List.of();
+        }
     }
 
     private static class MockJdbcTemplate extends JdbcTemplate {

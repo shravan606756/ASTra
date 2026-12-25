@@ -10,3 +10,9 @@ models/
 
 .idea/
 *.iml
+
+__pycache__/
+*.pyc
+docs/benchmarks/graph-rag-validation/pilot/
+docs/benchmarks/graph-rag-validation/power-analysis.md
+docs/benchmarks/graph-rag-validation/power-analysis.json

@@ -1758,7 +1758,7 @@
           "symbol": "load",
           "chunkType": "METHOD",
           "signature": "load(ghidra.program.model.listing.Program,ghidra.app.util.opinion.Loader.ImporterSettings)",
-          "evidenceForm": "BODY",
+          "evidenceForm": "SIGNATURE",
           "startLine": 123,
           "endLine": 124,
           "relevance": 3,

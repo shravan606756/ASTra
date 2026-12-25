@@ -878,27 +878,15 @@
           "endLine": 276,
           "relevance": 3,
           "role": "ANSWER"
-        },
-        {
-          "filePath": "resilience4j-circuitbreaker/src/main/java/io/github/resilience4j/circuitbreaker/internal/CircuitBreakerMetrics.java",
-          "owner": "io.github.resilience4j.circuitbreaker.internal.CircuitBreakerMetrics",
-          "symbol": "CircuitBreakerMetrics",
-          "chunkType": "CLASS",
-          "evidenceForm": "DECLARATION",
-          "startLine": 33,
-          "endLine": 280,
-          "relevance": 2,
-          "role": "ANSWER"
         }
       ],
-      "referenceAnswer": "The core Metrics interface is implemented by count-based and time-based sliding window engines (FixedSizeSlidingWindowMetrics, SlidingTimeWindowMetrics, LockFreeFixedSizeSlidingWindowMetrics, LockFreeSlidingTimeWindowMetrics), which CircuitBreakerMetrics wraps for state evaluation.",
+      "referenceAnswer": "The core Metrics interface is implemented by count-based and time-based sliding window engines: FixedSizeSlidingWindowMetrics, SlidingTimeWindowMetrics, LockFreeFixedSizeSlidingWindowMetrics, and LockFreeSlidingTimeWindowMetrics.",
       "expectedCitations": [
         "Metrics.java",
         "FixedSizeSlidingWindowMetrics.java",
         "SlidingTimeWindowMetrics.java",
         "LockFreeFixedSizeSlidingWindowMetrics.java",
-        "LockFreeSlidingTimeWindowMetrics.java",
-        "CircuitBreakerMetrics.java"
+        "LockFreeSlidingTimeWindowMetrics.java"
       ]
     },
     {

@@ -84,6 +84,7 @@ public class StructuralEnrichmentService {
      */
     public static final int DEFAULT_WRITER_QUEUE_CAPACITY = 16;
     public static final int DEFAULT_LARGE_REPO_WORKER_CAP = 2;
+    public static final double DEFAULT_MIN_READY_COVERAGE_RATIO = 0.95;
     public static final int LARGE_REPO_SOURCE_ROOTS_THRESHOLD = 64;
     public static final int LARGE_REPO_FILES_THRESHOLD = 5_000;
     private static final int MAX_DIAGNOSTIC_NOTES = 10;
@@ -220,6 +221,7 @@ public class StructuralEnrichmentService {
     private volatile int writerQueueCapacity = DEFAULT_WRITER_QUEUE_CAPACITY;
     private volatile int solverParsedFilesCacheLimit = TypeSolverSupport.DEFAULT_SOLVER_PARSED_FILES_CACHE_LIMIT;
     private volatile int solverRotationFiles = TypeSolverSupport.DEFAULT_SOLVER_ROTATION_FILES;
+    private volatile double minReadyCoverageRatio = DEFAULT_MIN_READY_COVERAGE_RATIO;
     private volatile TypeSolverSupport.SolverLifecycleMetrics lastAttemptSolverMetrics =
             new TypeSolverSupport.SolverLifecycleMetrics(0, 0, 0);
     private volatile long executorShutdownWaitMillis = TypeSolverSupport.DEFAULT_EXECUTOR_SHUTDOWN_WAIT_MS;
@@ -337,6 +339,23 @@ public class StructuralEnrichmentService {
                     "astra.enrichment.solver-rotation-files must be >= 0, got: " + solverRotationFiles);
         }
         this.solverRotationFiles = solverRotationFiles;
+    }
+
+    /**
+     * Sets the minimum fraction of eligible source files that must parse and enrich cleanly for Stage 2
+     * to classify the resulting generation as {@code READY} rather than {@code DEGRADED} (default {@code 0.95}).
+     * Structural/store failures and empty-graph runs remain {@code DEGRADED} regardless of coverage ratio.
+     *
+     * @param minReadyCoverageRatio coverage threshold in {@code [0.0, 1.0]}
+     */
+    @Value("${astra.enrichment.min-ready-coverage-ratio:0.95}")
+    public void setMinReadyCoverageRatio(double minReadyCoverageRatio) {
+        if (!Double.isFinite(minReadyCoverageRatio)
+                || minReadyCoverageRatio < 0.0 || minReadyCoverageRatio > 1.0) {
+            throw new IllegalArgumentException(
+                    "astra.enrichment.min-ready-coverage-ratio must be in [0.0, 1.0], got: " + minReadyCoverageRatio);
+        }
+        this.minReadyCoverageRatio = minReadyCoverageRatio;
     }
 
     /**
@@ -663,7 +682,9 @@ public class StructuralEnrichmentService {
                 }
             }
 
+            final double attemptMinReadyCoverageRatio = this.minReadyCoverageRatio;
             AtomicBoolean partialDegraded = new AtomicBoolean(false);
+            AtomicInteger failedFileCount = new AtomicInteger(0);
             Map<String, WorkspaceFingerprint.FileEntry> observedFileDigests = new java.util.concurrent.ConcurrentHashMap<>();
             Map<String, WorkspaceFingerprint.FileEntry> solverFileDigests = new java.util.concurrent.ConcurrentHashMap<>();
             AtomicBoolean solverDigestConflict = new AtomicBoolean(false);
@@ -691,6 +712,7 @@ public class StructuralEnrichmentService {
                         callSiteSession,
                         graphSession,
                         partialDegraded,
+                        failedFileCount,
                         diagnosticNotes,
                         observedFileDigests,
                         solverFileDigests,
@@ -772,7 +794,33 @@ public class StructuralEnrichmentService {
                 throw new IllegalStateException(reason);
             }
 
-            EnrichmentStatus finalStatus = (callSiteRequiredAndFailed || graphRequiredAndFailed || partialDegraded.get())
+            int totalEligibleFiles = eligibleFiles.size();
+            int missedFiles = Math.min(totalEligibleFiles, failedFileCount.get());
+            int coveredFiles = Math.max(0, totalEligibleFiles - missedFiles);
+            double coverageRatio = totalEligibleFiles > 0
+                    ? (double) coveredFiles / totalEligibleFiles
+                    : 1.0;
+            String coveragePct = String.format(java.util.Locale.ROOT, "%.1f%%", coverageRatio * 100.0);
+            boolean coverageBelowThreshold = (missedFiles > 0 || partialDegraded.get())
+                    && coverageRatio < attemptMinReadyCoverageRatio;
+            boolean zeroUsableGraphOnNonEmptyRepo = totalEligibleFiles > 0
+                    && codeGraphService != null
+                    && graphPublished
+                    && graphNodeCount == 0
+                    && graphEdgeCount == 0;
+
+            if (missedFiles > 0) {
+                appendDiagnosticNote(diagnosticNotes, String.format(
+                        java.util.Locale.ROOT,
+                        "Partial file coverage: %d/%d files enriched (%s, skipped/failed=%d, threshold=%.1f%%)",
+                        coveredFiles, totalEligibleFiles, coveragePct, missedFiles,
+                        attemptMinReadyCoverageRatio * 100.0));
+            }
+
+            EnrichmentStatus finalStatus = (callSiteRequiredAndFailed
+                    || graphRequiredAndFailed
+                    || zeroUsableGraphOnNonEmptyRepo
+                    || coverageBelowThreshold)
                     ? EnrichmentStatus.DEGRADED
                     : EnrichmentStatus.READY;
             String diagnosticSummary = diagnosticNotes.isEmpty() ? null : String.join("; ", diagnosticNotes);
@@ -794,18 +842,27 @@ public class StructuralEnrichmentService {
             publishMs = System.currentTimeMillis() - publishStart;
 
             long durationMs = System.currentTimeMillis() - startTime;
-            String message = finalStatus == EnrichmentStatus.READY
-                    ? "Stage 2 structural enrichment completed."
-                    : "Stage 2 structural enrichment completed with warnings: "
-                            + (diagnosticSummary != null ? diagnosticSummary : "partial degradation");
+            String message;
+            if (finalStatus == EnrichmentStatus.READY) {
+                message = missedFiles > 0
+                        ? String.format(java.util.Locale.ROOT,
+                                "Stage 2 structural enrichment completed (coverage=%s, skippedFiles=%d/%d).",
+                                coveragePct, missedFiles, totalEligibleFiles)
+                        : "Stage 2 structural enrichment completed.";
+            } else {
+                message = "Stage 2 structural enrichment completed with warnings: "
+                        + (diagnosticSummary != null ? diagnosticSummary : "partial degradation");
+            }
 
             if (finalStatus == EnrichmentStatus.READY) {
-                log.info("[STAGE-2 READY] repo='{}' sparseGen='{}' callSites={} graphNodes={} graphEdges={} acquireMs={} hydrateMs={} extractMs={} publishMs={} totalMs={}",
+                log.info("[STAGE-2 READY] repo='{}' sparseGen='{}' callSites={} graphNodes={} graphEdges={} failedFiles={} coverage={} acquireMs={} hydrateMs={} extractMs={} publishMs={} totalMs={}",
                         safeRepoId, targetSparseGenId, callSiteCount, graphNodeCount, graphEdgeCount,
+                        missedFiles, coveragePct,
                         acquireMs, hydrateMs, extractMs, publishMs, durationMs);
             } else {
-                log.warn("[STAGE-2 DEGRADED] repo='{}' sparseGen='{}' callSites={} graphNodes={} graphEdges={} acquireMs={} hydrateMs={} extractMs={} publishMs={} totalMs={} reason='{}'",
+                log.warn("[STAGE-2 DEGRADED] repo='{}' sparseGen='{}' callSites={} graphNodes={} graphEdges={} failedFiles={} coverage={} acquireMs={} hydrateMs={} extractMs={} publishMs={} totalMs={} reason='{}'",
                         safeRepoId, targetSparseGenId, callSiteCount, graphNodeCount, graphEdgeCount,
+                        missedFiles, coveragePct,
                         acquireMs, hydrateMs, extractMs, publishMs, durationMs,
                         diagnosticSummary != null ? diagnosticSummary : "partial degradation");
             }
@@ -1436,6 +1493,7 @@ public class StructuralEnrichmentService {
             CallSiteIndexStore.StagingSession callSiteSession,
             CodeGraphService.Stage2GraphSession graphSession,
             AtomicBoolean partialDegraded,
+            AtomicInteger failedFileCount,
             List<String> diagnosticNotes,
             Map<String, WorkspaceFingerprint.FileEntry> observedDigests,
             Map<String, WorkspaceFingerprint.FileEntry> solverDigests,
@@ -1634,6 +1692,7 @@ public class StructuralEnrichmentService {
                                     log.warn("[STAGE-2 WORKER ERROR] repo='{}' worker='{}' file='{}' error='IOException: unreadable file'",
                                             safeRepoId, Thread.currentThread().getName(), relativeTelemetryPath(workspaceRoot, file));
                                     partialDegraded.set(true);
+                                    failedFileCount.incrementAndGet();
                                     appendDiagnosticNote(diagnosticNotes, "Unreadable file: " + file.getFileName());
                                     return;
                                 }
@@ -1645,6 +1704,7 @@ public class StructuralEnrichmentService {
                                     log.warn("[STAGE-2 WORKER ERROR] repo='{}' worker='{}' file='{}' error='ParseFailure({})'",
                                             safeRepoId, Thread.currentThread().getName(), relFile, diagnostics);
                                     partialDegraded.set(true);
+                                    failedFileCount.incrementAndGet();
                                     appendDiagnosticNote(diagnosticNotes, "Unparseable file: " + relFile);
                                     return;
                                 }
@@ -1658,6 +1718,7 @@ public class StructuralEnrichmentService {
                                         relativeTelemetryPath(workspaceRoot, file),
                                         e.getClass().getSimpleName(), e.getMessage());
                                 partialDegraded.set(true);
+                                failedFileCount.incrementAndGet();
                                 appendDiagnosticNote(diagnosticNotes, "Parse failed in " + file.getFileName() + ": " + e.getMessage());
                                 return;
                             }
@@ -1666,6 +1727,7 @@ public class StructuralEnrichmentService {
                                 return;
                             }
 
+                            boolean fileHadExtractionError = false;
                             List<CallSiteRecord> callSites = List.of();
                             if (ctxState.callSiteCtx() != null) {
                                 try {
@@ -1678,6 +1740,7 @@ public class StructuralEnrichmentService {
                                             relativeTelemetryPath(workspaceRoot, file),
                                             e.getClass().getSimpleName(), e.getMessage());
                                     partialDegraded.set(true);
+                                    fileHadExtractionError = true;
                                     appendDiagnosticNote(diagnosticNotes,
                                             "Call-site failed in " + file.getFileName() + ": " + e.getMessage());
                                 }
@@ -1699,9 +1762,13 @@ public class StructuralEnrichmentService {
                                             relativeTelemetryPath(workspaceRoot, file),
                                             e.getClass().getSimpleName(), e.getMessage());
                                     partialDegraded.set(true);
+                                    fileHadExtractionError = true;
                                     appendDiagnosticNote(diagnosticNotes,
                                             "Code-graph failed in " + file.getFileName() + ": " + e.getMessage());
                                 }
+                            }
+                            if (fileHadExtractionError) {
+                                failedFileCount.incrementAndGet();
                             }
 
                             if ((!callSites.isEmpty() || graphObs != null) && !attemptControl.isCancelled()) {

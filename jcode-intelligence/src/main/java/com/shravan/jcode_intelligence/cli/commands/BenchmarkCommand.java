@@ -6,29 +6,33 @@ import com.shravan.jcode_intelligence.cli.shell.CommandResult;
 import com.shravan.jcode_intelligence.cli.shell.ShellContext;
 import com.shravan.jcode_intelligence.cli.ui.BenchmarkTableFormatter;
 import com.shravan.jcode_intelligence.cli.ui.BunnyState;
+import com.shravan.jcode_intelligence.cli.ui.ColorPalette;
 import com.shravan.jcode_intelligence.cli.ui.ConsoleUI;
 import com.shravan.jcode_intelligence.cli.ui.TableRenderer;
 import com.shravan.jcode_intelligence.dto.request.BenchmarkRequest;
 import com.shravan.jcode_intelligence.dto.request.ChatMode;
-import com.shravan.jcode_intelligence.dto.request.EnrichRequest;
 import com.shravan.jcode_intelligence.dto.response.BenchmarkGenerationSummaryDTO;
 import com.shravan.jcode_intelligence.dto.response.BenchmarkResponse;
 import com.shravan.jcode_intelligence.dto.response.BenchmarkSummaryDTO;
 import com.shravan.jcode_intelligence.dto.response.CitationValidationDTO;
 import com.shravan.jcode_intelligence.dto.response.CutoffMetricsDTO;
-import com.shravan.jcode_intelligence.dto.response.EnrichResponse;
 import com.shravan.jcode_intelligence.dto.response.QueryBenchmarkResultDTO;
 import com.shravan.jcode_intelligence.dto.response.QueryBenchmarkResultDTO.RetrievedChunkDTO;
 import com.shravan.jcode_intelligence.dto.response.QueryGenerationResultDTO;
 import com.shravan.jcode_intelligence.dto.response.RepositoryStatsDTO;
+import com.shravan.jcode_intelligence.model.benchmark.OfficialBenchmarkRegistry;
+import com.shravan.jcode_intelligence.model.benchmark.OfficialBenchmarkRegistry.MatchedLocalIndex;
+import com.shravan.jcode_intelligence.model.benchmark.OfficialBenchmarkRegistry.OfficialBenchmarkSuite;
 
 import com.shravan.jcode_intelligence.service.BenchmarkDatasetProvider;
 import com.shravan.jcode_intelligence.service.evaluation.ablation.AblationRunOptions;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.text.NumberFormat;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.ArrayList;
 import java.util.List;
@@ -229,18 +233,24 @@ public class BenchmarkCommand implements Command {
                 && !"--repo".equalsIgnoreCase(arg) && !"--repository".equalsIgnoreCase(arg));
         boolean promptForSuite = suiteName == null && customQuestions.isEmpty() && !hasExecutionOptions;
         boolean interactiveRun = promptForSuite;
+        OfficialBenchmarkSuite selectedOfficialSuite = null;
+        RepositoryStatsDTO boundRepoStats = null;
 
-        // Interactive prompts for missing parameters
+        // Interactive picker when no repository was provided on the command line
         if (repositoryName == null || repositoryName.isBlank()) {
             interactiveRun = true;
-            String activeRepo = context != null ? context.getCurrentRepository() : null;
-            if (activeRepo != null && !activeRepo.isBlank()) {
-                repositoryName = prompt("Enter repository name [default: " + activeRepo + "]: ");
-                if (repositoryName.isBlank()) {
-                    repositoryName = activeRepo;
-                }
-            } else {
-                repositoryName = prompt("Enter repository name: ");
+            OfficialRepoSelection selection = selectOfficialRepositoryInteractively();
+            if (selection == null) {
+                return CommandResult.SUCCESS;
+            }
+            repositoryName = selection.repositoryId();
+            selectedOfficialSuite = selection.suite();
+            boundRepoStats = selection.stats();
+            if (selection.customQuestions() != null && !selection.customQuestions().isEmpty()) {
+                customQuestions.addAll(selection.customQuestions());
+            }
+            if (selection.customSuiteName() != null && !selection.customSuiteName().isBlank()) {
+                suiteName = selection.customSuiteName();
             }
         }
 
@@ -249,95 +259,109 @@ public class BenchmarkCommand implements Command {
             return CommandResult.SUCCESS;
         }
 
-        // Repository-only invocations select a suite interactively.
-        // Explicit execution options use the default suite unless another was supplied.
+        // Interactive configuration prompts for suite, strategy, graph toggle, top-K, and advanced options.
         if (promptForSuite) {
-            consoleUI.printInfo("Select benchmark mode:");
-            consoleUI.printInfo("  [1] JavaParser Graph RAG (javaparser-graph-rag.json - 30 questions)");
-            consoleUI.printInfo("  [2] Custom questions");
-            String modeChoice = prompt("Selection [1/2] (default: 1): ");
-
-            if ("2".equals(modeChoice)) {
-                consoleUI.printInfo("Enter custom questions (one per line, press Enter on an empty line to finish):");
-                while (true) {
-                    String q = prompt("? ");
-                    if (q.isBlank()) {
-                        break;
-                    }
-                    customQuestions.add(q);
-                }
-
-                if (customQuestions.isEmpty()) {
-                    consoleUI.printError("No questions entered. Aborting benchmark.");
-                    return CommandResult.SUCCESS;
-                }
+            List<OfficialBenchmarkSuite> officialSuites = OfficialBenchmarkRegistry.officialSuites();
+            if (!customQuestions.isEmpty()) {
+                consoleUI.printInfo("Suite: Custom questions (" + customQuestions.size()
+                        + (customQuestions.size() == 1 ? " question)" : " questions)"));
+            } else if (suiteName != null && !suiteName.isBlank()) {
+                consoleUI.printInfo("Suite: " + suiteName);
             } else {
-                if (!modeChoice.isBlank() && !"1".equals(modeChoice)) {
-                    consoleUI.printWarning("Invalid benchmark selection '" + modeChoice + "', using default 1.");
+                if (selectedOfficialSuite == null) {
+                    boundRepoStats = fetchRepositoryStatsBestEffort(repositoryName);
+                    selectedOfficialSuite = resolveOfficialSuiteForRepository(officialSuites, repositoryName, boundRepoStats);
                 }
-                suiteName = DEFAULT_SUITE;
-            }
-
-            String topKInput = prompt("Enter topK (default: 5): ");
-            if (!topKInput.isBlank()) {
-                try {
-                    int parsed = Integer.parseInt(topKInput.trim());
-                    if (parsed > 0) {
-                        topK = parsed;
-                    }
-                } catch (NumberFormatException e) {
-                    consoleUI.printWarning("Invalid topK value '" + topKInput + "', using default 5.");
+                if (selectedOfficialSuite != null) {
+                    suiteName = selectedOfficialSuite.suiteName();
+                    consoleUI.printInfo("Suite: " + selectedOfficialSuite.suiteFile()
+                            + " (" + selectedOfficialSuite.questionCount() + " questions)");
+                } else {
+                    suiteName = DEFAULT_SUITE;
+                    consoleUI.printInfo("Suite: " + suiteName);
                 }
             }
 
             if (!strategyFlagPassed) {
                 consoleUI.printInfo("Select retrieval strategy:");
-                consoleUI.printInfo("  [1] HYBRID_RRF (Dense + BM25 keyword fusion)");
+                consoleUI.printInfo("  [1] HYBRID_RRF (Dense + BM25)");
                 consoleUI.printInfo("  [2] DENSE_ONLY (Vector search only)");
                 consoleUI.printInfo("  [3] SPARSE_ONLY (BM25 keyword search only)");
                 retrievalStrategy = parseRetrievalStrategy(prompt("Selection [1/2/3] (default: 1): "));
             }
 
             if (!graphFlagPassed && supportsGraphToggle(retrievalStrategy)) {
-                String unenrichedStatus = resolveUnenrichedStatusBestEffort(repositoryName);
-                if (unenrichedStatus != null) {
-                    if ("PROVENANCE_MISSING".equals(unenrichedStatus)) {
-                        consoleUI.printInfo("Note: Stage 1 source provenance is missing (PROVENANCE_MISSING) for '"
+                String knownGraphStatus = normalizeGraphStatus(boundRepoStats);
+                boolean usablePartialGraph = "DEGRADED".equals(knownGraphStatus);
+                boolean graphUnavailable = knownGraphStatus != null
+                        && !"READY".equals(knownGraphStatus)
+                        && !usablePartialGraph;
+                if (usablePartialGraph) {
+                    consoleUI.printInfo("Note: Stage 2 enrichment for '" + repositoryName
+                            + "' is DEGRADED (partial file coverage); the published graph is still usable for Graph RAG.");
+                } else if (graphUnavailable) {
+                    if ("PROVENANCE_MISSING".equals(knownGraphStatus)) {
+                        consoleUI.printWarning("Stage 1 source provenance is missing (PROVENANCE_MISSING) for '"
                                 + repositoryName + "'; inline 'enrich' cannot repair this until Stage 1 is re-indexed.");
                     } else {
-                        consoleUI.printInfo("Note: Stage 2 enrichment is " + unenrichedStatus
-                                + " for '" + repositoryName + "'; Graph RAG requires enrichment.");
+                        consoleUI.printWarning("Stage 2 graph enrichment status is " + knownGraphStatus
+                                + " for '" + repositoryName + "'; Graph RAG requires an enriched graph (READY or usable DEGRADED).");
                     }
-                    String graphChoice = prompt(
-                            "Use Graph RAG (Code Graph expansion)? [y/N (default N for unenriched)]: ");
-                    if ("y".equalsIgnoreCase(graphChoice) || "yes".equalsIgnoreCase(graphChoice)) {
-                        if ("PROVENANCE_MISSING".equals(unenrichedStatus)) {
-                            consoleUI.printInfo("Stage 1 provenance is missing for '" + repositoryName
-                                    + "'. Re-index Stage 1 with 'index <path_or_url> " + repositoryName
-                                    + "' to restore provenance, or re-run with '--no-graph'.");
-                            return CommandResult.SUCCESS;
-                        }
-                        String enrichNow = prompt(
-                                "Run 'enrich " + repositoryName + "' now before benchmarking? [Y/n]: ");
-                        if ("n".equalsIgnoreCase(enrichNow) || "no".equalsIgnoreCase(enrichNow)) {
-                            consoleUI.printInfo("Run 'enrich " + repositoryName
-                                    + "' anytime to enable Graph RAG, or re-run with '--no-graph'.");
-                            return CommandResult.SUCCESS;
-                        }
-                        if (!runInlineEnrichForBenchmark(repositoryName)) {
-                            return CommandResult.SUCCESS;
-                        }
-                        graphEnabled = Boolean.TRUE;
-                    } else {
-                        graphEnabled = Boolean.FALSE;
-                    }
+                }
+                String graphChoice = prompt("Use Graph RAG? [Y/n] (default: Y): ");
+                if ("n".equalsIgnoreCase(graphChoice) || "no".equalsIgnoreCase(graphChoice)) {
+                    graphEnabled = Boolean.FALSE;
                 } else {
-                    String graphChoice = prompt("Use Graph RAG (Code Graph expansion)? [y/n/Enter=server default]: ");
-                    if ("y".equalsIgnoreCase(graphChoice) || "yes".equalsIgnoreCase(graphChoice)) {
-                        graphEnabled = Boolean.TRUE;
-                    } else if ("n".equalsIgnoreCase(graphChoice) || "no".equalsIgnoreCase(graphChoice)) {
-                        graphEnabled = Boolean.FALSE;
+                    if (!graphChoice.isBlank() && !"y".equalsIgnoreCase(graphChoice) && !"yes".equalsIgnoreCase(graphChoice)) {
+                        consoleUI.printWarning("Invalid Graph RAG selection '" + graphChoice + "', using default Y.");
                     }
+                    if (graphUnavailable) {
+                        if ("PROVENANCE_MISSING".equals(knownGraphStatus)) {
+                            String proceed = prompt("Proceed with Graph RAG anyway? [y/N]: ");
+                            if (!("y".equalsIgnoreCase(proceed) || "yes".equalsIgnoreCase(proceed))) {
+                                consoleUI.printInfo("Re-index Stage 1 with 'index <path_or_url> " + repositoryName
+                                        + "' to restore provenance, or re-run with Graph RAG disabled ('--no-graph').");
+                                return CommandResult.SUCCESS;
+                            }
+                            graphEnabled = Boolean.TRUE;
+                        } else {
+                            String proceed = prompt("Proceed with Graph RAG anyway? [y/N]: ");
+                            if (!("y".equalsIgnoreCase(proceed) || "yes".equalsIgnoreCase(proceed))) {
+                                consoleUI.printInfo("Benchmark cancelled. Run 'enrich " + repositoryName
+                                        + "' first, or re-run with '--no-graph'.");
+                                return CommandResult.SUCCESS;
+                            }
+                            graphEnabled = Boolean.TRUE;
+                        }
+                    } else {
+                        graphEnabled = Boolean.TRUE;
+                    }
+                }
+            }
+
+            topK = 50;
+            String topKInput = prompt("Top-K (default: 50): ");
+            if (!topKInput.isBlank()) {
+                try {
+                    int parsed = Integer.parseInt(topKInput.trim());
+                    if (parsed > 0) {
+                        topK = parsed;
+                    } else {
+                        consoleUI.printWarning("Invalid topK value '" + topKInput + "', using default 50.");
+                    }
+                } catch (NumberFormatException e) {
+                    consoleUI.printWarning("Invalid topK value '" + topKInput + "', using default 50.");
+                }
+            }
+
+            if (!rankingModeFlagPassed) {
+                if (supportsRankingModePrompt(retrievalStrategy)) {
+                    consoleUI.printInfo("Select heuristic ranking mode:");
+                    consoleUI.printInfo("  [1] STRUCTURED (default - provenance & structural evidence)");
+                    consoleUI.printInfo("  [2] LEGACY (historical baseline)");
+                    rankingMode = parseInteractiveRankingMode(prompt("Selection [1/2] (default: 1): "));
+                } else {
+                    rankingMode = "LEGACY";
                 }
             }
 
@@ -353,12 +377,14 @@ public class BenchmarkCommand implements Command {
                     }
                 }
             }
-            if (!rankingModeFlagPassed) {
-                String rmInput = prompt("Heuristic ranking mode [LEGACY/STRUCTURED] (Enter=server default): ");
-                if (!rmInput.isBlank()) {
-                    rankingMode = parseHeuristicRankingMode(rmInput);
-                }
+        }
+
+        // SPARSE_ONLY has no dense/graph fusion and must always run LEGACY without falling back to STRUCTURED.
+        if ("SPARSE_ONLY".equalsIgnoreCase(retrievalStrategy)) {
+            if ("STRUCTURED".equalsIgnoreCase(rankingMode)) {
+                consoleUI.printWarning("STRUCTURED ranking mode is not applicable to SPARSE_ONLY; using LEGACY.");
             }
+            rankingMode = "LEGACY";
         }
 
         // Build BenchmarkRequest
@@ -380,6 +406,22 @@ public class BenchmarkCommand implements Command {
         request.setEvaluateGeneration(evaluateGeneration);
         if (sourceRoot != null && !sourceRoot.isBlank()) {
             request.setSourceRoot(sourceRoot.trim());
+        }
+
+        if (interactiveRun) {
+            String suiteDisplay = !customQuestions.isEmpty()
+                    ? "custom (" + customQuestions.size() + "q)"
+                    : (selectedOfficialSuite != null
+                            ? selectedOfficialSuite.suiteFile()
+                            : (request.getSuiteName() != null ? request.getSuiteName() : "custom"));
+            String graphSummary = supportsGraphToggle(retrievalStrategy)
+                    ? (Boolean.TRUE.equals(graphEnabled) ? "ON" : "OFF")
+                    : "N/A";
+            String rankingSummary = rankingMode != null ? rankingMode : "default";
+            String genSummary = evaluateGeneration ? "ON" : "OFF";
+            consoleUI.printInfo(String.format(
+                    "Running: repo=%s | suite=%s | strategy=%s | graph=%s | topK=%d | ranking=%s | genEval=%s",
+                    repositoryName, suiteDisplay, retrievalStrategy, graphSummary, topK, rankingSummary, genSummary));
         }
 
         consoleUI.startProgressAnimation(BunnyState.THINKING, new String[] { "Running retrieval benchmark..." });
@@ -418,6 +460,383 @@ public class BenchmarkCommand implements Command {
         return CommandResult.SUCCESS;
     }
 
+    private record OfficialRepoSelection(
+            String repositoryId,
+            OfficialBenchmarkSuite suite,
+            RepositoryStatsDTO stats,
+            List<String> customQuestions,
+            String customSuiteName) {
+    }
+
+    private OfficialRepoSelection selectOfficialRepositoryInteractively() {
+        List<OfficialBenchmarkSuite> suites = OfficialBenchmarkRegistry.officialSuites();
+        Map<String, RepositoryStatsDTO> indexedRepos = fetchIndexedRepositoryStats();
+        if (indexedRepos == null) {
+            return null;
+        }
+        Map<OfficialBenchmarkSuite, List<MatchedLocalIndex>> matchesBySuite =
+                OfficialBenchmarkRegistry.matchRepositories(suites, indexedRepos);
+
+        consoleUI.printHeader("OFFICIAL BENCHMARK REPOSITORIES");
+        int firstIndexedOfficialOneBased = -1;
+        for (int i = 0; i < suites.size(); i++) {
+            OfficialBenchmarkSuite suite = suites.get(i);
+            List<MatchedLocalIndex> matches = matchesBySuite.getOrDefault(suite, List.of());
+            if (!matches.isEmpty() && firstIndexedOfficialOneBased < 0) {
+                firstIndexedOfficialOneBased = i + 1;
+            }
+            String numberBadge = ColorPalette.ACCENT + "[" + (i + 1) + "]" + ColorPalette.RESET;
+            String title = ColorPalette.PRIMARY + suite.displayName() + ColorPalette.RESET;
+            String revisionTag = suite.pinnedRevision() != null && !suite.pinnedRevision().isBlank()
+                    ? "@" + suite.pinnedRevision().substring(0, Math.min(7, suite.pinnedRevision().length()))
+                    : "";
+            String detail = ColorPalette.MUTED + " (" + suite.suiteFile() + ", "
+                    + suite.questionCount() + " questions"
+                    + (revisionTag.isEmpty() ? "" : ", " + revisionTag) + ")" + ColorPalette.RESET;
+
+            String matchSummary;
+            if (matches.isEmpty()) {
+                matchSummary = ColorPalette.WARNING + " (not indexed)" + ColorPalette.RESET;
+            } else if (matches.size() == 1) {
+                MatchedLocalIndex only = matches.get(0);
+                String shaSuffix = hasCommitSha(only.stats()) ? " | @" + only.shortCommitSha() : "";
+                String countsSuffix = formatPickerGraphCounts(only.stats());
+                matchSummary = ColorPalette.SUCCESS + " -> " + only.repositoryId() + ColorPalette.RESET
+                        + ColorPalette.MUTED + " [graph: " + only.graphStatusLabel() + countsSuffix + shaSuffix + "]"
+                        + ColorPalette.RESET;
+            } else {
+                matchSummary = ColorPalette.SECONDARY + " (" + matches.size() + " indexes available)" + ColorPalette.RESET;
+            }
+            consoleUI.printInfo("  " + numberBadge + " " + title + detail + matchSummary);
+        }
+
+        int customOptionNum = suites.size() + 1;
+        String customBadge = ColorPalette.ACCENT + "[" + customOptionNum + "]" + ColorPalette.RESET;
+        String customTitle = ColorPalette.SECONDARY + "Custom repository & questions" + ColorPalette.RESET;
+        String customHint = indexedRepos.isEmpty()
+                ? ColorPalette.MUTED + " (index a repository first)" + ColorPalette.RESET
+                : ColorPalette.MUTED + " (use one of " + indexedRepos.size()
+                        + (indexedRepos.size() == 1 ? " indexed repo" : " indexed repos") + " with custom questions)"
+                        + ColorPalette.RESET;
+        consoleUI.printInfo("  " + customBadge + " " + customTitle + customHint);
+
+        if (firstIndexedOfficialOneBased < 0) {
+            if (indexedRepos.isEmpty()) {
+                consoleUI.printInfo("Tip: No official or custom repositories are indexed yet.");
+                consoleUI.printInfo("  - Index an official benchmark repo: index https://github.com/javaparser/javaparser.git javaparser");
+                consoleUI.printInfo("  - Or index your own codebase:        index <path_or_url> <repoId>");
+            } else {
+                consoleUI.printInfo("Note: None of the official benchmark repositories are indexed yet.");
+                consoleUI.printInfo("  Index an official repo (e.g. 'index https://github.com/javaparser/javaparser.git javaparser') to use official suites later,");
+                consoleUI.printInfo("  or choose [" + customOptionNum + "] to benchmark your own indexed repository with custom questions.");
+            }
+        }
+
+        int defaultOption = firstIndexedOfficialOneBased > 0
+                ? firstIndexedOfficialOneBased
+                : (!indexedRepos.isEmpty() ? customOptionNum : 1);
+        String repoChoice = prompt("Select repository [1-" + customOptionNum + "] (default: " + defaultOption + "): ");
+        int selectedChoice = defaultOption;
+        if (!repoChoice.isBlank()) {
+            try {
+                int parsed = Integer.parseInt(repoChoice.trim());
+                if (parsed >= 1 && parsed <= customOptionNum) {
+                    selectedChoice = parsed;
+                } else {
+                    consoleUI.printWarning("Invalid repository selection '" + repoChoice + "', using default "
+                            + defaultOption + ".");
+                }
+            } catch (NumberFormatException e) {
+                consoleUI.printWarning("Invalid repository selection '" + repoChoice + "', using default "
+                        + defaultOption + ".");
+            }
+        }
+
+        if (selectedChoice == customOptionNum) {
+            return selectCustomRepositoryAndQuestions(suites, indexedRepos);
+        }
+
+        OfficialBenchmarkSuite chosenSuite = suites.get(selectedChoice - 1);
+        List<MatchedLocalIndex> matches = matchesBySuite.getOrDefault(chosenSuite, List.of());
+        if (matches.isEmpty()) {
+            String rev = chosenSuite.pinnedRevision() != null ? chosenSuite.pinnedRevision() : "unknown";
+            String suggestedId = chosenSuite.displayName().toLowerCase(Locale.ROOT);
+            consoleUI.printError("Official repository '" + chosenSuite.displayName()
+                    + "' is not indexed yet (expected repository: " + chosenSuite.gitSlug()
+                    + ", pinned revision: " + rev + ").");
+            consoleUI.printInfo("To use this official suite later, index it first: index https://github.com/"
+                    + chosenSuite.gitSlug() + ".git " + suggestedId);
+            if (!indexedRepos.isEmpty()) {
+                String fallbackChoice = prompt(
+                        "Run custom benchmark against your own indexed repository instead? [y/N]: ");
+                if ("y".equalsIgnoreCase(fallbackChoice) || "yes".equalsIgnoreCase(fallbackChoice)) {
+                    return selectCustomRepositoryAndQuestions(suites, indexedRepos);
+                }
+            } else {
+                consoleUI.printInfo("No other repositories are currently indexed. Index an official repo above or run 'index <path_or_url> <repoId>' first.");
+            }
+            return null;
+        }
+        if (matches.size() == 1) {
+            MatchedLocalIndex match = matches.get(0);
+            consoleUI.printInfo("Selected: " + chosenSuite.displayName()
+                    + " (local index: " + match.repositoryId() + ", graph: " + match.graphStatusLabel()
+                    + formatSelectedGraphCounts(match.stats()) + ")");
+            return new OfficialRepoSelection(match.repositoryId(), chosenSuite, match.stats(), List.of(), null);
+        }
+
+        consoleUI.printInfo("Multiple local indexes matched " + chosenSuite.displayName() + ":");
+        for (int i = 0; i < matches.size(); i++) {
+            MatchedLocalIndex match = matches.get(i);
+            String sha = match.shortCommitSha() != null ? match.shortCommitSha() : "unknown";
+            consoleUI.printInfo("  " + ColorPalette.ACCENT + "[" + (i + 1) + "]" + ColorPalette.RESET
+                    + " " + match.repositoryId()
+                    + ColorPalette.MUTED + " (commit: " + sha + ", graph: " + match.graphStatusLabel()
+                    + formatPickerGraphCounts(match.stats()) + ")"
+                    + ColorPalette.RESET);
+        }
+        String indexChoice = prompt("Select local index [1-" + matches.size() + "] (default: 1): ");
+        int matchIdx = 0;
+        if (!indexChoice.isBlank()) {
+            try {
+                int parsed = Integer.parseInt(indexChoice.trim());
+                if (parsed >= 1 && parsed <= matches.size()) {
+                    matchIdx = parsed - 1;
+                } else {
+                    consoleUI.printWarning("Invalid local index selection '" + indexChoice + "', using default 1.");
+                }
+            } catch (NumberFormatException e) {
+                consoleUI.printWarning("Invalid local index selection '" + indexChoice + "', using default 1.");
+            }
+        }
+        MatchedLocalIndex chosenIndex = matches.get(matchIdx);
+        consoleUI.printInfo("Selected: " + chosenSuite.displayName()
+                + " (local index: " + chosenIndex.repositoryId() + ", graph: " + chosenIndex.graphStatusLabel()
+                + formatSelectedGraphCounts(chosenIndex.stats()) + ")");
+        return new OfficialRepoSelection(chosenIndex.repositoryId(), chosenSuite, chosenIndex.stats(), List.of(), null);
+    }
+
+    private OfficialRepoSelection selectCustomRepositoryAndQuestions(
+            List<OfficialBenchmarkSuite> officialSuites,
+            Map<String, RepositoryStatsDTO> indexedRepos) {
+        if (indexedRepos.isEmpty()) {
+            consoleUI.printError("No repositories are indexed yet. Cannot run a custom benchmark.");
+            consoleUI.printInfo("Index your own codebase with: index <path_or_url> <repoId>");
+            consoleUI.printInfo("Or index an official benchmark repo (JavaParser, Resilience4j, Ghidra) to use an official suite.");
+            return null;
+        }
+
+        List<String> repoIds = new ArrayList<>(indexedRepos.keySet());
+        String activeRepo = context != null ? context.getCurrentRepository() : null;
+        int defaultRepoIdx = 1;
+        consoleUI.printInfo("Your indexed repositories:");
+        for (int i = 0; i < repoIds.size(); i++) {
+            String repoId = repoIds.get(i);
+            boolean isActive = activeRepo != null && activeRepo.equals(repoId);
+            if (isActive) {
+                defaultRepoIdx = i + 1;
+            }
+            RepositoryStatsDTO stats = indexedRepos.get(repoId);
+            String graphLabel = normalizeGraphStatus(stats);
+            String chunksSuffix = stats != null ? ", chunks: " + stats.getTotalChunks() : "";
+            String graphSuffix = graphLabel != null ? ", graph: " + graphLabel : "";
+            String countsSuffix = formatSelectedGraphCounts(stats);
+            String activeTag = isActive ? ColorPalette.SUCCESS + " (active)" + ColorPalette.RESET : "";
+            consoleUI.printInfo("  " + ColorPalette.ACCENT + "[" + (i + 1) + "]" + ColorPalette.RESET
+                    + " " + repoId + activeTag
+                    + ColorPalette.MUTED + " (" + (chunksSuffix.isEmpty() ? "indexed" : chunksSuffix.substring(2))
+                    + graphSuffix + countsSuffix + ")" + ColorPalette.RESET);
+        }
+
+        String repoInput = prompt("Select indexed repository [1-" + repoIds.size() + "] (default: "
+                + defaultRepoIdx + "): ");
+        int chosenIdx = defaultRepoIdx - 1;
+        if (!repoInput.isBlank()) {
+            try {
+                int parsed = Integer.parseInt(repoInput.trim());
+                if (parsed >= 1 && parsed <= repoIds.size()) {
+                    chosenIdx = parsed - 1;
+                } else {
+                    consoleUI.printWarning("Invalid repository selection '" + repoInput + "', using default "
+                            + defaultRepoIdx + ".");
+                }
+            } catch (NumberFormatException e) {
+                // Also accept typing a listed repository ID directly
+                int byName = repoIds.indexOf(repoInput.trim());
+                if (byName >= 0) {
+                    chosenIdx = byName;
+                } else {
+                    consoleUI.printWarning("Invalid repository selection '" + repoInput + "', using default "
+                            + defaultRepoIdx + ".");
+                }
+            }
+        }
+
+        String chosenRepoId = repoIds.get(chosenIdx);
+        RepositoryStatsDTO chosenStats = indexedRepos.get(chosenRepoId);
+
+        consoleUI.printInfo("Select benchmark mode for '" + chosenRepoId + "':");
+        consoleUI.printInfo("  [1] Custom questions (enter your own questions interactively)");
+        consoleUI.printInfo("  [2] Predefined suite or local JSON file");
+        String modeChoice = prompt("Selection [1/2] (default: 1): ");
+
+        if ("2".equals(modeChoice)) {
+            OfficialBenchmarkSuite matchedOfficial = null;
+            if (chosenStats != null) {
+                Map<OfficialBenchmarkSuite, List<MatchedLocalIndex>> matched =
+                        OfficialBenchmarkRegistry.matchRepositories(officialSuites, Map.of(chosenRepoId, chosenStats));
+                for (OfficialBenchmarkSuite s : officialSuites) {
+                    if (!matched.getOrDefault(s, List.of()).isEmpty()) {
+                        matchedOfficial = s;
+                        break;
+                    }
+                }
+            }
+            String defaultSuite = matchedOfficial != null ? matchedOfficial.suiteName() : DEFAULT_SUITE;
+            String enteredSuite = prompt("Enter suite name or JSON path (default: " + defaultSuite + "): ");
+            if (enteredSuite.isBlank()) {
+                return new OfficialRepoSelection(chosenRepoId, matchedOfficial, chosenStats, List.of(), defaultSuite);
+            }
+            return new OfficialRepoSelection(chosenRepoId, null, chosenStats, List.of(), enteredSuite.trim());
+        }
+
+        if (!modeChoice.isBlank() && !"1".equals(modeChoice)) {
+            consoleUI.printWarning("Invalid benchmark mode '" + modeChoice + "', using default 1 (Custom questions).");
+        }
+
+        consoleUI.printInfo("Enter custom questions (one per line, press Enter on an empty line to finish):");
+        List<String> enteredQuestions = new ArrayList<>();
+        while (true) {
+            String q = prompt("? ");
+            if (q.isBlank()) {
+                break;
+            }
+            enteredQuestions.add(q);
+        }
+        if (enteredQuestions.isEmpty()) {
+            consoleUI.printError("No questions entered. Aborting benchmark.");
+            return null;
+        }
+        return new OfficialRepoSelection(chosenRepoId, null, chosenStats, enteredQuestions, null);
+    }
+
+    private Map<String, RepositoryStatsDTO> fetchIndexedRepositoryStats() {
+        if (apiClient == null) {
+            consoleUI.printError("Benchmark client is not initialized.");
+            return null;
+        }
+        try {
+            List<String> repoIds = apiClient.listRepositories();
+            Map<String, RepositoryStatsDTO> result = new LinkedHashMap<>();
+            if (repoIds != null) {
+                for (String repoId : repoIds) {
+                    if (repoId == null || repoId.isBlank()) {
+                        continue;
+                    }
+                    result.put(repoId, fetchRepositoryStatsBestEffort(repoId));
+                }
+            }
+            return result;
+        } catch (ApiException e) {
+            consoleUI.printError("Failed to list indexed repositories: " + e.getMessage());
+            return null;
+        }
+    }
+
+    private RepositoryStatsDTO fetchRepositoryStatsBestEffort(String repositoryId) {
+        if (apiClient == null || repositoryId == null || repositoryId.isBlank()) {
+            return null;
+        }
+        try {
+            return apiClient.getRepositoryStats(repositoryId);
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private OfficialBenchmarkSuite resolveOfficialSuiteForRepository(
+            List<OfficialBenchmarkSuite> suites,
+            String repositoryId,
+            RepositoryStatsDTO stats) {
+        if (stats != null) {
+            Map<OfficialBenchmarkSuite, List<MatchedLocalIndex>> matched =
+                    OfficialBenchmarkRegistry.matchRepositories(suites, Map.of(repositoryId, stats));
+            for (OfficialBenchmarkSuite suite : suites) {
+                if (!matched.getOrDefault(suite, List.of()).isEmpty()) {
+                    return suite;
+                }
+            }
+        }
+        for (OfficialBenchmarkSuite suite : suites) {
+            if (DEFAULT_SUITE.equals(suite.suiteName())) {
+                return suite;
+            }
+        }
+        return suites.isEmpty() ? null : suites.get(0);
+    }
+
+    private static boolean hasCommitSha(RepositoryStatsDTO stats) {
+        return stats != null && stats.getCommitSha() != null && !stats.getCommitSha().isBlank();
+    }
+
+    private static String formatCompactGraphCounts(RepositoryStatsDTO stats) {
+        if (stats == null || stats.getGraphNodeCount() == null || stats.getGraphEdgeCount() == null) {
+            return "";
+        }
+        return formatCompactCount(stats.getGraphNodeCount()) + " nodes, "
+                + formatCompactCount(stats.getGraphEdgeCount()) + " edges";
+    }
+
+    private static String formatPickerGraphCounts(RepositoryStatsDTO stats) {
+        String compact = formatCompactGraphCounts(stats);
+        return compact.isEmpty() ? "" : " | " + compact;
+    }
+
+    private static String formatSelectedGraphCounts(RepositoryStatsDTO stats) {
+        if (stats == null || stats.getGraphNodeCount() == null || stats.getGraphEdgeCount() == null) {
+            return "";
+        }
+        NumberFormat integerFormat = NumberFormat.getIntegerInstance(Locale.US);
+        return ", " + integerFormat.format(stats.getGraphNodeCount()) + " nodes, "
+                + integerFormat.format(stats.getGraphEdgeCount()) + " edges";
+    }
+
+    private static String formatCompactCount(long value) {
+        NumberFormat compact = NumberFormat.getCompactNumberInstance(Locale.US, NumberFormat.Style.SHORT);
+        compact.setMaximumFractionDigits(1);
+        return compact.format(value);
+    }
+
+    private static String normalizeGraphStatus(RepositoryStatsDTO stats) {
+        if (stats == null || stats.getEnrichmentStatus() == null || stats.getEnrichmentStatus().isBlank()) {
+            return null;
+        }
+        return stats.getEnrichmentStatus().trim().toUpperCase(Locale.ROOT);
+    }
+
+    private static boolean supportsRankingModePrompt(String retrievalStrategy) {
+        if (retrievalStrategy == null || retrievalStrategy.isBlank()) {
+            return false;
+        }
+        String norm = retrievalStrategy.trim().toUpperCase(Locale.ROOT);
+        return "HYBRID_RRF".equals(norm) || "DENSE_ONLY".equals(norm);
+    }
+
+    private String parseInteractiveRankingMode(String input) {
+        if (input == null || input.isBlank()) {
+            return "STRUCTURED";
+        }
+        String norm = input.trim().toUpperCase(Locale.ROOT);
+        if ("1".equals(norm) || "STRUCTURED".equals(norm)) {
+            return "STRUCTURED";
+        }
+        if ("2".equals(norm) || "LEGACY".equals(norm)) {
+            return "LEGACY";
+        }
+        consoleUI.printWarning("Invalid ranking mode '" + input + "', using default STRUCTURED.");
+        return "STRUCTURED";
+    }
+
     private String parseHeuristicRankingMode(String input) {
         if (input == null || input.isBlank()) {
             return null;
@@ -450,53 +869,6 @@ public class BenchmarkCommand implements Command {
                 }
             }
         };
-    }
-
-    private String resolveUnenrichedStatusBestEffort(String repositoryName) {
-        if (apiClient == null || repositoryName == null || repositoryName.isBlank()) {
-            return null;
-        }
-        try {
-            RepositoryStatsDTO stats = apiClient.getRepositoryStats(repositoryName);
-            if (stats == null || stats.getEnrichmentStatus() == null || stats.getEnrichmentStatus().isBlank()) {
-                return null;
-            }
-            String status = stats.getEnrichmentStatus().trim().toUpperCase(Locale.ROOT);
-            if ("ABSENT".equals(status) || "FAILED".equals(status)
-                    || "BUILDING".equals(status) || "PROVENANCE_MISSING".equals(status)) {
-                return status;
-            }
-        } catch (Exception ignored) {
-            // Best-effort pre-flight check
-        }
-        return null;
-    }
-
-    private boolean runInlineEnrichForBenchmark(String repositoryName) {
-        consoleUI.startProgressAnimation(BunnyState.DIGGING,
-                new String[] { "Running Stage 2 structural enrichment for '" + repositoryName + "'..." });
-        try {
-            EnrichResponse response = apiClient.enrichRepository(repositoryName, new EnrichRequest());
-            consoleUI.stopProgressAnimation();
-            String status = response != null && response.getStatus() != null
-                    ? response.getStatus().trim().toUpperCase(Locale.ROOT)
-                    : "UNKNOWN";
-            if ("READY".equals(status) || "DEGRADED".equals(status)) {
-                consoleUI.printInfo("Stage 2 enrichment finished with status " + status + ".");
-                return true;
-            }
-            String reason = response != null && response.getMessage() != null && !response.getMessage().isBlank()
-                    ? response.getMessage()
-                    : "status=" + status;
-            consoleUI.printError("Stage 2 enrichment did not reach READY: " + reason);
-            return false;
-        } catch (ApiException e) {
-            consoleUI.stopProgressAnimation();
-            consoleUI.printError("Enrichment failed before benchmark: " + e.getMessage());
-            return false;
-        } finally {
-            consoleUI.stopProgressAnimation();
-        }
     }
 
     private String prompt(String message) {
@@ -561,21 +933,21 @@ public class BenchmarkCommand implements Command {
                     Repeat --dir for verify/analyze and --family for multiple hypothesis families.
                     All local commands: --seed 42 (default), --scripts-dir DIR or ASTRA_BENCHMARK_SCRIPTS_DIR.
                 """);
-        consoleUI.printInfo("  benchmark                                                    Interactive execution");
+        consoleUI.printInfo("  benchmark                                                    Interactive official repository picker");
         consoleUI.printInfo("  benchmark <repository>                                       Interactive execution for repository");
         consoleUI.printInfo("  benchmark <repository> --suite <name> [--generate]            Run predefined suite");
-        consoleUI.printInfo("  benchmark <repository> --strategy hybrid                     Run JavaParser Graph RAG without prompts");
+        consoleUI.printInfo("  benchmark <repository> --strategy hybrid                     Run default benchmark suite without prompts");
         consoleUI.printInfo("  benchmark <repository> \"<q1>\" [\"<q2>\" ...] [--generate]           Run custom questions");
         consoleUI.printInfo("  benchmark details [all|<#>|<start-end>]                          Inspect Question Results from last run");
         consoleUI.printInfo("  Options:");
         consoleUI.printInfo("    --repo, --repository <id>  Target repository name (disambiguates from subcommands)");
-        consoleUI.printInfo("    --suite, --dataset <name|path>  javaparser-graph-rag (default, 30 queries) or javaparser");
+        consoleUI.printInfo("    --suite, --dataset <name|path>  javaparser-graph-rag (default, 30 queries), resilience4j-graph-rag, or ghidra-graph-rag");
         consoleUI.printInfo("                              Loads <name>.json or <name>-graph-rag.json from benchmarks/ or a local JSON path.");
         consoleUI.printInfo("    --strategy, --mode <mode>  1/hybrid/HYBRID_RRF (default), 2/dense/DENSE_ONLY, 3/sparse/SPARSE_ONLY");
         consoleUI.printInfo("                              AUTO or ChatMode also accepted");
         consoleUI.printInfo("    --graph / --no-graph       Enable or disable Code Graph expansion (HYBRID_RRF/AUTO)");
         consoleUI.printInfo("    --ranking-mode <mode>      Override heuristic ranking mode: LEGACY or STRUCTURED");
-        consoleUI.printInfo("    --top-k <n>                Override retrieval topK (default: 5)");
+        consoleUI.printInfo("    --top-k <n>                Override retrieval topK (CLI default: 5; interactive default: 50)");
         consoleUI.printInfo("    --details                  Expand all Question Results tables immediately");
         consoleUI.printInfo("    --generate                 Opt-in generation and citation evaluation");
         consoleUI.printInfo("    --source-root <path>       Repository source root directory for citation validation");

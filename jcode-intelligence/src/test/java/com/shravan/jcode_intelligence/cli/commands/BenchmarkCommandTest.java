@@ -297,89 +297,119 @@ class BenchmarkCommandTest {
     }
 
     @Test
-    @DisplayName("Interactive execution prompts for repository, mode, custom questions, and options")
+    @DisplayName("Interactive official repository picker supports 0, 1, and multiple matched local indexes")
     void testInteractiveExecutionWithCustomQuestions() {
         AtomicReference<BenchmarkRequest> capturedRequest = new AtomicReference<>();
+        Map<String, RepositoryStatsDTO> statsMap = new java.util.LinkedHashMap<>();
+        RepositoryStatsDTO r4jOne = new RepositoryStatsDTO();
+        r4jOne.setEnrichmentStatus("READY");
+        r4jOne.setSourceLocation("https://github.com/resilience4j/resilience4j.git");
+        r4jOne.setSourceType("GIT");
+        r4jOne.setCommitSha("abc1234567");
+        statsMap.put("r4j-primary", r4jOne);
+
+        RepositoryStatsDTO r4jTwo = new RepositoryStatsDTO();
+        r4jTwo.setEnrichmentStatus("READY");
+        r4jTwo.setSourceLocation("git@github.com:resilience4j/resilience4j.git");
+        r4jTwo.setSourceType("GIT");
+        r4jTwo.setCommitSha("def8901234");
+        statsMap.put("r4j-alt", r4jTwo);
+
         ApiClient mockClient = new ApiClient("http://localhost:8080") {
+            @Override
+            public List<String> listRepositories() {
+                return List.copyOf(statsMap.keySet());
+            }
+
+            @Override
+            public RepositoryStatsDTO getRepositoryStats(String repositoryId) {
+                return statsMap.get(repositoryId);
+            }
+
             @Override
             public BenchmarkResponse runBenchmark(BenchmarkRequest request) {
                 capturedRequest.set(request);
                 BenchmarkSummaryDTO summary = new BenchmarkSummaryDTO();
-                summary.setTotalQueries(1);
-                summary.setSuccessfulQueries(1);
-                summary.setHasGroundTruth(false);
-                return new BenchmarkResponse(request.getRepositoryName(), "custom", "DENSE_ONLY", 10, summary,
-                        List.of());
+                summary.setTotalQueries(30);
+                summary.setSuccessfulQueries(30);
+                summary.setHasGroundTruth(true);
+                return new BenchmarkResponse(request.getRepositoryName(), request.getSuiteName(),
+                        request.getRetrievalConfiguration(), request.getTopK(), summary, List.of());
             }
         };
 
-        // Inputs:
-        // 1. Repo name: "javaparser"
-        // 2. Mode: "2" (custom)
-        // 3. Question 1: "Where is NodeList?"
-        // 4. Blank line to terminate question input
-        // 5. topK: "10"
-        // 6. strategy: "" (default HYBRID_RRF)
-        String simulatedInput = String.join("\n",
-                "javaparser",
-                "2",
-                "Where is NodeList?",
-                "",
-                "10",
-                "") + "\n";
+        // Case 1: 0 matches for JavaParser -> shows not indexed message and aborts cleanly
+        String zeroMatchOut = outputOf(new BenchmarkCommand(mockClient, context, consoleUI,
+                new Scanner(new ByteArrayInputStream("1\n".getBytes(StandardCharsets.UTF_8)))));
+        assertNull(capturedRequest.get());
+        assertTrue(zeroMatchOut.contains("OFFICIAL BENCHMARK REPOSITORIES"));
+        assertTrue(zeroMatchOut.contains("(not indexed)"));
+        assertTrue(zeroMatchOut.contains("javaparser/javaparser"));
+        assertTrue(zeroMatchOut.contains("not indexed yet"));
 
-        Scanner scanner = new Scanner(new ByteArrayInputStream(simulatedInput.getBytes(StandardCharsets.UTF_8)));
-        BenchmarkCommand cmd = new BenchmarkCommand(mockClient, context, consoleUI, scanner);
-
-        CommandResult result = cmd.execute(List.of());
-
-        assertEquals(CommandResult.SUCCESS, result);
+        // Case 2: 2+ matches for Resilience4j -> shows (2 indexes available), sub-picker selects [2] r4j-alt
+        String multiInput = String.join("\n",
+                "2",    // Resilience4j
+                "2",    // Local index [2] r4j-alt
+                "1",    // HYBRID_RRF
+                "y",    // Use Graph RAG
+                "",     // Top-K default 50
+                "n"     // Customize advanced options = N
+        ) + "\n";
+        String multiOut = outputOf(new BenchmarkCommand(mockClient, context, consoleUI,
+                new Scanner(new ByteArrayInputStream(multiInput.getBytes(StandardCharsets.UTF_8)))));
         assertNotNull(capturedRequest.get());
-        assertEquals("javaparser", capturedRequest.get().getRepositoryName());
-        assertEquals(1, capturedRequest.get().getQuestions().size());
-        assertEquals("Where is NodeList?", capturedRequest.get().getQuestions().get(0));
-        assertEquals(10, capturedRequest.get().getTopK());
+        assertEquals("r4j-alt", capturedRequest.get().getRepositoryName());
+        assertEquals("resilience4j-graph-rag", capturedRequest.get().getSuiteName());
         assertEquals("HYBRID_RRF", capturedRequest.get().getRetrievalConfiguration());
+        assertEquals(Boolean.TRUE, capturedRequest.get().getGraphEnabled());
+        assertEquals(50, capturedRequest.get().getTopK());
+        assertEquals("STRUCTURED", capturedRequest.get().getHeuristicRankingMode());
+        assertFalse(capturedRequest.get().isEvaluateGeneration());
+        assertTrue(multiOut.contains("(2 indexes available)"));
+        assertTrue(multiOut.contains("Suite: resilience4j-graph-rag.json (30 questions)"));
+        assertTrue(multiOut.contains("Running: repo=r4j-alt | suite=resilience4j-graph-rag.json | strategy=HYBRID_RRF | graph=ON | topK=50 | ranking=STRUCTURED | genEval=OFF"));
     }
 
     @Test
-    @DisplayName("Interactive execution defaults to active context repository")
+    @DisplayName("Interactive single-arg repository resolves official suite by provenance and defaults topK=50")
     void testInteractiveExecutionUsesContextRepo() {
-        context.setCurrentRepository("active-repo-123");
-
         AtomicReference<BenchmarkRequest> capturedRequest = new AtomicReference<>();
         ApiClient mockClient = new ApiClient("http://localhost:8080") {
+            @Override
+            public RepositoryStatsDTO getRepositoryStats(String repositoryId) {
+                RepositoryStatsDTO dto = new RepositoryStatsDTO();
+                dto.setEnrichmentStatus("READY");
+                dto.setSourceLocation("https://github.com/NationalSecurityAgency/ghidra.git");
+                dto.setSourceType("GIT");
+                return dto;
+            }
+
             @Override
             public BenchmarkResponse runBenchmark(BenchmarkRequest request) {
                 capturedRequest.set(request);
                 BenchmarkSummaryDTO summary = new BenchmarkSummaryDTO();
-                summary.setTotalQueries(50);
-                summary.setSuccessfulQueries(50);
-                return new BenchmarkResponse(request.getRepositoryName(), "javaparser-graph-rag", "DENSE_ONLY", 5, summary,
-                        List.of());
+                summary.setTotalQueries(30);
+                summary.setSuccessfulQueries(30);
+                return new BenchmarkResponse(request.getRepositoryName(), request.getSuiteName(),
+                        request.getRetrievalConfiguration(), request.getTopK(), summary, List.of());
             }
         };
 
-        // Inputs:
-        // 1. Repo name: "" (press Enter to accept default active-repo-123)
-        // 2. Mode: "1" (predefined)
-        // 3. topK: "" (default 5)
-        // 4. strategy: "" (default HYBRID_RRF)
-        String simulatedInput = String.join("\n",
-                "",
-                "1",
-                "",
-                "") + "\n";
-
+        // benchmark ghidra-local -> skips picker, resolves ghidra suite, uses defaults (HYBRID_RRF, Y, 50, advanced=N)
+        String simulatedInput = String.join("\n", "", "", "", "") + "\n";
         Scanner scanner = new Scanner(new ByteArrayInputStream(simulatedInput.getBytes(StandardCharsets.UTF_8)));
         BenchmarkCommand cmd = new BenchmarkCommand(mockClient, context, consoleUI, scanner);
 
-        CommandResult result = cmd.execute(List.of());
+        CommandResult result = cmd.execute(List.of("ghidra-local"));
 
         assertEquals(CommandResult.SUCCESS, result);
         assertNotNull(capturedRequest.get());
-        assertEquals("active-repo-123", capturedRequest.get().getRepositoryName());
-        assertEquals("javaparser-graph-rag", capturedRequest.get().getSuiteName());
+        assertEquals("ghidra-local", capturedRequest.get().getRepositoryName());
+        assertEquals("ghidra-graph-rag", capturedRequest.get().getSuiteName());
+        assertEquals(50, capturedRequest.get().getTopK());
+        assertEquals(Boolean.TRUE, capturedRequest.get().getGraphEnabled());
+        assertEquals("STRUCTURED", capturedRequest.get().getHeuristicRankingMode());
     }
 
     @Test
@@ -425,27 +455,19 @@ class BenchmarkCommandTest {
     }
 
     @Test
-    @DisplayName("Interactive mode prompts for generation evaluation and source root")
+    @DisplayName("Interactive direct LEGACY ranking mode and generation evaluation with source root")
     void testInteractiveGenerationPromptYes() {
         AtomicReference<BenchmarkRequest> capturedRequest = new AtomicReference<>();
-        ApiClient mockClient = new ApiClient("http://localhost:8080") {
-            @Override
-            public BenchmarkResponse runBenchmark(BenchmarkRequest request) {
-                capturedRequest.set(request);
-                BenchmarkSummaryDTO summary = new BenchmarkSummaryDTO();
-                summary.setTotalQueries(1);
-                summary.setSuccessfulQueries(1);
-                return new BenchmarkResponse(request.getRepositoryName(), "javaparser-graph-rag", "DENSE_ONLY", 5, summary, List.of());
-            }
-        };
+        ApiClient mockClient = officialJavaParserClient(capturedRequest, "READY");
 
-        // Inputs: repo, suite, topK, strategy, graph (server default), evaluateGen (y), sourceRoot.
+        // Inputs: official repo [1], strategy (default HYBRID_RRF), graph (default Y), topK (default 50),
+        // ranking mode [2] LEGACY, evaluateGen (y), sourceRoot.
         String simulatedInput = String.join("\n",
-                "javaparser",
                 "1",
                 "",
                 "",
                 "",
+                "2",
                 "y",
                 "C:/repos/javaparser") + "\n";
 
@@ -456,29 +478,23 @@ class BenchmarkCommandTest {
 
         assertEquals(CommandResult.SUCCESS, result);
         assertNotNull(capturedRequest.get());
+        assertEquals("jp-local", capturedRequest.get().getRepositoryName());
+        assertEquals("LEGACY", capturedRequest.get().getHeuristicRankingMode());
         assertTrue(capturedRequest.get().isEvaluateGeneration());
         assertEquals("C:/repos/javaparser", capturedRequest.get().getSourceRoot());
     }
 
     @Test
-    @DisplayName("Interactive mode defaults to no generation evaluation on empty enter")
+    @DisplayName("Interactive mode defaults to STRUCTURED ranking and no generation evaluation")
     void testInteractiveGenerationPromptDefaultsNo() {
         AtomicReference<BenchmarkRequest> capturedRequest = new AtomicReference<>();
-        ApiClient mockClient = new ApiClient("http://localhost:8080") {
-            @Override
-            public BenchmarkResponse runBenchmark(BenchmarkRequest request) {
-                capturedRequest.set(request);
-                BenchmarkSummaryDTO summary = new BenchmarkSummaryDTO();
-                summary.setTotalQueries(1);
-                summary.setSuccessfulQueries(1);
-                return new BenchmarkResponse(request.getRepositoryName(), "javaparser-graph-rag", "DENSE_ONLY", 5, summary, List.of());
-            }
-        };
+        ApiClient mockClient = officialJavaParserClient(capturedRequest, "READY");
 
-        // Inputs: repo, mode (1=predefined), topK (default 5), strategy (default), evaluateGen ("" defaults to N)
+        // Inputs: official repo [1], strategy (default), graph (default Y), topK (50), ranking (default 1), evalGen (N)
         String simulatedInput = String.join("\n",
-                "javaparser",
                 "1",
+                "",
+                "",
                 "",
                 "",
                 "") + "\n";
@@ -490,6 +506,8 @@ class BenchmarkCommandTest {
 
         assertEquals(CommandResult.SUCCESS, result);
         assertNotNull(capturedRequest.get());
+        assertEquals(50, capturedRequest.get().getTopK());
+        assertEquals("STRUCTURED", capturedRequest.get().getHeuristicRankingMode());
         assertFalse(capturedRequest.get().isEvaluateGeneration());
     }
 
@@ -712,44 +730,38 @@ class BenchmarkCommandTest {
     }
 
     @Test
-    @DisplayName("Interactive HYBRID_RRF prompts y/n for Graph RAG mode and respects both y and n")
+    @DisplayName("Interactive HYBRID_RRF Graph RAG toggle supports Y/n, defaults Y, and still prompts ranking mode directly")
     void testInteractiveHybridRrfPromptsGraphYesAndNo() {
         AtomicReference<BenchmarkRequest> captured = new AtomicReference<>();
-        ApiClient mockClient = new ApiClient("http://localhost:8080") {
-            @Override
-            public BenchmarkResponse runBenchmark(BenchmarkRequest request) {
-                captured.set(request);
-                BenchmarkSummaryDTO summary = new BenchmarkSummaryDTO();
-                summary.setTotalQueries(1);
-                summary.setSuccessfulQueries(1);
-                return new BenchmarkResponse(request.getRepositoryName(), "javaparser-graph-rag", "HYBRID_RRF", 5, summary, List.of());
-            }
-        };
+        ApiClient mockClient = officialJavaParserClient(captured, "READY");
 
-        // Non-graph selection: repo, mode=1, topK="", strategy="HYBRID_RRF", graph="n", generate=""
-        String inputNoGraph = String.join("\n", "javaparser", "1", "", "HYBRID_RRF", "n", "") + "\n";
-        BenchmarkCommand cmdNo = new BenchmarkCommand(mockClient, context, consoleUI,
-                new Scanner(new ByteArrayInputStream(inputNoGraph.getBytes(StandardCharsets.UTF_8))));
-        assertEquals(CommandResult.SUCCESS, cmdNo.execute(List.of()));
+        // Non-graph selection: repo [1], strategy="HYBRID_RRF", graph="n", topK="", ranking="2" (LEGACY), evalGen=""
+        String inputNoGraph = String.join("\n", "1", "HYBRID_RRF", "n", "", "2", "") + "\n";
+        String outNoGraph = outputOf(new BenchmarkCommand(mockClient, context, consoleUI,
+                new Scanner(new ByteArrayInputStream(inputNoGraph.getBytes(StandardCharsets.UTF_8)))));
         assertEquals("HYBRID_RRF", captured.get().getRetrievalConfiguration());
         assertEquals(Boolean.FALSE, captured.get().getGraphEnabled());
+        assertEquals("LEGACY", captured.get().getHeuristicRankingMode());
+        assertTrue(outNoGraph.contains("Select heuristic ranking mode:"));
 
-        // With-graph selection: graph="y"
-        String inputWithGraph = String.join("\n", "javaparser", "1", "", "HYBRID_RRF", "y", "") + "\n";
+        // With-graph selection: graph="y", topK="", ranking="" (STRUCTURED)
+        String inputWithGraph = String.join("\n", "1", "HYBRID_RRF", "y", "", "", "") + "\n";
         BenchmarkCommand cmdYes = new BenchmarkCommand(mockClient, context, consoleUI,
                 new Scanner(new ByteArrayInputStream(inputWithGraph.getBytes(StandardCharsets.UTF_8))));
         assertEquals(CommandResult.SUCCESS, cmdYes.execute(List.of()));
         assertEquals("HYBRID_RRF", captured.get().getRetrievalConfiguration());
         assertEquals(Boolean.TRUE, captured.get().getGraphEnabled());
+        assertEquals("STRUCTURED", captured.get().getHeuristicRankingMode());
 
-        // Blank Enter selection: leaves graphEnabled null so server configuration applies
-        String inputServerDefault = String.join("\n", "javaparser", "1", "", "HYBRID_RRF", "", "") + "\n";
+        // Blank Enter selection on [Y/n] defaults to Graph RAG ON
+        String inputDefault = String.join("\n", "1", "HYBRID_RRF", "", "", "", "") + "\n";
         BenchmarkCommand cmdDefault = new BenchmarkCommand(mockClient, context, consoleUI,
-                new Scanner(new ByteArrayInputStream(inputServerDefault.getBytes(StandardCharsets.UTF_8))));
+                new Scanner(new ByteArrayInputStream(inputDefault.getBytes(StandardCharsets.UTF_8))));
         assertEquals(CommandResult.SUCCESS, cmdDefault.execute(List.of()));
         assertEquals("HYBRID_RRF", captured.get().getRetrievalConfiguration());
-        assertNull(captured.get().getGraphEnabled(),
-                "Blank answer to interactive Graph RAG prompt must leave graphEnabled unset for server default");
+        assertEquals(Boolean.TRUE, captured.get().getGraphEnabled(),
+                "Blank answer to [Y/n] prompt must default to Graph RAG enabled");
+        assertEquals("STRUCTURED", captured.get().getHeuristicRankingMode());
     }
 
     @Test
@@ -975,51 +987,53 @@ class BenchmarkCommandTest {
     }
 
     @Test
-    @DisplayName("Interactive pre-flight warns on unenriched repo, defaults Graph RAG to N, and supports inline enrich")
+    @DisplayName("Interactive non-READY graph status warns and requires explicit confirmation before continuing with Graph RAG")
     void testInteractiveUnenrichedPreFlightAndInlineEnrich() {
         AtomicReference<BenchmarkRequest> captured = new AtomicReference<>();
-        AtomicReference<String> enrichedRepo = new AtomicReference<>();
+        ApiClient mockClient = officialJavaParserClient(captured, "ABSENT");
 
-        ApiClient mockClient = new ApiClient("http://localhost:8080") {
-            @Override
-            public RepositoryStatsDTO getRepositoryStats(String repositoryId) {
-                RepositoryStatsDTO dto = new RepositoryStatsDTO();
-                dto.setTotalChunks(50);
-                dto.setEnrichmentStatus("ABSENT");
-                return dto;
-            }
-
-            @Override
-            public EnrichResponse enrichRepository(String repositoryId, EnrichRequest request) {
-                enrichedRepo.set(repositoryId);
-                return new EnrichResponse(repositoryId, "READY", "s1", "cs1", "g1", 10, 20, 30, 100L, "OK");
-            }
-
-            @Override
-            public BenchmarkResponse runBenchmark(BenchmarkRequest request) {
-                captured.set(request);
-                BenchmarkSummaryDTO summary = new BenchmarkSummaryDTO();
-                summary.setTotalQueries(1);
-                summary.setSuccessfulQueries(1);
-                return new BenchmarkResponse(request.getRepositoryName(), "javaparser-graph-rag", "HYBRID_RRF", 5, summary, List.of());
-            }
-        };
-
-        // Case 1: Enter on Graph RAG prompt defaults safely to Boolean.FALSE on ABSENT repo
-        String inputDefaultNoGraph = String.join("\n", "repo-s1", "1", "5", "HYBRID_RRF", "", "") + "\n";
-        BenchmarkCommand cmdNoGraph = new BenchmarkCommand(mockClient, context, consoleUI,
-                new Scanner(new ByteArrayInputStream(inputDefaultNoGraph.getBytes(StandardCharsets.UTF_8))));
-        assertEquals(CommandResult.SUCCESS, cmdNoGraph.execute(List.of()));
+        // Case 1: User declines Graph RAG ('n') on ABSENT repo -> proceeds with graphEnabled=false
+        String inputNoGraph = String.join("\n", "1", "HYBRID_RRF", "n", "", "") + "\n";
+        String outNoGraph = outputOf(new BenchmarkCommand(mockClient, context, consoleUI,
+                new Scanner(new ByteArrayInputStream(inputNoGraph.getBytes(StandardCharsets.UTF_8)))));
+        assertNotNull(captured.get());
         assertEquals(Boolean.FALSE, captured.get().getGraphEnabled());
-        assertNull(enrichedRepo.get());
+        assertTrue(outNoGraph.contains("ABSENT"));
 
-        // Case 2: Typing 'y' + 'y' triggers inline enrichRepository before running with graphEnabled=true
-        String inputRunEnrich = String.join("\n", "repo-s1", "1", "5", "HYBRID_RRF", "y", "y", "") + "\n";
-        BenchmarkCommand cmdEnrich = new BenchmarkCommand(mockClient, context, consoleUI,
-                new Scanner(new ByteArrayInputStream(inputRunEnrich.getBytes(StandardCharsets.UTF_8))));
-        assertEquals(CommandResult.SUCCESS, cmdEnrich.execute(List.of()));
-        assertEquals("repo-s1", enrichedRepo.get());
+        // Case 2: User requests Graph RAG ('y') on ABSENT repo, then leaves confirmation blank [y/N] -> cancelled
+        captured.set(null);
+        String inputAbort = String.join("\n", "1", "HYBRID_RRF", "y", "") + "\n";
+        String outAbort = outputOf(new BenchmarkCommand(mockClient, context, consoleUI,
+                new Scanner(new ByteArrayInputStream(inputAbort.getBytes(StandardCharsets.UTF_8)))));
+        assertNull(captured.get(), "Benchmark must cancel when non-READY confirmation is declined");
+        assertTrue(outAbort.contains("Benchmark cancelled"));
+
+        // Case 3: User confirms ('y') at confirmation prompt -> proceeds with graphEnabled=true
+        String inputConfirm = String.join("\n", "1", "HYBRID_RRF", "y", "y", "", "") + "\n";
+        BenchmarkCommand cmdConfirm = new BenchmarkCommand(mockClient, context, consoleUI,
+                new Scanner(new ByteArrayInputStream(inputConfirm.getBytes(StandardCharsets.UTF_8))));
+        assertEquals(CommandResult.SUCCESS, cmdConfirm.execute(List.of()));
+        assertNotNull(captured.get());
         assertEquals(Boolean.TRUE, captured.get().getGraphEnabled());
+    }
+
+    @Test
+    @DisplayName("Interactive DEGRADED repository prints partial-coverage note and runs Graph RAG without READY blocker or re-confirmation")
+    void testInteractiveDegradedRepoRunsGraphWithoutBlocker() {
+        AtomicReference<BenchmarkRequest> captured = new AtomicReference<>();
+        ApiClient degradedClient = officialJavaParserClient(captured, "DEGRADED");
+
+        // Pressing Enter at Use Graph RAG? [Y/n], topK, and advanced options proceeds directly without Proceed anyway? prompt
+        String simulatedInput = String.join("\n", "1", "HYBRID_RRF", "", "", "") + "\n";
+        String out = outputOf(new BenchmarkCommand(degradedClient, context, consoleUI,
+                new Scanner(new ByteArrayInputStream(simulatedInput.getBytes(StandardCharsets.UTF_8)))));
+
+        assertNotNull(captured.get());
+        assertEquals(Boolean.TRUE, captured.get().getGraphEnabled());
+        assertEquals("STRUCTURED", captured.get().getHeuristicRankingMode());
+        assertTrue(out.contains("is DEGRADED (partial file coverage); the published graph is still usable for Graph RAG."));
+        assertFalse(out.contains("Graph RAG requires"));
+        assertFalse(out.contains("Proceed with Graph RAG anyway?"));
     }
 
     @Test
@@ -1163,18 +1177,18 @@ class BenchmarkCommandTest {
         assertEquals("javaparser", captured.get().getSuiteName());
         assertEquals(Boolean.FALSE, captured.get().getGraphEnabled());
 
-        // 3. Interactive mode [1] JavaParser Graph RAG
+        // 3. Interactive mode via official picker [1] JavaParser -> auto-binds javaparser-graph-rag
         String interactiveInput = String.join("\n",
-                "jpAftGraphImpl",
                 "1",
-                "20",
                 "HYBRID_RRF",
                 "y",
+                "20",
                 "") + "\n";
-        BenchmarkCommand interactiveCmd = new BenchmarkCommand(mockClient, context, consoleUI,
+        BenchmarkCommand interactiveCmd = new BenchmarkCommand(
+                officialJavaParserClient(captured, "READY"), context, consoleUI,
                 new Scanner(new ByteArrayInputStream(interactiveInput.getBytes(StandardCharsets.UTF_8))));
         assertEquals(CommandResult.SUCCESS, interactiveCmd.execute(List.of()));
-        assertEquals("jpAftGraphImpl", captured.get().getRepositoryName());
+        assertEquals("jp-local", captured.get().getRepositoryName());
         assertEquals("javaparser-graph-rag", captured.get().getSuiteName());
         assertEquals(20, captured.get().getTopK());
         assertEquals("HYBRID_RRF", captured.get().getRetrievalConfiguration());
@@ -1185,18 +1199,21 @@ class BenchmarkCommandTest {
     void v2MenuDefaultsAndExplicitSuiteOverrides() {
         BenchmarkSummaryDTO summary = new BenchmarkSummaryDTO();
         summary.setHasGroundTruth(false);
-        CommandCapture interactive = runBenchmarkCommand(List.of(), "repo\n\n\n\n\n\n", summary);
+        CommandCapture interactive = runOfficialBenchmarkCommand("1\n\n\n\n\n", summary);
         assertEquals("javaparser-graph-rag", interactive.request().getSuiteName());
         assertEquals("HYBRID_RRF", interactive.request().getRetrievalConfiguration());
-        assertTrue(interactive.output().contains("[1] JavaParser Graph RAG (javaparser-graph-rag.json - 30 questions)"));
-        assertTrue(interactive.output().contains("[2] Custom questions"));
+        assertEquals(50, interactive.request().getTopK());
+        assertEquals("STRUCTURED", interactive.request().getHeuristicRankingMode());
+        assertTrue(interactive.output().contains("Suite: javaparser-graph-rag.json (30 questions)"));
+        assertFalse(interactive.output().contains("Select benchmark mode:"));
+        assertFalse(interactive.output().contains("Custom questions"));
 
         CommandCapture nonInteractive = runBenchmarkCommand(List.of("repo", "--top-k", "10"), "", summary);
         assertEquals("javaparser-graph-rag", nonInteractive.request().getSuiteName());
         assertEquals("HYBRID_RRF", nonInteractive.request().getRetrievalConfiguration());
         assertEquals(10, nonInteractive.request().getTopK());
         assertFalse(nonInteractive.output().contains("Select benchmark mode:"));
-        for (String suite : List.of("javaparser-graph-rag", "javaparser")) {
+        for (String suite : List.of("javaparser-graph-rag", "resilience4j-graph-rag", "ghidra-graph-rag")) {
             CommandCapture explicit = runBenchmarkCommand(List.of("repo", "--suite", suite), "", summary);
             assertEquals(suite, explicit.request().getSuiteName());
             assertEquals("HYBRID_RRF", explicit.request().getRetrievalConfiguration());
@@ -1211,13 +1228,25 @@ class BenchmarkCommandTest {
                 "3", "SPARSE_ONLY", "dense", "DENSE_ONLY", "SPARSE_ONLY", "SPARSE_ONLY",
                 "hybrid_rrf", "HYBRID_RRF", "HYBRID", "HYBRID_RRF", "sparse", "SPARSE_ONLY");
         cases.forEach((choice, expected) -> {
-            CommandCapture interactive = runBenchmarkCommand(List.of(),
-                    "repo\n1\n\n" + choice + "\n\n\n", summary);
+            String stdin = switch (expected) {
+                case "HYBRID_RRF" -> "1\n" + choice + "\ny\n\n\n\n";
+                case "DENSE_ONLY" -> "1\n" + choice + "\n\n\n\n";
+                default -> "1\n" + choice + "\n\n\n";
+            };
+            CommandCapture interactive = runOfficialBenchmarkCommand(stdin, summary);
             assertEquals(expected, interactive.request().getRetrievalConfiguration(), choice);
-            assertTrue(interactive.output().contains("[1] HYBRID_RRF (Dense + BM25 keyword fusion)"));
+            assertTrue(interactive.output().contains("[1] HYBRID_RRF (Dense + BM25)"));
             assertTrue(interactive.output().contains("[2] DENSE_ONLY (Vector search only)"));
             assertTrue(interactive.output().contains("[3] SPARSE_ONLY (BM25 keyword search only)"));
             assertFalse(interactive.output().contains("Enter retrieval strategy ["));
+            if ("SPARSE_ONLY".equals(expected)) {
+                assertFalse(interactive.output().contains("Select heuristic ranking mode:"));
+                assertEquals("LEGACY", interactive.request().getHeuristicRankingMode());
+                assertTrue(interactive.output().contains("ranking=LEGACY"));
+            } else {
+                assertTrue(interactive.output().contains("Select heuristic ranking mode:"));
+                assertEquals("STRUCTURED", interactive.request().getHeuristicRankingMode());
+            }
 
             CommandCapture flag = runBenchmarkCommand(List.of("repo", "--strategy", choice), "", summary);
             assertEquals(expected, flag.request().getRetrievalConfiguration(), choice);
@@ -1232,10 +1261,10 @@ class BenchmarkCommandTest {
     void invalidSelectionsWarnAndUseDefaults() {
         BenchmarkSummaryDTO summary = new BenchmarkSummaryDTO();
         summary.setHasGroundTruth(false);
-        CommandCapture interactive = runBenchmarkCommand(List.of(), "repo\n9\n\ninvalid\n\n\n", summary);
+        CommandCapture interactive = runOfficialBenchmarkCommand("9\ninvalid\n\n\n\n", summary);
         assertEquals("javaparser-graph-rag", interactive.request().getSuiteName());
         assertEquals("HYBRID_RRF", interactive.request().getRetrievalConfiguration());
-        assertTrue(interactive.output().contains("Invalid benchmark selection '9'"));
+        assertTrue(interactive.output().contains("Invalid repository selection '9'"));
         assertTrue(interactive.output().contains("Invalid retrieval strategy 'invalid'"));
         CommandCapture flag = runBenchmarkCommand(List.of("repo", "--strategy", "99"), "", summary);
         assertEquals("HYBRID_RRF", flag.request().getRetrievalConfiguration());
@@ -1303,6 +1332,72 @@ class BenchmarkCommandTest {
 
     private record CommandCapture(BenchmarkRequest request, String output) {}
 
+    private static ApiClient officialJavaParserClient(AtomicReference<BenchmarkRequest> captured, String status) {
+        return new ApiClient("http://localhost:8080") {
+            @Override
+            public List<String> listRepositories() {
+                return List.of("jp-local");
+            }
+
+            @Override
+            public RepositoryStatsDTO getRepositoryStats(String repositoryId) {
+                RepositoryStatsDTO dto = new RepositoryStatsDTO();
+                dto.setTotalChunks(50);
+                dto.setEnrichmentStatus(status);
+                dto.setSourceLocation("https://github.com/javaparser/javaparser.git");
+                dto.setSourceType("GIT");
+                return dto;
+            }
+
+            @Override
+            public BenchmarkResponse runBenchmark(BenchmarkRequest request) {
+                captured.set(request);
+                BenchmarkSummaryDTO summary = new BenchmarkSummaryDTO();
+                summary.setTotalQueries(30);
+                summary.setSuccessfulQueries(30);
+                return new BenchmarkResponse(request.getRepositoryName(), request.getSuiteName(),
+                        request.getRetrievalConfiguration(), request.getTopK(), summary, List.of());
+            }
+        };
+    }
+
+    private CommandCapture runOfficialBenchmarkCommand(String stdin, BenchmarkSummaryDTO summary) {
+        AtomicReference<BenchmarkRequest> request = new AtomicReference<>();
+        ApiClient client = new ApiClient("http://localhost:8080") {
+            @Override
+            public List<String> listRepositories() {
+                return List.of("jp-local");
+            }
+
+            @Override
+            public RepositoryStatsDTO getRepositoryStats(String repositoryId) {
+                RepositoryStatsDTO dto = new RepositoryStatsDTO();
+                dto.setEnrichmentStatus("READY");
+                dto.setSourceLocation("https://github.com/javaparser/javaparser.git");
+                dto.setSourceType("GIT");
+                return dto;
+            }
+
+            @Override
+            public BenchmarkResponse runBenchmark(BenchmarkRequest value) {
+                request.set(value);
+                return new BenchmarkResponse(value.getRepositoryName(), value.getSuiteName(),
+                        value.getRetrievalConfiguration(), value.getTopK(), summary, List.of());
+            }
+        };
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        PrintStream original = System.out;
+        try {
+            System.setOut(new PrintStream(output, true, StandardCharsets.UTF_8));
+            BenchmarkCommand command = new BenchmarkCommand(client, context, consoleUI, new Scanner(stdin));
+            assertEquals(CommandResult.SUCCESS, command.execute(List.of()));
+        } finally {
+            System.setOut(original);
+        }
+        assertNotNull(request.get());
+        return new CommandCapture(request.get(), output.toString(StandardCharsets.UTF_8));
+    }
+
     private CommandCapture runBenchmarkCommand(List<String> args, String stdin, BenchmarkSummaryDTO summary) {
         AtomicReference<BenchmarkRequest> request = new AtomicReference<>();
         ApiClient client = new ApiClient("http://localhost:8080") {
@@ -1362,24 +1457,25 @@ class BenchmarkCommandTest {
         try {
             System.setOut(new PrintStream(baos, true, StandardCharsets.UTF_8));
 
-            // Case 1: User types 'y' to Graph RAG on PROVENANCE_MISSING -> must show Stage 1 re-index guidance and NOT call enrich
-            String inputYes = String.join("\n", "repo-pm", "1", "5", "HYBRID_RRF", "y") + "\n";
+            // Case 1: User requests Graph RAG ('y') on PROVENANCE_MISSING and declines confirmation -> must show Stage 1 re-index guidance
+            String inputYes = String.join("\n", "HYBRID_RRF", "y", "") + "\n";
             BenchmarkCommand cmdYes = new BenchmarkCommand(mockClient, context, consoleUI,
                     new Scanner(new ByteArrayInputStream(inputYes.getBytes(StandardCharsets.UTF_8))));
-            assertEquals(CommandResult.SUCCESS, cmdYes.execute(List.of()));
+            assertEquals(CommandResult.SUCCESS, cmdYes.execute(List.of("repo-pm")));
             assertNull(enrichedRepo.get(), "PROVENANCE_MISSING must not trigger inline enrich");
             assertNull(captured.get(), "Benchmark should not proceed with Graph RAG when provenance is missing");
             String outYes = baos.toString(StandardCharsets.UTF_8);
+            assertTrue(outYes.contains("PROVENANCE_MISSING"));
             assertTrue(outYes.contains("Re-index Stage 1 with 'index <path_or_url> repo-pm'"));
             assertTrue(outYes.contains("--no-graph"));
             assertFalse(outYes.contains("Run 'enrich repo-pm' now before benchmarking?"));
 
-            // Case 2: User accepts default 'N' -> proceeds cleanly with graphEnabled=false (no-graph)
+            // Case 2: User chooses 'n' -> proceeds cleanly with graphEnabled=false (no-graph)
             baos.reset();
-            String inputNoGraph = String.join("\n", "repo-pm", "1", "5", "HYBRID_RRF", "", "") + "\n";
+            String inputNoGraph = String.join("\n", "HYBRID_RRF", "n", "", "") + "\n";
             BenchmarkCommand cmdNoGraph = new BenchmarkCommand(mockClient, context, consoleUI,
                     new Scanner(new ByteArrayInputStream(inputNoGraph.getBytes(StandardCharsets.UTF_8))));
-            assertEquals(CommandResult.SUCCESS, cmdNoGraph.execute(List.of()));
+            assertEquals(CommandResult.SUCCESS, cmdNoGraph.execute(List.of("repo-pm")));
             assertNotNull(captured.get());
             assertEquals(Boolean.FALSE, captured.get().getGraphEnabled());
             assertNull(enrichedRepo.get());
@@ -1450,5 +1546,248 @@ class BenchmarkCommandTest {
         } finally {
             server.stop(0);
         }
+    }
+
+    @Test
+    @DisplayName("Fresh user with no official benchmark repos sees onboarding guidance and can run custom questions on own repo")
+    void testFreshUserFallbackToCustomRepoAndQuestions() {
+        AtomicReference<BenchmarkRequest> capturedRequest = new AtomicReference<>();
+
+        // Case 1: Zero repositories indexed at all -> prints clear onboarding instructions and aborts
+        ApiClient emptyClient = new ApiClient("http://localhost:8080") {
+            @Override
+            public List<String> listRepositories() {
+                return List.of();
+            }
+        };
+        String emptyOut = outputOf(new BenchmarkCommand(emptyClient, context, consoleUI,
+                new Scanner(new ByteArrayInputStream("4\n".getBytes(StandardCharsets.UTF_8)))));
+        assertTrue(emptyOut.contains("No repositories are indexed yet."));
+        assertTrue(emptyOut.contains("index <path_or_url> <repoId>"));
+
+        // Case 2: User has their own repo indexed (not JavaParser/Resilience4j/Ghidra).
+        // Selecting unindexed [1] JavaParser suggests 'index ... javaparser' and offers fallback [y/N] -> 'y' enters custom questions flow.
+        context.setCurrentRepository("my-spring-app");
+        ApiClient customRepoClient = new ApiClient("http://localhost:8080") {
+            @Override
+            public List<String> listRepositories() {
+                return List.of("my-spring-app");
+            }
+
+            @Override
+            public RepositoryStatsDTO getRepositoryStats(String repositoryId) {
+                RepositoryStatsDTO dto = new RepositoryStatsDTO();
+                dto.setTotalChunks(240);
+                dto.setEnrichmentStatus("READY");
+                dto.setSourceLocation("/workspace/my-spring-app");
+                dto.setSourceType("LOCAL");
+                return dto;
+            }
+
+            @Override
+            public BenchmarkResponse runBenchmark(BenchmarkRequest request) {
+                capturedRequest.set(request);
+                BenchmarkSummaryDTO summary = new BenchmarkSummaryDTO();
+                summary.setTotalQueries(request.getQuestions().size());
+                summary.setSuccessfulQueries(request.getQuestions().size());
+                summary.setHasGroundTruth(false);
+                return new BenchmarkResponse(request.getRepositoryName(), "custom",
+                        request.getRetrievalConfiguration(), request.getTopK(), summary, List.of());
+            }
+        };
+
+        String simulatedInput = String.join("\n",
+                "1",                             // Pick unindexed [1] JavaParser
+                "y",                             // Confirm fallback to own indexed repository
+                "",                              // Default active repo [1] my-spring-app
+                "1",                             // [1] Custom questions
+                "How does AuthFilter validate JWTs?",
+                "",                              // End custom questions
+                "1",                             // HYBRID_RRF
+                "y",                             // Graph RAG ON
+                "15",                            // topK
+                "n"                              // Advanced options = N
+        ) + "\n";
+
+        String out = outputOf(new BenchmarkCommand(customRepoClient, context, consoleUI,
+                new Scanner(new ByteArrayInputStream(simulatedInput.getBytes(StandardCharsets.UTF_8)))));
+
+        assertNotNull(capturedRequest.get());
+        assertEquals("my-spring-app", capturedRequest.get().getRepositoryName());
+        assertEquals(List.of("How does AuthFilter validate JWTs?"), capturedRequest.get().getQuestions());
+        assertEquals(15, capturedRequest.get().getTopK());
+        assertEquals("HYBRID_RRF", capturedRequest.get().getRetrievalConfiguration());
+        assertEquals(Boolean.TRUE, capturedRequest.get().getGraphEnabled());
+        assertEquals("STRUCTURED", capturedRequest.get().getHeuristicRankingMode());
+        assertTrue(out.contains("index https://github.com/javaparser/javaparser.git javaparser"));
+        assertTrue(out.replaceAll("\u001B\\[[;\\d]*m", "").contains("[4] Custom repository & questions"));
+        assertTrue(out.contains("Suite: Custom questions (1 question)"));
+        assertTrue(out.contains("suite=custom (1q)"));
+
+        // Case 3: Hitting Enter immediately when no official repo is indexed defaults straight to [4] Custom repository & questions
+        capturedRequest.set(null);
+        String defaultToCustomInput = String.join("\n",
+                "",                              // Default option -> [4] Custom repository & questions
+                "1",                             // Select my-spring-app
+                "",                              // Default mode -> [1] Custom questions
+                "Where are orders persisted?",
+                "",                              // End custom questions
+                "",                              // HYBRID_RRF
+                "n",                             // Graph OFF
+                "",                              // Top-K 50
+                ""                               // Advanced = N
+        ) + "\n";
+        outputOf(new BenchmarkCommand(customRepoClient, context, consoleUI,
+                new Scanner(new ByteArrayInputStream(defaultToCustomInput.getBytes(StandardCharsets.UTF_8)))));
+        assertNotNull(capturedRequest.get());
+        assertEquals("my-spring-app", capturedRequest.get().getRepositoryName());
+        assertEquals(List.of("Where are orders persisted?"), capturedRequest.get().getQuestions());
+        assertEquals(50, capturedRequest.get().getTopK());
+        assertEquals(Boolean.FALSE, capturedRequest.get().getGraphEnabled());
+    }
+
+    @Test
+    @DisplayName("Official picker displays compact graph counts, Selected line shows exact comma-formatted counts, and missing counts degrade cleanly")
+    void testInteractivePickerAndSelectedLineDisplayGraphCounts() {
+        AtomicReference<BenchmarkRequest> captured = new AtomicReference<>();
+        Map<String, RepositoryStatsDTO> statsMap = new java.util.LinkedHashMap<>();
+
+        RepositoryStatsDTO ghidraStats = new RepositoryStatsDTO();
+        ghidraStats.setEnrichmentStatus("DEGRADED");
+        ghidraStats.setSourceLocation("https://github.com/NationalSecurityAgency/ghidra.git");
+        ghidraStats.setSourceType("GIT");
+        ghidraStats.setCommitSha("5cf2bde999");
+        ghidraStats.setGraphNodeCount(306355L);
+        ghidraStats.setGraphEdgeCount(1497276L);
+        statsMap.put("ghidra", ghidraStats);
+
+        RepositoryStatsDTO jpStatsNoCounts = new RepositoryStatsDTO();
+        jpStatsNoCounts.setEnrichmentStatus("ABSENT");
+        jpStatsNoCounts.setSourceLocation("https://github.com/javaparser/javaparser.git");
+        jpStatsNoCounts.setSourceType("GIT");
+        statsMap.put("jp-no-counts", jpStatsNoCounts);
+
+        ApiClient mockClient = new ApiClient("http://localhost:8080") {
+            @Override
+            public List<String> listRepositories() {
+                return List.of("ghidra", "jp-no-counts");
+            }
+
+            @Override
+            public RepositoryStatsDTO getRepositoryStats(String repositoryId) {
+                return statsMap.get(repositoryId);
+            }
+
+            @Override
+            public BenchmarkResponse runBenchmark(BenchmarkRequest request) {
+                captured.set(request);
+                BenchmarkSummaryDTO summary = new BenchmarkSummaryDTO();
+                summary.setTotalQueries(30);
+                summary.setSuccessfulQueries(30);
+                return new BenchmarkResponse(request.getRepositoryName(), request.getSuiteName(),
+                        request.getRetrievalConfiguration(), request.getTopK(), summary, List.of());
+            }
+        };
+
+        String simulatedInput = String.join("\n",
+                "3",          // [3] Ghidra
+                "1",          // HYBRID_RRF
+                "",           // Use Graph RAG default Y
+                "50",         // Top-K
+                "n"           // Advanced = N
+        ) + "\n";
+
+        String out = outputOf(new BenchmarkCommand(mockClient, context, consoleUI,
+                new Scanner(new ByteArrayInputStream(simulatedInput.getBytes(StandardCharsets.UTF_8)))));
+        String plain = out.replaceAll("\u001B\\[[;\\d]*m", "");
+
+        assertNotNull(captured.get());
+        assertEquals("ghidra", captured.get().getRepositoryName());
+        assertTrue(plain.contains("[graph: DEGRADED | 306.4K nodes, 1.5M edges | @5cf2bde]"), plain);
+        assertTrue(plain.contains("Selected: Ghidra (local index: ghidra, graph: DEGRADED, 306,355 nodes, 1,497,276 edges)"), plain);
+        assertTrue(plain.contains("-> jp-no-counts [graph: ABSENT]"), plain);
+        assertFalse(plain.contains("null"), plain);
+    }
+
+    @Test
+    @DisplayName("Direct heuristic ranking mode prompt appears for HYBRID_RRF and DENSE_ONLY and skips for SPARSE_ONLY")
+    void testDirectHeuristicRankingModePromptForHybridDenseAndSkippedForSparse() {
+        AtomicReference<BenchmarkRequest> captured = new AtomicReference<>();
+        ApiClient mockClient = officialJavaParserClient(captured, "READY");
+
+        // 1. HYBRID_RRF: prompts directly, selecting [2] sends LEGACY
+        String hybridLegacyOut = outputOf(new BenchmarkCommand(mockClient, context, consoleUI,
+                new Scanner(new ByteArrayInputStream(
+                        String.join("\n", "1", "1", "y", "50", "2", "n").getBytes(StandardCharsets.UTF_8)))));
+        assertEquals("HYBRID_RRF", captured.get().getRetrievalConfiguration());
+        assertEquals("LEGACY", captured.get().getHeuristicRankingMode());
+        assertTrue(hybridLegacyOut.contains("[1] STRUCTURED (default - provenance & structural evidence)"));
+        assertTrue(hybridLegacyOut.contains("[2] LEGACY (historical baseline)"));
+        assertTrue(hybridLegacyOut.contains("ranking=LEGACY"));
+
+        // 2. DENSE_ONLY: prompts directly, Enter defaults to STRUCTURED, and [2] sends LEGACY
+        String denseDefaultOut = outputOf(new BenchmarkCommand(mockClient, context, consoleUI,
+                new Scanner(new ByteArrayInputStream(
+                        String.join("\n", "1", "2", "50", "", "n").getBytes(StandardCharsets.UTF_8)))));
+        assertEquals("DENSE_ONLY", captured.get().getRetrievalConfiguration());
+        assertEquals("STRUCTURED", captured.get().getHeuristicRankingMode());
+        assertTrue(denseDefaultOut.contains("Select heuristic ranking mode:"));
+        assertTrue(denseDefaultOut.contains("ranking=STRUCTURED"));
+
+        outputOf(new BenchmarkCommand(mockClient, context, consoleUI,
+                new Scanner(new ByteArrayInputStream(
+                        String.join("\n", "1", "2", "50", "2", "n").getBytes(StandardCharsets.UTF_8)))));
+        assertEquals("DENSE_ONLY", captured.get().getRetrievalConfiguration());
+        assertEquals("LEGACY", captured.get().getHeuristicRankingMode());
+
+        // 3. SPARSE_ONLY: skips heuristic ranking mode prompt entirely and sets ranking=LEGACY
+        String sparseOut = outputOf(new BenchmarkCommand(mockClient, context, consoleUI,
+                new Scanner(new ByteArrayInputStream(
+                        String.join("\n", "1", "3", "50", "n").getBytes(StandardCharsets.UTF_8)))));
+        assertEquals("SPARSE_ONLY", captured.get().getRetrievalConfiguration());
+        assertEquals("LEGACY", captured.get().getHeuristicRankingMode());
+        assertFalse(sparseOut.contains("Select heuristic ranking mode:"));
+        assertTrue(sparseOut.contains("ranking=LEGACY"));
+    }
+
+    @Test
+    @DisplayName("Selecting SPARSE_ONLY allows only LEGACY ranking and never falls back to STRUCTURED across interactive and CLI invocations")
+    void testSparseOptionEnforcesLegacyOnlyWithNoStructuredFallback() {
+        AtomicReference<BenchmarkRequest> captured = new AtomicReference<>();
+        ApiClient mockClient = officialJavaParserClient(captured, "READY");
+
+        // 1. Interactive SPARSE_ONLY across all accepted strategy inputs: defaults cleanly to LEGACY with no STRUCTURED option/fallback
+        for (String sparseChoice : List.of("3", "SPARSE_ONLY", "sparse")) {
+            captured.set(null);
+            String out = outputOf(new BenchmarkCommand(mockClient, context, consoleUI,
+                    new Scanner(new ByteArrayInputStream(
+                            String.join("\n", "1", sparseChoice, "", "").getBytes(StandardCharsets.UTF_8)))));
+            assertNotNull(captured.get());
+            assertEquals("SPARSE_ONLY", captured.get().getRetrievalConfiguration());
+            assertEquals("LEGACY", captured.get().getHeuristicRankingMode(),
+                    "SPARSE_ONLY must always use LEGACY for choice '" + sparseChoice + "'");
+            assertNotEquals("STRUCTURED", captured.get().getHeuristicRankingMode());
+            assertFalse(out.contains("Select heuristic ranking mode:"));
+            assertFalse(out.contains("STRUCTURED"),
+                    "Interactive SPARSE_ONLY output must not advertise or fall back to STRUCTURED");
+            assertTrue(out.contains("ranking=LEGACY"));
+        }
+
+        // 2. Non-interactive CLI '--strategy SPARSE_ONLY' (without --ranking-mode) -> explicitly sets LEGACY instead of null/server STRUCTURED
+        captured.set(null);
+        CommandResult cliRes = new BenchmarkCommand(mockClient, context, consoleUI, new Scanner(""))
+                .execute(List.of("jp-local", "--strategy", "sparse"));
+        assertEquals(CommandResult.SUCCESS, cliRes);
+        assertEquals("SPARSE_ONLY", captured.get().getRetrievalConfiguration());
+        assertEquals("LEGACY", captured.get().getHeuristicRankingMode());
+
+        // 3. Passing '--strategy SPARSE_ONLY --ranking-mode STRUCTURED' -> warns and overrides to LEGACY (never sends STRUCTURED)
+        captured.set(null);
+        String warnOut = outputOf(
+                new BenchmarkCommand(mockClient, context, consoleUI, new Scanner("")),
+                "jp-local", "--strategy", "SPARSE_ONLY", "--ranking-mode", "STRUCTURED");
+        assertEquals("SPARSE_ONLY", captured.get().getRetrievalConfiguration());
+        assertEquals("LEGACY", captured.get().getHeuristicRankingMode());
+        assertTrue(warnOut.contains("not applicable to SPARSE_ONLY; using LEGACY"));
     }
 }

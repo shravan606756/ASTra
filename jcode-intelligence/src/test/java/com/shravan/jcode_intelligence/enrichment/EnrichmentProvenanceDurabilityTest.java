@@ -107,6 +107,7 @@ class EnrichmentProvenanceDurabilityTest {
         when(sparseStore.listRepositories()).thenReturn(List.of("repo"));
         when(sparseStore.getCurrentGeneration("repo")).thenReturn(Optional.of("g2"));
         when(denseStore.supportsStagedVectorPromotion()).thenReturn(true);
+        when(denseStore.findRepositoriesWithPendingDensePromotions()).thenReturn(java.util.Set.of("repo"));
         when(denseStore.promoteStagedVectors("repo", "g2"))
                 .thenThrow(new TransientDataAccessResourceException("database unavailable"))
                 .thenReturn(2);
@@ -119,6 +120,106 @@ class EnrichmentProvenanceDurabilityTest {
         verify(denseStore, times(2)).promoteStagedVectors("repo", "g2");
         verify(denseStore, never()).promoteStagedVectors("repo", "g1");
         verify(denseStore, never()).discardStagedVectors(anyString(), anyString());
+    }
+
+    @Test
+    @DisplayName("Clean startup acquires zero repository locks and skips promoteStagedVectors and provenance mutation")
+    void cleanStartupAcquiresZeroLocksAndSkipsPromotions() {
+        LuceneGenerationStore sparseStore = mock(LuceneGenerationStore.class);
+        RepositoryManagementService denseStore = mock(RepositoryManagementService.class);
+        RepositoryEnrichmentStateStore stateStore = mock(RepositoryEnrichmentStateStore.class);
+        RepositoryConcurrencyManager concurrencyManager = spy(new RepositoryConcurrencyManager());
+
+        when(sparseStore.isSparseEnabled()).thenReturn(true);
+        when(sparseStore.listRepositories()).thenReturn(List.of("clean-repo-a", "clean-repo-b"));
+        when(sparseStore.getCurrentGeneration("clean-repo-a")).thenReturn(Optional.of("g1"));
+        when(sparseStore.getCurrentGeneration("clean-repo-b")).thenReturn(Optional.of("g2"));
+        Stage1Provenance provA = new Stage1Provenance(
+                "g1", EnrichmentSourceType.LOCAL, "/tmp/a", null, null, "fp-a", 5, Instant.now());
+        Stage1Provenance provB = new Stage1Provenance(
+                "g2", EnrichmentSourceType.GIT, "https://example.com/b.git", "main", "deadbeef", "fp-b", 8, Instant.now());
+        when(sparseStore.inspectProvenance("clean-repo-a", "g1"))
+                .thenReturn(LuceneGenerationStore.ProvenanceLookupResult.valid(provA));
+        when(sparseStore.inspectProvenance("clean-repo-b", "g2"))
+                .thenReturn(LuceneGenerationStore.ProvenanceLookupResult.valid(provB));
+        when(stateStore.findByRepositoryId("clean-repo-a")).thenReturn(Optional.of(
+                new RepositoryEnrichmentState("clean-repo-a", "g1", EnrichmentSourceType.LOCAL, "/tmp/a",
+                        null, null, "fp-a", EnrichmentStatus.READY, "g1", "g1", null, Instant.now(), Instant.now())));
+        when(stateStore.findByRepositoryId("clean-repo-b")).thenReturn(Optional.of(
+                new RepositoryEnrichmentState("clean-repo-b", "g2", EnrichmentSourceType.GIT, "https://example.com/b.git",
+                        "main", "deadbeef", "fp-b", EnrichmentStatus.ABSENT, null, null, null, Instant.now(), Instant.now())));
+
+        when(denseStore.supportsStagedVectorPromotion()).thenReturn(true);
+        when(denseStore.findRepositoriesWithPendingDensePromotions()).thenReturn(java.util.Set.of());
+
+        EnrichmentStartupRecovery recovery = new EnrichmentStartupRecovery(
+                stateStore, null, null, sparseStore, concurrencyManager, denseStore);
+        EnrichmentStartupRecovery.RecoverySummary summary = recovery.recoverOnStartup();
+
+        assertEquals(0, summary.reconciledProvenanceRepos());
+        verify(concurrencyManager, never()).tryAcquire(anyString());
+        verify(denseStore, never()).promoteStagedVectors(anyString(), anyString());
+    }
+
+    @Test
+    @DisplayName("Dirty startup locks only affected repositories and skips gracefully under lock contention")
+    void dirtyStartupLocksOnlyAffectedReposAndSkipsOnContention() {
+        LuceneGenerationStore sparseStore = mock(LuceneGenerationStore.class);
+        RepositoryManagementService denseStore = mock(RepositoryManagementService.class);
+        RepositoryEnrichmentStateStore stateStore = mock(RepositoryEnrichmentStateStore.class);
+        RepositoryConcurrencyManager concurrencyManager = spy(new RepositoryConcurrencyManager());
+
+        when(sparseStore.isSparseEnabled()).thenReturn(true);
+        when(sparseStore.listRepositories()).thenReturn(List.of("clean-repo", "pending-repo", "reconcile-repo"));
+        when(sparseStore.getCurrentGeneration("clean-repo")).thenReturn(Optional.of("g1"));
+        when(sparseStore.getCurrentGeneration("pending-repo")).thenReturn(Optional.of("g2"));
+        when(sparseStore.getCurrentGeneration("reconcile-repo")).thenReturn(Optional.of("g3"));
+
+        Stage1Provenance provClean = new Stage1Provenance(
+                "g1", EnrichmentSourceType.LOCAL, "/tmp/clean", null, null, "fp-clean", 3, Instant.now());
+        Stage1Provenance provPending = new Stage1Provenance(
+                "g2", EnrichmentSourceType.LOCAL, "/tmp/pending", null, null, "fp-pend", 3, Instant.now());
+        Stage1Provenance provReconcile = new Stage1Provenance(
+                "g3", EnrichmentSourceType.LOCAL, "/tmp/reconcile", null, null, "fp-rec", 4, Instant.now());
+
+        when(sparseStore.inspectProvenance("clean-repo", "g1"))
+                .thenReturn(LuceneGenerationStore.ProvenanceLookupResult.valid(provClean));
+        when(sparseStore.inspectProvenance("pending-repo", "g2"))
+                .thenReturn(LuceneGenerationStore.ProvenanceLookupResult.valid(provPending));
+        when(sparseStore.inspectProvenance("reconcile-repo", "g3"))
+                .thenReturn(LuceneGenerationStore.ProvenanceLookupResult.valid(provReconcile));
+
+        when(stateStore.findByRepositoryId("clean-repo")).thenReturn(Optional.of(
+                new RepositoryEnrichmentState("clean-repo", "g1", EnrichmentSourceType.LOCAL, "/tmp/clean",
+                        null, null, "fp-clean", EnrichmentStatus.READY, "g1", "g1", null, Instant.now(), Instant.now())));
+        when(stateStore.findByRepositoryId("pending-repo")).thenReturn(Optional.of(
+                new RepositoryEnrichmentState("pending-repo", "g2", EnrichmentSourceType.LOCAL, "/tmp/pending",
+                        null, null, "fp-pend", EnrichmentStatus.ABSENT, null, null, null, Instant.now(), Instant.now())));
+        when(stateStore.findByRepositoryId("reconcile-repo")).thenReturn(Optional.empty());
+        when(stateStore.reconstructStage1IfStateUnchanged("reconcile-repo", provReconcile, null)).thenReturn(true);
+
+        when(denseStore.supportsStagedVectorPromotion()).thenReturn(true);
+        when(denseStore.findRepositoriesWithPendingDensePromotions()).thenReturn(java.util.Set.of("pending-repo"));
+
+        EnrichmentStartupRecovery recovery = new EnrichmentStartupRecovery(
+                stateStore, null, null, sparseStore, concurrencyManager, denseStore);
+        EnrichmentStartupRecovery.RecoverySummary summary = recovery.recoverOnStartup();
+
+        assertEquals(1, summary.reconciledProvenanceRepos());
+        verify(concurrencyManager, never()).tryAcquire("clean-repo");
+        verify(concurrencyManager, times(1)).tryAcquire("pending-repo");
+        verify(concurrencyManager, times(1)).tryAcquire("reconcile-repo");
+        verify(denseStore).promoteStagedVectors("pending-repo", "g2");
+        verify(denseStore, never()).promoteStagedVectors("clean-repo", "g1");
+
+        // Contention case: lock already held -> recovery skips gracefully without throwing
+        RepositoryConcurrencyManager busyManager = mock(RepositoryConcurrencyManager.class);
+        when(busyManager.tryAcquire(anyString())).thenReturn(false);
+        EnrichmentStartupRecovery contendedRecovery = new EnrichmentStartupRecovery(
+                stateStore, null, null, sparseStore, busyManager, denseStore);
+        EnrichmentStartupRecovery.RecoverySummary contendedSummary = contendedRecovery.recoverOnStartup();
+        assertEquals(0, contendedSummary.reconciledProvenanceRepos());
+        verify(denseStore, times(1)).promoteStagedVectors("pending-repo", "g2");
     }
 
     @Test

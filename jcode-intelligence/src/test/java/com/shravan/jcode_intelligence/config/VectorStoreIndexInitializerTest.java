@@ -1,11 +1,14 @@
 package com.shravan.jcode_intelligence.config;
 
+import com.shravan.jcode_intelligence.enrichment.EnrichmentStartupRecovery;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.springframework.core.annotation.Order;
 import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
 
+import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -17,7 +20,7 @@ class VectorStoreIndexInitializerTest {
     @DisplayName("Statement definitions contain all required composite B-tree and pattern expression indexes")
     void testIndexStatementsCoverAllRequiredFields() {
         List<String> statements = VectorStoreIndexInitializer.getIndexStatements();
-        assertEquals(7, statements.size());
+        assertEquals(8, statements.size());
 
         assertTrue(statements.stream().anyMatch(s -> s.contains("idx_vector_store_repo_chunk_id")
                 && s.contains("(metadata->>'repositoryId')") && s.contains("(metadata->>'chunkId')")));
@@ -33,6 +36,23 @@ class VectorStoreIndexInitializerTest {
                 && s.contains("(metadata->>'packageName')")));
         assertTrue(statements.stream().anyMatch(s -> s.contains("idx_vector_store_repo_element_pattern")
                 && s.contains("varchar_pattern_ops")));
+        assertTrue(statements.stream().anyMatch(s -> s.contains("idx_vector_store_staged_repo_gen")
+                && s.contains("(metadata->>'_stagedRepoId')")
+                && s.contains("(metadata->>'_stagedGenerationId')")
+                && s.contains("WHERE (metadata->>'_stagedRepoId') IS NOT NULL")));
+    }
+
+    @Test
+    @DisplayName("VectorStoreIndexInitializer runs before EnrichmentStartupRecovery on ApplicationReadyEvent")
+    void testRunsBeforeEnrichmentStartupRecovery() throws Exception {
+        Method initMethod = VectorStoreIndexInitializer.class.getMethod("initializeIndexes");
+        Method recoveryMethod = EnrichmentStartupRecovery.class.getMethod("onApplicationReady");
+        Order initOrder = initMethod.getAnnotation(Order.class);
+        Order recoveryOrder = recoveryMethod.getAnnotation(Order.class);
+        assertNotNull(initOrder, "VectorStoreIndexInitializer.initializeIndexes must declare @Order");
+        assertNotNull(recoveryOrder, "EnrichmentStartupRecovery.onApplicationReady must declare @Order");
+        assertTrue(initOrder.value() < recoveryOrder.value(),
+                "Partial index initialization must precede startup recovery");
     }
 
     @Test
@@ -54,7 +74,7 @@ class VectorStoreIndexInitializerTest {
 
         initializer.initializeIndexes();
 
-        assertEquals(7, mockJdbc.executedStatements.size(), "All 7 index creation statements must execute");
+        assertEquals(8, mockJdbc.executedStatements.size(), "All 8 index creation statements must execute");
         for (String sql : mockJdbc.executedStatements) {
             assertTrue(sql.startsWith("CREATE INDEX IF NOT EXISTS"));
         }

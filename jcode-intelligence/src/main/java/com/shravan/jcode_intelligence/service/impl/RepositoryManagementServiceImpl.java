@@ -21,6 +21,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -347,18 +348,79 @@ public class RepositoryManagementServiceImpl implements RepositoryManagementServ
             }
             return new com.shravan.jcode_intelligence.dto.response.RepositoryStatsDTO();
         }, safeRepoId);
-        if (dto != null && repositoryEnrichmentStateStore != null) {
+        if (dto != null) {
             try {
                 String liveSparseGen = (luceneGenerationStore != null && LuceneGenerationStore.isValidRepositoryId(safeRepoId))
                         ? luceneGenerationStore.getCurrentGeneration(safeRepoId).orElse(null)
                         : null;
-                var stateOpt = repositoryEnrichmentStateStore.findByRepositoryId(safeRepoId);
-                if (stateOpt.isPresent() || liveSparseGen != null) {
-                    var eff = repositoryEnrichmentStateStore.getEffectiveStatus(safeRepoId, liveSparseGen);
-                    dto.setEnrichmentStatus(eff.name());
+                String stateGraphGenId = null;
+                boolean blockedByMissingPublishedGraph = false;
+                if (repositoryEnrichmentStateStore != null) {
+                    var stateOpt = repositoryEnrichmentStateStore.findByRepositoryId(safeRepoId);
+                    if (stateOpt.isPresent() || liveSparseGen != null) {
+                        var eff = repositoryEnrichmentStateStore.getEffectiveStatus(safeRepoId, liveSparseGen);
+                        dto.setEnrichmentStatus(eff.name());
+                        if (eff == com.shravan.jcode_intelligence.model.enrichment.EnrichmentStatus.ABSENT
+                                || eff == com.shravan.jcode_intelligence.model.enrichment.EnrichmentStatus.PROVENANCE_MISSING) {
+                            blockedByMissingPublishedGraph = true;
+                        }
+                    }
+                    if (stateOpt.isPresent()) {
+                        var state = stateOpt.get();
+                        if (state.sourceLocation() != null && !state.sourceLocation().isBlank()) {
+                            dto.setSourceLocation(state.sourceLocation().trim());
+                        }
+                        if (state.sourceType() != null) {
+                            dto.setSourceType(state.sourceType().name());
+                        }
+                        if (state.commitSha() != null && !state.commitSha().isBlank()) {
+                            dto.setCommitSha(state.commitSha().trim());
+                        }
+                        if (state.graphGenerationId() == null || state.graphGenerationId().isBlank()) {
+                            blockedByMissingPublishedGraph = true;
+                        } else {
+                            stateGraphGenId = state.graphGenerationId().trim();
+                        }
+                    }
+                }
+                if (!blockedByMissingPublishedGraph && codeGraphService != null && codeGraphService.getStore() != null) {
+                    final String expectedGraphGenId = stateGraphGenId;
+                    codeGraphService.getStore().getActiveGeneration(safeRepoId).ifPresent(activeGraph -> {
+                        boolean graphGenMatches = expectedGraphGenId == null
+                                || expectedGraphGenId.equals(activeGraph.generationId());
+                        boolean sparseGenMatches = liveSparseGen == null
+                                || activeGraph.sparseGenerationId() == null
+                                || liveSparseGen.equals(activeGraph.sparseGenerationId());
+                        if (graphGenMatches && sparseGenMatches) {
+                            dto.setGraphNodeCount((long) activeGraph.nodeCount());
+                            dto.setGraphEdgeCount((long) activeGraph.edgeCount());
+                        }
+                    });
+                }
+                if (luceneGenerationStore != null && LuceneGenerationStore.isValidRepositoryId(safeRepoId)
+                        && (dto.getSourceLocation() == null || dto.getCommitSha() == null || dto.getSourceType() == null)) {
+                    luceneGenerationStore.readActiveProvenance(safeRepoId).ifPresent(prov -> {
+                        if (dto.getSourceLocation() == null && prov.location() != null && !prov.location().isBlank()) {
+                            dto.setSourceLocation(prov.location().trim());
+                        }
+                        if (dto.getSourceType() == null && prov.sourceType() != null) {
+                            dto.setSourceType(prov.sourceType().name());
+                        }
+                        if (dto.getCommitSha() == null && prov.commitSha() != null && !prov.commitSha().isBlank()) {
+                            dto.setCommitSha(prov.commitSha().trim());
+                        }
+                    });
+                    if (dto.getCommitSha() == null) {
+                        luceneGenerationStore.readActiveLegacyIdentity(safeRepoId).ifPresent(identity -> {
+                            if (identity.revision() != null && !identity.revision().isBlank()) {
+                                dto.setCommitSha(identity.revision().trim());
+                            }
+                        });
+                    }
                 }
             } catch (Exception e) {
-                log.debug("Unable to resolve enrichment status for repository '{}' stats: {}", safeRepoId, e.getMessage());
+                log.debug("Unable to resolve enrichment status or provenance for repository '{}' stats: {}",
+                        safeRepoId, e.getMessage());
             }
         }
         return dto;
@@ -495,6 +557,41 @@ public class RepositoryManagementServiceImpl implements RepositoryManagementServ
                 INSERT INTO repository_dense_promotion_pending (repository_id, generation_id)
                 VALUES (?, ?) ON CONFLICT DO NOTHING
                 """, repositoryId.trim(), stagedGenerationId.trim());
+    }
+
+    @Override
+    public Set<String> findRepositoriesWithPendingDensePromotions() {
+        if (jdbcTemplate == null) {
+            return Collections.emptySet();
+        }
+        Set<String> pending = new LinkedHashSet<>();
+        try {
+            List<String> markerRepos = jdbcTemplate.queryForList(
+                    "SELECT DISTINCT repository_id FROM repository_dense_promotion_pending WHERE repository_id IS NOT NULL",
+                    String.class);
+            for (String repoId : markerRepos) {
+                if (repoId != null && !repoId.isBlank()) {
+                    pending.add(repoId.trim());
+                }
+            }
+        } catch (Exception e) {
+            log.debug("Skipping repository_dense_promotion_pending lookup during startup check: {}", e.getMessage());
+        }
+        try {
+            List<String> stagedRepos = jdbcTemplate.queryForList(
+                    "SELECT DISTINCT metadata->>'_stagedRepoId' FROM " + targetTableName
+                            + " WHERE (metadata->>'_stagedRepoId') IS NOT NULL",
+                    String.class);
+            for (String repoId : stagedRepos) {
+                if (repoId != null && !repoId.isBlank()) {
+                    pending.add(repoId.trim());
+                }
+            }
+        } catch (Exception e) {
+            log.debug("Skipping staged vector lookup on '{}' during startup check: {}",
+                    targetTableName, e.getMessage());
+        }
+        return pending;
     }
 
     @Override

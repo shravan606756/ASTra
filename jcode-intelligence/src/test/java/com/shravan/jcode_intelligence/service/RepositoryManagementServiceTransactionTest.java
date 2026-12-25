@@ -1,13 +1,23 @@
 package com.shravan.jcode_intelligence.service;
 
+import com.shravan.jcode_intelligence.dto.response.RepositoryStatsDTO;
+import com.shravan.jcode_intelligence.enrichment.RepositoryEnrichmentStateStore;
+import com.shravan.jcode_intelligence.model.enrichment.EnrichmentSourceType;
+import com.shravan.jcode_intelligence.model.enrichment.EnrichmentStatus;
+import com.shravan.jcode_intelligence.model.enrichment.RepositoryEnrichmentState;
+import com.shravan.jcode_intelligence.model.enrichment.Stage1Provenance;
 import com.shravan.jcode_intelligence.service.impl.RepositoryManagementServiceImpl;
 import com.shravan.jcode_intelligence.sparse.store.LuceneGenerationStore;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.ResultSetExtractor;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
+
+import java.time.Instant;
+import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -501,5 +511,163 @@ class RepositoryManagementServiceTransactionTest {
         } finally {
             TransactionSynchronizationManager.clear();
         }
+    }
+
+    @Test
+    @DisplayName("getRepositoryStats populates provenance from enrichment state and falls back to sparse manifest or legacy identity")
+    void testGetRepositoryStatsPopulatesProvenanceAndFallbacks() {
+        JdbcTemplate jdbcTemplate = mock(JdbcTemplate.class);
+        LuceneGenerationStore store = mock(LuceneGenerationStore.class);
+        RepositoryConcurrencyManager concurrencyManager = mock(RepositoryConcurrencyManager.class);
+        RepositoryEnrichmentStateStore stateStore = mock(RepositoryEnrichmentStateStore.class);
+
+        RepositoryManagementServiceImpl service = new RepositoryManagementServiceImpl(
+                jdbcTemplate, concurrencyManager, store, null, null, null, stateStore);
+
+        // 1. State store present -> sourceLocation, sourceType, commitSha populated directly
+        when(jdbcTemplate.query(eq("SELECT * FROM repository_statistics WHERE repository_id = ?"),
+                any(ResultSetExtractor.class), eq("jpAftGraphImpl")))
+                .thenReturn(new RepositoryStatsDTO());
+        when(store.getCurrentGeneration("jpAftGraphImpl")).thenReturn(Optional.of("gen-1"));
+        when(stateStore.getEffectiveStatus("jpAftGraphImpl", "gen-1")).thenReturn(EnrichmentStatus.READY);
+        when(stateStore.findByRepositoryId("jpAftGraphImpl")).thenReturn(Optional.of(
+                new RepositoryEnrichmentState(
+                        "jpAftGraphImpl",
+                        "gen-1",
+                        EnrichmentSourceType.GIT,
+                        "https://github.com/javaparser/javaparser.git",
+                        "master",
+                        "622b7aa123",
+                        null,
+                        EnrichmentStatus.READY,
+                        "gen-1",
+                        "gen-1",
+                        null,
+                        Instant.now(),
+                        Instant.now(),
+                        null,
+                        null)));
+
+        RepositoryStatsDTO stateDto = service.getRepositoryStats("jpAftGraphImpl");
+        assertNotNull(stateDto);
+        assertEquals("READY", stateDto.getEnrichmentStatus());
+        assertEquals("https://github.com/javaparser/javaparser.git", stateDto.getSourceLocation());
+        assertEquals("GIT", stateDto.getSourceType());
+        assertEquals("622b7aa123", stateDto.getCommitSha());
+
+        // 2. Missing state row -> falls back to Stage1Provenance manifest
+        when(jdbcTemplate.query(eq("SELECT * FROM repository_statistics WHERE repository_id = ?"),
+                any(ResultSetExtractor.class), eq("r4j-sparse")))
+                .thenReturn(new RepositoryStatsDTO());
+        when(stateStore.findByRepositoryId("r4j-sparse")).thenReturn(Optional.empty());
+        when(store.readActiveProvenance("r4j-sparse")).thenReturn(Optional.of(
+                new Stage1Provenance("gen-2", EnrichmentSourceType.GIT,
+                        "https://github.com/resilience4j/resilience4j.git", "master",
+                        "12e473cc", "fp-1", 42, Instant.now())));
+
+        RepositoryStatsDTO provDto = service.getRepositoryStats("r4j-sparse");
+        assertNotNull(provDto);
+        assertEquals("https://github.com/resilience4j/resilience4j.git", provDto.getSourceLocation());
+        assertEquals("GIT", provDto.getSourceType());
+        assertEquals("12e473cc", provDto.getCommitSha());
+
+        // 3. No state and no provenance -> falls back to legacy identity revision
+        when(jdbcTemplate.query(eq("SELECT * FROM repository_statistics WHERE repository_id = ?"),
+                any(ResultSetExtractor.class), eq("ghidra-legacy")))
+                .thenReturn(new RepositoryStatsDTO());
+        when(stateStore.findByRepositoryId("ghidra-legacy")).thenReturn(Optional.empty());
+        when(store.readActiveProvenance("ghidra-legacy")).thenReturn(Optional.empty());
+        when(store.readActiveLegacyIdentity("ghidra-legacy")).thenReturn(Optional.of(
+                new LuceneGenerationStore.GenerationIdentity("gen-0", "2325f84e")));
+
+        RepositoryStatsDTO legacyDto = service.getRepositoryStats("ghidra-legacy");
+        assertNotNull(legacyDto);
+        assertNull(legacyDto.getSourceLocation());
+        assertNull(legacyDto.getSourceType());
+        assertEquals("2325f84e", legacyDto.getCommitSha());
+    }
+
+    @Test
+    @DisplayName("findRepositoriesWithPendingDensePromotions combines marker and staged vector rows and tolerates missing tables")
+    void testFindRepositoriesWithPendingDensePromotions() {
+        JdbcTemplate jdbcTemplate = mock(JdbcTemplate.class);
+        RepositoryManagementServiceImpl service = new RepositoryManagementServiceImpl(
+                jdbcTemplate, mock(RepositoryConcurrencyManager.class), mock(LuceneGenerationStore.class));
+
+        when(jdbcTemplate.queryForList(
+                "SELECT DISTINCT repository_id FROM repository_dense_promotion_pending WHERE repository_id IS NOT NULL",
+                String.class))
+                .thenReturn(java.util.Arrays.asList(" repo-marker ", "shared-repo", " "));
+        when(jdbcTemplate.queryForList(
+                "SELECT DISTINCT metadata->>'_stagedRepoId' FROM public.vector_store WHERE (metadata->>'_stagedRepoId') IS NOT NULL",
+                String.class))
+                .thenReturn(java.util.Arrays.asList("shared-repo", "legacy-staged"));
+
+        java.util.Set<String> pending = service.findRepositoriesWithPendingDensePromotions();
+        assertEquals(java.util.Set.of("repo-marker", "shared-repo", "legacy-staged"), pending);
+
+        // Missing tables during cold boot fall back cleanly without throwing
+        JdbcTemplate coldJdbc = mock(JdbcTemplate.class);
+        when(coldJdbc.queryForList(anyString(), eq(String.class)))
+                .thenThrow(new org.springframework.jdbc.BadSqlGrammarException("startup", "SELECT", new java.sql.SQLException("relation does not exist")));
+        RepositoryManagementServiceImpl coldService = new RepositoryManagementServiceImpl(
+                coldJdbc, mock(RepositoryConcurrencyManager.class), mock(LuceneGenerationStore.class));
+        assertTrue(coldService.findRepositoriesWithPendingDensePromotions().isEmpty());
+    }
+
+    @Test
+    @DisplayName("getRepositoryStats populates graphNodeCount and graphEdgeCount for active published graph and leaves null when absent")
+    void testGetRepositoryStatsPopulatesGraphCounts() {
+        JdbcTemplate jdbcTemplate = mock(JdbcTemplate.class);
+        LuceneGenerationStore store = mock(LuceneGenerationStore.class);
+        RepositoryConcurrencyManager concurrencyManager = mock(RepositoryConcurrencyManager.class);
+        RepositoryEnrichmentStateStore stateStore = mock(RepositoryEnrichmentStateStore.class);
+        com.shravan.jcode_intelligence.graph.CodeGraphService graphService =
+                mock(com.shravan.jcode_intelligence.graph.CodeGraphService.class);
+        com.shravan.jcode_intelligence.graph.CodeGraphStore graphStore =
+                mock(com.shravan.jcode_intelligence.graph.CodeGraphStore.class);
+        when(graphService.getStore()).thenReturn(graphStore);
+
+        RepositoryManagementServiceImpl service = new RepositoryManagementServiceImpl(
+                jdbcTemplate, concurrencyManager, store, null, null, graphService, stateStore);
+
+        // 1. Enriched repository with active published graph generation -> populates exact node/edge counts
+        when(jdbcTemplate.query(eq("SELECT * FROM repository_statistics WHERE repository_id = ?"),
+                any(ResultSetExtractor.class), eq("ghidra")))
+                .thenReturn(new RepositoryStatsDTO());
+        when(store.getCurrentGeneration("ghidra")).thenReturn(Optional.of("sparse-g1"));
+        when(stateStore.getEffectiveStatus("ghidra", "sparse-g1")).thenReturn(EnrichmentStatus.DEGRADED);
+        when(stateStore.findByRepositoryId("ghidra")).thenReturn(Optional.of(
+                new RepositoryEnrichmentState(
+                        "ghidra", "sparse-g1", EnrichmentSourceType.GIT,
+                        "https://github.com/NationalSecurityAgency/ghidra.git", "master", "5cf2bde00",
+                        null, EnrichmentStatus.DEGRADED, "cs-g1", "graph-g1",
+                        "partial coverage", Instant.now(), Instant.now(), null, null)));
+        when(graphStore.getActiveGeneration("ghidra")).thenReturn(Optional.of(
+                new com.shravan.jcode_intelligence.graph.GraphGenerationRecord(
+                        "ghidra", "graph-g1", "job-1", "sparse-g1", "5cf2bde00",
+                        1L, com.shravan.jcode_intelligence.graph.GraphGenerationStatus.ACTIVE,
+                        true, null, true, 306355, 1497276)));
+
+        RepositoryStatsDTO enriched = service.getRepositoryStats("ghidra");
+        assertNotNull(enriched);
+        assertEquals("DEGRADED", enriched.getEnrichmentStatus());
+        assertEquals(306355L, enriched.getGraphNodeCount());
+        assertEquals(1497276L, enriched.getGraphEdgeCount());
+
+        // 2. Unenriched / ABSENT repository -> graph counts remain null (no getActiveGeneration lookup)
+        when(jdbcTemplate.query(eq("SELECT * FROM repository_statistics WHERE repository_id = ?"),
+                any(ResultSetExtractor.class), eq("unenriched")))
+                .thenReturn(new RepositoryStatsDTO());
+        when(store.getCurrentGeneration("unenriched")).thenReturn(Optional.of("sparse-u1"));
+        when(stateStore.getEffectiveStatus("unenriched", "sparse-u1")).thenReturn(EnrichmentStatus.ABSENT);
+        when(stateStore.findByRepositoryId("unenriched")).thenReturn(Optional.empty());
+
+        RepositoryStatsDTO unenriched = service.getRepositoryStats("unenriched");
+        assertNotNull(unenriched);
+        assertEquals("ABSENT", unenriched.getEnrichmentStatus());
+        assertNull(unenriched.getGraphNodeCount());
+        assertNull(unenriched.getGraphEdgeCount());
+        verify(graphStore, never()).getActiveGeneration("unenriched");
     }
 }

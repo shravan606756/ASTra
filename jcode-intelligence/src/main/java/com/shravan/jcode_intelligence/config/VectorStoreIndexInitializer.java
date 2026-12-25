@@ -4,6 +4,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.event.EventListener;
+import org.springframework.core.Ordered;
+import org.springframework.core.annotation.Order;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
 
@@ -25,7 +27,8 @@ public class VectorStoreIndexInitializer {
             "CREATE INDEX IF NOT EXISTS idx_vector_store_repo_element_name ON vector_store ((metadata->>'repositoryId'), (metadata->>'elementName'))",
             "CREATE INDEX IF NOT EXISTS idx_vector_store_repo_method_name ON vector_store ((metadata->>'repositoryId'), (metadata->>'methodName'))",
             "CREATE INDEX IF NOT EXISTS idx_vector_store_repo_package_name ON vector_store ((metadata->>'repositoryId'), (metadata->>'packageName'))",
-            "CREATE INDEX IF NOT EXISTS idx_vector_store_repo_element_pattern ON vector_store ((metadata->>'repositoryId'), (metadata->>'elementName') varchar_pattern_ops)"
+            "CREATE INDEX IF NOT EXISTS idx_vector_store_repo_element_pattern ON vector_store ((metadata->>'repositoryId'), (metadata->>'elementName') varchar_pattern_ops)",
+            "CREATE INDEX IF NOT EXISTS idx_vector_store_staged_repo_gen ON vector_store ((metadata->>'_stagedRepoId'), (metadata->>'_stagedGenerationId')) WHERE (metadata->>'_stagedRepoId') IS NOT NULL"
     );
 
     private final JdbcTemplate jdbcTemplate;
@@ -43,6 +46,7 @@ public class VectorStoreIndexInitializer {
      * Executes the idempotent index creation statements if the {@code vector_store} table exists.
      */
     @EventListener(ApplicationReadyEvent.class)
+    @Order(Ordered.HIGHEST_PRECEDENCE + 100)
     public void initializeIndexes() {
         if (jdbcTemplate == null) {
             return;

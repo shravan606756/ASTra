@@ -1,6 +1,9 @@
 package com.shravan.jcode_intelligence.dto.response;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
+import com.shravan.jcode_intelligence.model.benchmark.ExpectedQueryPlan;
+import com.shravan.jcode_intelligence.service.RetrievalEvaluator.EvidenceScore;
+import com.shravan.jcode_intelligence.service.evaluation.ablation.QueryObservation;
 import com.shravan.jcode_intelligence.model.benchmark.RelevantChunkDefinition;
 import java.util.ArrayList;
 import java.util.List;
@@ -13,6 +16,28 @@ import java.util.Collections;
  */
 @JsonInclude(JsonInclude.Include.NON_NULL)
 public class QueryBenchmarkResultDTO {
+
+    private EvidenceScore rankedEvidence;
+    public EvidenceScore getRankedEvidence() { return rankedEvidence; }
+    public void setRankedEvidence(EvidenceScore value) { rankedEvidence = value; }
+
+    private ExpectedQueryPlan expectedPlan;
+    private ExpectedQueryPlan predictedPlan;
+    public void setPlanEvaluation(ExpectedQueryPlan expected, ExpectedQueryPlan predicted) {
+        expectedPlan = expected;
+        predictedPlan = predicted;
+    }
+    public ExpectedQueryPlan getExpectedPlan() { return expectedPlan; }
+    public ExpectedQueryPlan getPredictedPlan() { return predictedPlan; }
+    public Boolean getPlanCorrect() { return expectedPlan == null ? null : expectedPlan.equals(predictedPlan); }
+
+    private Integer returnedDepth;
+    public Integer getReturnedDepth() { return returnedDepth; }
+    public void setReturnedDepth(Integer value) { returnedDepth = value; }
+
+    private QueryObservation observation;
+    public QueryObservation getObservation() { return observation; }
+    public void setObservation(QueryObservation value) { observation = value; }
 
     private String queryId;
     private String query;

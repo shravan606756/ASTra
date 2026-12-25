@@ -19,6 +19,24 @@ public class BenchmarkQueryDefinition {
     private List<String> expectedCitations = new ArrayList<>();
     private List<ExpectedEdgeDefinition> expectedEdges = new ArrayList<>();
 
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private List<RequiredEvidenceGroup> requiredEvidenceGroups;
+
+    public List<RequiredEvidenceGroup> getRequiredEvidenceGroups() { return requiredEvidenceGroups; }
+    public void setRequiredEvidenceGroups(List<RequiredEvidenceGroup> value) { requiredEvidenceGroups = value; }
+
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private List<List<ExpectedEdgeDefinition>> alternativeExpectedEdgePaths;
+
+    public List<List<ExpectedEdgeDefinition>> getAlternativeExpectedEdgePaths() { return alternativeExpectedEdgePaths; }
+    public void setAlternativeExpectedEdgePaths(List<List<ExpectedEdgeDefinition>> value) { alternativeExpectedEdgePaths = value; }
+
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private ExpectedQueryPlan expectedPlan;
+
+    public ExpectedQueryPlan getExpectedPlan() { return expectedPlan; }
+    public void setExpectedPlan(ExpectedQueryPlan value) { expectedPlan = value; }
+
     public BenchmarkQueryDefinition() {
     }
 

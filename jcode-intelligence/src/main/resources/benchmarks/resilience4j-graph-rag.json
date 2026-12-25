@@ -1,0 +1,2953 @@
+{
+  "suiteName": "resilience4j-graph-rag",
+  "description": "30 structural and multi-hop Graph RAG benchmark queries grounded against Resilience4j v2.x.",
+  "version": "2.0.0",
+  "defaultRepositoryId": "resilience4j",
+  "sourceRevision": "2671d78c7b9852f9947199a932b26e050c0c6d65",
+  "queries": [
+    {
+      "queryId": "S01",
+      "query": "Which reactive and functional adapters invoke CircuitBreaker.tryAcquirePermission and CircuitBreaker.onSuccess?",
+      "category": "Dependencies and caller relationships",
+      "repositoryId": "resilience4j",
+      "sourceRevision": "2671d78c7b9852f9947199a932b26e050c0c6d65",
+      "expectedIntent": "RELATIONSHIP",
+      "relevantChunks": [
+        {
+          "filePath": "resilience4j-circuitbreaker/src/main/java/io/github/resilience4j/circuitbreaker/CircuitBreaker.java",
+          "owner": "io.github.resilience4j.circuitbreaker.CircuitBreaker",
+          "symbol": "tryAcquirePermission",
+          "chunkType": "METHOD",
+          "signature": "tryAcquirePermission()",
+          "evidenceForm": "SIGNATURE",
+          "startLine": 446,
+          "endLine": 446,
+          "relevance": 3,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "resilience4j-circuitbreaker/src/main/java/io/github/resilience4j/circuitbreaker/CircuitBreaker.java",
+          "owner": "io.github.resilience4j.circuitbreaker.CircuitBreaker",
+          "symbol": "onSuccess",
+          "chunkType": "METHOD",
+          "signature": "onSuccess(long,TimeUnit)",
+          "evidenceForm": "SIGNATURE",
+          "startLine": 491,
+          "endLine": 491,
+          "relevance": 3,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "resilience4j-vavr/src/main/java/io/github/resilience4j/circuitbreaker/VavrCircuitBreaker.java",
+          "owner": "io.github.resilience4j.circuitbreaker.VavrCircuitBreaker",
+          "symbol": "decorateCheckedSupplier",
+          "chunkType": "METHOD",
+          "signature": "decorateCheckedSupplier(io.github.resilience4j.circuitbreaker.CircuitBreaker,io.vavr.CheckedFunction0)",
+          "evidenceForm": "BODY",
+          "startLine": 39,
+          "endLine": 56,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-reactor/src/main/java/io/github/resilience4j/reactor/circuitbreaker/operator/MonoCircuitBreaker.java",
+          "owner": "io.github.resilience4j.reactor.circuitbreaker.operator.MonoCircuitBreaker",
+          "symbol": "subscribe",
+          "chunkType": "METHOD",
+          "signature": "subscribe(reactor.core.CoreSubscriber)",
+          "evidenceForm": "BODY",
+          "startLine": 35,
+          "endLine": 42,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-reactor/src/main/java/io/github/resilience4j/reactor/circuitbreaker/operator/FluxCircuitBreaker.java",
+          "owner": "io.github.resilience4j.reactor.circuitbreaker.operator.FluxCircuitBreaker",
+          "symbol": "subscribe",
+          "chunkType": "METHOD",
+          "signature": "subscribe(reactor.core.CoreSubscriber)",
+          "evidenceForm": "BODY",
+          "startLine": 35,
+          "endLine": 42,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-rxjava3/src/main/java/io/github/resilience4j/rxjava3/circuitbreaker/operator/CompletableCircuitBreaker.java",
+          "owner": "io.github.resilience4j.rxjava3.circuitbreaker.operator.CompletableCircuitBreaker",
+          "symbol": "subscribeActual",
+          "chunkType": "METHOD",
+          "signature": "subscribeActual(io.reactivex.rxjava3.core.CompletableObserver)",
+          "evidenceForm": "BODY",
+          "startLine": 36,
+          "endLine": 44,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-circuitbreaker/src/main/java/io/github/resilience4j/circuitbreaker/CircuitBreaker.java",
+          "owner": "io.github.resilience4j.circuitbreaker.CircuitBreaker",
+          "symbol": "decorateCompletionStage",
+          "chunkType": "METHOD",
+          "signature": "decorateCompletionStage(io.github.resilience4j.circuitbreaker.CircuitBreaker,java.util.function.Supplier)",
+          "evidenceForm": "BODY",
+          "startLine": 92,
+          "endLine": 129,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "CircuitBreaker.tryAcquirePermission() and onSuccess(...) are invoked across core async decorators (CircuitBreaker.decorateCompletionStage), VavrCircuitBreaker (decorateCheckedSupplier and sibling decorators), Reactor operators (MonoCircuitBreaker.subscribe and FluxCircuitBreaker.subscribe with CircuitBreakerSubscriber), and RxJava2/RxJava3 operators such as CompletableCircuitBreaker.subscribeActual.",
+      "expectedCitations": [
+        "CircuitBreaker.java",
+        "VavrCircuitBreaker.java",
+        "MonoCircuitBreaker.java",
+        "FluxCircuitBreaker.java",
+        "CompletableCircuitBreaker.java"
+      ]
+    },
+    {
+      "queryId": "S02",
+      "query": "Which classes call Bulkhead.tryAcquirePermission and Bulkhead.onComplete across concurrency and reactive modules?",
+      "category": "Dependencies and caller relationships",
+      "repositoryId": "resilience4j",
+      "sourceRevision": "2671d78c7b9852f9947199a932b26e050c0c6d65",
+      "expectedIntent": "RELATIONSHIP",
+      "relevantChunks": [
+        {
+          "filePath": "resilience4j-bulkhead/src/main/java/io/github/resilience4j/bulkhead/Bulkhead.java",
+          "owner": "io.github.resilience4j.bulkhead.Bulkhead",
+          "symbol": "tryAcquirePermission",
+          "chunkType": "METHOD",
+          "signature": "tryAcquirePermission()",
+          "evidenceForm": "SIGNATURE",
+          "startLine": 368,
+          "endLine": 368,
+          "relevance": 3,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "resilience4j-bulkhead/src/main/java/io/github/resilience4j/bulkhead/Bulkhead.java",
+          "owner": "io.github.resilience4j.bulkhead.Bulkhead",
+          "symbol": "onComplete",
+          "chunkType": "METHOD",
+          "signature": "onComplete()",
+          "evidenceForm": "SIGNATURE",
+          "startLine": 437,
+          "endLine": 437,
+          "relevance": 3,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "resilience4j-bulkhead/src/main/java/io/github/resilience4j/bulkhead/Bulkhead.java",
+          "owner": "io.github.resilience4j.bulkhead.Bulkhead",
+          "symbol": "decorateCompletionStage",
+          "chunkType": "METHOD",
+          "signature": "decorateCompletionStage(io.github.resilience4j.bulkhead.Bulkhead,java.util.function.Supplier)",
+          "evidenceForm": "BODY",
+          "startLine": 85,
+          "endLine": 115,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-vavr/src/main/java/io/github/resilience4j/bulkhead/VavrBulkhead.java",
+          "owner": "io.github.resilience4j.bulkhead.VavrBulkhead",
+          "symbol": "decorateCheckedSupplier",
+          "chunkType": "METHOD",
+          "signature": "decorateCheckedSupplier(io.github.resilience4j.bulkhead.Bulkhead,io.vavr.CheckedFunction0)",
+          "evidenceForm": "BODY",
+          "startLine": 39,
+          "endLine": 49,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-rxjava2/src/main/java/io/github/resilience4j/bulkhead/operator/FlowableBulkhead.java",
+          "owner": "io.github.resilience4j.bulkhead.operator.FlowableBulkhead",
+          "symbol": "subscribeActual",
+          "chunkType": "METHOD",
+          "signature": "subscribeActual(org.reactivestreams.Subscriber)",
+          "evidenceForm": "BODY",
+          "startLine": 40,
+          "endLine": 48,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-rxjava2/src/main/java/io/github/resilience4j/bulkhead/operator/SingleBulkhead.java",
+          "owner": "io.github.resilience4j.bulkhead.operator.SingleBulkhead",
+          "symbol": "subscribeActual",
+          "chunkType": "METHOD",
+          "signature": "subscribeActual(io.reactivex.SingleObserver)",
+          "evidenceForm": "BODY",
+          "startLine": 35,
+          "endLine": 43,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-rxjava3/src/main/java/io/github/resilience4j/rxjava3/bulkhead/operator/CompletableBulkhead.java",
+          "owner": "io.github.resilience4j.rxjava3.bulkhead.operator.CompletableBulkhead",
+          "symbol": "subscribeActual",
+          "chunkType": "METHOD",
+          "signature": "subscribeActual(io.reactivex.rxjava3.core.CompletableObserver)",
+          "evidenceForm": "BODY",
+          "startLine": 35,
+          "endLine": 43,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "Bulkhead.tryAcquirePermission() and onComplete() are called by Bulkhead.decorateCompletionStage and sibling Bulkhead static decorators, VavrBulkhead.decorateCheckedSupplier (and Try/Either variants), and RxJava2/RxJava3 bulkhead operators such as FlowableBulkhead, SingleBulkhead, and CompletableBulkhead.",
+      "expectedCitations": [
+        "Bulkhead.java",
+        "VavrBulkhead.java",
+        "FlowableBulkhead.java",
+        "SingleBulkhead.java",
+        "CompletableBulkhead.java"
+      ]
+    },
+    {
+      "queryId": "S03",
+      "query": "Which reactive stream operators and core decorators invoke RateLimiter.reservePermission and RateLimiter.waitForPermission?",
+      "category": "Dependencies and caller relationships",
+      "repositoryId": "resilience4j",
+      "sourceRevision": "2671d78c7b9852f9947199a932b26e050c0c6d65",
+      "expectedIntent": "RELATIONSHIP",
+      "relevantChunks": [
+        {
+          "filePath": "resilience4j-ratelimiter/src/main/java/io/github/resilience4j/ratelimiter/RateLimiter.java",
+          "owner": "io.github.resilience4j.ratelimiter.RateLimiter",
+          "symbol": "reservePermission",
+          "chunkType": "METHOD",
+          "signature": "reservePermission(int)",
+          "evidenceForm": "SIGNATURE",
+          "startLine": 690,
+          "endLine": 690,
+          "relevance": 3,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "resilience4j-ratelimiter/src/main/java/io/github/resilience4j/ratelimiter/RateLimiter.java",
+          "owner": "io.github.resilience4j.ratelimiter.RateLimiter",
+          "symbol": "waitForPermission",
+          "chunkType": "METHOD",
+          "signature": "waitForPermission(io.github.resilience4j.ratelimiter.RateLimiter,int)",
+          "evidenceForm": "BODY",
+          "startLine": 572,
+          "endLine": 580,
+          "relevance": 3,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "resilience4j-reactor/src/main/java/io/github/resilience4j/reactor/ratelimiter/operator/CorePublisherRateLimiterOperator.java",
+          "owner": "io.github.resilience4j.reactor.ratelimiter.operator.CorePublisherRateLimiterOperator",
+          "symbol": "subscribe",
+          "chunkType": "METHOD",
+          "signature": "subscribe(reactor.core.CoreSubscriber)",
+          "evidenceForm": "BODY",
+          "startLine": 40,
+          "endLine": 51,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-rxjava2/src/main/java/io/github/resilience4j/ratelimiter/operator/FlowableRateLimiter.java",
+          "owner": "io.github.resilience4j.ratelimiter.operator.FlowableRateLimiter",
+          "symbol": "subscribeActual",
+          "chunkType": "METHOD",
+          "signature": "subscribeActual(org.reactivestreams.Subscriber)",
+          "evidenceForm": "BODY",
+          "startLine": 42,
+          "endLine": 56,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-rxjava3/src/main/java/io/github/resilience4j/rxjava3/ratelimiter/operator/SingleRateLimiter.java",
+          "owner": "io.github.resilience4j.rxjava3.ratelimiter.operator.SingleRateLimiter",
+          "symbol": "subscribeActual",
+          "chunkType": "METHOD",
+          "signature": "subscribeActual(io.reactivex.rxjava3.core.SingleObserver)",
+          "evidenceForm": "BODY",
+          "startLine": 38,
+          "endLine": 52,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-vavr/src/main/java/io/github/resilience4j/ratelimiter/VavrRateLimiter.java",
+          "owner": "io.github.resilience4j.ratelimiter.VavrRateLimiter",
+          "symbol": "decorateCheckedSupplier",
+          "chunkType": "METHOD",
+          "signature": "decorateCheckedSupplier(io.github.resilience4j.ratelimiter.RateLimiter,int,io.vavr.CheckedFunction0)",
+          "evidenceForm": "BODY",
+          "startLine": 54,
+          "endLine": 67,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-ratelimiter/src/main/java/io/github/resilience4j/ratelimiter/RateLimiter.java",
+          "owner": "io.github.resilience4j.ratelimiter.RateLimiter",
+          "symbol": "decorateCheckedSupplier",
+          "chunkType": "METHOD",
+          "signature": "decorateCheckedSupplier(io.github.resilience4j.ratelimiter.RateLimiter,int,CheckedSupplier)",
+          "evidenceForm": "BODY",
+          "startLine": 237,
+          "endLine": 250,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "RateLimiter.reservePermission(int) is called by Reactor CorePublisherRateLimiterOperator.subscribe and RxJava2/RxJava3 operators (FlowableRateLimiter, SingleRateLimiter, CompletableRateLimiter, etc.) for non-blocking reservation, while RateLimiter.waitForPermission(...) is called by blocking decorators in RateLimiter and VavrRateLimiter.",
+      "expectedCitations": [
+        "RateLimiter.java",
+        "CorePublisherRateLimiterOperator.java",
+        "FlowableRateLimiter.java",
+        "SingleRateLimiter.java",
+        "VavrRateLimiter.java"
+      ]
+    },
+    {
+      "queryId": "S04",
+      "query": "Which callers invoke Retry.Context.onError and Retry.Context.onResult to drive retry evaluation?",
+      "category": "Dependencies and caller relationships",
+      "repositoryId": "resilience4j",
+      "sourceRevision": "2671d78c7b9852f9947199a932b26e050c0c6d65",
+      "expectedIntent": "RELATIONSHIP",
+      "relevantChunks": [
+        {
+          "filePath": "resilience4j-retry/src/main/java/io/github/resilience4j/retry/Retry.java",
+          "owner": "io.github.resilience4j.retry.Retry.Context",
+          "symbol": "onError",
+          "chunkType": "METHOD",
+          "signature": "onError(java.lang.Exception)",
+          "evidenceForm": "SIGNATURE",
+          "startLine": 663,
+          "endLine": 663,
+          "relevance": 3,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "resilience4j-retry/src/main/java/io/github/resilience4j/retry/Retry.java",
+          "owner": "io.github.resilience4j.retry.Retry.Context",
+          "symbol": "onResult",
+          "chunkType": "METHOD",
+          "signature": "onResult(java.lang.Object)",
+          "evidenceForm": "SIGNATURE",
+          "startLine": 655,
+          "endLine": 655,
+          "relevance": 3,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "resilience4j-retry/src/main/java/io/github/resilience4j/retry/Retry.java",
+          "owner": "io.github.resilience4j.retry.Retry",
+          "symbol": "decorateCheckedSupplier",
+          "chunkType": "METHOD",
+          "signature": "decorateCheckedSupplier(io.github.resilience4j.retry.Retry,io.github.resilience4j.core.functions.CheckedSupplier)",
+          "evidenceForm": "BODY",
+          "startLine": 146,
+          "endLine": 163,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-retry/src/main/java/io/github/resilience4j/retry/Retry.java",
+          "owner": "io.github.resilience4j.retry.Retry",
+          "symbol": "decorateCallable",
+          "chunkType": "METHOD",
+          "signature": "decorateCallable(io.github.resilience4j.retry.Retry,Callable)",
+          "evidenceForm": "BODY",
+          "startLine": 333,
+          "endLine": 349,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-vavr/src/main/java/io/github/resilience4j/retry/VavrRetry.java",
+          "owner": "io.github.resilience4j.retry.VavrRetry",
+          "symbol": "decorateCheckedFunction",
+          "chunkType": "METHOD",
+          "signature": "decorateCheckedFunction(io.github.resilience4j.retry.Retry,io.vavr.CheckedFunction1)",
+          "evidenceForm": "BODY",
+          "startLine": 88,
+          "endLine": 105,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-vavr/src/main/java/io/github/resilience4j/retry/VavrRetry.java",
+          "owner": "io.github.resilience4j.retry.VavrRetry",
+          "symbol": "decorateTrySupplier",
+          "chunkType": "METHOD",
+          "signature": "decorateTrySupplier(io.github.resilience4j.retry.Retry,java.util.function.Supplier)",
+          "evidenceForm": "BODY",
+          "startLine": 147,
+          "endLine": 172,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-vavr/src/main/java/io/github/resilience4j/retry/VavrRetry.java",
+          "owner": "io.github.resilience4j.retry.VavrRetry",
+          "symbol": "decorateCheckedSupplier",
+          "chunkType": "METHOD",
+          "signature": "decorateCheckedSupplier(io.github.resilience4j.retry.Retry,io.vavr.CheckedFunction0)",
+          "evidenceForm": "BODY",
+          "startLine": 38,
+          "endLine": 55,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "Retry.Context.onError and onResult are invoked by core Retry decorators (decorateCheckedSupplier, decorateCallable), VavrRetry decorators (decorateCheckedFunction, decorateTrySupplier), and Reactor's RetryOperator.Context reactive bridge.",
+      "expectedCitations": [
+        "Retry.java",
+        "VavrRetry.java",
+        "RetryOperator.java"
+      ]
+    },
+    {
+      "queryId": "S05",
+      "query": "Which internal resilience implementations call EventProcessor.registerConsumer and EventProcessor.hasConsumers?",
+      "category": "Dependencies and caller relationships",
+      "repositoryId": "resilience4j",
+      "sourceRevision": "2671d78c7b9852f9947199a932b26e050c0c6d65",
+      "expectedIntent": "RELATIONSHIP",
+      "relevantChunks": [
+        {
+          "filePath": "resilience4j-core/src/main/java/io/github/resilience4j/core/EventProcessor.java",
+          "owner": "io.github.resilience4j.core.EventProcessor",
+          "symbol": "registerConsumer",
+          "chunkType": "METHOD",
+          "signature": "registerConsumer(java.lang.String,io.github.resilience4j.core.EventConsumer)",
+          "evidenceForm": "BODY",
+          "startLine": 50,
+          "endLine": 59,
+          "relevance": 3,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "resilience4j-core/src/main/java/io/github/resilience4j/core/EventProcessor.java",
+          "owner": "io.github.resilience4j.core.EventProcessor",
+          "symbol": "hasConsumers",
+          "chunkType": "METHOD",
+          "signature": "hasConsumers()",
+          "evidenceForm": "BODY",
+          "startLine": 39,
+          "endLine": 41,
+          "relevance": 3,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "resilience4j-circuitbreaker/src/main/java/io/github/resilience4j/circuitbreaker/internal/CircuitBreakerStateMachine.java",
+          "owner": "io.github.resilience4j.circuitbreaker.internal.CircuitBreakerStateMachine",
+          "symbol": "publishCircuitErrorEvent",
+          "chunkType": "METHOD",
+          "signature": "publishCircuitErrorEvent(java.lang.String,long,TimeUnit,java.lang.Throwable)",
+          "evidenceForm": "BODY",
+          "startLine": 434,
+          "endLine": 440,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-bulkhead/src/main/java/io/github/resilience4j/bulkhead/internal/SemaphoreBulkhead.java",
+          "owner": "io.github.resilience4j.bulkhead.internal.SemaphoreBulkhead",
+          "symbol": "publishBulkheadEvent",
+          "chunkType": "METHOD",
+          "signature": "publishBulkheadEvent(java.util.function.Supplier)",
+          "evidenceForm": "BODY",
+          "startLine": 390,
+          "endLine": 394,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-bulkhead/src/main/java/io/github/resilience4j/bulkhead/internal/FixedThreadPoolBulkhead.java",
+          "owner": "io.github.resilience4j.bulkhead.internal.FixedThreadPoolBulkhead",
+          "symbol": "publishBulkheadEvent",
+          "chunkType": "METHOD",
+          "signature": "publishBulkheadEvent(java.util.function.Supplier)",
+          "evidenceForm": "BODY",
+          "startLine": 238,
+          "endLine": 242,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-cache/src/main/java/io/github/resilience4j/cache/internal/CacheImpl.java",
+          "owner": "io.github.resilience4j.cache.internal.CacheImpl",
+          "symbol": "onError",
+          "chunkType": "METHOD",
+          "signature": "onError(java.lang.Throwable)",
+          "evidenceForm": "BODY",
+          "startLine": 103,
+          "endLine": 105,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-hedge/src/main/java/io/github/resilience4j/hedge/internal/HedgeImpl.java",
+          "owner": "io.github.resilience4j.hedge.internal.HedgeImpl",
+          "symbol": "onPrimarySuccess",
+          "chunkType": "METHOD",
+          "signature": "onPrimarySuccess(java.time.Duration)",
+          "evidenceForm": "BODY",
+          "startLine": 203,
+          "endLine": 210,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "EventProcessor.hasConsumers() and registerConsumer(...) are called by internal event publishers and processors in CircuitBreakerStateMachine, SemaphoreBulkhead, FixedThreadPoolBulkhead, CacheImpl, and HedgeImpl before allocating and dispatching events.",
+      "expectedCitations": [
+        "EventProcessor.java",
+        "CircuitBreakerStateMachine.java",
+        "SemaphoreBulkhead.java",
+        "FixedThreadPoolBulkhead.java",
+        "CacheImpl.java",
+        "HedgeImpl.java"
+      ]
+    },
+    {
+      "queryId": "S06",
+      "query": "Which metrics and framework configuration classes invoke Registry.getEventPublisher and EntryAddedEvent.getAddedEntry?",
+      "category": "Dependencies and caller relationships",
+      "repositoryId": "resilience4j",
+      "sourceRevision": "2671d78c7b9852f9947199a932b26e050c0c6d65",
+      "expectedIntent": "RELATIONSHIP",
+      "relevantChunks": [
+        {
+          "filePath": "resilience4j-core/src/main/java/io/github/resilience4j/core/Registry.java",
+          "owner": "io.github.resilience4j.core.Registry",
+          "symbol": "getEventPublisher",
+          "chunkType": "METHOD",
+          "signature": "getEventPublisher()",
+          "evidenceForm": "SIGNATURE",
+          "startLine": 89,
+          "endLine": 89,
+          "relevance": 3,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "resilience4j-core/src/main/java/io/github/resilience4j/core/registry/EntryAddedEvent.java",
+          "owner": "io.github.resilience4j.core.registry.EntryAddedEvent",
+          "symbol": "getAddedEntry",
+          "chunkType": "METHOD",
+          "signature": "getAddedEntry()",
+          "evidenceForm": "BODY",
+          "startLine": 35,
+          "endLine": 37,
+          "relevance": 3,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "resilience4j-core/src/main/java/io/github/resilience4j/core/metrics/MetricsPublisher.java",
+          "owner": "io.github.resilience4j.core.metrics.MetricsPublisher",
+          "symbol": "onEntryAddedEvent",
+          "chunkType": "METHOD",
+          "signature": "onEntryAddedEvent(io.github.resilience4j.core.registry.EntryAddedEvent)",
+          "evidenceForm": "BODY",
+          "startLine": 30,
+          "endLine": 33,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-micrometer/src/main/java/io/github/resilience4j/micrometer/tagged/TaggedCircuitBreakerMetrics.java",
+          "owner": "io.github.resilience4j.micrometer.tagged.TaggedCircuitBreakerMetrics",
+          "symbol": "bindTo",
+          "chunkType": "METHOD",
+          "signature": "bindTo(io.micrometer.core.instrument.MeterRegistry)",
+          "evidenceForm": "BODY",
+          "startLine": 63,
+          "endLine": 76,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-micrometer/src/main/java/io/github/resilience4j/micrometer/tagged/TaggedBulkheadMetrics.java",
+          "owner": "io.github.resilience4j.micrometer.tagged.TaggedBulkheadMetrics",
+          "symbol": "bindTo",
+          "chunkType": "METHOD",
+          "signature": "bindTo(io.micrometer.core.instrument.MeterRegistry)",
+          "evidenceForm": "BODY",
+          "startLine": 61,
+          "endLine": 74,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-micrometer/src/main/java/io/github/resilience4j/micrometer/tagged/TaggedRetryMetrics.java",
+          "owner": "io.github.resilience4j.micrometer.tagged.TaggedRetryMetrics",
+          "symbol": "bindTo",
+          "chunkType": "METHOD",
+          "signature": "bindTo(io.micrometer.core.instrument.MeterRegistry)",
+          "evidenceForm": "BODY",
+          "startLine": 60,
+          "endLine": 73,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-spring6/src/main/java/io/github/resilience4j/spring6/circuitbreaker/configure/CircuitBreakerConfiguration.java",
+          "owner": "io.github.resilience4j.spring6.circuitbreaker.configure.CircuitBreakerConfiguration",
+          "symbol": "registerEventConsumer",
+          "chunkType": "METHOD",
+          "signature": "registerEventConsumer(io.github.resilience4j.circuitbreaker.CircuitBreakerRegistry,io.github.resilience4j.consumer.EventConsumerRegistry)",
+          "evidenceForm": "BODY",
+          "startLine": 178,
+          "endLine": 184,
+          "relevance": 3,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "MetricsPublisher.onEntryAddedEvent, Micrometer binders (TaggedCircuitBreakerMetrics, TaggedBulkheadMetrics, TaggedRetryMetrics), and Spring6 configuration classes such as CircuitBreakerConfiguration.registerEventConsumer subscribe via Registry.getEventPublisher() and inspect EntryAddedEvent.getAddedEntry() to register metrics and event consumers.",
+      "expectedCitations": [
+        "Registry.java",
+        "EntryAddedEvent.java",
+        "MetricsPublisher.java",
+        "TaggedCircuitBreakerMetrics.java",
+        "CircuitBreakerConfiguration.java"
+      ]
+    },
+    {
+      "queryId": "S07",
+      "query": "Which registry interfaces and in-memory implementations extend Registry and AbstractRegistry across resilience modules?",
+      "category": "Dependencies and caller relationships",
+      "repositoryId": "resilience4j",
+      "sourceRevision": "2671d78c7b9852f9947199a932b26e050c0c6d65",
+      "expectedIntent": "RELATIONSHIP",
+      "relevantChunks": [
+        {
+          "filePath": "resilience4j-core/src/main/java/io/github/resilience4j/core/Registry.java",
+          "owner": "io.github.resilience4j.core.Registry",
+          "symbol": "Registry",
+          "chunkType": "INTERFACE",
+          "evidenceForm": "DECLARATION",
+          "startLine": 32,
+          "endLine": 110,
+          "relevance": 3,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "resilience4j-core/src/main/java/io/github/resilience4j/core/registry/AbstractRegistry.java",
+          "owner": "io.github.resilience4j.core.registry.AbstractRegistry",
+          "symbol": "AbstractRegistry",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 33,
+          "endLine": 221,
+          "relevance": 3,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "resilience4j-circuitbreaker/src/main/java/io/github/resilience4j/circuitbreaker/internal/InMemoryCircuitBreakerRegistry.java",
+          "owner": "io.github.resilience4j.circuitbreaker.internal.InMemoryCircuitBreakerRegistry",
+          "symbol": "InMemoryCircuitBreakerRegistry",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 39,
+          "endLine": 191,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-retry/src/main/java/io/github/resilience4j/retry/internal/InMemoryRetryRegistry.java",
+          "owner": "io.github.resilience4j.retry.internal.InMemoryRetryRegistry",
+          "symbol": "InMemoryRetryRegistry",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 33,
+          "endLine": 188,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-bulkhead/src/main/java/io/github/resilience4j/bulkhead/internal/InMemoryBulkheadRegistry.java",
+          "owner": "io.github.resilience4j.bulkhead.internal.InMemoryBulkheadRegistry",
+          "symbol": "InMemoryBulkheadRegistry",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 38,
+          "endLine": 203,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-ratelimiter/src/main/java/io/github/resilience4j/ratelimiter/internal/InMemoryRateLimiterRegistry.java",
+          "owner": "io.github.resilience4j.ratelimiter.internal.InMemoryRateLimiterRegistry",
+          "symbol": "InMemoryRateLimiterRegistry",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 38,
+          "endLine": 200,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-timelimiter/src/main/java/io/github/resilience4j/timelimiter/internal/InMemoryTimeLimiterRegistry.java",
+          "owner": "io.github.resilience4j.timelimiter.internal.InMemoryTimeLimiterRegistry",
+          "symbol": "InMemoryTimeLimiterRegistry",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 38,
+          "endLine": 196,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-hedge/src/main/java/io/github/resilience4j/hedge/internal/InMemoryHedgeRegistry.java",
+          "owner": "io.github.resilience4j.hedge.internal.InMemoryHedgeRegistry",
+          "symbol": "InMemoryHedgeRegistry",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 37,
+          "endLine": 153,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "AbstractRegistry implements Registry and serves as the shared base class for InMemoryCircuitBreakerRegistry, InMemoryRetryRegistry, InMemoryBulkheadRegistry, InMemoryRateLimiterRegistry, InMemoryTimeLimiterRegistry, and InMemoryHedgeRegistry.",
+      "expectedCitations": [
+        "Registry.java",
+        "AbstractRegistry.java",
+        "InMemoryCircuitBreakerRegistry.java",
+        "InMemoryRetryRegistry.java",
+        "InMemoryBulkheadRegistry.java",
+        "InMemoryRateLimiterRegistry.java",
+        "InMemoryTimeLimiterRegistry.java",
+        "InMemoryHedgeRegistry.java"
+      ]
+    },
+    {
+      "queryId": "S08",
+      "query": "Which concrete state classes implement CircuitBreakerStateMachine.CircuitBreakerState?",
+      "category": "Dependencies and caller relationships",
+      "repositoryId": "resilience4j",
+      "sourceRevision": "2671d78c7b9852f9947199a932b26e050c0c6d65",
+      "expectedIntent": "RELATIONSHIP",
+      "relevantChunks": [
+        {
+          "filePath": "resilience4j-circuitbreaker/src/main/java/io/github/resilience4j/circuitbreaker/internal/CircuitBreakerStateMachine.java",
+          "owner": "io.github.resilience4j.circuitbreaker.internal.CircuitBreakerStateMachine.CircuitBreakerState",
+          "symbol": "CircuitBreakerState",
+          "chunkType": "INTERFACE",
+          "evidenceForm": "DECLARATION",
+          "startLine": 483,
+          "endLine": 518,
+          "relevance": 3,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "resilience4j-circuitbreaker/src/main/java/io/github/resilience4j/circuitbreaker/internal/CircuitBreakerStateMachine.java",
+          "owner": "io.github.resilience4j.circuitbreaker.internal.CircuitBreakerStateMachine.ClosedState",
+          "symbol": "ClosedState",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 594,
+          "endLine": 685,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-circuitbreaker/src/main/java/io/github/resilience4j/circuitbreaker/internal/CircuitBreakerStateMachine.java",
+          "owner": "io.github.resilience4j.circuitbreaker.internal.CircuitBreakerStateMachine.OpenState",
+          "symbol": "OpenState",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 687,
+          "endLine": 838,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-circuitbreaker/src/main/java/io/github/resilience4j/circuitbreaker/internal/CircuitBreakerStateMachine.java",
+          "owner": "io.github.resilience4j.circuitbreaker.internal.CircuitBreakerStateMachine.HalfOpenState",
+          "symbol": "HalfOpenState",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 1079,
+          "endLine": 1209,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-circuitbreaker/src/main/java/io/github/resilience4j/circuitbreaker/internal/CircuitBreakerStateMachine.java",
+          "owner": "io.github.resilience4j.circuitbreaker.internal.CircuitBreakerStateMachine.DisabledState",
+          "symbol": "DisabledState",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 840,
+          "endLine": 907,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-circuitbreaker/src/main/java/io/github/resilience4j/circuitbreaker/internal/CircuitBreakerStateMachine.java",
+          "owner": "io.github.resilience4j.circuitbreaker.internal.CircuitBreakerStateMachine.ForcedOpenState",
+          "symbol": "ForcedOpenState",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 1006,
+          "endLine": 1077,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-circuitbreaker/src/main/java/io/github/resilience4j/circuitbreaker/internal/CircuitBreakerStateMachine.java",
+          "owner": "io.github.resilience4j.circuitbreaker.internal.CircuitBreakerStateMachine.MetricsOnlyState",
+          "symbol": "MetricsOnlyState",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 909,
+          "endLine": 1004,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "CircuitBreakerStateMachine.CircuitBreakerState is implemented by six inner state classes in CircuitBreakerStateMachine: ClosedState, OpenState, HalfOpenState, DisabledState, ForcedOpenState, and MetricsOnlyState.",
+      "expectedCitations": [
+        "CircuitBreakerStateMachine.java"
+      ]
+    },
+    {
+      "queryId": "S09",
+      "query": "Which sliding-window metrics classes implement the core Metrics interface?",
+      "category": "Dependencies and caller relationships",
+      "repositoryId": "resilience4j",
+      "sourceRevision": "2671d78c7b9852f9947199a932b26e050c0c6d65",
+      "expectedIntent": "RELATIONSHIP",
+      "relevantChunks": [
+        {
+          "filePath": "resilience4j-core/src/main/java/io/github/resilience4j/core/metrics/Metrics.java",
+          "owner": "io.github.resilience4j.core.metrics.Metrics",
+          "symbol": "Metrics",
+          "chunkType": "INTERFACE",
+          "evidenceForm": "DECLARATION",
+          "startLine": 23,
+          "endLine": 45,
+          "relevance": 3,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "resilience4j-core/src/main/java/io/github/resilience4j/core/metrics/FixedSizeSlidingWindowMetrics.java",
+          "owner": "io.github.resilience4j.core.metrics.FixedSizeSlidingWindowMetrics",
+          "symbol": "FixedSizeSlidingWindowMetrics",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 40,
+          "endLine": 110,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-core/src/main/java/io/github/resilience4j/core/metrics/SlidingTimeWindowMetrics.java",
+          "owner": "io.github.resilience4j.core.metrics.SlidingTimeWindowMetrics",
+          "symbol": "SlidingTimeWindowMetrics",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 47,
+          "endLine": 144,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-core/src/main/java/io/github/resilience4j/core/metrics/LockFreeFixedSizeSlidingWindowMetrics.java",
+          "owner": "io.github.resilience4j.core.metrics.LockFreeFixedSizeSlidingWindowMetrics",
+          "symbol": "LockFreeFixedSizeSlidingWindowMetrics",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 60,
+          "endLine": 182,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-core/src/main/java/io/github/resilience4j/core/metrics/LockFreeSlidingTimeWindowMetrics.java",
+          "owner": "io.github.resilience4j.core.metrics.LockFreeSlidingTimeWindowMetrics",
+          "symbol": "LockFreeSlidingTimeWindowMetrics",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 46,
+          "endLine": 276,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-circuitbreaker/src/main/java/io/github/resilience4j/circuitbreaker/internal/CircuitBreakerMetrics.java",
+          "owner": "io.github.resilience4j.circuitbreaker.internal.CircuitBreakerMetrics",
+          "symbol": "CircuitBreakerMetrics",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 33,
+          "endLine": 280,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "The core Metrics interface is implemented by count-based and time-based sliding window engines (FixedSizeSlidingWindowMetrics, SlidingTimeWindowMetrics, LockFreeFixedSizeSlidingWindowMetrics, LockFreeSlidingTimeWindowMetrics), which CircuitBreakerMetrics wraps for state evaluation.",
+      "expectedCitations": [
+        "Metrics.java",
+        "FixedSizeSlidingWindowMetrics.java",
+        "SlidingTimeWindowMetrics.java",
+        "LockFreeFixedSizeSlidingWindowMetrics.java",
+        "LockFreeSlidingTimeWindowMetrics.java",
+        "CircuitBreakerMetrics.java"
+      ]
+    },
+    {
+      "queryId": "S10",
+      "query": "Which concrete event classes extend AbstractCircuitBreakerEvent and implement CircuitBreakerEvent?",
+      "category": "Dependencies and caller relationships",
+      "repositoryId": "resilience4j",
+      "sourceRevision": "2671d78c7b9852f9947199a932b26e050c0c6d65",
+      "expectedIntent": "RELATIONSHIP",
+      "relevantChunks": [
+        {
+          "filePath": "resilience4j-circuitbreaker/src/main/java/io/github/resilience4j/circuitbreaker/event/AbstractCircuitBreakerEvent.java",
+          "owner": "io.github.resilience4j.circuitbreaker.event.AbstractCircuitBreakerEvent",
+          "symbol": "AbstractCircuitBreakerEvent",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 24,
+          "endLine": 46,
+          "relevance": 3,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "resilience4j-circuitbreaker/src/main/java/io/github/resilience4j/circuitbreaker/event/CircuitBreakerEvent.java",
+          "owner": "io.github.resilience4j.circuitbreaker.event.CircuitBreakerEvent",
+          "symbol": "CircuitBreakerEvent",
+          "chunkType": "INTERFACE",
+          "evidenceForm": "DECLARATION",
+          "startLine": 26,
+          "endLine": 101,
+          "relevance": 3,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "resilience4j-circuitbreaker/src/main/java/io/github/resilience4j/circuitbreaker/event/CircuitBreakerOnSuccessEvent.java",
+          "owner": "io.github.resilience4j.circuitbreaker.event.CircuitBreakerOnSuccessEvent",
+          "symbol": "CircuitBreakerOnSuccessEvent",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 26,
+          "endLine": 52,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-circuitbreaker/src/main/java/io/github/resilience4j/circuitbreaker/event/CircuitBreakerOnErrorEvent.java",
+          "owner": "io.github.resilience4j.circuitbreaker.event.CircuitBreakerOnErrorEvent",
+          "symbol": "CircuitBreakerOnErrorEvent",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 26,
+          "endLine": 61,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-circuitbreaker/src/main/java/io/github/resilience4j/circuitbreaker/event/CircuitBreakerOnStateTransitionEvent.java",
+          "owner": "io.github.resilience4j.circuitbreaker.event.CircuitBreakerOnStateTransitionEvent",
+          "symbol": "CircuitBreakerOnStateTransitionEvent",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 26,
+          "endLine": 54,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-circuitbreaker/src/main/java/io/github/resilience4j/circuitbreaker/event/CircuitBreakerOnCallNotPermittedEvent.java",
+          "owner": "io.github.resilience4j.circuitbreaker.event.CircuitBreakerOnCallNotPermittedEvent",
+          "symbol": "CircuitBreakerOnCallNotPermittedEvent",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 25,
+          "endLine": 42,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-circuitbreaker/src/main/java/io/github/resilience4j/circuitbreaker/event/CircuitBreakerOnFailureRateExceededEvent.java",
+          "owner": "io.github.resilience4j.circuitbreaker.event.CircuitBreakerOnFailureRateExceededEvent",
+          "symbol": "CircuitBreakerOnFailureRateExceededEvent",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 3,
+          "endLine": 29,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-circuitbreaker/src/main/java/io/github/resilience4j/circuitbreaker/event/CircuitBreakerOnSlowCallRateExceededEvent.java",
+          "owner": "io.github.resilience4j.circuitbreaker.event.CircuitBreakerOnSlowCallRateExceededEvent",
+          "symbol": "CircuitBreakerOnSlowCallRateExceededEvent",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 3,
+          "endLine": 29,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-circuitbreaker/src/main/java/io/github/resilience4j/circuitbreaker/event/CircuitBreakerOnResetEvent.java",
+          "owner": "io.github.resilience4j.circuitbreaker.event.CircuitBreakerOnResetEvent",
+          "symbol": "CircuitBreakerOnResetEvent",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 24,
+          "endLine": 42,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-circuitbreaker/src/main/java/io/github/resilience4j/circuitbreaker/event/CircuitBreakerOnIgnoredErrorEvent.java",
+          "owner": "io.github.resilience4j.circuitbreaker.event.CircuitBreakerOnIgnoredErrorEvent",
+          "symbol": "CircuitBreakerOnIgnoredErrorEvent",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 26,
+          "endLine": 60,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "AbstractCircuitBreakerEvent implements CircuitBreakerEvent and is subclassed by CircuitBreakerOnSuccessEvent, CircuitBreakerOnErrorEvent, CircuitBreakerOnStateTransitionEvent, CircuitBreakerOnCallNotPermittedEvent, CircuitBreakerOnFailureRateExceededEvent, CircuitBreakerOnSlowCallRateExceededEvent, CircuitBreakerOnResetEvent, and CircuitBreakerOnIgnoredErrorEvent.",
+      "expectedCitations": [
+        "AbstractCircuitBreakerEvent.java",
+        "CircuitBreakerEvent.java",
+        "CircuitBreakerOnSuccessEvent.java",
+        "CircuitBreakerOnErrorEvent.java",
+        "CircuitBreakerOnStateTransitionEvent.java",
+        "CircuitBreakerOnCallNotPermittedEvent.java",
+        "CircuitBreakerOnResetEvent.java"
+      ]
+    },
+    {
+      "queryId": "S11",
+      "query": "Which classes implement the Spring 6 FallbackDecorator interface for sync, CompletionStage, and reactive return types?",
+      "category": "Dependencies and caller relationships",
+      "repositoryId": "resilience4j",
+      "sourceRevision": "2671d78c7b9852f9947199a932b26e050c0c6d65",
+      "expectedIntent": "RELATIONSHIP",
+      "relevantChunks": [
+        {
+          "filePath": "resilience4j-spring6/src/main/java/io/github/resilience4j/spring6/fallback/FallbackDecorator.java",
+          "owner": "io.github.resilience4j.spring6.fallback.FallbackDecorator",
+          "symbol": "FallbackDecorator",
+          "chunkType": "INTERFACE",
+          "evidenceForm": "DECLARATION",
+          "startLine": 23,
+          "endLine": 34,
+          "relevance": 3,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "resilience4j-spring6/src/main/java/io/github/resilience4j/spring6/fallback/DefaultFallbackDecorator.java",
+          "owner": "io.github.resilience4j.spring6.fallback.DefaultFallbackDecorator",
+          "symbol": "DefaultFallbackDecorator",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 24,
+          "endLine": 44,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-spring6/src/main/java/io/github/resilience4j/spring6/fallback/CompletionStageFallbackDecorator.java",
+          "owner": "io.github.resilience4j.spring6.fallback.CompletionStageFallbackDecorator",
+          "symbol": "CompletionStageFallbackDecorator",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 29,
+          "endLine": 75,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-spring6/src/main/java/io/github/resilience4j/spring6/fallback/ReactorFallbackDecorator.java",
+          "owner": "io.github.resilience4j.spring6.fallback.ReactorFallbackDecorator",
+          "symbol": "ReactorFallbackDecorator",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 31,
+          "endLine": 72,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-spring6/src/main/java/io/github/resilience4j/spring6/fallback/RxJava2FallbackDecorator.java",
+          "owner": "io.github.resilience4j.spring6.fallback.RxJava2FallbackDecorator",
+          "symbol": "RxJava2FallbackDecorator",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 30,
+          "endLine": 81,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-spring6/src/main/java/io/github/resilience4j/spring6/fallback/RxJava3FallbackDecorator.java",
+          "owner": "io.github.resilience4j.spring6.fallback.RxJava3FallbackDecorator",
+          "symbol": "RxJava3FallbackDecorator",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 15,
+          "endLine": 66,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "The Spring 6 FallbackDecorator interface is implemented by DefaultFallbackDecorator, CompletionStageFallbackDecorator, ReactorFallbackDecorator, RxJava2FallbackDecorator, and RxJava3FallbackDecorator.",
+      "expectedCitations": [
+        "FallbackDecorator.java",
+        "DefaultFallbackDecorator.java",
+        "CompletionStageFallbackDecorator.java",
+        "ReactorFallbackDecorator.java",
+        "RxJava2FallbackDecorator.java",
+        "RxJava3FallbackDecorator.java"
+      ]
+    },
+    {
+      "queryId": "S12",
+      "query": "Which module event processors extend EventProcessor to emit typed resilience events?",
+      "category": "Dependencies and caller relationships",
+      "repositoryId": "resilience4j",
+      "sourceRevision": "2671d78c7b9852f9947199a932b26e050c0c6d65",
+      "expectedIntent": "RELATIONSHIP",
+      "relevantChunks": [
+        {
+          "filePath": "resilience4j-core/src/main/java/io/github/resilience4j/core/EventProcessor.java",
+          "owner": "io.github.resilience4j.core.EventProcessor",
+          "symbol": "EventProcessor",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 26,
+          "endLine": 87,
+          "relevance": 3,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "resilience4j-circuitbreaker/src/main/java/io/github/resilience4j/circuitbreaker/internal/CircuitBreakerStateMachine.java",
+          "owner": "io.github.resilience4j.circuitbreaker.internal.CircuitBreakerStateMachine.CircuitBreakerEventProcessor",
+          "symbol": "CircuitBreakerEventProcessor",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 520,
+          "endLine": 592,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-bulkhead/src/main/java/io/github/resilience4j/bulkhead/internal/SemaphoreBulkhead.java",
+          "owner": "io.github.resilience4j.bulkhead.internal.SemaphoreBulkhead.BulkheadEventProcessor",
+          "symbol": "BulkheadEventProcessor",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 396,
+          "endLine": 427,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-retry/src/main/java/io/github/resilience4j/retry/internal/RetryImpl.java",
+          "owner": "io.github.resilience4j.retry.internal.RetryImpl.RetryEventProcessor",
+          "symbol": "RetryEventProcessor",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 440,
+          "endLine": 472,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-ratelimiter/src/main/java/io/github/resilience4j/ratelimiter/internal/RateLimiterEventProcessor.java",
+          "owner": "io.github.resilience4j.ratelimiter.internal.RateLimiterEventProcessor",
+          "symbol": "RateLimiterEventProcessor",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 28,
+          "endLine": 50,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-timelimiter/src/main/java/io/github/resilience4j/timelimiter/internal/TimeLimiterEventProcessor.java",
+          "owner": "io.github.resilience4j.timelimiter.internal.TimeLimiterEventProcessor",
+          "symbol": "TimeLimiterEventProcessor",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 30,
+          "endLine": 58,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-hedge/src/main/java/io/github/resilience4j/hedge/internal/HedgeEventProcessor.java",
+          "owner": "io.github.resilience4j.hedge.internal.HedgeEventProcessor",
+          "symbol": "HedgeEventProcessor",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 27,
+          "endLine": 62,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-core/src/main/java/io/github/resilience4j/core/registry/AbstractRegistry.java",
+          "owner": "io.github.resilience4j.core.registry.AbstractRegistry.RegistryEventProcessor",
+          "symbol": "RegistryEventProcessor",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 180,
+          "endLine": 219,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "EventProcessor is extended by CircuitBreakerEventProcessor, BulkheadEventProcessor, RetryEventProcessor, RateLimiterEventProcessor, TimeLimiterEventProcessor, HedgeEventProcessor, CacheEventProcessor, and RegistryEventProcessor.",
+      "expectedCitations": [
+        "EventProcessor.java",
+        "CircuitBreakerStateMachine.java",
+        "SemaphoreBulkhead.java",
+        "RetryImpl.java",
+        "RateLimiterEventProcessor.java",
+        "TimeLimiterEventProcessor.java",
+        "HedgeEventProcessor.java",
+        "AbstractRegistry.java"
+      ]
+    },
+    {
+      "queryId": "S13",
+      "query": "Trace how Decorators.ofSupplier composes CircuitBreaker, Retry, Bulkhead, and fallback decorators before execution",
+      "category": "Multi-class execution flows",
+      "repositoryId": "resilience4j",
+      "sourceRevision": "2671d78c7b9852f9947199a932b26e050c0c6d65",
+      "expectedIntent": "WORKFLOW",
+      "relevantChunks": [
+        {
+          "filePath": "resilience4j-all/src/main/java/io/github/resilience4j/decorators/Decorators.java",
+          "owner": "io.github.resilience4j.decorators.Decorators",
+          "symbol": "ofSupplier",
+          "chunkType": "METHOD",
+          "signature": "ofSupplier(Supplier)",
+          "evidenceForm": "BODY",
+          "startLine": 45,
+          "endLine": 47,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-all/src/main/java/io/github/resilience4j/decorators/Decorators.java",
+          "owner": "io.github.resilience4j.decorators.Decorators.DecorateSupplier",
+          "symbol": "DecorateSupplier",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 86,
+          "endLine": 171,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-all/src/main/java/io/github/resilience4j/decorators/Decorators.java",
+          "owner": "io.github.resilience4j.decorators.Decorators.DecorateSupplier",
+          "symbol": "withCircuitBreaker",
+          "chunkType": "METHOD",
+          "signature": "withCircuitBreaker(io.github.resilience4j.circuitbreaker.CircuitBreaker)",
+          "evidenceForm": "BODY",
+          "startLine": 99,
+          "endLine": 102,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-all/src/main/java/io/github/resilience4j/decorators/Decorators.java",
+          "owner": "io.github.resilience4j.decorators.Decorators.DecorateSupplier",
+          "symbol": "withRetry",
+          "chunkType": "METHOD",
+          "signature": "withRetry(io.github.resilience4j.retry.Retry)",
+          "evidenceForm": "BODY",
+          "startLine": 104,
+          "endLine": 107,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-all/src/main/java/io/github/resilience4j/decorators/Decorators.java",
+          "owner": "io.github.resilience4j.decorators.Decorators.DecorateSupplier",
+          "symbol": "withBulkhead",
+          "chunkType": "METHOD",
+          "signature": "withBulkhead(io.github.resilience4j.bulkhead.Bulkhead)",
+          "evidenceForm": "BODY",
+          "startLine": 122,
+          "endLine": 125,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-all/src/main/java/io/github/resilience4j/decorators/Decorators.java",
+          "owner": "io.github.resilience4j.decorators.Decorators.DecorateSupplier",
+          "symbol": "decorate",
+          "chunkType": "METHOD",
+          "signature": "decorate()",
+          "evidenceForm": "BODY",
+          "startLine": 164,
+          "endLine": 166,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-circuitbreaker/src/main/java/io/github/resilience4j/circuitbreaker/CircuitBreaker.java",
+          "owner": "io.github.resilience4j.circuitbreaker.CircuitBreaker",
+          "symbol": "decorateSupplier",
+          "chunkType": "METHOD",
+          "signature": "decorateSupplier(io.github.resilience4j.circuitbreaker.CircuitBreaker,java.util.function.Supplier)",
+          "evidenceForm": "BODY",
+          "startLine": 189,
+          "endLine": 205,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "Decorators.ofSupplier wraps the target Supplier in DecorateSupplier, and each fluent call (withCircuitBreaker, withRetry, withBulkhead, withFallback) replaces the stored supplier by delegating to the module static decorator (such as CircuitBreaker.decorateSupplier), yielding nested composition before decorate() or get() runs.",
+      "expectedCitations": [
+        "Decorators.java",
+        "CircuitBreaker.java"
+      ]
+    },
+    {
+      "queryId": "S14",
+      "query": "Trace how CircuitBreakerStateMachine acquires call permissions, records errors, updates sliding metrics, and transitions to OPEN state",
+      "category": "Multi-class execution flows",
+      "repositoryId": "resilience4j",
+      "sourceRevision": "2671d78c7b9852f9947199a932b26e050c0c6d65",
+      "expectedIntent": "WORKFLOW",
+      "relevantChunks": [
+        {
+          "filePath": "resilience4j-circuitbreaker/src/main/java/io/github/resilience4j/circuitbreaker/internal/CircuitBreakerStateMachine.java",
+          "owner": "io.github.resilience4j.circuitbreaker.internal.CircuitBreakerStateMachine",
+          "symbol": "tryAcquirePermission",
+          "chunkType": "METHOD",
+          "signature": "tryAcquirePermission()",
+          "evidenceForm": "BODY",
+          "startLine": 170,
+          "endLine": 177,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-circuitbreaker/src/main/java/io/github/resilience4j/circuitbreaker/internal/CircuitBreakerStateMachine.java",
+          "owner": "io.github.resilience4j.circuitbreaker.internal.CircuitBreakerStateMachine",
+          "symbol": "onError",
+          "chunkType": "METHOD",
+          "signature": "onError(long,TimeUnit,java.lang.Throwable)",
+          "evidenceForm": "BODY",
+          "startLine": 194,
+          "endLine": 204,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-circuitbreaker/src/main/java/io/github/resilience4j/circuitbreaker/internal/CircuitBreakerStateMachine.java",
+          "owner": "io.github.resilience4j.circuitbreaker.internal.CircuitBreakerStateMachine",
+          "symbol": "handleThrowable",
+          "chunkType": "METHOD",
+          "signature": "handleThrowable(long,TimeUnit,java.lang.Throwable)",
+          "evidenceForm": "BODY",
+          "startLine": 206,
+          "endLine": 223,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-circuitbreaker/src/main/java/io/github/resilience4j/circuitbreaker/internal/CircuitBreakerMetrics.java",
+          "owner": "io.github.resilience4j.circuitbreaker.internal.CircuitBreakerMetrics",
+          "symbol": "onError",
+          "chunkType": "METHOD",
+          "signature": "onError(long,java.util.concurrent.TimeUnit)",
+          "evidenceForm": "BODY",
+          "startLine": 124,
+          "endLine": 132,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-circuitbreaker/src/main/java/io/github/resilience4j/circuitbreaker/internal/CircuitBreakerStateMachine.java",
+          "owner": "io.github.resilience4j.circuitbreaker.internal.CircuitBreakerStateMachine",
+          "symbol": "stateTransition",
+          "chunkType": "METHOD",
+          "signature": "stateTransition(io.github.resilience4j.circuitbreaker.CircuitBreaker.State,java.util.function.UnaryOperator)",
+          "evidenceForm": "BODY",
+          "startLine": 328,
+          "endLine": 337,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-circuitbreaker/src/main/java/io/github/resilience4j/circuitbreaker/internal/CircuitBreakerStateMachine.java",
+          "owner": "io.github.resilience4j.circuitbreaker.internal.CircuitBreakerStateMachine",
+          "symbol": "transitionToOpenState",
+          "chunkType": "METHOD",
+          "signature": "transitionToOpenState()",
+          "evidenceForm": "BODY",
+          "startLine": 360,
+          "endLine": 364,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-circuitbreaker/src/main/java/io/github/resilience4j/circuitbreaker/internal/CircuitBreakerStateMachine.java",
+          "owner": "io.github.resilience4j.circuitbreaker.internal.CircuitBreakerStateMachine",
+          "symbol": "publishStateTransitionEvent",
+          "chunkType": "METHOD",
+          "signature": "publishStateTransitionEvent(io.github.resilience4j.circuitbreaker.CircuitBreaker.StateTransition)",
+          "evidenceForm": "BODY",
+          "startLine": 409,
+          "endLine": 414,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "CircuitBreakerStateMachine.tryAcquirePermission delegates to the active CircuitBreakerState; when a call throws, onError invokes handleThrowable, which filters recorded/ignored exceptions, calls CircuitBreakerMetrics.onError to check failure/slow-call thresholds, triggers stateTransition/transitionToOpenState if exceeded, and emits CircuitBreakerOnErrorEvent and state-transition events.",
+      "expectedCitations": [
+        "CircuitBreakerStateMachine.java",
+        "CircuitBreakerMetrics.java"
+      ]
+    },
+    {
+      "queryId": "S15",
+      "query": "Trace how SemaphoreBulkhead and FixedThreadPoolBulkhead enforce concurrency limits and publish bulkhead events",
+      "category": "Multi-class execution flows",
+      "repositoryId": "resilience4j",
+      "sourceRevision": "2671d78c7b9852f9947199a932b26e050c0c6d65",
+      "expectedIntent": "WORKFLOW",
+      "relevantChunks": [
+        {
+          "filePath": "resilience4j-bulkhead/src/main/java/io/github/resilience4j/bulkhead/internal/SemaphoreBulkhead.java",
+          "owner": "io.github.resilience4j.bulkhead.internal.SemaphoreBulkhead",
+          "symbol": "tryAcquirePermission",
+          "chunkType": "METHOD",
+          "signature": "tryAcquirePermission()",
+          "evidenceForm": "BODY",
+          "startLine": 156,
+          "endLine": 166,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-bulkhead/src/main/java/io/github/resilience4j/bulkhead/internal/SemaphoreBulkhead.java",
+          "owner": "io.github.resilience4j.bulkhead.internal.SemaphoreBulkhead",
+          "symbol": "acquirePermission",
+          "chunkType": "METHOD",
+          "signature": "acquirePermission()",
+          "evidenceForm": "BODY",
+          "startLine": 171,
+          "endLine": 181,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-bulkhead/src/main/java/io/github/resilience4j/bulkhead/internal/SemaphoreBulkhead.java",
+          "owner": "io.github.resilience4j.bulkhead.internal.SemaphoreBulkhead",
+          "symbol": "onComplete",
+          "chunkType": "METHOD",
+          "signature": "onComplete()",
+          "evidenceForm": "BODY",
+          "startLine": 239,
+          "endLine": 244,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-bulkhead/src/main/java/io/github/resilience4j/bulkhead/internal/FixedThreadPoolBulkhead.java",
+          "owner": "io.github.resilience4j.bulkhead.internal.FixedThreadPoolBulkhead",
+          "symbol": "submit",
+          "chunkType": "METHOD",
+          "signature": "submit(Callable)",
+          "evidenceForm": "BODY",
+          "startLine": 141,
+          "endLine": 167,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-bulkhead/src/main/java/io/github/resilience4j/bulkhead/BulkheadFullException.java",
+          "owner": "io.github.resilience4j.bulkhead.BulkheadFullException",
+          "symbol": "BulkheadFullException",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 24,
+          "endLine": 77,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-bulkhead/src/main/java/io/github/resilience4j/bulkhead/internal/SemaphoreBulkhead.java",
+          "owner": "io.github.resilience4j.bulkhead.internal.SemaphoreBulkhead",
+          "symbol": "publishBulkheadEvent",
+          "chunkType": "METHOD",
+          "signature": "publishBulkheadEvent(java.util.function.Supplier)",
+          "evidenceForm": "BODY",
+          "startLine": 390,
+          "endLine": 394,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "SemaphoreBulkhead enforces concurrency via Semaphore permits in tryAcquirePermission and acquirePermission (throwing BulkheadFullException when exhausted and releasing on onComplete), whereas FixedThreadPoolBulkhead.submit enqueues tasks onto a bounded executor pool; both emit events through BulkheadEventProcessor.",
+      "expectedCitations": [
+        "SemaphoreBulkhead.java",
+        "FixedThreadPoolBulkhead.java",
+        "BulkheadFullException.java"
+      ]
+    },
+    {
+      "queryId": "S16",
+      "query": "Trace synchronous and CompletionStage retry execution across Retry, RetryImpl.ContextImpl, and RetryImpl.AsyncContextImpl",
+      "category": "Multi-class execution flows",
+      "repositoryId": "resilience4j",
+      "sourceRevision": "2671d78c7b9852f9947199a932b26e050c0c6d65",
+      "expectedIntent": "WORKFLOW",
+      "relevantChunks": [
+        {
+          "filePath": "resilience4j-retry/src/main/java/io/github/resilience4j/retry/Retry.java",
+          "owner": "io.github.resilience4j.retry.Retry",
+          "symbol": "decorateCheckedSupplier",
+          "chunkType": "METHOD",
+          "signature": "decorateCheckedSupplier(io.github.resilience4j.retry.Retry,io.github.resilience4j.core.functions.CheckedSupplier)",
+          "evidenceForm": "BODY",
+          "startLine": 146,
+          "endLine": 163,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-retry/src/main/java/io/github/resilience4j/retry/internal/RetryImpl.java",
+          "owner": "io.github.resilience4j.retry.internal.RetryImpl.ContextImpl",
+          "symbol": "ContextImpl",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 147,
+          "endLine": 309,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-retry/src/main/java/io/github/resilience4j/retry/internal/RetryImpl.java",
+          "owner": "io.github.resilience4j.retry.internal.RetryImpl.ContextImpl",
+          "symbol": "onError",
+          "chunkType": "METHOD",
+          "signature": "onError(java.lang.Exception)",
+          "evidenceForm": "BODY",
+          "startLine": 205,
+          "endLine": 216,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-retry/src/main/java/io/github/resilience4j/retry/internal/RetryImpl.java",
+          "owner": "io.github.resilience4j.retry.internal.RetryImpl.ContextImpl",
+          "symbol": "onResult",
+          "chunkType": "METHOD",
+          "signature": "onResult(java.lang.Object)",
+          "evidenceForm": "BODY",
+          "startLine": 186,
+          "endLine": 203,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-retry/src/main/java/io/github/resilience4j/retry/internal/RetryImpl.java",
+          "owner": "io.github.resilience4j.retry.internal.RetryImpl.ContextImpl",
+          "symbol": "waitIntervalAfterException",
+          "chunkType": "METHOD",
+          "signature": "waitIntervalAfterException(int,io.github.resilience4j.core.functions.Either)",
+          "evidenceForm": "BODY",
+          "startLine": 257,
+          "endLine": 275,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-retry/src/main/java/io/github/resilience4j/retry/internal/RetryImpl.java",
+          "owner": "io.github.resilience4j.retry.internal.RetryImpl.AsyncContextImpl",
+          "symbol": "onError",
+          "chunkType": "METHOD",
+          "signature": "onError(java.lang.Throwable)",
+          "evidenceForm": "BODY",
+          "startLine": 345,
+          "endLine": 357,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-retry/src/main/java/io/github/resilience4j/retry/internal/RetryImpl.java",
+          "owner": "io.github.resilience4j.retry.internal.RetryImpl.AsyncContextImpl",
+          "symbol": "onResult",
+          "chunkType": "METHOD",
+          "signature": "onResult(java.lang.Object)",
+          "evidenceForm": "BODY",
+          "startLine": 388,
+          "endLine": 406,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "Retry.decorateCheckedSupplier obtains a synchronous Context and loops calling onResult and onError in RetryImpl.ContextImpl, which evaluates predicates and sleeps via waitIntervalAfterException; async CompletionStage retries use RetryImpl.AsyncContextImpl to reschedule attempts via ScheduledExecutorService.",
+      "expectedCitations": [
+        "Retry.java",
+        "RetryImpl.java"
+      ]
+    },
+    {
+      "queryId": "S17",
+      "query": "Trace how AtomicRateLimiter reserves permits, refreshes cycles in calculateNextState, and blocks when necessary",
+      "category": "Multi-class execution flows",
+      "repositoryId": "resilience4j",
+      "sourceRevision": "2671d78c7b9852f9947199a932b26e050c0c6d65",
+      "expectedIntent": "WORKFLOW",
+      "relevantChunks": [
+        {
+          "filePath": "resilience4j-ratelimiter/src/main/java/io/github/resilience4j/ratelimiter/internal/AtomicRateLimiter.java",
+          "owner": "io.github.resilience4j.ratelimiter.internal.AtomicRateLimiter",
+          "symbol": "acquirePermission",
+          "chunkType": "METHOD",
+          "signature": "acquirePermission(int)",
+          "evidenceForm": "BODY",
+          "startLine": 127,
+          "endLine": 134,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-ratelimiter/src/main/java/io/github/resilience4j/ratelimiter/internal/AtomicRateLimiter.java",
+          "owner": "io.github.resilience4j.ratelimiter.internal.AtomicRateLimiter",
+          "symbol": "reservePermission",
+          "chunkType": "METHOD",
+          "signature": "reservePermission(int)",
+          "evidenceForm": "BODY",
+          "startLine": 139,
+          "endLine": 158,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-ratelimiter/src/main/java/io/github/resilience4j/ratelimiter/internal/AtomicRateLimiter.java",
+          "owner": "io.github.resilience4j.ratelimiter.internal.AtomicRateLimiter",
+          "symbol": "calculateNextState",
+          "chunkType": "METHOD",
+          "signature": "calculateNextState(int,long,io.github.resilience4j.ratelimiter.internal.AtomicRateLimiter.State)",
+          "evidenceForm": "BODY",
+          "startLine": 227,
+          "endLine": 251,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-ratelimiter/src/main/java/io/github/resilience4j/ratelimiter/internal/AtomicRateLimiter.java",
+          "owner": "io.github.resilience4j.ratelimiter.internal.AtomicRateLimiter.State",
+          "symbol": "State",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 441,
+          "endLine": 457,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-ratelimiter/src/main/java/io/github/resilience4j/ratelimiter/internal/AtomicRateLimiter.java",
+          "owner": "io.github.resilience4j.ratelimiter.internal.AtomicRateLimiter",
+          "symbol": "waitForPermissionIfNecessary",
+          "chunkType": "METHOD",
+          "signature": "waitForPermissionIfNecessary(long,long)",
+          "evidenceForm": "BODY",
+          "startLine": 321,
+          "endLine": 334,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-ratelimiter/src/main/java/io/github/resilience4j/ratelimiter/internal/RateLimiterEventProcessor.java",
+          "owner": "io.github.resilience4j.ratelimiter.internal.RateLimiterEventProcessor",
+          "symbol": "RateLimiterEventProcessor",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 28,
+          "endLine": 50,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "AtomicRateLimiter.reservePermission atomically updates the immutable State reference using calculateNextState to refresh elapsed limit-for-period cycles and compute wait nanos; acquirePermission then sleeps via waitForPermissionIfNecessary if needed and publishes RateLimiter events.",
+      "expectedCitations": [
+        "AtomicRateLimiter.java",
+        "RateLimiterEventProcessor.java"
+      ]
+    },
+    {
+      "queryId": "S18",
+      "query": "Trace how TimeLimiterImpl schedules timeouts and handles completion or cancellation for Future and CompletionStage suppliers",
+      "category": "Multi-class execution flows",
+      "repositoryId": "resilience4j",
+      "sourceRevision": "2671d78c7b9852f9947199a932b26e050c0c6d65",
+      "expectedIntent": "WORKFLOW",
+      "relevantChunks": [
+        {
+          "filePath": "resilience4j-timelimiter/src/main/java/io/github/resilience4j/timelimiter/internal/TimeLimiterImpl.java",
+          "owner": "io.github.resilience4j.timelimiter.internal.TimeLimiterImpl",
+          "symbol": "decorateFutureSupplier",
+          "chunkType": "METHOD",
+          "signature": "decorateFutureSupplier(java.util.function.Supplier)",
+          "evidenceForm": "BODY",
+          "startLine": 41,
+          "endLine": 70,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-timelimiter/src/main/java/io/github/resilience4j/timelimiter/internal/TimeLimiterImpl.java",
+          "owner": "io.github.resilience4j.timelimiter.internal.TimeLimiterImpl",
+          "symbol": "decorateCompletionStage",
+          "chunkType": "METHOD",
+          "signature": "decorateCompletionStage(ScheduledExecutorService,java.util.function.Supplier)",
+          "evidenceForm": "BODY",
+          "startLine": 72,
+          "endLine": 110,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-timelimiter/src/main/java/io/github/resilience4j/timelimiter/internal/TimeLimiterImpl.java",
+          "owner": "io.github.resilience4j.timelimiter.internal.TimeLimiterImpl.Timeout",
+          "symbol": "Timeout",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 175,
+          "endLine": 189,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-timelimiter/src/main/java/io/github/resilience4j/timelimiter/internal/TimeLimiterImpl.java",
+          "owner": "io.github.resilience4j.timelimiter.internal.TimeLimiterImpl",
+          "symbol": "onSuccess",
+          "chunkType": "METHOD",
+          "signature": "onSuccess()",
+          "evidenceForm": "BODY",
+          "startLine": 132,
+          "endLine": 138,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-timelimiter/src/main/java/io/github/resilience4j/timelimiter/internal/TimeLimiterImpl.java",
+          "owner": "io.github.resilience4j.timelimiter.internal.TimeLimiterImpl",
+          "symbol": "onError",
+          "chunkType": "METHOD",
+          "signature": "onError(java.lang.Throwable)",
+          "evidenceForm": "BODY",
+          "startLine": 140,
+          "endLine": 147,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-timelimiter/src/main/java/io/github/resilience4j/timelimiter/internal/TimeLimiterEventProcessor.java",
+          "owner": "io.github.resilience4j.timelimiter.internal.TimeLimiterEventProcessor",
+          "symbol": "TimeLimiterEventProcessor",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 30,
+          "endLine": 58,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "TimeLimiterImpl.decorateFutureSupplier blocks with Future.get(timeout) and cancels on timeout, whereas decorateCompletionStage schedules a TimeLimiterImpl.Timeout task on a ScheduledExecutorService and cancels it in whenComplete before emitting TimeLimiterEvent via onSuccess or onError.",
+      "expectedCitations": [
+        "TimeLimiterImpl.java",
+        "TimeLimiterEventProcessor.java"
+      ]
+    },
+    {
+      "queryId": "S19",
+      "query": "Trace how Spring 6 CircuitBreakerAspect intercepts @CircuitBreaker methods and resolves and executes fallbacks",
+      "category": "Multi-class execution flows",
+      "repositoryId": "resilience4j",
+      "sourceRevision": "2671d78c7b9852f9947199a932b26e050c0c6d65",
+      "expectedIntent": "WORKFLOW",
+      "relevantChunks": [
+        {
+          "filePath": "resilience4j-spring6/src/main/java/io/github/resilience4j/spring6/circuitbreaker/configure/CircuitBreakerAspect.java",
+          "owner": "io.github.resilience4j.spring6.circuitbreaker.configure.CircuitBreakerAspect",
+          "symbol": "circuitBreakerAroundAdvice",
+          "chunkType": "METHOD",
+          "signature": "circuitBreakerAroundAdvice(org.aspectj.lang.ProceedingJoinPoint,io.github.resilience4j.circuitbreaker.annotation.CircuitBreaker)",
+          "evidenceForm": "BODY",
+          "startLine": 94,
+          "endLine": 111,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-spring6/src/main/java/io/github/resilience4j/spring6/circuitbreaker/configure/CircuitBreakerAspect.java",
+          "owner": "io.github.resilience4j.spring6.circuitbreaker.configure.CircuitBreakerAspect",
+          "symbol": "getOrCreateCircuitBreaker",
+          "chunkType": "METHOD",
+          "signature": "getOrCreateCircuitBreaker(java.lang.String,java.lang.String,java.lang.String)",
+          "evidenceForm": "BODY",
+          "startLine": 130,
+          "endLine": 144,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-spring6/src/main/java/io/github/resilience4j/spring6/circuitbreaker/configure/CircuitBreakerAspect.java",
+          "owner": "io.github.resilience4j.spring6.circuitbreaker.configure.CircuitBreakerAspect",
+          "symbol": "proceed",
+          "chunkType": "METHOD",
+          "signature": "proceed(org.aspectj.lang.ProceedingJoinPoint,java.lang.String,io.github.resilience4j.circuitbreaker.CircuitBreaker,java.lang.Class)",
+          "evidenceForm": "BODY",
+          "startLine": 113,
+          "endLine": 128,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-spring6/src/main/java/io/github/resilience4j/spring6/fallback/FallbackExecutor.java",
+          "owner": "io.github.resilience4j.spring6.fallback.FallbackExecutor",
+          "symbol": "execute",
+          "chunkType": "METHOD",
+          "signature": "execute(org.aspectj.lang.ProceedingJoinPoint,java.lang.reflect.Method,java.lang.String,io.github.resilience4j.core.functions.CheckedSupplier)",
+          "evidenceForm": "BODY",
+          "startLine": 42,
+          "endLine": 95,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-spring6/src/main/java/io/github/resilience4j/spring6/spelresolver/SpelResolver.java",
+          "owner": "io.github.resilience4j.spring6.spelresolver.SpelResolver",
+          "symbol": "resolve",
+          "chunkType": "METHOD",
+          "signature": "resolve(java.lang.reflect.Method,java.lang.Object[],java.lang.String)",
+          "evidenceForm": "SIGNATURE",
+          "startLine": 21,
+          "endLine": 21,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-spring6/src/main/java/io/github/resilience4j/spring6/fallback/FallbackMethod.java",
+          "owner": "io.github.resilience4j.spring6.fallback.FallbackMethod",
+          "symbol": "create",
+          "chunkType": "METHOD",
+          "signature": "create(java.lang.String,java.lang.reflect.Method,java.lang.Object[],java.lang.Object,java.lang.Object)",
+          "evidenceForm": "BODY",
+          "startLine": 84,
+          "endLine": 102,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-spring6/src/main/java/io/github/resilience4j/spring6/fallback/FallbackDecorators.java",
+          "owner": "io.github.resilience4j.spring6.fallback.FallbackDecorators",
+          "symbol": "decorate",
+          "chunkType": "METHOD",
+          "signature": "decorate(io.github.resilience4j.spring6.fallback.FallbackMethod,io.github.resilience4j.core.functions.CheckedSupplier)",
+          "evidenceForm": "BODY",
+          "startLine": 42,
+          "endLine": 46,
+          "relevance": 3,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "CircuitBreakerAspect.circuitBreakerAroundAdvice locates the @CircuitBreaker instance via getOrCreateCircuitBreaker, evaluates SpEL backend/fallback expressions, delegates through FallbackExecutor.execute to resolve the FallbackMethod via SpelResolver, and wraps the primary CheckedSupplier with FallbackDecorators.decorate.",
+      "expectedCitations": [
+        "CircuitBreakerAspect.java",
+        "FallbackExecutor.java",
+        "SpelResolver.java",
+        "FallbackMethod.java",
+        "FallbackDecorators.java"
+      ]
+    },
+    {
+      "queryId": "S20",
+      "query": "Trace how creating a CircuitBreaker in AbstractRegistry emits EntryAddedEvent to trigger Micrometer metric registration",
+      "category": "Multi-class execution flows",
+      "repositoryId": "resilience4j",
+      "sourceRevision": "2671d78c7b9852f9947199a932b26e050c0c6d65",
+      "expectedIntent": "WORKFLOW",
+      "relevantChunks": [
+        {
+          "filePath": "resilience4j-core/src/main/java/io/github/resilience4j/core/registry/AbstractRegistry.java",
+          "owner": "io.github.resilience4j.core.registry.AbstractRegistry",
+          "symbol": "computeIfAbsent",
+          "chunkType": "METHOD",
+          "signature": "computeIfAbsent(java.lang.String,java.util.function.Supplier)",
+          "evidenceForm": "BODY",
+          "startLine": 100,
+          "endLine": 106,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-circuitbreaker/src/main/java/io/github/resilience4j/circuitbreaker/internal/InMemoryCircuitBreakerRegistry.java",
+          "owner": "io.github.resilience4j.circuitbreaker.internal.InMemoryCircuitBreakerRegistry",
+          "symbol": "InMemoryCircuitBreakerRegistry",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 39,
+          "endLine": 191,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-core/src/main/java/io/github/resilience4j/core/registry/AbstractRegistry.java",
+          "owner": "io.github.resilience4j.core.registry.AbstractRegistry.RegistryEventProcessor",
+          "symbol": "RegistryEventProcessor",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 180,
+          "endLine": 219,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-micrometer/src/main/java/io/github/resilience4j/micrometer/tagged/TaggedCircuitBreakerMetrics.java",
+          "owner": "io.github.resilience4j.micrometer.tagged.TaggedCircuitBreakerMetrics",
+          "symbol": "bindTo",
+          "chunkType": "METHOD",
+          "signature": "bindTo(io.micrometer.core.instrument.MeterRegistry)",
+          "evidenceForm": "BODY",
+          "startLine": 63,
+          "endLine": 76,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-core/src/main/java/io/github/resilience4j/core/metrics/MetricsPublisher.java",
+          "owner": "io.github.resilience4j.core.metrics.MetricsPublisher",
+          "symbol": "onEntryAddedEvent",
+          "chunkType": "METHOD",
+          "signature": "onEntryAddedEvent(io.github.resilience4j.core.registry.EntryAddedEvent)",
+          "evidenceForm": "BODY",
+          "startLine": 30,
+          "endLine": 33,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-micrometer/src/main/java/io/github/resilience4j/micrometer/tagged/AbstractCircuitBreakerMetrics.java",
+          "owner": "io.github.resilience4j.micrometer.tagged.AbstractCircuitBreakerMetrics",
+          "symbol": "registerMetrics",
+          "chunkType": "METHOD",
+          "signature": "registerMetrics(MeterRegistry,io.github.resilience4j.circuitbreaker.CircuitBreaker,java.util.List)",
+          "evidenceForm": "BODY",
+          "startLine": 47,
+          "endLine": 146,
+          "relevance": 3,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "When InMemoryCircuitBreakerRegistry invokes AbstractRegistry.computeIfAbsent to create a new instance, the RegistryEventProcessor publishes EntryAddedEvent. TaggedCircuitBreakerMetrics.bindTo listens on Registry.getEventPublisher() and routes through MetricsPublisher.onEntryAddedEvent to AbstractCircuitBreakerMetrics.registerMetrics.",
+      "expectedCitations": [
+        "AbstractRegistry.java",
+        "InMemoryCircuitBreakerRegistry.java",
+        "TaggedCircuitBreakerMetrics.java",
+        "MetricsPublisher.java",
+        "AbstractCircuitBreakerMetrics.java"
+      ]
+    },
+    {
+      "queryId": "S21",
+      "query": "Trace the Reactor CircuitBreaker execution flow from CircuitBreakerOperator through MonoCircuitBreaker and CircuitBreakerSubscriber",
+      "category": "Multi-class execution flows",
+      "repositoryId": "resilience4j",
+      "sourceRevision": "2671d78c7b9852f9947199a932b26e050c0c6d65",
+      "expectedIntent": "WORKFLOW",
+      "relevantChunks": [
+        {
+          "filePath": "resilience4j-reactor/src/main/java/io/github/resilience4j/reactor/circuitbreaker/operator/CircuitBreakerOperator.java",
+          "owner": "io.github.resilience4j.reactor.circuitbreaker.operator.CircuitBreakerOperator",
+          "symbol": "CircuitBreakerOperator",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 34,
+          "endLine": 63,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-reactor/src/main/java/io/github/resilience4j/reactor/circuitbreaker/operator/MonoCircuitBreaker.java",
+          "owner": "io.github.resilience4j.reactor.circuitbreaker.operator.MonoCircuitBreaker",
+          "symbol": "subscribe",
+          "chunkType": "METHOD",
+          "signature": "subscribe(reactor.core.CoreSubscriber)",
+          "evidenceForm": "BODY",
+          "startLine": 35,
+          "endLine": 42,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-reactor/src/main/java/io/github/resilience4j/reactor/circuitbreaker/operator/FluxCircuitBreaker.java",
+          "owner": "io.github.resilience4j.reactor.circuitbreaker.operator.FluxCircuitBreaker",
+          "symbol": "subscribe",
+          "chunkType": "METHOD",
+          "signature": "subscribe(reactor.core.CoreSubscriber)",
+          "evidenceForm": "BODY",
+          "startLine": 35,
+          "endLine": 42,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-reactor/src/main/java/io/github/resilience4j/reactor/circuitbreaker/operator/CircuitBreakerSubscriber.java",
+          "owner": "io.github.resilience4j.reactor.circuitbreaker.operator.CircuitBreakerSubscriber",
+          "symbol": "CircuitBreakerSubscriber",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 32,
+          "endLine": 88,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-reactor/src/main/java/io/github/resilience4j/reactor/circuitbreaker/operator/CircuitBreakerSubscriber.java",
+          "owner": "io.github.resilience4j.reactor.circuitbreaker.operator.CircuitBreakerSubscriber",
+          "symbol": "hookOnNext",
+          "chunkType": "METHOD",
+          "signature": "hookOnNext(java.lang.Object)",
+          "evidenceForm": "BODY",
+          "startLine": 51,
+          "endLine": 61,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-reactor/src/main/java/io/github/resilience4j/reactor/circuitbreaker/operator/CircuitBreakerSubscriber.java",
+          "owner": "io.github.resilience4j.reactor.circuitbreaker.operator.CircuitBreakerSubscriber",
+          "symbol": "hookOnError",
+          "chunkType": "METHOD",
+          "signature": "hookOnError(java.lang.Throwable)",
+          "evidenceForm": "BODY",
+          "startLine": 83,
+          "endLine": 87,
+          "relevance": 3,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "CircuitBreakerOperator wraps Mono or Flux publishers in MonoCircuitBreaker or FluxCircuitBreaker. On subscribe, they call CircuitBreaker.tryAcquirePermission and attach CircuitBreakerSubscriber, whose hookOnNext, hookOnError, and hookOnCancel report success, error, or permission release back to the CircuitBreaker.",
+      "expectedCitations": [
+        "CircuitBreakerOperator.java",
+        "MonoCircuitBreaker.java",
+        "FluxCircuitBreaker.java",
+        "CircuitBreakerSubscriber.java"
+      ]
+    },
+    {
+      "queryId": "S22",
+      "query": "Trace how Resilience4jFeign and FeignDecorators decorate Feign client method calls in DecoratorInvocationHandler",
+      "category": "Multi-class execution flows",
+      "repositoryId": "resilience4j",
+      "sourceRevision": "2671d78c7b9852f9947199a932b26e050c0c6d65",
+      "expectedIntent": "WORKFLOW",
+      "relevantChunks": [
+        {
+          "filePath": "resilience4j-feign/src/main/java/io/github/resilience4j/feign/Resilience4jFeign.java",
+          "owner": "io.github.resilience4j.feign.Resilience4jFeign",
+          "symbol": "builder",
+          "chunkType": "METHOD",
+          "signature": "builder(io.github.resilience4j.feign.FeignDecorator)",
+          "evidenceForm": "BODY",
+          "startLine": 47,
+          "endLine": 52,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-feign/src/main/java/io/github/resilience4j/feign/FeignDecorators.java",
+          "owner": "io.github.resilience4j.feign.FeignDecorators",
+          "symbol": "FeignDecorators",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 58,
+          "endLine": 245,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-feign/src/main/java/io/github/resilience4j/feign/DecoratorInvocationHandler.java",
+          "owner": "io.github.resilience4j.feign.DecoratorInvocationHandler",
+          "symbol": "DecoratorInvocationHandler",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 35,
+          "endLine": 123,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-feign/src/main/java/io/github/resilience4j/feign/DecoratorInvocationHandler.java",
+          "owner": "io.github.resilience4j.feign.DecoratorInvocationHandler",
+          "symbol": "invoke",
+          "chunkType": "METHOD",
+          "signature": "invoke(java.lang.Object,java.lang.reflect.Method,java.lang.Object[])",
+          "evidenceForm": "BODY",
+          "startLine": 78,
+          "endLine": 96,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-feign/src/main/java/io/github/resilience4j/feign/FallbackDecorator.java",
+          "owner": "io.github.resilience4j.feign.FallbackDecorator",
+          "symbol": "decorate",
+          "chunkType": "METHOD",
+          "signature": "decorate(io.github.resilience4j.core.functions.CheckedFunction,java.lang.reflect.Method,feign.InvocationHandlerFactory.MethodHandler,feign.Target)",
+          "evidenceForm": "BODY",
+          "startLine": 66,
+          "endLine": 73,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-feign/src/main/java/io/github/resilience4j/feign/Resilience4jFeign.java",
+          "owner": "io.github.resilience4j.feign.Resilience4jFeign.Capability",
+          "symbol": "enrich",
+          "chunkType": "METHOD",
+          "signature": "enrich(feign.InvocationHandlerFactory)",
+          "evidenceForm": "BODY",
+          "startLine": 81,
+          "endLine": 84,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "Resilience4jFeign.builder and Capability.enrich install DecoratorInvocationHandler around Feign interface proxies; each method handler is pre-composed with FeignDecorators (Retry, RateLimiter, CircuitBreaker, Bulkhead, FallbackDecorator) and dispatched at call time in DecoratorInvocationHandler.invoke.",
+      "expectedCitations": [
+        "Resilience4jFeign.java",
+        "FeignDecorators.java",
+        "DecoratorInvocationHandler.java",
+        "FallbackDecorator.java"
+      ]
+    },
+    {
+      "queryId": "S23",
+      "query": "Explain the event publishing and bounded circular consumer architecture connecting EventPublisher, EventProcessor, and EventConsumerRegistry",
+      "category": "Architectural and subsystem design",
+      "repositoryId": "resilience4j",
+      "sourceRevision": "2671d78c7b9852f9947199a932b26e050c0c6d65",
+      "expectedIntent": "ARCHITECTURE",
+      "relevantChunks": [
+        {
+          "filePath": "resilience4j-core/src/main/java/io/github/resilience4j/core/EventPublisher.java",
+          "owner": "io.github.resilience4j.core.EventPublisher",
+          "symbol": "EventPublisher",
+          "chunkType": "INTERFACE",
+          "evidenceForm": "DECLARATION",
+          "startLine": 22,
+          "endLine": 31,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-core/src/main/java/io/github/resilience4j/core/EventProcessor.java",
+          "owner": "io.github.resilience4j.core.EventProcessor",
+          "symbol": "EventProcessor",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 26,
+          "endLine": 87,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-core/src/main/java/io/github/resilience4j/core/EventConsumer.java",
+          "owner": "io.github.resilience4j.core.EventConsumer",
+          "symbol": "EventConsumer",
+          "chunkType": "INTERFACE",
+          "evidenceForm": "DECLARATION",
+          "startLine": 21,
+          "endLine": 25,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-consumer/src/main/java/io/github/resilience4j/consumer/EventConsumerRegistry.java",
+          "owner": "io.github.resilience4j.consumer.EventConsumerRegistry",
+          "symbol": "EventConsumerRegistry",
+          "chunkType": "INTERFACE",
+          "evidenceForm": "DECLARATION",
+          "startLine": 23,
+          "endLine": 57,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-consumer/src/main/java/io/github/resilience4j/consumer/DefaultEventConsumerRegistry.java",
+          "owner": "io.github.resilience4j.consumer.DefaultEventConsumerRegistry",
+          "symbol": "DefaultEventConsumerRegistry",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 22,
+          "endLine": 57,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-consumer/src/main/java/io/github/resilience4j/consumer/CircularEventConsumer.java",
+          "owner": "io.github.resilience4j.consumer.CircularEventConsumer",
+          "symbol": "CircularEventConsumer",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 31,
+          "endLine": 67,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-core/src/main/java/io/github/resilience4j/core/registry/RegistryEventConsumer.java",
+          "owner": "io.github.resilience4j.core.registry.RegistryEventConsumer",
+          "symbol": "RegistryEventConsumer",
+          "chunkType": "INTERFACE",
+          "evidenceForm": "DECLARATION",
+          "startLine": 22,
+          "endLine": 29,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "Resilience primitives expose EventPublisher interfaces backed by EventProcessor implementations that dispatch typed events to registered EventConsumers only when hasConsumers() is true. In monitoring integrations, DefaultEventConsumerRegistry (implementing EventConsumerRegistry) stores fixed-capacity CircularEventConsumer ring buffers per instance.",
+      "expectedCitations": [
+        "EventPublisher.java",
+        "EventProcessor.java",
+        "EventConsumer.java",
+        "EventConsumerRegistry.java",
+        "DefaultEventConsumerRegistry.java",
+        "CircularEventConsumer.java"
+      ]
+    },
+    {
+      "queryId": "S24",
+      "query": "Explain the core Registry, RegistryStore, CommonProperties, and ConfigUtils configuration and customizer architecture",
+      "category": "Architectural and subsystem design",
+      "repositoryId": "resilience4j",
+      "sourceRevision": "2671d78c7b9852f9947199a932b26e050c0c6d65",
+      "expectedIntent": "ARCHITECTURE",
+      "relevantChunks": [
+        {
+          "filePath": "resilience4j-core/src/main/java/io/github/resilience4j/core/Registry.java",
+          "owner": "io.github.resilience4j.core.Registry",
+          "symbol": "Registry",
+          "chunkType": "INTERFACE",
+          "evidenceForm": "DECLARATION",
+          "startLine": 32,
+          "endLine": 110,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-core/src/main/java/io/github/resilience4j/core/registry/AbstractRegistry.java",
+          "owner": "io.github.resilience4j.core.registry.AbstractRegistry",
+          "symbol": "AbstractRegistry",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 33,
+          "endLine": 221,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-core/src/main/java/io/github/resilience4j/core/RegistryStore.java",
+          "owner": "io.github.resilience4j.core.RegistryStore",
+          "symbol": "RegistryStore",
+          "chunkType": "INTERFACE",
+          "evidenceForm": "DECLARATION",
+          "startLine": 25,
+          "endLine": 40,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-core/src/main/java/io/github/resilience4j/core/registry/InMemoryRegistryStore.java",
+          "owner": "io.github.resilience4j.core.registry.InMemoryRegistryStore",
+          "symbol": "InMemoryRegistryStore",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 32,
+          "endLine": 155,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-framework-common/src/main/java/io/github/resilience4j/common/CommonProperties.java",
+          "owner": "io.github.resilience4j.common.CommonProperties",
+          "symbol": "CommonProperties",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 24,
+          "endLine": 46,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-framework-common/src/main/java/io/github/resilience4j/common/utils/ConfigUtils.java",
+          "owner": "io.github.resilience4j.common.utils.ConfigUtils",
+          "symbol": "ConfigUtils",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 29,
+          "endLine": 176,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-framework-common/src/main/java/io/github/resilience4j/common/CompositeCustomizer.java",
+          "owner": "io.github.resilience4j.common.CompositeCustomizer",
+          "symbol": "CompositeCustomizer",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 28,
+          "endLine": 62,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-framework-common/src/main/java/io/github/resilience4j/common/CustomizerWithName.java",
+          "owner": "io.github.resilience4j.common.CustomizerWithName",
+          "symbol": "CustomizerWithName",
+          "chunkType": "INTERFACE",
+          "evidenceForm": "DECLARATION",
+          "startLine": 21,
+          "endLine": 27,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "AbstractRegistry manages named resilience instances via a pluggable RegistryStore (defaulting to InMemoryRegistryStore), named configuration maps, tags, and a RegistryEventProcessor. Framework configuration classes extend CommonProperties, merge base and instance overrides via ConfigUtils, and apply programmatic overrides through CompositeCustomizer and CustomizerWithName.",
+      "expectedCitations": [
+        "Registry.java",
+        "AbstractRegistry.java",
+        "RegistryStore.java",
+        "InMemoryRegistryStore.java",
+        "CommonProperties.java",
+        "ConfigUtils.java",
+        "CompositeCustomizer.java"
+      ]
+    },
+    {
+      "queryId": "S25",
+      "query": "Describe the sliding-window metrics and Snapshot aggregation subsystem used by CircuitBreaker",
+      "category": "Architectural and subsystem design",
+      "repositoryId": "resilience4j",
+      "sourceRevision": "2671d78c7b9852f9947199a932b26e050c0c6d65",
+      "expectedIntent": "ARCHITECTURE",
+      "relevantChunks": [
+        {
+          "filePath": "resilience4j-core/src/main/java/io/github/resilience4j/core/metrics/Metrics.java",
+          "owner": "io.github.resilience4j.core.metrics.Metrics",
+          "symbol": "Metrics",
+          "chunkType": "INTERFACE",
+          "evidenceForm": "DECLARATION",
+          "startLine": 23,
+          "endLine": 45,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-core/src/main/java/io/github/resilience4j/core/metrics/Snapshot.java",
+          "owner": "io.github.resilience4j.core.metrics.Snapshot",
+          "symbol": "Snapshot",
+          "chunkType": "INTERFACE",
+          "evidenceForm": "DECLARATION",
+          "startLine": 23,
+          "endLine": 94,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-core/src/main/java/io/github/resilience4j/core/metrics/SnapshotImpl.java",
+          "owner": "io.github.resilience4j.core.metrics.SnapshotImpl",
+          "symbol": "SnapshotImpl",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 24,
+          "endLine": 132,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-core/src/main/java/io/github/resilience4j/core/metrics/FixedSizeSlidingWindowMetrics.java",
+          "owner": "io.github.resilience4j.core.metrics.FixedSizeSlidingWindowMetrics",
+          "symbol": "FixedSizeSlidingWindowMetrics",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 40,
+          "endLine": 110,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-core/src/main/java/io/github/resilience4j/core/metrics/SlidingTimeWindowMetrics.java",
+          "owner": "io.github.resilience4j.core.metrics.SlidingTimeWindowMetrics",
+          "symbol": "SlidingTimeWindowMetrics",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 47,
+          "endLine": 144,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-core/src/main/java/io/github/resilience4j/core/metrics/LockFreeFixedSizeSlidingWindowMetrics.java",
+          "owner": "io.github.resilience4j.core.metrics.LockFreeFixedSizeSlidingWindowMetrics",
+          "symbol": "LockFreeFixedSizeSlidingWindowMetrics",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 60,
+          "endLine": 182,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-core/src/main/java/io/github/resilience4j/core/metrics/LockFreeSlidingTimeWindowMetrics.java",
+          "owner": "io.github.resilience4j.core.metrics.LockFreeSlidingTimeWindowMetrics",
+          "symbol": "LockFreeSlidingTimeWindowMetrics",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 46,
+          "endLine": 276,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-circuitbreaker/src/main/java/io/github/resilience4j/circuitbreaker/internal/CircuitBreakerMetrics.java",
+          "owner": "io.github.resilience4j.circuitbreaker.internal.CircuitBreakerMetrics",
+          "symbol": "CircuitBreakerMetrics",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 33,
+          "endLine": 280,
+          "relevance": 3,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "CircuitBreakerMetrics delegates outcome recording and rate aggregation to the Metrics abstraction, offering synchronized (FixedSizeSlidingWindowMetrics, SlidingTimeWindowMetrics) and lock-free (LockFreeFixedSizeSlidingWindowMetrics, LockFreeSlidingTimeWindowMetrics) count- and time-based windows that compute immutable Snapshot statistics via SnapshotImpl.",
+      "expectedCitations": [
+        "Metrics.java",
+        "Snapshot.java",
+        "SnapshotImpl.java",
+        "FixedSizeSlidingWindowMetrics.java",
+        "SlidingTimeWindowMetrics.java",
+        "LockFreeFixedSizeSlidingWindowMetrics.java",
+        "LockFreeSlidingTimeWindowMetrics.java",
+        "CircuitBreakerMetrics.java"
+      ]
+    },
+    {
+      "queryId": "S26",
+      "query": "Explain the Spring 6 AOP aspect ordering and fallback decoration subsystem across CircuitBreakerAspect, RetryAspect, and BulkheadAspect",
+      "category": "Architectural and subsystem design",
+      "repositoryId": "resilience4j",
+      "sourceRevision": "2671d78c7b9852f9947199a932b26e050c0c6d65",
+      "expectedIntent": "ARCHITECTURE",
+      "relevantChunks": [
+        {
+          "filePath": "resilience4j-spring6/src/main/java/io/github/resilience4j/spring6/circuitbreaker/configure/CircuitBreakerAspect.java",
+          "owner": "io.github.resilience4j.spring6.circuitbreaker.configure.CircuitBreakerAspect",
+          "symbol": "CircuitBreakerAspect",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 66,
+          "endLine": 188,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-spring6/src/main/java/io/github/resilience4j/spring6/retry/configure/RetryAspect.java",
+          "owner": "io.github.resilience4j.spring6.retry.configure.RetryAspect",
+          "symbol": "RetryAspect",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 64,
+          "endLine": 219,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-spring6/src/main/java/io/github/resilience4j/spring6/bulkhead/configure/BulkheadAspect.java",
+          "owner": "io.github.resilience4j.spring6.bulkhead.configure.BulkheadAspect",
+          "symbol": "BulkheadAspect",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 72,
+          "endLine": 285,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-spring6/src/main/java/io/github/resilience4j/spring6/fallback/FallbackExecutor.java",
+          "owner": "io.github.resilience4j.spring6.fallback.FallbackExecutor",
+          "symbol": "FallbackExecutor",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 17,
+          "endLine": 96,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-spring6/src/main/java/io/github/resilience4j/spring6/fallback/FallbackDecorators.java",
+          "owner": "io.github.resilience4j.spring6.fallback.FallbackDecorators",
+          "symbol": "FallbackDecorators",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 25,
+          "endLine": 57,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-spring6/src/main/java/io/github/resilience4j/spring6/fallback/FallbackDecorator.java",
+          "owner": "io.github.resilience4j.spring6.fallback.FallbackDecorator",
+          "symbol": "FallbackDecorator",
+          "chunkType": "INTERFACE",
+          "evidenceForm": "DECLARATION",
+          "startLine": 23,
+          "endLine": 34,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-spring6/src/main/java/io/github/resilience4j/spring6/spelresolver/SpelResolver.java",
+          "owner": "io.github.resilience4j.spring6.spelresolver.SpelResolver",
+          "symbol": "SpelResolver",
+          "chunkType": "INTERFACE",
+          "evidenceForm": "DECLARATION",
+          "startLine": 20,
+          "endLine": 22,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "Spring 6 aspects (CircuitBreakerAspect, RetryAspect, BulkheadAspect) implement Ordered advice around resilience annotations, resolve SpEL backend and fallback names via SpelResolver, and share FallbackExecutor plus FallbackDecorators to dispatch sync, CompletionStage, Reactor, and RxJava fallbacks consistently.",
+      "expectedCitations": [
+        "CircuitBreakerAspect.java",
+        "RetryAspect.java",
+        "BulkheadAspect.java",
+        "FallbackExecutor.java",
+        "FallbackDecorators.java",
+        "FallbackDecorator.java",
+        "SpelResolver.java"
+      ]
+    },
+    {
+      "queryId": "S27",
+      "query": "Describe the Micrometer and Dropwizard metrics integration architecture for resilience registries and instances",
+      "category": "Architectural and subsystem design",
+      "repositoryId": "resilience4j",
+      "sourceRevision": "2671d78c7b9852f9947199a932b26e050c0c6d65",
+      "expectedIntent": "ARCHITECTURE",
+      "relevantChunks": [
+        {
+          "filePath": "resilience4j-micrometer/src/main/java/io/github/resilience4j/micrometer/tagged/AbstractMetrics.java",
+          "owner": "io.github.resilience4j.micrometer.tagged.AbstractMetrics",
+          "symbol": "AbstractMetrics",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 29,
+          "endLine": 51,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-micrometer/src/main/java/io/github/resilience4j/micrometer/tagged/AbstractCircuitBreakerMetrics.java",
+          "owner": "io.github.resilience4j.micrometer.tagged.AbstractCircuitBreakerMetrics",
+          "symbol": "AbstractCircuitBreakerMetrics",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 28,
+          "endLine": 148,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-micrometer/src/main/java/io/github/resilience4j/micrometer/tagged/TaggedCircuitBreakerMetrics.java",
+          "owner": "io.github.resilience4j.micrometer.tagged.TaggedCircuitBreakerMetrics",
+          "symbol": "TaggedCircuitBreakerMetrics",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 29,
+          "endLine": 78,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-micrometer/src/main/java/io/github/resilience4j/micrometer/tagged/TaggedCircuitBreakerMetricsPublisher.java",
+          "owner": "io.github.resilience4j.micrometer.tagged.TaggedCircuitBreakerMetricsPublisher",
+          "symbol": "TaggedCircuitBreakerMetricsPublisher",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 25,
+          "endLine": 49,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-core/src/main/java/io/github/resilience4j/core/metrics/MetricsPublisher.java",
+          "owner": "io.github.resilience4j.core.metrics.MetricsPublisher",
+          "symbol": "MetricsPublisher",
+          "chunkType": "INTERFACE",
+          "evidenceForm": "DECLARATION",
+          "startLine": 24,
+          "endLine": 46,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-metrics/src/main/java/io/github/resilience4j/metrics/CircuitBreakerMetrics.java",
+          "owner": "io.github.resilience4j.metrics.CircuitBreakerMetrics",
+          "symbol": "CircuitBreakerMetrics",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 38,
+          "endLine": 165,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-metrics/src/main/java/io/github/resilience4j/metrics/RetryMetrics.java",
+          "owner": "io.github.resilience4j.metrics.RetryMetrics",
+          "symbol": "RetryMetrics",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 20,
+          "endLine": 82,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "Micrometer MeterBinders such as TaggedCircuitBreakerMetrics extend AbstractCircuitBreakerMetrics and AbstractMetrics, subscribing via MetricsPublisher to dynamic Registry EntryAdded/Removed/Replaced events, while TaggedCircuitBreakerMetricsPublisher integrates Spring/Micrometer publishing and resilience4j-metrics exposes Dropwizard MetricSet adapters (CircuitBreakerMetrics, RetryMetrics).",
+      "expectedCitations": [
+        "AbstractMetrics.java",
+        "AbstractCircuitBreakerMetrics.java",
+        "TaggedCircuitBreakerMetrics.java",
+        "TaggedCircuitBreakerMetricsPublisher.java",
+        "MetricsPublisher.java",
+        "CircuitBreakerMetrics.java",
+        "RetryMetrics.java"
+      ]
+    },
+    {
+      "queryId": "S28",
+      "query": "Explain the ContextPropagator and context-aware thread-pool executor design used for asynchronous resilience execution",
+      "category": "Architectural and subsystem design",
+      "repositoryId": "resilience4j",
+      "sourceRevision": "2671d78c7b9852f9947199a932b26e050c0c6d65",
+      "expectedIntent": "ARCHITECTURE",
+      "relevantChunks": [
+        {
+          "filePath": "resilience4j-core/src/main/java/io/github/resilience4j/core/ContextPropagator.java",
+          "owner": "io.github.resilience4j.core.ContextPropagator",
+          "symbol": "ContextPropagator",
+          "chunkType": "INTERFACE",
+          "evidenceForm": "DECLARATION",
+          "startLine": 42,
+          "endLine": 258,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-core/src/main/java/io/github/resilience4j/core/ContextAwareScheduledThreadPoolExecutor.java",
+          "owner": "io.github.resilience4j.core.ContextAwareScheduledThreadPoolExecutor",
+          "symbol": "ContextAwareScheduledThreadPoolExecutor",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 32,
+          "endLine": 138,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-core/src/main/java/io/github/resilience4j/core/NamingThreadFactory.java",
+          "owner": "io.github.resilience4j.core.NamingThreadFactory",
+          "symbol": "NamingThreadFactory",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 30,
+          "endLine": 73,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-bulkhead/src/main/java/io/github/resilience4j/bulkhead/ThreadPoolBulkhead.java",
+          "owner": "io.github.resilience4j.bulkhead.ThreadPoolBulkhead",
+          "symbol": "ThreadPoolBulkhead",
+          "chunkType": "INTERFACE",
+          "evidenceForm": "DECLARATION",
+          "startLine": 36,
+          "endLine": 340,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-bulkhead/src/main/java/io/github/resilience4j/bulkhead/ThreadPoolBulkheadConfig.java",
+          "owner": "io.github.resilience4j.bulkhead.ThreadPoolBulkheadConfig",
+          "symbol": "ThreadPoolBulkheadConfig",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 41,
+          "endLine": 281,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-bulkhead/src/main/java/io/github/resilience4j/bulkhead/internal/FixedThreadPoolBulkhead.java",
+          "owner": "io.github.resilience4j.bulkhead.internal.FixedThreadPoolBulkhead",
+          "symbol": "FixedThreadPoolBulkhead",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 49,
+          "endLine": 345,
+          "relevance": 3,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "ContextPropagator abstracts ThreadLocal/MDC capture (retrieve, copy, clear) and decorates Supplier/Callable/Runnable tasks; ContextAwareScheduledThreadPoolExecutor applies registered ContextPropagators to scheduled async tasks, NamingThreadFactory names worker threads, and FixedThreadPoolBulkhead/ThreadPoolBulkheadConfig apply ContextPropagators across pooled bulkhead workers.",
+      "expectedCitations": [
+        "ContextPropagator.java",
+        "ContextAwareScheduledThreadPoolExecutor.java",
+        "NamingThreadFactory.java",
+        "ThreadPoolBulkhead.java",
+        "ThreadPoolBulkheadConfig.java",
+        "FixedThreadPoolBulkhead.java"
+      ]
+    },
+    {
+      "queryId": "S29",
+      "query": "Describe the architecture of the resilience4j-hedge module for speculative secondary execution",
+      "category": "Architectural and subsystem design",
+      "repositoryId": "resilience4j",
+      "sourceRevision": "2671d78c7b9852f9947199a932b26e050c0c6d65",
+      "expectedIntent": "ARCHITECTURE",
+      "relevantChunks": [
+        {
+          "filePath": "resilience4j-hedge/src/main/java/io/github/resilience4j/hedge/Hedge.java",
+          "owner": "io.github.resilience4j.hedge.Hedge",
+          "symbol": "Hedge",
+          "chunkType": "INTERFACE",
+          "evidenceForm": "DECLARATION",
+          "startLine": 42,
+          "endLine": 247,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-hedge/src/main/java/io/github/resilience4j/hedge/HedgeConfig.java",
+          "owner": "io.github.resilience4j.hedge.HedgeConfig",
+          "symbol": "HedgeConfig",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 37,
+          "endLine": 243,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-hedge/src/main/java/io/github/resilience4j/hedge/internal/HedgeImpl.java",
+          "owner": "io.github.resilience4j.hedge.internal.HedgeImpl",
+          "symbol": "HedgeImpl",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 38,
+          "endLine": 247,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-hedge/src/main/java/io/github/resilience4j/hedge/HedgeRegistry.java",
+          "owner": "io.github.resilience4j.hedge.HedgeRegistry",
+          "symbol": "HedgeRegistry",
+          "chunkType": "INTERFACE",
+          "evidenceForm": "DECLARATION",
+          "startLine": 31,
+          "endLine": 151,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-hedge/src/main/java/io/github/resilience4j/hedge/internal/InMemoryHedgeRegistry.java",
+          "owner": "io.github.resilience4j.hedge.internal.InMemoryHedgeRegistry",
+          "symbol": "InMemoryHedgeRegistry",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 37,
+          "endLine": 153,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-hedge/src/main/java/io/github/resilience4j/hedge/internal/HedgeDurationSupplier.java",
+          "owner": "io.github.resilience4j.hedge.internal.HedgeDurationSupplier",
+          "symbol": "HedgeDurationSupplier",
+          "chunkType": "INTERFACE",
+          "evidenceForm": "DECLARATION",
+          "startLine": 30,
+          "endLine": 81,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-hedge/src/main/java/io/github/resilience4j/hedge/event/HedgeEvent.java",
+          "owner": "io.github.resilience4j.hedge.event.HedgeEvent",
+          "symbol": "HedgeEvent",
+          "chunkType": "INTERFACE",
+          "evidenceForm": "DECLARATION",
+          "startLine": 27,
+          "endLine": 43,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-hedge/src/main/java/io/github/resilience4j/hedge/internal/HedgeEventProcessor.java",
+          "owner": "io.github.resilience4j.hedge.internal.HedgeEventProcessor",
+          "symbol": "HedgeEventProcessor",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 27,
+          "endLine": 62,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "The resilience4j-hedge module defines Hedge and HedgeImpl backed by HedgeConfig and HedgeRegistry/InMemoryHedgeRegistry. HedgeDurationSupplier computes fixed or dynamic hedge delays before triggering secondary attempts, while HedgeEventProcessor publishes primary and secondary HedgeEvent outcomes.",
+      "expectedCitations": [
+        "Hedge.java",
+        "HedgeConfig.java",
+        "HedgeImpl.java",
+        "HedgeRegistry.java",
+        "InMemoryHedgeRegistry.java",
+        "HedgeDurationSupplier.java",
+        "HedgeEvent.java",
+        "HedgeEventProcessor.java"
+      ]
+    },
+    {
+      "queryId": "S30",
+      "query": "Explain the reactive operator adapter architecture spanning Reactor and RxJava for resilience primitives and event streams",
+      "category": "Architectural and subsystem design",
+      "repositoryId": "resilience4j",
+      "sourceRevision": "2671d78c7b9852f9947199a932b26e050c0c6d65",
+      "expectedIntent": "ARCHITECTURE",
+      "relevantChunks": [
+        {
+          "filePath": "resilience4j-reactor/src/main/java/io/github/resilience4j/reactor/circuitbreaker/operator/CircuitBreakerOperator.java",
+          "owner": "io.github.resilience4j.reactor.circuitbreaker.operator.CircuitBreakerOperator",
+          "symbol": "CircuitBreakerOperator",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 34,
+          "endLine": 63,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-reactor/src/main/java/io/github/resilience4j/reactor/circuitbreaker/operator/MonoCircuitBreaker.java",
+          "owner": "io.github.resilience4j.reactor.circuitbreaker.operator.MonoCircuitBreaker",
+          "symbol": "MonoCircuitBreaker",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 26,
+          "endLine": 43,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-reactor/src/main/java/io/github/resilience4j/reactor/circuitbreaker/operator/FluxCircuitBreaker.java",
+          "owner": "io.github.resilience4j.reactor.circuitbreaker.operator.FluxCircuitBreaker",
+          "symbol": "FluxCircuitBreaker",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 26,
+          "endLine": 44,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-reactor/src/main/java/io/github/resilience4j/reactor/circuitbreaker/operator/CircuitBreakerSubscriber.java",
+          "owner": "io.github.resilience4j.reactor.circuitbreaker.operator.CircuitBreakerSubscriber",
+          "symbol": "CircuitBreakerSubscriber",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 32,
+          "endLine": 88,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-rxjava2/src/main/java/io/github/resilience4j/circuitbreaker/operator/CircuitBreakerOperator.java",
+          "owner": "io.github.resilience4j.circuitbreaker.operator.CircuitBreakerOperator",
+          "symbol": "CircuitBreakerOperator",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 32,
+          "endLine": 77,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-rxjava3/src/main/java/io/github/resilience4j/rxjava3/circuitbreaker/operator/CircuitBreakerOperator.java",
+          "owner": "io.github.resilience4j.rxjava3.circuitbreaker.operator.CircuitBreakerOperator",
+          "symbol": "CircuitBreakerOperator",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 32,
+          "endLine": 76,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-rxjava2/src/main/java/io/github/resilience4j/adapter/RxJava2Adapter.java",
+          "owner": "io.github.resilience4j.adapter.RxJava2Adapter",
+          "symbol": "RxJava2Adapter",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 11,
+          "endLine": 40,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "resilience4j-vavr/src/main/java/io/github/resilience4j/circuitbreaker/VavrCircuitBreaker.java",
+          "owner": "io.github.resilience4j.circuitbreaker.VavrCircuitBreaker",
+          "symbol": "VavrCircuitBreaker",
+          "chunkType": "INTERFACE",
+          "evidenceForm": "DECLARATION",
+          "startLine": 30,
+          "endLine": 239,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "Resilience4j provides modular reactive operator adapters across Reactor (CircuitBreakerOperator, MonoCircuitBreaker, FluxCircuitBreaker, CircuitBreakerSubscriber), RxJava2 and RxJava3 (per-module CircuitBreakerOperator and event bridge RxJava2Adapter), plus functional adapters like VavrCircuitBreaker, delegating execution state and metrics back to core primitives.",
+      "expectedCitations": [
+        "CircuitBreakerOperator.java",
+        "MonoCircuitBreaker.java",
+        "FluxCircuitBreaker.java",
+        "CircuitBreakerSubscriber.java",
+        "RxJava2Adapter.java",
+        "VavrCircuitBreaker.java"
+      ]
+    }
+  ]
+}

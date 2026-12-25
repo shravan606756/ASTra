@@ -56,18 +56,18 @@ class RetrievalBenchmarkTest {
                 evaluator
         );
 
-        BenchmarkRequest request = new BenchmarkRequest("javaparser", "default", 5, "DENSE_ONLY", false);
+        BenchmarkRequest request = new BenchmarkRequest("javaparser", "javaparser-graph-rag", 5, "DENSE_ONLY", false);
         BenchmarkResponse response = benchmark.runBenchmark(request);
 
         assertNotNull(response);
         assertEquals("javaparser", response.getRepositoryId());
-        assertEquals("default", response.getSuiteName());
+        assertEquals("javaparser-graph-rag", response.getSuiteName());
         assertEquals(5, response.getTopK());
-        assertEquals(50, response.getResults().size(), "Should evaluate all 50 queries in default suite");
+        assertEquals(30, response.getResults().size(), "Should evaluate all 30 queries in default suite");
 
         assertNotNull(response.getSummary());
-        assertEquals(50, response.getSummary().getTotalQueries());
-        assertEquals(50, response.getSummary().getSuccessfulQueries());
+        assertEquals(30, response.getSummary().getTotalQueries());
+        assertEquals(30, response.getSummary().getSuccessfulQueries());
         assertEquals(0, response.getSummary().getFailedQueries());
         assertTrue(response.getSummary().getHitRateAt5() >= 0.0);
         assertTrue(response.getSummary().getAvgTotalLatencyMs() >= 0.0);
@@ -226,7 +226,7 @@ class RetrievalBenchmarkTest {
 
         List<BenchmarkResult> results = benchmark.runBenchmark("javaparser");
         assertNotNull(results);
-        assertEquals(50, results.size());
+        assertEquals(30, results.size());
         for (BenchmarkResult res : results) {
             assertNotNull(res.query());
             assertNotNull(res.classifiedIntent());
@@ -520,12 +520,12 @@ class RetrievalBenchmarkTest {
                 evaluator
         );
 
-        BenchmarkRequest request = new BenchmarkRequest("javaparser", "default", 50, "HYBRID_RRF", false);
+        BenchmarkRequest request = new BenchmarkRequest("javaparser", "javaparser-graph-rag", 50, "HYBRID_RRF", false);
         BenchmarkResponse response = benchmark.runBenchmark(request);
 
         assertNotNull(response);
         assertEquals(50, response.getTopK());
-        assertEquals(50, response.getResults().size());
+        assertEquals(30, response.getResults().size());
         for (QueryBenchmarkResultDTO qr : response.getResults()) {
             assertEquals("SUCCESS", qr.getStatus());
             assertNotNull(qr.getRetrievedChunks());

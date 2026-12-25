@@ -1,0 +1,228 @@
+package com.shravan.jcode_intelligence.service.evaluation.ablation;
+
+import com.shravan.jcode_intelligence.service.*;
+import com.shravan.jcode_intelligence.service.evaluation.ablation.AblationReport.*;
+import com.shravan.jcode_intelligence.config.*;
+import com.shravan.jcode_intelligence.llm.*;
+import com.shravan.jcode_intelligence.model.QueryIntent;
+import com.shravan.jcode_intelligence.model.benchmark.*;
+import com.shravan.jcode_intelligence.controller.BenchmarkController;
+import com.shravan.jcode_intelligence.cli.commands.BenchmarkCommand;
+import com.shravan.jcode_intelligence.cli.client.ApiClient;
+import com.shravan.jcode_intelligence.cli.ui.ConsoleUI;
+import com.shravan.jcode_intelligence.dto.request.ChatMode;
+import com.shravan.jcode_intelligence.model.RetrievalStrategy;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.shravan.jcode_intelligence.enrichment.RepositoryEnrichmentStateStore;
+import com.shravan.jcode_intelligence.graph.CodeGraphStore;
+import com.shravan.jcode_intelligence.sparse.store.CallSiteIndexStore;
+import com.shravan.jcode_intelligence.sparse.store.LuceneGenerationStore;
+import java.nio.file.*;
+import java.util.*;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.*;
+
+class AblationExperimentTest {
+    @TempDir Path directory;
+
+    @Test void controlsAreSingleMechanismScopedAndPropagated() throws Exception {
+        var rc = new RetrievalConfig();
+        var original = rc.resolveHeuristicRankingMode();
+        var defaults = EvaluationScope.mechanisms();
+        var options = new AblationRunOptions(1, 83, 77, true, true,
+                RetrievalConfig.HeuristicRankingMode.STRUCTURED);
+        try (var scope = new EvaluationScope(options, 7, 701, 0)) {
+            for (var arm : AblationArm.mechanisms()) {
+                scope.select(arm, 0.25);
+                var settings = EvaluationScope.mechanisms();
+                int changes = 0;
+                for (var field : settings.getClass().getRecordComponents()) {
+                    var getter = field.getAccessor();
+                    if (!getter.invoke(defaults).equals(getter.invoke(settings))) changes++;
+                }
+                assertEquals(arm == AblationArm.A9 ? 0 : 1, changes, arm.name());
+                assertEquals(settings, java.util.concurrent.CompletableFuture.supplyAsync(
+                        EvaluationScope.propagate(EvaluationScope::mechanisms)).join());
+                assertEquals(77, rc.getMaxCandidateDepth());
+                assertEquals(options.scoringMode(), rc.resolveHeuristicRankingMode());
+            }
+        }
+        assertEquals(original, rc.resolveHeuristicRankingMode());
+        assertSame(defaults, EvaluationScope.mechanisms());
+        assertNull(EvaluationScope.current());
+    }
+
+    private AblationSuiteReport simulate() {
+        var service = mock(RetrievalService.class);
+        when(service.retrieveWithDiagnostics(anyString(), eq(75), eq(50), eq("sample"),
+                eq(ChatMode.AUTO), any(RetrievalStrategy.class), eq("heuristic")))
+                .thenReturn(new RetrievalService.RetrievalDiagnostics(List.of(), List.of(), Map.of(),
+                        QueryIntent.CLASS, RetrievalStrategy.HYBRID, "heuristic", 31, 19, 12));
+        var builder = mock(PromptBuilder.class);
+        when(builder.buildBenchmarkPromptContext(anyString(), anyList(), eq("sample"), any(), eq(true)))
+                .thenReturn(new PromptContextResult("context", List.of(), List.of()));
+        var runner = new AblationBenchmarkRunner(service, new RetrievalEvaluator(), builder,
+                new RetrievalConfig(), new IntentRetrievalConfig(), null, null);
+        var suite = new BenchmarkSuite();
+        suite.setSuiteName("unit");
+        var q = new BenchmarkQueryDefinition();
+        q.setQueryId("fixture");
+        q.setQuery("fixture");
+        suite.setQueries(List.of(q));
+        var inv = new ArmInvariantConfig("sample", "digest", "heuristic", 50, 10, 10000, 0,
+                null, null, null, null, null, WarmColdState.COLD, 0, 0, false);
+        return runner.runArms(suite, List.of(AblationArm.A4, AblationArm.A6, AblationArm.A9), inv,
+                new AblationRunOptions(2, 99, 75, true, false, null));
+    }
+
+    @Test void balancedAcrossIncompleteQueryCountAndSeedReproducible() {
+        var report = simulate();
+        var order = report.executionOrder();
+        assertEquals(18, order.size());
+        assertEquals(order.stream().map(ArmExecutionTiming::armId).toList(),
+                simulate().executionOrder().stream().map(ArmExecutionTiming::armId).toList());
+        for (var arm : report.armResults()) {
+            assertEquals(6, arm.queryResults().size());
+            for (int slot = 0; slot < 3; slot++) {
+                int position = slot;
+                assertEquals(2, order.stream().filter(e -> e.executionIndex() % 3 == position
+                        && e.armId().equals(arm.arm().getArmId())).count());
+            }
+            assertEquals(new Percentiles(12, 12, 12), arm.stageLatencyMs().get("rerank"));
+            assertEquals(75, arm.queryResults().getFirst().getObservation().candidateCap());
+        }
+        assertEquals(new Percentiles(2, 4, 4), Percentiles.of(List.of(2d, 4d, 3d, 1d)));
+    }
+
+    @Test void scoringTraversalAndDepthCrossIndependently() {
+        var request = new AblationRequest("repo", "unit", null, "legacy-vs-structured", null, null, null,
+                75, 50, null, null, null, null, "both", "both");
+        assertEquals("both", request.scoring());
+        assertEquals(List.of(false, true), request.fixedTraversalModes());
+        assertEquals(List.of(false, true), request.productionDepthModes());
+        assertEquals(List.of(AblationArm.A6, AblationArm.A9), AblationRunOptions.arms(request.arms()));
+        var rc = new RetrievalConfig();
+        var options = new AblationRunOptions(1, 0, 75, true, false, RetrievalConfig.HeuristicRankingMode.LEGACY);
+        try (var scope = new EvaluationScope(options, 5, 150, 0)) {
+            scope.select(AblationArm.A6, 0.5);
+            assertTrue(EvaluationScope.rankOnly());
+            assertFalse(rc.isGraphEnabled());
+            assertTrue(rc.isCallSitesEnabled());
+            var plan = new com.shravan.jcode_intelligence.model.StructuralQueryPlan("q", QueryIntent.RELATIONSHIP, List.of(), List.of());
+            assertTrue(rc.resolveEffectivePolicy(plan, RetrievalStrategy.HYBRID, 75, 50).callSitesPermitted());
+            scope.select(AblationArm.A9, 0.5);
+            assertEquals(2, rc.getGraphMaxTier());
+            assertEquals(2, rc.getGraphMaxHops());
+            assertTrue(rc.isGraphEnabled());
+        }
+        assertFalse(EvaluationScope.rankOnly());
+    }
+
+    @Test void pinsLegacyGenerationPropertiesAndRejectsMismatches() throws Exception {
+        var config = mock(RetrievalConfig.class);
+        when(config.getIndexDir()).thenReturn(directory.toString());
+        var sparse = new LuceneGenerationStore(config, null, null);
+        var repo = sparse.resolveRepoDir("sample");
+        String id = "gen_1234567890123_" + "a".repeat(32);
+        var active = Files.createDirectories(repo.resolve(id));
+        Files.writeString(repo.resolve("CURRENT"), id);
+        var metadata = active.resolve("generation.properties");
+        var states = mock(RepositoryEnrichmentStateStore.class);
+        var calls = mock(CallSiteIndexStore.class);
+        var graph = mock(CodeGraphStore.class);
+        when(states.findByRepositoryId("sample")).thenReturn(Optional.of(mock()));
+        when(graph.getActiveGeneration("sample")).thenReturn(Optional.of(mock()));
+        when(calls.inspectRepository("sample")).thenReturn(mock());
+        var state = states.findByRepositoryId("sample").orElseThrow();
+        var record = graph.getActiveGeneration("sample").orElseThrow();
+        var call = calls.inspectRepository("sample");
+        String sha = "b".repeat(40);
+        when(state.sparseGenerationId()).thenReturn(id);
+        when(state.commitSha()).thenReturn(sha);
+        when(state.callSitesGenerationId()).thenReturn("calls");
+        when(state.graphGenerationId()).thenReturn("graph");
+        when(call.isReady()).thenReturn(true);
+        when(call.generationId()).thenReturn("calls");
+        when(call.sparseGenerationId()).thenReturn(id);
+        when(call.revision()).thenReturn(sha);
+        when(record.coherent()).thenReturn(true);
+        when(record.generationId()).thenReturn("graph");
+        when(record.sparseGenerationId()).thenReturn(id);
+        when(record.revision()).thenReturn(sha);
+        when(states.getEffectiveStatus("sample", id)).thenAnswer(invocation ->
+                Enum.valueOf(invocation.getMethod().getReturnType().asSubclass(Enum.class), "READY"));
+
+        var reader = new GenerationPin.Reader(states, sparse, calls, graph);
+        assertTrue(assertThrows(IllegalStateException.class, () -> reader.capture("sample"))
+                .getMessage().contains("generation.properties"));
+        String props = "generationId=" + id + "\nrevision=" + sha + "\n";
+        Files.writeString(metadata, props);
+        assertEquals(new GenerationPin("sample", sha, id, "calls", "graph", "READY"), reader.capture("sample"));
+        for (String invalid : List.of(props.replace(sha, "wrong"), props.replace(sha, " "),
+                props.replace(id, "wrong"), props.replace(id, ""))) {
+            Files.writeString(metadata, invalid);
+            assertThrows(IllegalStateException.class, () -> reader.capture("sample"));
+        }
+        Files.writeString(metadata, props);
+        when(record.revision()).thenReturn("other");
+        assertThrows(IllegalStateException.class, () -> reader.capture("sample"));
+        when(record.revision()).thenReturn(sha);
+        when(call.sparseGenerationId()).thenReturn("other");
+        assertThrows(IllegalStateException.class, () -> reader.capture("sample"));
+        sparse.close();
+    }
+
+    @Test void changesInAnyPublicationPreventExport() {
+        var a = new GenerationPin("r", "x", "s", "c", "g", "READY");
+        a.assertSame(a);
+        for (var changed : List.of(new GenerationPin("r","x","s2","c","g","READY"),
+                new GenerationPin("r","x","s","c2","g","READY"),
+                new GenerationPin("r","x","s","c","g2","READY"),
+                new GenerationPin("r","x","s","c","g","DEGRADED"))) {
+            assertThrows(IllegalStateException.class, () -> a.assertSame(changed));
+        }
+    }
+
+    @Test void cliAndControllerForwardToTheSameExperiment() throws Exception {
+        var client = mock(ApiClient.class);
+        var response = new AblationExperimentService.Export("test", 2, 8);
+        when(client.runAblation(any())).thenReturn(response);
+        new BenchmarkCommand(client, null, mock(ConsoleUI.class)).execute(
+                List.of("ablation", "--repo", "repo", "--arms", "scoring", "--cycles", "2", "--candidate-cap", "100"));
+        var capture = org.mockito.ArgumentCaptor.forClass(AblationRequest.class);
+        verify(client).runAblation(capture.capture());
+        var req = capture.getValue();
+        assertEquals(2, req.cycles());
+        assertEquals(100, req.candidateCap());
+        assertEquals("both", req.scoring());
+        var service = mock(AblationExperimentService.class);
+        when(service.run(req)).thenReturn(response);
+        assertEquals(response, new BenchmarkController(mock(RetrievalBenchmark.class), service).runAblation(req));
+        verify(service).run(req);
+    }
+
+    @Test void exportPinsInputsAndIncludesMachineReadableResults() throws Exception {
+        var mapper = new ObjectMapper();
+        var service = new AblationExperimentService(mock(AblationBenchmarkRunner.class), null, new RetrievalConfig(), null, mapper,
+                ".", ".", "a".repeat(40));
+        var pin = new GenerationPin("sample", "a".repeat(40), "s", "c", "g", "READY");
+        var dataset = new AblationExperimentService.Dataset(new BenchmarkSuite(), "hash");
+        var request = new AblationRequest("sample", "unit", null, "A4,A6,A9", null, 2, 99L,
+                75, 50, 10, 10000, "results", null, null, null);
+        var options = new AblationRunOptions(2, 99, 75, true, false, null);
+        var result = service.export(directory, request, dataset, "b".repeat(40), true, pin, pin, List.of(
+                new AblationExperimentService.Comparison(options, AblationRunOptions.arms(request.arms()), simulate())));
+        var dir = Path.of(result.directory());
+        var metadata = mapper.readTree(dir.resolve("experiment-manifest.json").toFile());
+        assertTrue(metadata.path("generationsEqual").asBoolean());
+        assertEquals(18, metadata.at("/comparisons/0/executionOrder").size());
+        assertEquals(64, metadata.at("/comparisons/0/fileSha256").asText().length());
+        assertTrue(AblationExperimentService.matchesRevision("tag@" + "a".repeat(40), "a".repeat(40)));
+        assertFalse(AblationExperimentService.matchesRevision("wrong" + "a".repeat(40), "a".repeat(40)));
+        var report = mapper.readTree(dir.resolve("queries-0.json").toFile());
+        assertEquals(75, report.at("/armResults/0/queryResults/0/observation/candidateCap").asInt());
+        assertThrows(IllegalArgumentException.class, () -> AblationExperimentService.confined(directory, "../escape"));
+    }
+}

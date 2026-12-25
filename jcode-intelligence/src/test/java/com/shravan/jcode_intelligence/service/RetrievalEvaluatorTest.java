@@ -794,18 +794,21 @@ class RetrievalEvaluatorTest {
     }
 
     @Test
-    void legacyQ38S06AndS23RetainMatchingBehavior() {
+    void graphRagClassJudgmentsMatchDeclarations() {
         BenchmarkDatasetProvider provider = new BenchmarkDatasetProvider();
         provider.init();
-        for (String queryId : List.of("Q38", "S06", "S23")) {
-            var suite = provider.getSuite(queryId.startsWith("Q") ? "default" : "structural");
+        var suite = provider.getSuite("javaparser");
+        for (String queryId : List.of("S06", "S23")) {
             var query = suite.getQueries().stream().filter(q -> queryId.equals(q.getQueryId())).findFirst().orElseThrow();
-            RelevantChunkDefinition gt = query.getRelevantChunks().getLast();
+            var gt = query.getRelevantChunks().stream().filter(c -> "CLASS".equals(c.getChunkType()))
+                    .findFirst().orElseThrow();
             String symbol = gt.getSymbol();
-            String type = queryId.equals("Q38") ? "METHOD" : "CLASS";
+            String type = gt.getChunkType();
             Document doc = new Document("class or member " + symbol, Map.of(
-                    "filePath", gt.getFilePath(), "className", queryId.equals("Q38") ? "CombinedTypeSolver" : symbol,
-                    "elementName", symbol, "type", type));
+                    "filePath", gt.getFilePath(), "chunkId", gt.getOwner() + "::" + type + "::" + symbol,
+                    "className", symbol, "elementName", symbol, "type", type,
+                    "qualifiedName", gt.getOwner(),
+                    "startLine", gt.getStartLine(), "endLine", gt.getEndLine()));
             assertTrue(evaluator.matches(doc, gt), queryId);
         }
     }

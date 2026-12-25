@@ -1,5 +1,7 @@
 package com.shravan.jcode_intelligence.service;
 
+import com.shravan.jcode_intelligence.service.evaluation.ablation.EvaluationScope;
+
 import com.shravan.jcode_intelligence.graph.EdgeTraversalProfile;
 import com.shravan.jcode_intelligence.graph.GraphPath;
 import com.shravan.jcode_intelligence.graph.GraphPathStep;
@@ -92,18 +94,21 @@ record StructuralEvidenceAssessment(double relation, double confidence, double s
                 coverage.add(clause.relation() + "|" + witness.binding());
                 // Take the highest confidence verified witness; its direction determines
                 // relation credit, with direction breaking equal-confidence ties.
-                if (path.pathConfidence() > bestConfidence
-                        || (path.pathConfidence() == bestConfidence && witness.compatibility() > relation)) {
-                    bestConfidence = path.pathConfidence();
+                double pathWeight = EvaluationScope.mechanisms().edgeConfidenceAndCallSiteCategoryEnabled()
+                        ? path.pathConfidence() : 1.0;
+                if (pathWeight > bestConfidence
+                        || (pathWeight == bestConfidence && witness.compatibility() > relation)) {
+                    bestConfidence = pathWeight;
                     relation = witness.compatibility();
-                    confidence = path.pathConfidence();
+                    confidence = pathWeight;
                 }
             }
             for (CallSiteEvidence call : calls) {
                 covered = true;
                 bestRole = Math.max(bestRole, 0.85);
                 coverage.add(clause.relation() + "|" + boundTarget(call.targetDisplay(), clause.anchors()));
-                double reliability = call.category() == CallSiteEvidence.CallSiteCategory.CONFIRMED_CALL ? 1.0 : 0.85;
+                double reliability = !EvaluationScope.mechanisms().edgeConfidenceAndCallSiteCategoryEnabled()
+                        || call.category() == CallSiteEvidence.CallSiteCategory.CONFIRMED_CALL ? 1.0 : 0.85;
                 // A call occurrence is an alternative witness. It contributes no independent
                 // graph seed and cannot stack another confidence or relation bonus.
                 if (reliability > bestConfidence || (reliability == bestConfidence && relation < 1)) {

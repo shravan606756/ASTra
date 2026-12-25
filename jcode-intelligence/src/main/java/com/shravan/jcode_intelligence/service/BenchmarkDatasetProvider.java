@@ -29,6 +29,9 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 @Component
 public class BenchmarkDatasetProvider {
+    public static final String DEFAULT_SUITE = "javaparser-graph-rag";
+    private static final String GRAPH_SUFFIX = "-graph-rag";
+
 
     private static final Logger log = LoggerFactory.getLogger(BenchmarkDatasetProvider.class);
 
@@ -66,20 +69,17 @@ public class BenchmarkDatasetProvider {
             for (Resource resource : resources) {
                 String suiteName = null;
                 try (InputStream is = resource.getInputStream()) {
-                    JsonNode json = objectMapper.readTree(is);
+                    byte[] bytes = is.readAllBytes();
+                    JsonNode json = objectMapper.readTree(bytes);
                     suiteName = json == null ? null : json.path("suiteName").asText(null);
                     BenchmarkSuite suite = readAndValidate(json);
+                    fingerprints.put(suite, digest(bytes));
                     loadedSuites.put(suite.getSuiteName().toLowerCase(Locale.ROOT), suite);
-                    // Also register with filename base (e.g. "default-benchmark" from "default-benchmark.json")
+                    // Also resolve a suite by its classpath filename.
                     String filename = resource.getFilename();
                     if (filename != null && filename.endsWith(".json")) {
                         String baseName = filename.substring(0, filename.length() - 5).toLowerCase(Locale.ROOT);
                         loadedSuites.putIfAbsent(baseName, suite);
-                        if ("default-benchmark".equals(baseName)) {
-                            loadedSuites.putIfAbsent("default", suite);
-                        } else if ("structural-benchmark".equals(baseName)) {
-                            loadedSuites.putIfAbsent("structural", suite);
-                        }
                     }
                     log.info("Loaded benchmark suite '{}' with {} queries from {}",
                             suite.getSuiteName(), suite.getQueries().size(), resource.getFilename());
@@ -99,24 +99,63 @@ public class BenchmarkDatasetProvider {
         }
     }
 
+    public static String digest(byte[] bytes) {
+        try {
+            return HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(bytes));
+        } catch (java.security.NoSuchAlgorithmException impossible) {
+            throw new IllegalStateException(impossible);
+        }
+    }
+
+    private final Map<BenchmarkSuite, String> fingerprints = Collections.synchronizedMap(new WeakHashMap<>());
+
+    public String fingerprint(BenchmarkSuite suite) {
+        return Optional.ofNullable(fingerprints.get(suite)).orElseThrow(() ->
+                new IllegalArgumentException("Dataset bytes unavailable for " + suite.getSuiteName()));
+    }
+
+    public static boolean isDatasetPath(String selector) {
+        if (selector.contains("/") || selector.contains("\\")) return true;
+        return selector.toLowerCase(Locale.ROOT).endsWith(".json")
+                && (java.nio.file.Files.isRegularFile(java.nio.file.Path.of(selector))
+                    || BenchmarkDatasetProvider.class.getResource("/benchmarks/" + selector.toLowerCase(Locale.ROOT)) == null);
+    }
+
+    /** A CLI upload is visible only during its synchronous experiment. */
+    public <T> T withUploadedSuite(String name, byte[] bytes, java.util.concurrent.Callable<T> operation)
+            throws Exception {
+        if (bytes.length > 64 * 1024 * 1024) throw new IllegalArgumentException("Suite exceeds 64 MiB");
+        var suite = readAndValidate(objectMapper.readTree(bytes));
+        fingerprints.put(suite, digest(bytes));
+        if (loadedSuites.putIfAbsent(name, suite) != null) throw new IllegalArgumentException("Suite already registered");
+        try {
+            return operation.call();
+        } finally {
+            loadedSuites.remove(name, suite);
+        }
+    }
+
     /**
      * Retrieves a benchmark suite by name.
      *
      * @param suiteName the suite name or filename base without {@code .json}, matched
-     *                  case-insensitively; null or blank selects {@code default}
+     *                  case-insensitively; null or blank selects {@value #DEFAULT_SUITE}
      * @return the loaded {@link BenchmarkSuite}
      * @throws IllegalArgumentException if the suite is not found
      */
     public BenchmarkSuite getSuite(String suiteName) {
         if (suiteName == null || suiteName.isBlank()) {
-            suiteName = "default";
+            suiteName = DEFAULT_SUITE;
         }
         String key = suiteName.trim().toLowerCase(Locale.ROOT);
-        BenchmarkSuite suite = loadedSuites.get(key);
+        if (key.endsWith(".json")) {
+            key = key.substring(0, key.length() - 5);
+        }
+        BenchmarkSuite suite = resolveSuite(key);
         if (suite == null) {
             // Try reloading once in case resources were added dynamically
             loadClasspathSuites();
-            suite = loadedSuites.get(key);
+            suite = resolveSuite(key);
         }
         if (suite == null) {
             String rejection = rejectedSuites.get(key);
@@ -128,6 +167,11 @@ public class BenchmarkDatasetProvider {
         return suite;
     }
 
+    private BenchmarkSuite resolveSuite(String key) {
+        BenchmarkSuite exact = loadedSuites.get(key);
+        return exact != null || key.endsWith(GRAPH_SUFFIX) ? exact : loadedSuites.get(key + GRAPH_SUFFIX);
+    }
+
     /**
      * Registers a suite directly into the provider (useful for testing).
      */
@@ -136,7 +180,7 @@ public class BenchmarkDatasetProvider {
         loadedSuites.put(suite.getSuiteName().toLowerCase(Locale.ROOT), suite);
     }
 
-    BenchmarkSuite readAndValidate(JsonNode json) throws JsonProcessingException {
+    public BenchmarkSuite readAndValidate(JsonNode json) throws JsonProcessingException {
         BenchmarkSuite suite = readSuite(json);
         validateSuite(suite);
         return suite;
@@ -147,6 +191,44 @@ public class BenchmarkDatasetProvider {
             return null;
         }
         String version = json.path("version").asText("1.0.0");
+        for (JsonNode query : json.path("queries")) {
+            for (String key : List.of("requiredEvidenceGroups", "alternativeExpectedEdgePaths", "expectedPlan")) {
+                if (!query.has(key)) continue;
+                JsonNode value = query.get(key);
+                require(isV2(version) && (key.equals("expectedPlan") ? value.isObject()
+                        : value.isArray() && !value.isEmpty()), query.path("queryId").asText(),
+                        key + " requires a non-empty v2 annotation");
+            }
+            if (query.has("expectedPlan")) {
+                JsonNode plan = query.get("expectedPlan");
+                require(plan.path("targets").isArray() && plan.path("clauses").isArray(),
+                        "expectedPlan", "targets and clauses must be arrays");
+                for (JsonNode symbol : plan.path("targets")) require(symbol.isTextual(), "expectedPlan", "text target required");
+                for (JsonNode clause : plan.path("clauses")) {
+                    require(clause.path("relation").isTextual() && clause.path("direction").isTextual()
+                            && clause.path("anchors").isArray(), "expectedPlan", "relation, direction and anchors required");
+                    for (JsonNode anchor : clause.path("anchors")) require(anchor.isTextual(), "expectedPlan", "text anchor required");
+                }
+            }
+            for (JsonNode path : query.path("alternativeExpectedEdgePaths")) {
+                require(path.isArray() && !path.isEmpty(), "path", "non-empty array required");
+                for (JsonNode edge : path) {
+                    require(edge.path("sourceSymbol").isTextual() && edge.path("targetSymbol").isTextual()
+                            && edge.path("edgeKind").isTextual(), "path", "edge fields must be text");
+                }
+            }
+            for (JsonNode group : query.path("requiredEvidenceGroups")) {
+                require(group.path("groupId").isTextual() && group.path("alternativeEvidenceSets").isArray()
+                        && (!group.hasNonNull("description") || group.path("description").isTextual()),
+                        "evidence group", "string groupId and alternativeEvidenceSets array required");
+                for (JsonNode set : group.path("alternativeEvidenceSets")) {
+                    require(set.isArray(), "evidence group", "array of references required");
+                    for (JsonNode ref : set) {
+                        require(ref.isIntegralNumber() && ref.canConvertToInt(), "evidence group", "integer reference required");
+                    }
+                }
+            }
+        }
         if (!isV2(version)) {
             String violationContext = findV2AnnotationViolationContext(json);
             if (violationContext != null) {
@@ -284,9 +366,60 @@ public class BenchmarkDatasetProvider {
                     }
                 }
             }
+            validateEvidence(query, queryContext);
             require(chunks.stream().anyMatch(chunk -> chunk.getRole() == EvidenceRole.ANSWER),
                     queryContext, "relevantChunks must contain at least one ANSWER role");
         }
+    }
+
+    private static void validateEvidence(BenchmarkQueryDefinition query, String context) {
+        if (query.getRequiredEvidenceGroups() != null) {
+            Set<String> ids = new HashSet<>();
+            require(!query.getRequiredEvidenceGroups().isEmpty(), context, "empty evidence groups");
+            for (var group : query.getRequiredEvidenceGroups()) {
+                require(group != null && hasText(group.groupId()) && ids.add(group.groupId().trim()),
+                        context, "unique nonblank groupId required");
+                require(group.alternativeEvidenceSets() != null && !group.alternativeEvidenceSets().isEmpty(),
+                        context, "alternatives required");
+                for (var set : group.alternativeEvidenceSets()) {
+                    require(set != null && !set.isEmpty() && new HashSet<>(set).size() == set.size()
+                            && set.stream().allMatch(i -> i != null && i > 0 && i <= query.getRelevantChunks().size()
+                            && query.getRelevantChunks().get(i - 1).getRelevance() > 0), context, "invalid evidence references");
+                }
+            }
+        }
+        if (query.getAlternativeExpectedEdgePaths() != null) {
+            require(!query.getAlternativeExpectedEdgePaths().isEmpty(), context, "empty paths");
+            for (var path : query.getAlternativeExpectedEdgePaths()) {
+                require(path != null && !path.isEmpty(), context, "empty edge path");
+                String previous = null;
+                for (var edge : path) {
+                    require(edge != null && hasText(edge.sourceSymbol()) && hasText(edge.targetSymbol())
+                            && hasText(edge.edgeKind()) && (previous == null || previous.equals(edge.sourceSymbol())),
+                            context, "invalid or disconnected edge path");
+                    previous = edge.targetSymbol();
+                }
+            }
+        }
+        if (query.getAlternativeExpectedEdgePaths() != null && query.getExpectedEdges() != null) {
+            for (var edge : query.getExpectedEdges()) {
+                require(edge != null && hasText(edge.sourceSymbol()) && hasText(edge.targetSymbol())
+                        && hasText(edge.edgeKind()), context, "invalid primary edge");
+            }
+        }
+        var plan = query.getExpectedPlan();
+        if (plan != null) {
+            require(validSymbols(plan.targets()) && plan.clauses() != null && !plan.clauses().isEmpty(),
+                    context, "plan requires targets and clauses");
+            for (var clause : plan.clauses()) {
+                require(clause != null && clause.relation() != null && clause.direction() != null
+                        && validSymbols(clause.anchors()), context, "invalid plan clause");
+            }
+        }
+    }
+
+    private static boolean validSymbols(List<String> symbols) {
+        return symbols != null && !symbols.isEmpty() && symbols.stream().allMatch(BenchmarkDatasetProvider::hasText);
     }
 
     private void validateAnnotation(RelevantChunkDefinition chunk, String context) {

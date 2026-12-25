@@ -282,7 +282,7 @@ class RetrievalStabilizationTest {
         @Test
         @DisplayName("Evaluator line-range check confirms root cause of Q11-Q16 version drift rejection")
         void testEvaluatorLineMismatchRootCause() throws Exception {
-            // Ground truth for Q11 in default-benchmark.json: lines 335-355
+            // Ground truth for Q11 in the historical fixture: lines 335-355
             RelevantChunkDefinition gt = new RelevantChunkDefinition();
             gt.setFilePath("javaparser-core/src/main/java/com/github/javaparser/ast/Node.java");
             gt.setSymbol("findFirst");

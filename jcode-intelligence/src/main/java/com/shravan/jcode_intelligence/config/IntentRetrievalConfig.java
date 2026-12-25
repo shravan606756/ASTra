@@ -1,5 +1,7 @@
 package com.shravan.jcode_intelligence.config;
 
+import com.shravan.jcode_intelligence.service.evaluation.ablation.EvaluationScope;
+
 import com.shravan.jcode_intelligence.model.QueryIntent;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Configuration;
@@ -281,6 +283,8 @@ public class IntentRetrievalConfig {
     }
 
     public boolean isParentEnrichmentEnabled() {
+        var evaluation = EvaluationScope.current();
+        if (evaluation != null && evaluation.arm != null) return evaluation.arm.isParentEnrichmentEnabled();
         return parentEnrichmentEnabled;
     }
 

@@ -42,9 +42,9 @@ class JavaParserCrossEncoderCalibrationTest {
         ObjectMapper objectMapper = new ObjectMapper();
         BenchmarkDatasetProvider datasetProvider = new BenchmarkDatasetProvider(objectMapper);
         datasetProvider.init();
-        BenchmarkSuite suite = datasetProvider.getSuite("default");
+        BenchmarkSuite suite = datasetProvider.getSuite("javaparser-graph-rag");
         assertNotNull(suite);
-        assertEquals(50, suite.getQueries().size());
+        assertEquals(30, suite.getQueries().size());
 
         // 2. Hardware telemetry
         String osName = System.getProperty("os.name");
@@ -62,7 +62,7 @@ class JavaParserCrossEncoderCalibrationTest {
         System.out.printf("  JVM: %s (%s)%n", jvmVersion, System.getProperty("java.vm.name"));
         System.out.printf("  Max Heap (-Xmx): %d MB%n", maxHeapMb);
         System.out.println("Repository: javaparser (pinned commit: d8c5f6e80b435b6dfaa79148db9d6d34bbf37c68, tag: javaparser-parent-3.28.2)");
-        System.out.println("Suite: default (50 curated ground-truth queries, topK=5)");
+        System.out.println("Suite: javaparser-graph-rag (30 curated ground-truth queries, topK=5)");
         System.out.println("Candidate Limits Evaluated: N = 10, 20, 30 (fetching at least 30 candidates)");
         System.out.println("Primary Candidate Model: ms-marco-MiniLM-L-6-v2 (ONNX)");
         System.out.println("Optional Comparison Model: bge-reranker-base (ONNX)");
@@ -134,12 +134,12 @@ class JavaParserCrossEncoderCalibrationTest {
             );
 
             // Warm-up pass
-            BenchmarkRequest warmUpReq = new BenchmarkRequest("javaparser", "default", 5, "HYBRID_RRF", false);
+            BenchmarkRequest warmUpReq = new BenchmarkRequest("javaparser", "javaparser-graph-rag", 5, "HYBRID_RRF", false);
             warmUpReq.setRerankingStrategy("heuristic");
             heuristicBenchmark.runBenchmark(warmUpReq);
 
             // Measured baseline pass
-            BenchmarkRequest baselineReq = new BenchmarkRequest("javaparser", "default", 5, "HYBRID_RRF", false);
+            BenchmarkRequest baselineReq = new BenchmarkRequest("javaparser", "javaparser-graph-rag", 5, "HYBRID_RRF", false);
             baselineReq.setRerankingStrategy("heuristic");
             BenchmarkResponse baselineResp = heuristicBenchmark.runBenchmark(baselineReq);
             calibrationResults.put("Heuristic (Baseline)", baselineResp);
@@ -169,12 +169,12 @@ class JavaParserCrossEncoderCalibrationTest {
                 );
 
                 // Warm-up pass for ONNX session
-                BenchmarkRequest ceWarmUp = new BenchmarkRequest("javaparser", "default", 5, "HYBRID_RRF", false);
+                BenchmarkRequest ceWarmUp = new BenchmarkRequest("javaparser", "javaparser-graph-rag", 5, "HYBRID_RRF", false);
                 ceWarmUp.setRerankingStrategy("cross-encoder");
                 ceBenchmark.runBenchmark(ceWarmUp);
 
                 // Measured pass
-                BenchmarkRequest ceReq = new BenchmarkRequest("javaparser", "default", 5, "HYBRID_RRF", false);
+                BenchmarkRequest ceReq = new BenchmarkRequest("javaparser", "javaparser-graph-rag", 5, "HYBRID_RRF", false);
                 ceReq.setRerankingStrategy("cross-encoder");
                 BenchmarkResponse ceResp = ceBenchmark.runBenchmark(ceReq);
                 calibrationResults.put("Cross-Encoder (N=" + n + ")", ceResp);

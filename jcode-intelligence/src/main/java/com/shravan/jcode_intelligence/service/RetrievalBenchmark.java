@@ -1,5 +1,11 @@
 package com.shravan.jcode_intelligence.service;
 
+import com.shravan.jcode_intelligence.service.evaluation.ablation.AblationRunOptions;
+
+import com.shravan.jcode_intelligence.service.evaluation.ablation.EvaluationScope;
+
+import com.shravan.jcode_intelligence.model.benchmark.ExpectedQueryPlan;
+
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import com.shravan.jcode_intelligence.config.RetrievalConfig;
@@ -287,7 +293,8 @@ public class RetrievalBenchmark {
 
             if (isCustom) {
                 suiteName = (request.getSuiteName() != null && !request.getSuiteName().isBlank()
-                        && !"default".equalsIgnoreCase(request.getSuiteName()))
+                        && !BenchmarkDatasetProvider.DEFAULT_SUITE.equalsIgnoreCase(request.getSuiteName())
+                        && !"javaparser".equalsIgnoreCase(request.getSuiteName()))
                                 ? request.getSuiteName()
                                 : "custom";
                 queries = buildCustomQueries(request, resolvedRepo);
@@ -515,8 +522,20 @@ public class RetrievalBenchmark {
                     : RetrievalConfig.BASELINE_MAX_CANDIDATE_DEPTH;
             ChatMode effectiveChatMode = (chatMode != null) ? chatMode : ChatMode.AUTO;
 
-            RetrievalService.RetrievalDiagnostics diagnostics = retrievalService.retrieveWithDiagnostics(
+            RetrievalService.RetrievalDiagnostics diagnostics;
+            ExpectedQueryPlan predicted = null;
+            if (bq.getExpectedPlan() == null) {
+                diagnostics = retrievalService.retrieveWithDiagnostics(
                     bq.getQuery(), candidateInputCap, retrievalTopK, repositoryId, effectiveChatMode, strategyOverride, rerankingStrategy);
+            } else {
+                var options = new AblationRunOptions(1, 0, 0, false, false, null);
+                try (var scope = new EvaluationScope(options, 0, 0, 0)) {
+                    scope.trace = new EvaluationScope.Trace();
+                    diagnostics = retrievalService.retrieveWithDiagnostics(
+                            bq.getQuery(), candidateInputCap, retrievalTopK, repositoryId, effectiveChatMode, strategyOverride, rerankingStrategy);
+                    predicted = scope.trace.plan;
+                }
+            }
 
             List<Document> rawReturnedDocuments = diagnostics.documents();
             int prefixLimit = (rawReturnedDocuments != null && topK > 0)
@@ -580,6 +599,12 @@ public class RetrievalBenchmark {
                     qualityMetrics,
                     operationalMetrics);
             result.setCandidateCount(candidateCount);
+            result.setReturnedDepth(documents.size());
+            if (bq.getExpectedPlan() != null) result.setPlanEvaluation(bq.getExpectedPlan(), predicted);
+            if (bq.getRequiredEvidenceGroups() != null || bq.getAlternativeExpectedEdgePaths() != null
+                    || (bq.getExpectedEdges() != null && !bq.getExpectedEdges().isEmpty())) {
+                result.setRankedEvidence(evaluator.scoreEvidence(bq, documents, null));
+            }
             result.setHasGroundTruth(hasGroundTruth);
             result.setGraphStatus(queryGraphStatus);
             result.setGraphFallbackReason(queryGraphReason);

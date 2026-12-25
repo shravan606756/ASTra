@@ -1,5 +1,7 @@
 package com.shravan.jcode_intelligence.llm;
 
+import com.shravan.jcode_intelligence.service.evaluation.ablation.EvaluationScope;
+
 import com.shravan.jcode_intelligence.dto.request.ChatMode;
 import com.shravan.jcode_intelligence.model.ArchitectureContext;
 import com.shravan.jcode_intelligence.model.QueryIntent;
@@ -428,8 +430,8 @@ public class PromptBuilder {
                                                                      boolean architectureMode,
                                                                      boolean graphFormat) {
         List<Document> candidates = contextDocuments != null ? contextDocuments : List.of();
-        int maxDocs = Math.min(GRAPH_MAX_CONTEXT_DOCUMENTS, Math.max(0, maxContextDocuments));
-        int configuredCharBudget = Math.max(0, maxContextSize - reservedResponseSize);
+        int maxDocs = Math.min(GRAPH_MAX_CONTEXT_DOCUMENTS, Math.max(0, getMaxContextDocuments()));
+        int configuredCharBudget = Math.max(0, getMaxContextSize() - getReservedResponseSize());
         int maxRenderedChars = Math.min(GRAPH_MAX_RENDERED_CONTEXT_CHARS, configuredCharBudget);
 
         String fallbackRepoId = resolveRepositoryId(repositoryId, candidates);
@@ -510,6 +512,7 @@ public class PromptBuilder {
                 .replace("{{question}}", query != null ? query : "")
                 .replace("{{context}}", chosenContext);
 
+        if (EvaluationScope.trace() != null) EvaluationScope.trace().renderedContextChars = chosenContext.length();
         return new PromptContextResult(promptText, chosenSupplied, omittedDocuments, chosenTriplets);
     }
 
@@ -909,7 +912,7 @@ public class PromptBuilder {
             return new BudgetResult(List.of(), List.of());
         }
 
-        int availableBudget = Math.max(0, maxContextSize - reservedResponseSize);
+        int availableBudget = Math.max(0, getMaxContextSize() - getReservedResponseSize());
         int currentSize = 0;
         int includedCount = 0;
 
@@ -923,7 +926,7 @@ public class PromptBuilder {
                 continue;
             }
 
-            if (includedCount >= maxContextDocuments) {
+            if (includedCount >= getMaxContextDocuments()) {
                 log.info("Context budget reached (max documents: {}). Remaining {} documents omitted.", 
                          maxContextDocuments, documents.size() - includedCount);
                 budgetExhausted = true;
@@ -955,6 +958,7 @@ public class PromptBuilder {
     }
 
     public int getMaxContextDocuments() {
+        if (EvaluationScope.current() != null) return EvaluationScope.current().docs;
         return maxContextDocuments;
     }
 
@@ -963,6 +967,7 @@ public class PromptBuilder {
     }
 
     public int getMaxContextSize() {
+        if (EvaluationScope.current() != null) return EvaluationScope.current().chars;
         return maxContextSize;
     }
 
@@ -971,6 +976,7 @@ public class PromptBuilder {
     }
 
     public int getReservedResponseSize() {
+        if (EvaluationScope.current() != null) return EvaluationScope.current().reserve;
         return reservedResponseSize;
     }
 

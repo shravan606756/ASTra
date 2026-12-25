@@ -1,0 +1,3018 @@
+{
+  "suiteName": "ghidra-graph-rag",
+  "description": "30 structural and multi-hop Graph RAG benchmark queries grounded against Ghidra.",
+  "version": "2.0.0",
+  "defaultRepositoryId": "ghidra",
+  "sourceRevision": "5cf2bde4c2de5dcbd386e259a25d49e812e56846",
+  "queries": [
+    {
+      "queryId": "S01",
+      "query": "Which commands, helpers, and decompiler clients invoke DecompInterface.decompileFunction and DecompInterface.openProgram?",
+      "category": "Dependencies and caller relationships",
+      "repositoryId": "ghidra",
+      "sourceRevision": "5cf2bde4c2de5dcbd386e259a25d49e812e56846",
+      "expectedIntent": "RELATIONSHIP",
+      "relevantChunks": [
+        {
+          "filePath": "Ghidra/Features/Decompiler/src/main/java/ghidra/app/decompiler/DecompInterface.java",
+          "owner": "ghidra.app.decompiler.DecompInterface",
+          "symbol": "decompileFunction",
+          "chunkType": "METHOD",
+          "signature": "decompileFunction(ghidra.program.model.listing.Function,int,ghidra.util.task.TaskMonitor)",
+          "evidenceForm": "BODY",
+          "startLine": 769,
+          "endLine": 834,
+          "relevance": 3,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "Ghidra/Features/Decompiler/src/main/java/ghidra/app/decompiler/DecompInterface.java",
+          "owner": "ghidra.app.decompiler.DecompInterface",
+          "symbol": "openProgram",
+          "chunkType": "METHOD",
+          "signature": "openProgram(ghidra.program.model.listing.Program)",
+          "evidenceForm": "BODY",
+          "startLine": 373,
+          "endLine": 416,
+          "relevance": 3,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "Ghidra/Features/Decompiler/src/main/java/ghidra/app/decompiler/component/Decompiler.java",
+          "owner": "ghidra.app.decompiler.component.Decompiler",
+          "symbol": "decompile",
+          "chunkType": "METHOD",
+          "signature": "decompile(ghidra.program.model.listing.Program,ghidra.program.model.listing.Function,java.io.File,ghidra.util.task.TaskMonitor)",
+          "evidenceForm": "BODY",
+          "startLine": 46,
+          "endLine": 58,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Decompiler/src/main/java/ghidra/app/decompiler/parallel/DecompilerCallback.java",
+          "owner": "ghidra.app.decompiler.parallel.DecompilerCallback",
+          "symbol": "process",
+          "chunkType": "METHOD",
+          "signature": "process(ghidra.program.model.listing.Function,ghidra.util.task.TaskMonitor)",
+          "evidenceForm": "BODY",
+          "startLine": 60,
+          "endLine": 83,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Decompiler/src/main/java/ghidra/app/cmd/function/DecompilerParameterIdCmd.java",
+          "owner": "ghidra.app.cmd.function.DecompilerParameterIdCmd",
+          "symbol": "analyzeFunction",
+          "chunkType": "METHOD",
+          "signature": "analyzeFunction(DecompInterface,Function,ghidra.util.task.TaskMonitor)",
+          "evidenceForm": "BODY",
+          "startLine": 168,
+          "endLine": 251,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Decompiler/src/main/java/ghidra/app/cmd/function/DecompilerParallelConventionAnalysisCmd.java",
+          "owner": "ghidra.app.cmd.function.DecompilerParallelConventionAnalysisCmd",
+          "symbol": "analyzeFunction",
+          "chunkType": "METHOD",
+          "signature": "analyzeFunction(ghidra.program.model.listing.Function,ghidra.util.task.TaskMonitor)",
+          "evidenceForm": "BODY",
+          "startLine": 129,
+          "endLine": 202,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Decompiler/src/main/java/ghidra/app/decompiler/util/FillOutStructureHelper.java",
+          "owner": "ghidra.app.decompiler.util.FillOutStructureHelper",
+          "symbol": "computeHighVariable",
+          "chunkType": "METHOD",
+          "signature": "computeHighVariable(ghidra.program.model.address.Address,Function,DecompInterface)",
+          "evidenceForm": "BODY",
+          "startLine": 279,
+          "endLine": 326,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Decompiler/src/main/java/ghidra/app/decompiler/flatapi/FlatDecompilerAPI.java",
+          "owner": "ghidra.app.decompiler.flatapi.FlatDecompilerAPI",
+          "symbol": "decompile",
+          "chunkType": "METHOD",
+          "signature": "decompile(ghidra.program.model.listing.Function,int)",
+          "evidenceForm": "BODY",
+          "startLine": 69,
+          "endLine": 78,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/CodeCompare/src/main/java/ghidra/features/codecompare/correlator/CodeCompareAddressCorrelation.java",
+          "owner": "ghidra.features.codecompare.correlator.CodeCompareAddressCorrelation",
+          "symbol": "processCodeCompare",
+          "chunkType": "METHOD",
+          "signature": "processCodeCompare(ghidra.util.task.TaskMonitor,HashMap,HashMap,AddressSet,AddressSet,Map,Map)",
+          "evidenceForm": "BODY",
+          "startLine": 126,
+          "endLine": 243,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "DecompInterface.openProgram and decompileFunction are invoked by interactive decompiler components (Decompiler.decompile), batch workers (DecompilerCallback.process), function/parameter analyzers (DecompilerParameterIdCmd, DecompilerParallelConventionAnalysisCmd, FillOutStructureHelper), FlatDecompilerAPI, and CodeCompareAddressCorrelation.",
+      "expectedCitations": [
+        "DecompInterface.java",
+        "Decompiler.java",
+        "DecompilerCallback.java",
+        "DecompilerParameterIdCmd.java",
+        "FillOutStructureHelper.java",
+        "FlatDecompilerAPI.java"
+      ]
+    },
+    {
+      "queryId": "S02",
+      "query": "Which analyzers, validators, exporters, and correlators call ParallelDecompiler.decompileFunctions?",
+      "category": "Dependencies and caller relationships",
+      "repositoryId": "ghidra",
+      "sourceRevision": "5cf2bde4c2de5dcbd386e259a25d49e812e56846",
+      "expectedIntent": "RELATIONSHIP",
+      "relevantChunks": [
+        {
+          "filePath": "Ghidra/Features/Decompiler/src/main/java/ghidra/app/decompiler/parallel/ParallelDecompiler.java",
+          "owner": "ghidra.app.decompiler.parallel.ParallelDecompiler",
+          "symbol": "decompileFunctions",
+          "chunkType": "METHOD",
+          "signature": "decompileFunctions(QCallback,Program,ghidra.program.model.address.AddressSetView,ghidra.util.task.TaskMonitor)",
+          "evidenceForm": "BODY",
+          "startLine": 42,
+          "endLine": 51,
+          "relevance": 3,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "Ghidra/Features/Decompiler/src/main/java/ghidra/app/decompiler/parallel/ParallelDecompiler.java",
+          "owner": "ghidra.app.decompiler.parallel.ParallelDecompiler",
+          "symbol": "decompileFunctions",
+          "chunkType": "METHOD",
+          "signature": "decompileFunctions(QCallback,Collection,ghidra.util.task.TaskMonitor)",
+          "evidenceForm": "BODY",
+          "startLine": 63,
+          "endLine": 70,
+          "relevance": 3,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "Ghidra/Features/Decompiler/src/main/java/ghidra/app/plugin/core/analysis/DecompilerSwitchAnalyzer.java",
+          "owner": "ghidra.app.plugin.core.analysis.DecompilerSwitchAnalyzer",
+          "symbol": "runDecompilerAnalysis",
+          "chunkType": "METHOD",
+          "signature": "runDecompilerAnalysis(Program,Collection,ghidra.util.task.TaskMonitor)",
+          "evidenceForm": "BODY",
+          "startLine": 158,
+          "endLine": 182,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Decompiler/src/main/java/ghidra/app/plugin/core/decompiler/validator/DecompilerValidator.java",
+          "owner": "ghidra.app.plugin.core.decompiler.validator.DecompilerValidator",
+          "symbol": "doRun",
+          "chunkType": "METHOD",
+          "signature": "doRun(ghidra.util.task.TaskMonitor)",
+          "evidenceForm": "BODY",
+          "startLine": 42,
+          "endLine": 77,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/DecompilerDependent/src/main/java/ghidra/app/plugin/core/decompiler/export/ExportDecompilationTask.java",
+          "owner": "ghidra.app.plugin.core.decompiler.export.ExportDecompilationTask",
+          "symbol": "run",
+          "chunkType": "METHOD",
+          "signature": "run(ghidra.util.task.TaskMonitor)",
+          "evidenceForm": "BODY",
+          "startLine": 53,
+          "endLine": 156,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/DecompilerDependent/src/main/java/ghidra/app/plugin/core/search/DecompilerTextFinder.java",
+          "owner": "ghidra.app.plugin.core.search.DecompilerTextFinder",
+          "symbol": "doFindText",
+          "chunkType": "METHOD",
+          "signature": "doFindText(Collection,ghidra.app.plugin.core.search.DecompilerTextFinder.StringFinderCallback,ghidra.util.task.TaskMonitor)",
+          "evidenceForm": "BODY",
+          "startLine": 95,
+          "endLine": 114,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/DecompilerDependent/src/main/java/ghidra/app/plugin/core/string/variadic/FormatStringAnalyzer.java",
+          "owner": "ghidra.app.plugin.core.string.variadic.FormatStringAnalyzer",
+          "symbol": "decompile",
+          "chunkType": "METHOD",
+          "signature": "decompile(Program,ghidra.util.task.TaskMonitor,Map,Set,Map,Map,Set)",
+          "evidenceForm": "BODY",
+          "startLine": 160,
+          "endLine": 179,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/DecompilerDependent/src/main/java/ghidra/app/extension/datatype/finder/DecompilerDataTypeReferenceFinder.java",
+          "owner": "ghidra.app.extension.datatype.finder.DecompilerDataTypeReferenceFinder",
+          "symbol": "doFindReferences",
+          "chunkType": "METHOD",
+          "signature": "doFindReferences(Program,ghidra.program.model.data.DataType,ghidra.app.extension.datatype.finder.DecompilerDataTypeReferenceFinder.DecompilerDataTypeFinderQCallback,java.util.function.Consumer,ghidra.util.task.TaskMonitor)",
+          "evidenceForm": "BODY",
+          "startLine": 78,
+          "endLine": 99,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/VersionTrackingBSim/src/main/java/ghidra/feature/vt/api/BSimProgramCorrelator.java",
+          "owner": "ghidra.feature.vt.api.BSimProgramCorrelator",
+          "symbol": "generateNodes",
+          "chunkType": "METHOD",
+          "signature": "generateNodes(Program,AddressSetView,boolean,ghidra.util.task.TaskMonitor)",
+          "evidenceForm": "BODY",
+          "startLine": 179,
+          "endLine": 205,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "ParallelDecompiler.decompileFunctions is called across DecompilerSwitchAnalyzer, DecompilerValidator, ExportDecompilationTask, DecompilerTextFinder, FormatStringAnalyzer, DecompilerDataTypeReferenceFinder, and BSimProgramCorrelator to parallelize multi-function decompilation.",
+      "expectedCitations": [
+        "ParallelDecompiler.java",
+        "DecompilerSwitchAnalyzer.java",
+        "DecompilerValidator.java",
+        "ExportDecompilationTask.java",
+        "DecompilerTextFinder.java",
+        "FormatStringAnalyzer.java",
+        "BSimProgramCorrelator.java"
+      ]
+    },
+    {
+      "queryId": "S03",
+      "query": "Which commands, runners, and plugins invoke AutoAnalysisManager.scheduleWorker and AutoAnalysisManager.reAnalyzeAll?",
+      "category": "Dependencies and caller relationships",
+      "repositoryId": "ghidra",
+      "sourceRevision": "5cf2bde4c2de5dcbd386e259a25d49e812e56846",
+      "expectedIntent": "RELATIONSHIP",
+      "relevantChunks": [
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/analysis/AutoAnalysisManager.java",
+          "owner": "ghidra.app.plugin.core.analysis.AutoAnalysisManager",
+          "symbol": "scheduleWorker",
+          "chunkType": "METHOD",
+          "signature": "scheduleWorker(ghidra.app.plugin.core.analysis.AnalysisWorker,java.lang.Object,boolean,TaskMonitor)",
+          "evidenceForm": "BODY",
+          "startLine": 1328,
+          "endLine": 1378,
+          "relevance": 3,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/analysis/AutoAnalysisManager.java",
+          "owner": "ghidra.app.plugin.core.analysis.AutoAnalysisManager",
+          "symbol": "reAnalyzeAll",
+          "chunkType": "METHOD",
+          "signature": "reAnalyzeAll(AddressSetView)",
+          "evidenceForm": "BODY",
+          "startLine": 325,
+          "endLine": 348,
+          "relevance": 3,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/cmd/formats/ElfBinaryAnalysisCommand.java",
+          "owner": "ghidra.app.cmd.formats.ElfBinaryAnalysisCommand",
+          "symbol": "applyTo",
+          "chunkType": "METHOD",
+          "signature": "applyTo(Program,ghidra.util.task.TaskMonitor)",
+          "evidenceForm": "BODY",
+          "startLine": 107,
+          "endLine": 115,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/cmd/formats/MachoBinaryAnalysisCommand.java",
+          "owner": "ghidra.app.cmd.formats.MachoBinaryAnalysisCommand",
+          "symbol": "applyTo",
+          "chunkType": "METHOD",
+          "signature": "applyTo(Program,ghidra.util.task.TaskMonitor)",
+          "evidenceForm": "BODY",
+          "startLine": 131,
+          "endLine": 142,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/cmd/formats/PortableExecutableBinaryAnalysisCommand.java",
+          "owner": "ghidra.app.cmd.formats.PortableExecutableBinaryAnalysisCommand",
+          "symbol": "applyTo",
+          "chunkType": "METHOD",
+          "signature": "applyTo(ghidra.program.model.listing.Program,ghidra.util.task.TaskMonitor)",
+          "evidenceForm": "BODY",
+          "startLine": 103,
+          "endLine": 110,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/ProgramDiff/src/main/java/ghidra/app/plugin/core/diff/ApplyDiffCommand.java",
+          "owner": "ghidra.app.plugin.core.diff.ApplyDiffCommand",
+          "symbol": "applyTo",
+          "chunkType": "METHOD",
+          "signature": "applyTo(ghidra.program.model.listing.Program,ghidra.util.task.TaskMonitor)",
+          "evidenceForm": "BODY",
+          "startLine": 71,
+          "endLine": 128,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/util/opinion/XmlLoader.java",
+          "owner": "ghidra.app.util.opinion.XmlLoader",
+          "symbol": "doImport",
+          "chunkType": "METHOD",
+          "signature": "doImport(ProgramXmlMgr,List,ghidra.app.util.importer.MessageLog,ghidra.program.model.listing.Program,ghidra.util.task.TaskMonitor,boolean)",
+          "evidenceForm": "BODY",
+          "startLine": 249,
+          "endLine": 293,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/util/headless/HeadlessAnalyzer.java",
+          "owner": "ghidra.app.util.headless.HeadlessAnalyzer",
+          "symbol": "analyzeProgram",
+          "chunkType": "METHOD",
+          "signature": "analyzeProgram(java.lang.String,ghidra.program.model.listing.Program)",
+          "evidenceForm": "BODY",
+          "startLine": 1008,
+          "endLine": 1152,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/analysis/AutoAnalysisPlugin.java",
+          "owner": "ghidra.app.plugin.core.analysis.AutoAnalysisPlugin",
+          "symbol": "analyzeCallback",
+          "chunkType": "METHOD",
+          "signature": "analyzeCallback(ghidra.program.model.listing.Program,ghidra.program.util.ProgramSelection)",
+          "evidenceForm": "BODY",
+          "startLine": 197,
+          "endLine": 223,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "AutoAnalysisManager.scheduleWorker is called by binary format markup commands (ElfBinaryAnalysisCommand, MachoBinaryAnalysisCommand, PortableExecutableBinaryAnalysisCommand), ApplyDiffCommand, and XmlLoader, while reAnalyzeAll is called by AutoAnalysisPlugin, HeadlessAnalyzer, and GhidraProject.",
+      "expectedCitations": [
+        "AutoAnalysisManager.java",
+        "ElfBinaryAnalysisCommand.java",
+        "ApplyDiffCommand.java",
+        "HeadlessAnalyzer.java",
+        "AutoAnalysisPlugin.java",
+        "XmlLoader.java"
+      ]
+    },
+    {
+      "queryId": "S04",
+      "query": "Which importers, format builders, and analyzers call FunctionManager.createFunction and ReferenceManager.addMemoryReference?",
+      "category": "Dependencies and caller relationships",
+      "repositoryId": "ghidra",
+      "sourceRevision": "5cf2bde4c2de5dcbd386e259a25d49e812e56846",
+      "expectedIntent": "RELATIONSHIP",
+      "relevantChunks": [
+        {
+          "filePath": "Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/model/listing/FunctionManager.java",
+          "owner": "ghidra.program.model.listing.FunctionManager",
+          "symbol": "createFunction",
+          "chunkType": "METHOD",
+          "signature": "createFunction(java.lang.String,ghidra.program.model.address.Address,ghidra.program.model.address.AddressSetView,ghidra.program.model.symbol.SourceType)",
+          "evidenceForm": "SIGNATURE",
+          "startLine": 84,
+          "endLine": 85,
+          "relevance": 3,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/model/symbol/ReferenceManager.java",
+          "owner": "ghidra.program.model.symbol.ReferenceManager",
+          "symbol": "addMemoryReference",
+          "chunkType": "METHOD",
+          "signature": "addMemoryReference(Address,Address,ghidra.program.model.symbol.RefType,ghidra.program.model.symbol.SourceType,int)",
+          "evidenceForm": "SIGNATURE",
+          "startLine": 85,
+          "endLine": 86,
+          "relevance": 3,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/util/opinion/ElfProgramBuilder.java",
+          "owner": "ghidra.app.util.opinion.ElfProgramBuilder",
+          "symbol": "createOneByteFunction",
+          "chunkType": "METHOD",
+          "signature": "createOneByteFunction(java.lang.String,Address,boolean)",
+          "evidenceForm": "BODY",
+          "startLine": 2187,
+          "endLine": 2212,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/util/opinion/MachoLoader.java",
+          "owner": "ghidra.app.util.opinion.MachoLoader",
+          "symbol": "reexport",
+          "chunkType": "METHOD",
+          "signature": "reexport(ghidra.program.model.listing.Program,List,List,List,ghidra.app.util.opinion.Loader.ImporterSettings)",
+          "evidenceForm": "BODY",
+          "startLine": 612,
+          "endLine": 674,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/util/bin/format/dwarf/DWARFFunction.java",
+          "owner": "ghidra.app.util.bin.format.dwarf.DWARFFunction",
+          "symbol": "syncWithExistingGhidraFunction",
+          "chunkType": "METHOD",
+          "signature": "syncWithExistingGhidraFunction(boolean)",
+          "evidenceForm": "BODY",
+          "startLine": 382,
+          "endLine": 456,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/analysis/ArmSymbolAnalyzer.java",
+          "owner": "ghidra.app.plugin.core.analysis.ArmSymbolAnalyzer",
+          "symbol": "moveFunction",
+          "chunkType": "METHOD",
+          "signature": "moveFunction(Program,Address,Address)",
+          "evidenceForm": "BODY",
+          "startLine": 130,
+          "endLine": 147,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Decompiler/src/main/java/ghidra/app/cmd/function/DecompilerSwitchAnalysisCmd.java",
+          "owner": "ghidra.app.cmd.function.DecompilerSwitchAnalysisCmd",
+          "symbol": "labelLoadTable",
+          "chunkType": "METHOD",
+          "signature": "labelLoadTable(ghidra.program.model.pcode.JumpTable.LoadTable,Address[],Symbol[],Namespace,ghidra.util.task.TaskMonitor)",
+          "evidenceForm": "BODY",
+          "startLine": 424,
+          "endLine": 494,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/cmd/refs/AddMemRefCmd.java",
+          "owner": "ghidra.app.cmd.refs.AddMemRefCmd",
+          "symbol": "applyTo",
+          "chunkType": "METHOD",
+          "signature": "applyTo(ghidra.program.model.listing.Program)",
+          "evidenceForm": "BODY",
+          "startLine": 81,
+          "endLine": 96,
+          "relevance": 3,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "FunctionManager.createFunction is called by ElfProgramBuilder, MachoLoader, DWARFFunction, and ArmSymbolAnalyzer, while ReferenceManager.addMemoryReference is called by AddMemRefCmd, ElfBinaryAnalysisCommand, and DecompilerSwitchAnalysisCmd.labelLoadTable.",
+      "expectedCitations": [
+        "FunctionManager.java",
+        "ReferenceManager.java",
+        "ElfProgramBuilder.java",
+        "DWARFFunction.java",
+        "DecompilerSwitchAnalysisCmd.java",
+        "AddMemRefCmd.java"
+      ]
+    },
+    {
+      "queryId": "S05",
+      "query": "Which commands and data type management helpers call DataTypeManager.resolve?",
+      "category": "Dependencies and caller relationships",
+      "repositoryId": "ghidra",
+      "sourceRevision": "5cf2bde4c2de5dcbd386e259a25d49e812e56846",
+      "expectedIntent": "RELATIONSHIP",
+      "relevantChunks": [
+        {
+          "filePath": "Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/model/data/DataTypeManager.java",
+          "owner": "ghidra.program.model.data.DataTypeManager",
+          "symbol": "resolve",
+          "chunkType": "METHOD",
+          "signature": "resolve(ghidra.program.model.data.DataType,ghidra.program.model.data.DataTypeConflictHandler)",
+          "evidenceForm": "SIGNATURE",
+          "startLine": 122,
+          "endLine": 122,
+          "relevance": 3,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/cmd/data/CreateDataInStructureCmd.java",
+          "owner": "ghidra.app.cmd.data.CreateDataInStructureCmd",
+          "symbol": "applyTo",
+          "chunkType": "METHOD",
+          "signature": "applyTo(ghidra.program.model.listing.Program)",
+          "evidenceForm": "BODY",
+          "startLine": 71,
+          "endLine": 138,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/cmd/function/ApplyFunctionSignatureCmd.java",
+          "owner": "ghidra.app.cmd.function.ApplyFunctionSignatureCmd",
+          "symbol": "prepareDataType",
+          "chunkType": "METHOD",
+          "signature": "prepareDataType(DataType,DataTypeManager,ghidra.program.util.DataTypeCleaner)",
+          "evidenceForm": "BODY",
+          "startLine": 128,
+          "endLine": 137,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/cmd/function/CreateFunctionDefinitionCmd.java",
+          "owner": "ghidra.app.cmd.function.CreateFunctionDefinitionCmd",
+          "symbol": "applyTo",
+          "chunkType": "METHOD",
+          "signature": "applyTo(Program)",
+          "evidenceForm": "BODY",
+          "startLine": 53,
+          "endLine": 88,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/cmd/function/CaptureFunctionDataTypesCmd.java",
+          "owner": "ghidra.app.cmd.function.CaptureFunctionDataTypesCmd",
+          "symbol": "applyTo",
+          "chunkType": "METHOD",
+          "signature": "applyTo(Program,ghidra.util.task.TaskMonitor)",
+          "evidenceForm": "BODY",
+          "startLine": 52,
+          "endLine": 80,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/datamgr/ArchiveManager.java",
+          "owner": "ghidra.app.plugin.core.datamgr.ArchiveManager",
+          "symbol": "initializeFavorites",
+          "chunkType": "METHOD",
+          "signature": "initializeFavorites()",
+          "evidenceForm": "BODY",
+          "startLine": 783,
+          "endLine": 801,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/compositeeditor/CompEditorModel.java",
+          "owner": "ghidra.app.plugin.core.compositeeditor.CompEditorModel",
+          "symbol": "apply",
+          "chunkType": "METHOD",
+          "signature": "apply()",
+          "evidenceForm": "BODY",
+          "startLine": 82,
+          "endLine": 146,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/datamgr/DataTypeSynchronizer.java",
+          "owner": "ghidra.app.plugin.core.datamgr.DataTypeSynchronizer",
+          "symbol": "commitAssumingTransactionsOpen",
+          "chunkType": "METHOD",
+          "signature": "commitAssumingTransactionsOpen(DataTypeManager,DataType)",
+          "evidenceForm": "BODY",
+          "startLine": 110,
+          "endLine": 132,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "DataTypeManager.resolve is invoked by data-type commands (CreateDataInStructureCmd, ApplyFunctionSignatureCmd, CreateFunctionDefinitionCmd, CaptureFunctionDataTypesCmd) and data-type UI/synchronization managers (ArchiveManager, CompEditorModel, DataTypeSynchronizer).",
+      "expectedCitations": [
+        "DataTypeManager.java",
+        "CreateDataInStructureCmd.java",
+        "ApplyFunctionSignatureCmd.java",
+        "ArchiveManager.java",
+        "CompEditorModel.java",
+        "DataTypeSynchronizer.java"
+      ]
+    },
+    {
+      "queryId": "S06",
+      "query": "Which command runners and plugins invoke Command.applyTo and PluginTool.execute to mutate domain objects?",
+      "category": "Dependencies and caller relationships",
+      "repositoryId": "ghidra",
+      "sourceRevision": "5cf2bde4c2de5dcbd386e259a25d49e812e56846",
+      "expectedIntent": "RELATIONSHIP",
+      "relevantChunks": [
+        {
+          "filePath": "Ghidra/Framework/Project/src/main/java/ghidra/framework/cmd/Command.java",
+          "owner": "ghidra.framework.cmd.Command",
+          "symbol": "applyTo",
+          "chunkType": "METHOD",
+          "signature": "applyTo(ghidra.framework.model.DomainObject)",
+          "evidenceForm": "SIGNATURE",
+          "startLine": 34,
+          "endLine": 34,
+          "relevance": 3,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "Ghidra/Framework/Project/src/main/java/ghidra/framework/plugintool/PluginTool.java",
+          "owner": "ghidra.framework.plugintool.PluginTool",
+          "symbol": "execute",
+          "chunkType": "METHOD",
+          "signature": "execute(ghidra.framework.cmd.Command,DomainObject)",
+          "evidenceForm": "BODY",
+          "startLine": 743,
+          "endLine": 745,
+          "relevance": 3,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "Ghidra/Framework/Project/src/main/java/ghidra/framework/plugintool/mgr/ToolTaskManager.java",
+          "owner": "ghidra.framework.plugintool.mgr.ToolTaskManager",
+          "symbol": "applyCommand",
+          "chunkType": "METHOD",
+          "signature": "applyCommand(Command,ghidra.framework.model.DomainObject)",
+          "evidenceForm": "BODY",
+          "startLine": 154,
+          "endLine": 193,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Framework/Project/src/main/java/ghidra/framework/cmd/CompoundCmd.java",
+          "owner": "ghidra.framework.cmd.CompoundCmd",
+          "symbol": "applyTo",
+          "chunkType": "METHOD",
+          "signature": "applyTo(ghidra.framework.model.DomainObject)",
+          "evidenceForm": "BODY",
+          "startLine": 45,
+          "endLine": 54,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/script/GhidraScript.java",
+          "owner": "ghidra.app.script.GhidraScript",
+          "symbol": "runCommand",
+          "chunkType": "METHOD",
+          "signature": "runCommand(ghidra.framework.cmd.Command)",
+          "evidenceForm": "BODY",
+          "startLine": 949,
+          "endLine": 951,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/base/project/GhidraProject.java",
+          "owner": "ghidra.base.project.GhidraProject",
+          "symbol": "execute",
+          "chunkType": "METHOD",
+          "signature": "execute(ghidra.framework.cmd.Command,ghidra.program.model.listing.Program)",
+          "evidenceForm": "BODY",
+          "startLine": 576,
+          "endLine": 581,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/bookmark/BookmarkPlugin.java",
+          "owner": "ghidra.app.plugin.core.bookmark.BookmarkPlugin",
+          "symbol": "setNote",
+          "chunkType": "METHOD",
+          "signature": "setNote(Address,java.lang.String,java.lang.String)",
+          "evidenceForm": "BODY",
+          "startLine": 450,
+          "endLine": 475,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/clear/ClearPlugin.java",
+          "owner": "ghidra.app.plugin.core.clear.ClearPlugin",
+          "symbol": "clearWhenNoSelection",
+          "chunkType": "METHOD",
+          "signature": "clearWhenNoSelection(ghidra.app.plugin.core.clear.ClearOptions,ProgramLocation,Program)",
+          "evidenceForm": "BODY",
+          "startLine": 103,
+          "endLine": 118,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "Command.applyTo is dispatched inside ToolTaskManager.applyCommand, CompoundCmd.applyTo, GhidraScript.runCommand, and GhidraProject.execute, while plugins such as BookmarkPlugin and ClearPlugin submit mutations through PluginTool.execute.",
+      "expectedCitations": [
+        "Command.java",
+        "PluginTool.java",
+        "ToolTaskManager.java",
+        "CompoundCmd.java",
+        "GhidraProject.java",
+        "BookmarkPlugin.java",
+        "ClearPlugin.java"
+      ]
+    },
+    {
+      "queryId": "S07",
+      "query": "Which concrete binary format loaders implement Loader and extend AbstractLibrarySupportLoader and AbstractProgramLoader?",
+      "category": "Dependencies and caller relationships",
+      "repositoryId": "ghidra",
+      "sourceRevision": "5cf2bde4c2de5dcbd386e259a25d49e812e56846",
+      "expectedIntent": "RELATIONSHIP",
+      "relevantChunks": [
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/util/opinion/Loader.java",
+          "owner": "ghidra.app.util.opinion.Loader",
+          "symbol": "Loader",
+          "chunkType": "INTERFACE",
+          "evidenceForm": "DECLARATION",
+          "startLine": 44,
+          "endLine": 304,
+          "relevance": 3,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/util/opinion/AbstractLibrarySupportLoader.java",
+          "owner": "ghidra.app.util.opinion.AbstractLibrarySupportLoader",
+          "symbol": "AbstractLibrarySupportLoader",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 52,
+          "endLine": 1330,
+          "relevance": 3,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/util/opinion/AbstractProgramLoader.java",
+          "owner": "ghidra.app.util.opinion.AbstractProgramLoader",
+          "symbol": "AbstractProgramLoader",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 53,
+          "endLine": 594,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/util/opinion/ElfLoader.java",
+          "owner": "ghidra.app.util.opinion.ElfLoader",
+          "symbol": "ElfLoader",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 39,
+          "endLine": 218,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/util/opinion/MachoLoader.java",
+          "owner": "ghidra.app.util.opinion.MachoLoader",
+          "symbol": "MachoLoader",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 50,
+          "endLine": 675,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/util/opinion/PeLoader.java",
+          "owner": "ghidra.app.util.opinion.PeLoader",
+          "symbol": "PeLoader",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 60,
+          "endLine": 1121,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/util/opinion/CoffLoader.java",
+          "owner": "ghidra.app.util.opinion.CoffLoader",
+          "symbol": "CoffLoader",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 46,
+          "endLine": 844,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/util/opinion/BinaryLoader.java",
+          "owner": "ghidra.app.util.opinion.BinaryLoader",
+          "symbol": "BinaryLoader",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 33,
+          "endLine": 414,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/util/opinion/XmlLoader.java",
+          "owner": "ghidra.app.util.opinion.XmlLoader",
+          "symbol": "XmlLoader",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 40,
+          "endLine": 344,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "Loader is implemented by AbstractProgramLoader and AbstractLibrarySupportLoader, which serve as base classes for format importers including ElfLoader, MachoLoader, PeLoader, CoffLoader, BinaryLoader, and XmlLoader.",
+      "expectedCitations": [
+        "Loader.java",
+        "AbstractProgramLoader.java",
+        "AbstractLibrarySupportLoader.java",
+        "ElfLoader.java",
+        "MachoLoader.java",
+        "PeLoader.java",
+        "CoffLoader.java"
+      ]
+    },
+    {
+      "queryId": "S08",
+      "query": "Which analysis implementations implement Analyzer and extend AbstractAnalyzer across function, decompiler, and binary format modules?",
+      "category": "Dependencies and caller relationships",
+      "repositoryId": "ghidra",
+      "sourceRevision": "5cf2bde4c2de5dcbd386e259a25d49e812e56846",
+      "expectedIntent": "RELATIONSHIP",
+      "relevantChunks": [
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/services/Analyzer.java",
+          "owner": "ghidra.app.services.Analyzer",
+          "symbol": "Analyzer",
+          "chunkType": "INTERFACE",
+          "evidenceForm": "DECLARATION",
+          "startLine": 33,
+          "endLine": 151,
+          "relevance": 3,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/services/AbstractAnalyzer.java",
+          "owner": "ghidra.app.services.AbstractAnalyzer",
+          "symbol": "AbstractAnalyzer",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 29,
+          "endLine": 218,
+          "relevance": 3,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/analyzers/AbstractBinaryFormatAnalyzer.java",
+          "owner": "ghidra.app.analyzers.AbstractBinaryFormatAnalyzer",
+          "symbol": "AbstractBinaryFormatAnalyzer",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 26,
+          "endLine": 62,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/BytePatterns/src/main/java/ghidra/app/analyzers/FunctionStartAnalyzer.java",
+          "owner": "ghidra.app.analyzers.FunctionStartAnalyzer",
+          "symbol": "FunctionStartAnalyzer",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 47,
+          "endLine": 1013,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/analysis/ConstantPropagationAnalyzer.java",
+          "owner": "ghidra.app.plugin.core.analysis.ConstantPropagationAnalyzer",
+          "symbol": "ConstantPropagationAnalyzer",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 38,
+          "endLine": 615,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Decompiler/src/main/java/ghidra/app/plugin/core/analysis/DecompilerFunctionAnalyzer.java",
+          "owner": "ghidra.app.plugin.core.analysis.DecompilerFunctionAnalyzer",
+          "symbol": "DecompilerFunctionAnalyzer",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 29,
+          "endLine": 142,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Decompiler/src/main/java/ghidra/app/plugin/core/analysis/DecompilerSwitchAnalyzer.java",
+          "owner": "ghidra.app.plugin.core.analysis.DecompilerSwitchAnalyzer",
+          "symbol": "DecompilerSwitchAnalyzer",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 45,
+          "endLine": 526,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/analysis/DWARFAnalyzer.java",
+          "owner": "ghidra.app.plugin.core.analysis.DWARFAnalyzer",
+          "symbol": "DWARFAnalyzer",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 32,
+          "endLine": 154,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/FileFormats/src/main/java/ghidra/file/analyzers/FileFormatAnalyzer.java",
+          "owner": "ghidra.file.analyzers.FileFormatAnalyzer",
+          "symbol": "FileFormatAnalyzer",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 37,
+          "endLine": 222,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "Analyzer is implemented by AbstractAnalyzer and FileFormatAnalyzer, with concrete AbstractAnalyzer subclasses spanning AbstractBinaryFormatAnalyzer, FunctionStartAnalyzer, ConstantPropagationAnalyzer, DecompilerFunctionAnalyzer, DecompilerSwitchAnalyzer, and DWARFAnalyzer.",
+      "expectedCitations": [
+        "Analyzer.java",
+        "AbstractAnalyzer.java",
+        "AbstractBinaryFormatAnalyzer.java",
+        "FunctionStartAnalyzer.java",
+        "DecompilerFunctionAnalyzer.java",
+        "DecompilerSwitchAnalyzer.java",
+        "DWARFAnalyzer.java"
+      ]
+    },
+    {
+      "queryId": "S09",
+      "query": "Which concrete address space classes implement AddressSpace and extend AbstractAddressSpace?",
+      "category": "Dependencies and caller relationships",
+      "repositoryId": "ghidra",
+      "sourceRevision": "5cf2bde4c2de5dcbd386e259a25d49e812e56846",
+      "expectedIntent": "RELATIONSHIP",
+      "relevantChunks": [
+        {
+          "filePath": "Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/model/address/AddressSpace.java",
+          "owner": "ghidra.program.model.address.AddressSpace",
+          "symbol": "AddressSpace",
+          "chunkType": "INTERFACE",
+          "evidenceForm": "DECLARATION",
+          "startLine": 28,
+          "endLine": 552,
+          "relevance": 3,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/model/address/AbstractAddressSpace.java",
+          "owner": "ghidra.program.model.address.AbstractAddressSpace",
+          "symbol": "AbstractAddressSpace",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 23,
+          "endLine": 738,
+          "relevance": 3,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/model/address/GenericAddressSpace.java",
+          "owner": "ghidra.program.model.address.GenericAddressSpace",
+          "symbol": "GenericAddressSpace",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 21,
+          "endLine": 111,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/model/address/OverlayAddressSpace.java",
+          "owner": "ghidra.program.model.address.OverlayAddressSpace",
+          "symbol": "OverlayAddressSpace",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 20,
+          "endLine": 255,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/model/address/SegmentedAddressSpace.java",
+          "owner": "ghidra.program.model.address.SegmentedAddressSpace",
+          "symbol": "SegmentedAddressSpace",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 35,
+          "endLine": 338,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/database/ProgramOverlayAddressSpace.java",
+          "owner": "ghidra.program.database.ProgramOverlayAddressSpace",
+          "symbol": "ProgramOverlayAddressSpace",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 21,
+          "endLine": 107,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "AddressSpace is implemented by AbstractAddressSpace, which is extended by GenericAddressSpace, SegmentedAddressSpace, and OverlayAddressSpace (further specialized by ProgramOverlayAddressSpace).",
+      "expectedCitations": [
+        "AddressSpace.java",
+        "AbstractAddressSpace.java",
+        "GenericAddressSpace.java",
+        "OverlayAddressSpace.java",
+        "SegmentedAddressSpace.java",
+        "ProgramOverlayAddressSpace.java"
+      ]
+    },
+    {
+      "queryId": "S10",
+      "query": "Which decompiler AST classes inherit from ClangNode and ClangTokenGroup?",
+      "category": "Dependencies and caller relationships",
+      "repositoryId": "ghidra",
+      "sourceRevision": "5cf2bde4c2de5dcbd386e259a25d49e812e56846",
+      "expectedIntent": "RELATIONSHIP",
+      "relevantChunks": [
+        {
+          "filePath": "Ghidra/Features/Decompiler/src/main/java/ghidra/app/decompiler/ClangNode.java",
+          "owner": "ghidra.app.decompiler.ClangNode",
+          "symbol": "ClangNode",
+          "chunkType": "INTERFACE",
+          "evidenceForm": "DECLARATION",
+          "startLine": 26,
+          "endLine": 72,
+          "relevance": 3,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "Ghidra/Features/Decompiler/src/main/java/ghidra/app/decompiler/ClangTokenGroup.java",
+          "owner": "ghidra.app.decompiler.ClangTokenGroup",
+          "symbol": "ClangTokenGroup",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 30,
+          "endLine": 202,
+          "relevance": 3,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "Ghidra/Features/Decompiler/src/main/java/ghidra/app/decompiler/ClangToken.java",
+          "owner": "ghidra.app.decompiler.ClangToken",
+          "symbol": "ClangToken",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 33,
+          "endLine": 331,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Decompiler/src/main/java/ghidra/app/decompiler/ClangFunction.java",
+          "owner": "ghidra.app.decompiler.ClangFunction",
+          "symbol": "ClangFunction",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 23,
+          "endLine": 42,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Decompiler/src/main/java/ghidra/app/decompiler/ClangFuncProto.java",
+          "owner": "ghidra.app.decompiler.ClangFuncProto",
+          "symbol": "ClangFuncProto",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 21,
+          "endLine": 25,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Decompiler/src/main/java/ghidra/app/decompiler/ClangStatement.java",
+          "owner": "ghidra.app.decompiler.ClangStatement",
+          "symbol": "ClangStatement",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 30,
+          "endLine": 60,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Decompiler/src/main/java/ghidra/app/decompiler/ClangReturnType.java",
+          "owner": "ghidra.app.decompiler.ClangReturnType",
+          "symbol": "ClangReturnType",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 26,
+          "endLine": 72,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Decompiler/src/main/java/ghidra/app/decompiler/ClangVariableDecl.java",
+          "owner": "ghidra.app.decompiler.ClangVariableDecl",
+          "symbol": "ClangVariableDecl",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 27,
+          "endLine": 72,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "ClangNode is implemented by ClangToken and ClangTokenGroup; ClangTokenGroup serves as the composite parent for ClangFunction, ClangFuncProto, ClangStatement, ClangReturnType, and ClangVariableDecl.",
+      "expectedCitations": [
+        "ClangNode.java",
+        "ClangTokenGroup.java",
+        "ClangToken.java",
+        "ClangFunction.java",
+        "ClangStatement.java",
+        "ClangVariableDecl.java"
+      ]
+    },
+    {
+      "queryId": "S11",
+      "query": "Which core feature plugins extend ProgramPlugin and Plugin?",
+      "category": "Dependencies and caller relationships",
+      "repositoryId": "ghidra",
+      "sourceRevision": "5cf2bde4c2de5dcbd386e259a25d49e812e56846",
+      "expectedIntent": "RELATIONSHIP",
+      "relevantChunks": [
+        {
+          "filePath": "Ghidra/Framework/Project/src/main/java/ghidra/framework/plugintool/Plugin.java",
+          "owner": "ghidra.framework.plugintool.Plugin",
+          "symbol": "Plugin",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 207,
+          "endLine": 883,
+          "relevance": 3,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/plugin/ProgramPlugin.java",
+          "owner": "ghidra.app.plugin.ProgramPlugin",
+          "symbol": "ProgramPlugin",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 44,
+          "endLine": 283,
+          "relevance": 3,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/analysis/AutoAnalysisPlugin.java",
+          "owner": "ghidra.app.plugin.core.analysis.AutoAnalysisPlugin",
+          "symbol": "AutoAnalysisPlugin",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 58,
+          "endLine": 437,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/codebrowser/CodeBrowserPlugin.java",
+          "owner": "ghidra.app.plugin.core.codebrowser.CodeBrowserPlugin",
+          "symbol": "CodeBrowserPlugin",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 46,
+          "endLine": 328,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Decompiler/src/main/java/ghidra/app/plugin/core/decompile/DecompilePlugin.java",
+          "owner": "ghidra.app.plugin.core.decompile.DecompilePlugin",
+          "symbol": "DecompilePlugin",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 43,
+          "endLine": 316,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/FunctionGraph/src/main/java/ghidra/app/plugin/core/functiongraph/FunctionGraphPlugin.java",
+          "owner": "ghidra.app.plugin.core.functiongraph.FunctionGraphPlugin",
+          "symbol": "FunctionGraphPlugin",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 55,
+          "endLine": 510,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/bookmark/BookmarkPlugin.java",
+          "owner": "ghidra.app.plugin.core.bookmark.BookmarkPlugin",
+          "symbol": "BookmarkPlugin",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 58,
+          "endLine": 709,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/datamgr/DataTypeManagerPlugin.java",
+          "owner": "ghidra.app.plugin.core.datamgr.DataTypeManagerPlugin",
+          "symbol": "DataTypeManagerPlugin",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 76,
+          "endLine": 1341,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "ProgramPlugin extends Plugin with active-program and navigation/selection lifecycle tracking, and is extended by feature plugins such as CodeBrowserPlugin, DecompilePlugin, FunctionGraphPlugin, and BookmarkPlugin alongside direct Plugin subclasses AutoAnalysisPlugin and DataTypeManagerPlugin.",
+      "expectedCitations": [
+        "Plugin.java",
+        "ProgramPlugin.java",
+        "AutoAnalysisPlugin.java",
+        "CodeBrowserPlugin.java",
+        "DecompilePlugin.java",
+        "FunctionGraphPlugin.java",
+        "DataTypeManagerPlugin.java"
+      ]
+    },
+    {
+      "queryId": "S12",
+      "query": "Which program lifecycle and navigation event classes extend PluginEvent?",
+      "category": "Dependencies and caller relationships",
+      "repositoryId": "ghidra",
+      "sourceRevision": "5cf2bde4c2de5dcbd386e259a25d49e812e56846",
+      "expectedIntent": "RELATIONSHIP",
+      "relevantChunks": [
+        {
+          "filePath": "Ghidra/Framework/Project/src/main/java/ghidra/framework/plugintool/PluginEvent.java",
+          "owner": "ghidra.framework.plugintool.PluginEvent",
+          "symbol": "PluginEvent",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 26,
+          "endLine": 140,
+          "relevance": 3,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/events/ProgramLocationPluginEvent.java",
+          "owner": "ghidra.app.events.ProgramLocationPluginEvent",
+          "symbol": "ProgramLocationPluginEvent",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 29,
+          "endLine": 46,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/events/ProgramSelectionPluginEvent.java",
+          "owner": "ghidra.app.events.ProgramSelectionPluginEvent",
+          "symbol": "ProgramSelectionPluginEvent",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 24,
+          "endLine": 42,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/events/ProgramActivatedPluginEvent.java",
+          "owner": "ghidra.app.events.ProgramActivatedPluginEvent",
+          "symbol": "ProgramActivatedPluginEvent",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 33,
+          "endLine": 63,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/events/FirstTimeAnalyzedPluginEvent.java",
+          "owner": "ghidra.app.events.FirstTimeAnalyzedPluginEvent",
+          "symbol": "FirstTimeAnalyzedPluginEvent",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 27,
+          "endLine": 51,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/events/CloseProgramPluginEvent.java",
+          "owner": "ghidra.app.events.CloseProgramPluginEvent",
+          "symbol": "CloseProgramPluginEvent",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 29,
+          "endLine": 66,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/events/ExternalReferencePluginEvent.java",
+          "owner": "ghidra.app.events.ExternalReferencePluginEvent",
+          "symbol": "ExternalReferencePluginEvent",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 27,
+          "endLine": 65,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "PluginEvent is subclassed by core program state and navigation events including ProgramLocationPluginEvent, ProgramSelectionPluginEvent, ProgramActivatedPluginEvent, FirstTimeAnalyzedPluginEvent, CloseProgramPluginEvent, and ExternalReferencePluginEvent.",
+      "expectedCitations": [
+        "PluginEvent.java",
+        "ProgramLocationPluginEvent.java",
+        "ProgramSelectionPluginEvent.java",
+        "ProgramActivatedPluginEvent.java",
+        "FirstTimeAnalyzedPluginEvent.java",
+        "CloseProgramPluginEvent.java"
+      ]
+    },
+    {
+      "queryId": "S13",
+      "query": "Trace the single-function decompilation pipeline across DecompInterface, DecompileProcess, DecompileCallback, and DecompileResults",
+      "category": "Multi-class execution flows",
+      "repositoryId": "ghidra",
+      "sourceRevision": "5cf2bde4c2de5dcbd386e259a25d49e812e56846",
+      "expectedIntent": "WORKFLOW",
+      "relevantChunks": [
+        {
+          "filePath": "Ghidra/Features/Decompiler/src/main/java/ghidra/app/decompiler/DecompInterface.java",
+          "owner": "ghidra.app.decompiler.DecompInterface",
+          "symbol": "openProgram",
+          "chunkType": "METHOD",
+          "signature": "openProgram(ghidra.program.model.listing.Program)",
+          "evidenceForm": "BODY",
+          "startLine": 373,
+          "endLine": 416,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Decompiler/src/main/java/ghidra/app/decompiler/DecompInterface.java",
+          "owner": "ghidra.app.decompiler.DecompInterface",
+          "symbol": "verifyProcess",
+          "chunkType": "METHOD",
+          "signature": "verifyProcess()",
+          "evidenceForm": "BODY",
+          "startLine": 350,
+          "endLine": 357,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Decompiler/src/main/java/ghidra/app/decompiler/DecompInterface.java",
+          "owner": "ghidra.app.decompiler.DecompInterface",
+          "symbol": "decompileFunction",
+          "chunkType": "METHOD",
+          "signature": "decompileFunction(ghidra.program.model.listing.Function,int,ghidra.util.task.TaskMonitor)",
+          "evidenceForm": "BODY",
+          "startLine": 769,
+          "endLine": 834,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Decompiler/src/main/java/ghidra/app/decompiler/DecompileProcess.java",
+          "owner": "ghidra.app.decompiler.DecompileProcess",
+          "symbol": "sendCommandTimeout",
+          "chunkType": "METHOD",
+          "signature": "sendCommandTimeout(java.lang.String,int,ghidra.app.decompiler.DecompInterface.EncodeDecodeSet)",
+          "evidenceForm": "BODY",
+          "startLine": 578,
+          "endLine": 609,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Decompiler/src/main/java/ghidra/app/decompiler/DecompileCallback.java",
+          "owner": "ghidra.app.decompiler.DecompileCallback",
+          "symbol": "getBytes",
+          "chunkType": "METHOD",
+          "signature": "getBytes(Address,int)",
+          "evidenceForm": "BODY",
+          "startLine": 152,
+          "endLine": 183,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Decompiler/src/main/java/ghidra/app/decompiler/DecompileCallback.java",
+          "owner": "ghidra.app.decompiler.DecompileCallback",
+          "symbol": "getPcode",
+          "chunkType": "METHOD",
+          "signature": "getPcode(Address,PatchEncoder)",
+          "evidenceForm": "BODY",
+          "startLine": 214,
+          "endLine": 244,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Decompiler/src/main/java/ghidra/app/decompiler/DecompileResults.java",
+          "owner": "ghidra.app.decompiler.DecompileResults",
+          "symbol": "DecompileResults",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 54,
+          "endLine": 261,
+          "relevance": 3,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "DecompInterface.openProgram initializes options and starts the native process; decompileFunction configures DecompileCallback, verifies the process via verifyProcess(), sends the decompileAt command through DecompileProcess.sendCommandTimeout while servicing getBytes/getPcode callbacks, and returns a DecompileResults instance.",
+      "expectedCitations": [
+        "DecompInterface.java",
+        "DecompileProcess.java",
+        "DecompileCallback.java",
+        "DecompileResults.java"
+      ]
+    },
+    {
+      "queryId": "S14",
+      "query": "Trace the multi-threaded function decompilation workflow across ParallelDecompiler, DecompilerFactory, and DecompilerCallback",
+      "category": "Multi-class execution flows",
+      "repositoryId": "ghidra",
+      "sourceRevision": "5cf2bde4c2de5dcbd386e259a25d49e812e56846",
+      "expectedIntent": "WORKFLOW",
+      "relevantChunks": [
+        {
+          "filePath": "Ghidra/Features/Decompiler/src/main/java/ghidra/app/decompiler/parallel/ParallelDecompiler.java",
+          "owner": "ghidra.app.decompiler.parallel.ParallelDecompiler",
+          "symbol": "decompileFunctions",
+          "chunkType": "METHOD",
+          "signature": "decompileFunctions(QCallback,Program,ghidra.program.model.address.AddressSetView,ghidra.util.task.TaskMonitor)",
+          "evidenceForm": "BODY",
+          "startLine": 42,
+          "endLine": 51,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Decompiler/src/main/java/ghidra/app/decompiler/parallel/ParallelDecompiler.java",
+          "owner": "ghidra.app.decompiler.parallel.ParallelDecompiler",
+          "symbol": "decompileFunctions",
+          "chunkType": "METHOD",
+          "signature": "decompileFunctions(QCallback,Program,Iterator,java.util.function.Consumer,ghidra.util.task.TaskMonitor)",
+          "evidenceForm": "BODY",
+          "startLine": 88,
+          "endLine": 101,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Decompiler/src/main/java/ghidra/app/decompiler/parallel/DecompilerCallback.java",
+          "owner": "ghidra.app.decompiler.parallel.DecompilerCallback.DecompilerFactory",
+          "symbol": "doCreate",
+          "chunkType": "METHOD",
+          "signature": "doCreate(int)",
+          "evidenceForm": "BODY",
+          "startLine": 111,
+          "endLine": 120,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Decompiler/src/main/java/ghidra/app/decompiler/parallel/DecompilerCallback.java",
+          "owner": "ghidra.app.decompiler.parallel.DecompilerCallback",
+          "symbol": "process",
+          "chunkType": "METHOD",
+          "signature": "process(ghidra.program.model.listing.Function,ghidra.util.task.TaskMonitor)",
+          "evidenceForm": "BODY",
+          "startLine": 60,
+          "endLine": 83,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Decompiler/src/main/java/ghidra/app/decompiler/DecompInterface.java",
+          "owner": "ghidra.app.decompiler.DecompInterface",
+          "symbol": "decompileFunction",
+          "chunkType": "METHOD",
+          "signature": "decompileFunction(ghidra.program.model.listing.Function,int,ghidra.util.task.TaskMonitor)",
+          "evidenceForm": "BODY",
+          "startLine": 769,
+          "endLine": 834,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "ParallelDecompiler.decompileFunctions initializes worker pools using DecompilerFactory.doCreate (opening a per-worker DecompInterface on the program) and dispatches each function through DecompilerCallback.process, which calls DecompInterface.decompileFunction and forwards DecompileResults to the callback.",
+      "expectedCitations": [
+        "ParallelDecompiler.java",
+        "DecompilerCallback.java",
+        "DecompInterface.java"
+      ]
+    },
+    {
+      "queryId": "S15",
+      "query": "Trace the auto-analysis lifecycle from AutoAnalysisPlugin through AutoAnalysisManager scheduling to Analyzer execution",
+      "category": "Multi-class execution flows",
+      "repositoryId": "ghidra",
+      "sourceRevision": "5cf2bde4c2de5dcbd386e259a25d49e812e56846",
+      "expectedIntent": "WORKFLOW",
+      "relevantChunks": [
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/analysis/AutoAnalysisPlugin.java",
+          "owner": "ghidra.app.plugin.core.analysis.AutoAnalysisPlugin",
+          "symbol": "analyzeCallback",
+          "chunkType": "METHOD",
+          "signature": "analyzeCallback(ghidra.program.model.listing.Program,ghidra.program.util.ProgramSelection)",
+          "evidenceForm": "BODY",
+          "startLine": 197,
+          "endLine": 223,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/analysis/AutoAnalysisManager.java",
+          "owner": "ghidra.app.plugin.core.analysis.AutoAnalysisManager",
+          "symbol": "initializeAnalyzers",
+          "chunkType": "METHOD",
+          "signature": "initializeAnalyzers()",
+          "evidenceForm": "BODY",
+          "startLine": 156,
+          "endLine": 200,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/analysis/AutoAnalysisManager.java",
+          "owner": "ghidra.app.plugin.core.analysis.AutoAnalysisManager",
+          "symbol": "reAnalyzeAll",
+          "chunkType": "METHOD",
+          "signature": "reAnalyzeAll(AddressSetView)",
+          "evidenceForm": "BODY",
+          "startLine": 325,
+          "endLine": 348,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/analysis/AutoAnalysisManager.java",
+          "owner": "ghidra.app.plugin.core.analysis.AutoAnalysisManager",
+          "symbol": "startAnalysis",
+          "chunkType": "METHOD",
+          "signature": "startAnalysis(TaskMonitor,boolean,java.lang.Integer,boolean)",
+          "evidenceForm": "BODY",
+          "startLine": 705,
+          "endLine": 795,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/analysis/AutoAnalysisManager.java",
+          "owner": "ghidra.app.plugin.core.analysis.AutoAnalysisManager.AnalysisTaskWrapper",
+          "symbol": "run",
+          "chunkType": "METHOD",
+          "signature": "run(Program,TaskMonitor)",
+          "evidenceForm": "BODY",
+          "startLine": 661,
+          "endLine": 681,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/analysis/AutoAnalysisManager.java",
+          "owner": "ghidra.app.plugin.core.analysis.AutoAnalysisManager",
+          "symbol": "scheduleWorker",
+          "chunkType": "METHOD",
+          "signature": "scheduleWorker(ghidra.app.plugin.core.analysis.AnalysisWorker,java.lang.Object,boolean,TaskMonitor)",
+          "evidenceForm": "BODY",
+          "startLine": 1328,
+          "endLine": 1378,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/services/Analyzer.java",
+          "owner": "ghidra.app.services.Analyzer",
+          "symbol": "added",
+          "chunkType": "METHOD",
+          "signature": "added(ghidra.program.model.listing.Program,ghidra.program.model.address.AddressSetView,ghidra.util.task.TaskMonitor,ghidra.app.util.importer.MessageLog)",
+          "evidenceForm": "SIGNATURE",
+          "startLine": 94,
+          "endLine": 95,
+          "relevance": 3,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "AutoAnalysisPlugin.analyzeCallback triggers AutoAnalysisManager.reAnalyzeAll and startAnalysis across configured analyzers initialized in initializeAnalyzers(), scheduling priority-ordered tasks via AnalysisTaskWrapper and invoking each Analyzer.added(...) callback within a background transaction.",
+      "expectedCitations": [
+        "AutoAnalysisPlugin.java",
+        "AutoAnalysisManager.java",
+        "Analyzer.java"
+      ]
+    },
+    {
+      "queryId": "S16",
+      "query": "Trace how PluginTool executes transactional Commands through ToolTaskManager and DomainObjectAdapterDB",
+      "category": "Multi-class execution flows",
+      "repositoryId": "ghidra",
+      "sourceRevision": "5cf2bde4c2de5dcbd386e259a25d49e812e56846",
+      "expectedIntent": "WORKFLOW",
+      "relevantChunks": [
+        {
+          "filePath": "Ghidra/Framework/Project/src/main/java/ghidra/framework/plugintool/PluginTool.java",
+          "owner": "ghidra.framework.plugintool.PluginTool",
+          "symbol": "execute",
+          "chunkType": "METHOD",
+          "signature": "execute(ghidra.framework.cmd.Command,DomainObject)",
+          "evidenceForm": "BODY",
+          "startLine": 743,
+          "endLine": 745,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Framework/Project/src/main/java/ghidra/framework/plugintool/mgr/ToolTaskManager.java",
+          "owner": "ghidra.framework.plugintool.mgr.ToolTaskManager",
+          "symbol": "applyCommand",
+          "chunkType": "METHOD",
+          "signature": "applyCommand(Command,ghidra.framework.model.DomainObject)",
+          "evidenceForm": "BODY",
+          "startLine": 154,
+          "endLine": 193,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Framework/Project/src/main/java/ghidra/framework/data/DomainObjectAdapterDB.java",
+          "owner": "ghidra.framework.data.DomainObjectAdapterDB",
+          "symbol": "startTransaction",
+          "chunkType": "METHOD",
+          "signature": "startTransaction(java.lang.String)",
+          "evidenceForm": "BODY",
+          "startLine": 349,
+          "endLine": 352,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Framework/Project/src/main/java/ghidra/framework/cmd/Command.java",
+          "owner": "ghidra.framework.cmd.Command",
+          "symbol": "applyTo",
+          "chunkType": "METHOD",
+          "signature": "applyTo(ghidra.framework.model.DomainObject)",
+          "evidenceForm": "SIGNATURE",
+          "startLine": 34,
+          "endLine": 34,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Framework/Project/src/main/java/ghidra/framework/plugintool/Plugin.java",
+          "owner": "ghidra.framework.plugintool.Plugin",
+          "symbol": "processEvent",
+          "chunkType": "METHOD",
+          "signature": "processEvent(ghidra.framework.plugintool.PluginEvent)",
+          "evidenceForm": "BODY",
+          "startLine": 323,
+          "endLine": 325,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "PluginTool.execute delegates synchronous commands to ToolTaskManager.applyCommand, which opens a database transaction via DomainObjectAdapterDB.startTransaction, invokes Command.applyTo(domainObject), and commits or aborts the transaction in a finally block.",
+      "expectedCitations": [
+        "PluginTool.java",
+        "ToolTaskManager.java",
+        "DomainObjectAdapterDB.java",
+        "Command.java"
+      ]
+    },
+    {
+      "queryId": "S17",
+      "query": "Trace the binary program import workflow from AbstractProgramLoader through AbstractLibrarySupportLoader and ElfLoader",
+      "category": "Multi-class execution flows",
+      "repositoryId": "ghidra",
+      "sourceRevision": "5cf2bde4c2de5dcbd386e259a25d49e812e56846",
+      "expectedIntent": "WORKFLOW",
+      "relevantChunks": [
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/util/opinion/AbstractProgramLoader.java",
+          "owner": "ghidra.app.util.opinion.AbstractProgramLoader",
+          "symbol": "load",
+          "chunkType": "METHOD",
+          "signature": "load(ghidra.app.util.opinion.Loader.ImporterSettings)",
+          "evidenceForm": "BODY",
+          "startLine": 94,
+          "endLine": 141,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/util/opinion/AbstractProgramLoader.java",
+          "owner": "ghidra.app.util.opinion.AbstractProgramLoader",
+          "symbol": "loadInto",
+          "chunkType": "METHOD",
+          "signature": "loadInto(Program,ghidra.app.util.opinion.Loader.ImporterSettings)",
+          "evidenceForm": "BODY",
+          "startLine": 143,
+          "endLine": 162,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/util/opinion/AbstractLibrarySupportLoader.java",
+          "owner": "ghidra.app.util.opinion.AbstractLibrarySupportLoader",
+          "symbol": "load",
+          "chunkType": "METHOD",
+          "signature": "load(ghidra.program.model.listing.Program,ghidra.app.util.opinion.Loader.ImporterSettings)",
+          "evidenceForm": "BODY",
+          "startLine": 123,
+          "endLine": 124,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/util/opinion/AbstractLibrarySupportLoader.java",
+          "owner": "ghidra.app.util.opinion.AbstractLibrarySupportLoader",
+          "symbol": "doLoad",
+          "chunkType": "METHOD",
+          "signature": "doLoad(ghidra.app.util.opinion.AbstractLibrarySupportLoader,List,ghidra.app.util.opinion.Loader.ImporterSettings)",
+          "evidenceForm": "BODY",
+          "startLine": 927,
+          "endLine": 949,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/util/opinion/ElfLoader.java",
+          "owner": "ghidra.app.util.opinion.ElfLoader",
+          "symbol": "load",
+          "chunkType": "METHOD",
+          "signature": "load(ghidra.program.model.listing.Program,ghidra.app.util.opinion.Loader.ImporterSettings)",
+          "evidenceForm": "BODY",
+          "startLine": 161,
+          "endLine": 174,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/cmd/formats/ElfBinaryAnalysisCommand.java",
+          "owner": "ghidra.app.cmd.formats.ElfBinaryAnalysisCommand",
+          "symbol": "applyTo",
+          "chunkType": "METHOD",
+          "signature": "applyTo(Program,ghidra.util.task.TaskMonitor)",
+          "evidenceForm": "BODY",
+          "startLine": 107,
+          "endLine": 115,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "AbstractProgramLoader.load opens and initializes a Program, invokes loadInto and the subclass AbstractLibrarySupportLoader.load / ElfLoader.load to populate memory, relocations, and external libraries via ElfBinaryAnalysisCommand, and schedules post-import analysis.",
+      "expectedCitations": [
+        "AbstractProgramLoader.java",
+        "AbstractLibrarySupportLoader.java",
+        "ElfLoader.java",
+        "ElfBinaryAnalysisCommand.java"
+      ]
+    },
+    {
+      "queryId": "S18",
+      "query": "Trace the disassembly and function creation workflow from DisassembleCommand through CreateFunctionCmd and FunctionManager",
+      "category": "Multi-class execution flows",
+      "repositoryId": "ghidra",
+      "sourceRevision": "5cf2bde4c2de5dcbd386e259a25d49e812e56846",
+      "expectedIntent": "WORKFLOW",
+      "relevantChunks": [
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/cmd/disassemble/DisassembleCommand.java",
+          "owner": "ghidra.app.cmd.disassemble.DisassembleCommand",
+          "symbol": "applyTo",
+          "chunkType": "METHOD",
+          "signature": "applyTo(Program,ghidra.util.task.TaskMonitor)",
+          "evidenceForm": "BODY",
+          "startLine": 154,
+          "endLine": 157,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/cmd/function/CreateFunctionCmd.java",
+          "owner": "ghidra.app.cmd.function.CreateFunctionCmd",
+          "symbol": "applyTo",
+          "chunkType": "METHOD",
+          "signature": "applyTo(Program,ghidra.util.task.TaskMonitor)",
+          "evidenceForm": "BODY",
+          "startLine": 147,
+          "endLine": 248,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/cmd/function/CreateFunctionCmd.java",
+          "owner": "ghidra.app.cmd.function.CreateFunctionCmd",
+          "symbol": "createFunction",
+          "chunkType": "METHOD",
+          "signature": "createFunction(ghidra.util.task.TaskMonitor,java.lang.String,Namespace,Address,AddressSetView,SourceType)",
+          "evidenceForm": "BODY",
+          "startLine": 275,
+          "endLine": 338,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/model/listing/FunctionManager.java",
+          "owner": "ghidra.program.model.listing.FunctionManager",
+          "symbol": "createFunction",
+          "chunkType": "METHOD",
+          "signature": "createFunction(java.lang.String,ghidra.program.model.address.Address,ghidra.program.model.address.AddressSetView,ghidra.program.model.symbol.SourceType)",
+          "evidenceForm": "SIGNATURE",
+          "startLine": 84,
+          "endLine": 85,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/analysis/AutoAnalysisManager.java",
+          "owner": "ghidra.app.plugin.core.analysis.AutoAnalysisManager",
+          "symbol": "createFunction",
+          "chunkType": "METHOD",
+          "signature": "createFunction(AddressSetView,boolean,AnalysisPriority)",
+          "evidenceForm": "BODY",
+          "startLine": 1139,
+          "endLine": 1142,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "DisassembleCommand decodes instructions across address ranges and notifies AutoAnalysisManager, while CreateFunctionCmd.applyTo determines the function body and delegates through CreateFunctionCmd.createFunction to FunctionManager.createFunction to record the function in the Program database.",
+      "expectedCitations": [
+        "DisassembleCommand.java",
+        "CreateFunctionCmd.java",
+        "FunctionManager.java",
+        "AutoAnalysisManager.java"
+      ]
+    },
+    {
+      "queryId": "S19",
+      "query": "Trace how DecompilerSwitchAnalyzer and DecompilerSwitchAnalysisCmd recover jump tables and add memory references",
+      "category": "Multi-class execution flows",
+      "repositoryId": "ghidra",
+      "sourceRevision": "5cf2bde4c2de5dcbd386e259a25d49e812e56846",
+      "expectedIntent": "WORKFLOW",
+      "relevantChunks": [
+        {
+          "filePath": "Ghidra/Features/Decompiler/src/main/java/ghidra/app/plugin/core/analysis/DecompilerSwitchAnalyzer.java",
+          "owner": "ghidra.app.plugin.core.analysis.DecompilerSwitchAnalyzer",
+          "symbol": "added",
+          "chunkType": "METHOD",
+          "signature": "added(Program,AddressSetView,ghidra.util.task.TaskMonitor,ghidra.app.util.importer.MessageLog)",
+          "evidenceForm": "BODY",
+          "startLine": 96,
+          "endLine": 138,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Decompiler/src/main/java/ghidra/app/plugin/core/analysis/DecompilerSwitchAnalyzer.java",
+          "owner": "ghidra.app.plugin.core.analysis.DecompilerSwitchAnalyzer",
+          "symbol": "runDecompilerAnalysis",
+          "chunkType": "METHOD",
+          "signature": "runDecompilerAnalysis(Program,Collection,ghidra.util.task.TaskMonitor)",
+          "evidenceForm": "BODY",
+          "startLine": 158,
+          "endLine": 182,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Decompiler/src/main/java/ghidra/app/cmd/function/DecompilerSwitchAnalysisCmd.java",
+          "owner": "ghidra.app.cmd.function.DecompilerSwitchAnalysisCmd",
+          "symbol": "applyTo",
+          "chunkType": "METHOD",
+          "signature": "applyTo(Program,ghidra.util.task.TaskMonitor)",
+          "evidenceForm": "BODY",
+          "startLine": 55,
+          "endLine": 65,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Decompiler/src/main/java/ghidra/app/cmd/function/DecompilerSwitchAnalysisCmd.java",
+          "owner": "ghidra.app.cmd.function.DecompilerSwitchAnalysisCmd",
+          "symbol": "disassembleTable",
+          "chunkType": "METHOD",
+          "signature": "disassembleTable(ghidra.util.task.TaskMonitor,ghidra.program.model.pcode.JumpTable,Instruction,FlowType)",
+          "evidenceForm": "BODY",
+          "startLine": 165,
+          "endLine": 218,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Decompiler/src/main/java/ghidra/app/cmd/function/DecompilerSwitchAnalysisCmd.java",
+          "owner": "ghidra.app.cmd.function.DecompilerSwitchAnalysisCmd",
+          "symbol": "labelLoadTable",
+          "chunkType": "METHOD",
+          "signature": "labelLoadTable(ghidra.program.model.pcode.JumpTable.LoadTable,Address[],Symbol[],Namespace,ghidra.util.task.TaskMonitor)",
+          "evidenceForm": "BODY",
+          "startLine": 424,
+          "endLine": 494,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/model/symbol/ReferenceManager.java",
+          "owner": "ghidra.program.model.symbol.ReferenceManager",
+          "symbol": "addMemoryReference",
+          "chunkType": "METHOD",
+          "signature": "addMemoryReference(Address,Address,ghidra.program.model.symbol.RefType,ghidra.program.model.symbol.SourceType,int)",
+          "evidenceForm": "SIGNATURE",
+          "startLine": 85,
+          "endLine": 86,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "DecompilerSwitchAnalyzer.added schedules functions via runDecompilerAnalysis and ParallelDecompiler, producing jump-table recovery handled by DecompilerSwitchAnalysisCmd.applyTo, which disassembles targets in disassembleTable and installs computed flow references via labelLoadTable and ReferenceManager.addMemoryReference.",
+      "expectedCitations": [
+        "DecompilerSwitchAnalyzer.java",
+        "DecompilerSwitchAnalysisCmd.java",
+        "ReferenceManager.java"
+      ]
+    },
+    {
+      "queryId": "S20",
+      "query": "Trace cross-plugin event propagation from PluginTool.firePluginEvent through EventManager to ProgramPlugin and DecompilePlugin",
+      "category": "Multi-class execution flows",
+      "repositoryId": "ghidra",
+      "sourceRevision": "5cf2bde4c2de5dcbd386e259a25d49e812e56846",
+      "expectedIntent": "WORKFLOW",
+      "relevantChunks": [
+        {
+          "filePath": "Ghidra/Framework/Project/src/main/java/ghidra/framework/plugintool/PluginTool.java",
+          "owner": "ghidra.framework.plugintool.PluginTool",
+          "symbol": "firePluginEvent",
+          "chunkType": "METHOD",
+          "signature": "firePluginEvent(ghidra.framework.plugintool.PluginEvent)",
+          "evidenceForm": "BODY",
+          "startLine": 536,
+          "endLine": 538,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Framework/Project/src/main/java/ghidra/framework/plugintool/mgr/EventManager.java",
+          "owner": "ghidra.framework.plugintool.mgr.EventManager",
+          "symbol": "sendToolEvent",
+          "chunkType": "METHOD",
+          "signature": "sendToolEvent(ghidra.framework.plugintool.PluginEvent)",
+          "evidenceForm": "BODY",
+          "startLine": 331,
+          "endLine": 359,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Framework/Project/src/main/java/ghidra/framework/plugintool/mgr/EventManager.java",
+          "owner": "ghidra.framework.plugintool.mgr.EventManager",
+          "symbol": "sendEvents",
+          "chunkType": "METHOD",
+          "signature": "sendEvents()",
+          "evidenceForm": "BODY",
+          "startLine": 290,
+          "endLine": 308,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Framework/Project/src/main/java/ghidra/framework/plugintool/mgr/EventManager.java",
+          "owner": "ghidra.framework.plugintool.mgr.EventManager",
+          "symbol": "sendLocalEvent",
+          "chunkType": "METHOD",
+          "signature": "sendLocalEvent(ghidra.framework.plugintool.PluginEvent)",
+          "evidenceForm": "BODY",
+          "startLine": 315,
+          "endLine": 328,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/plugin/ProgramPlugin.java",
+          "owner": "ghidra.app.plugin.ProgramPlugin",
+          "symbol": "processEvent",
+          "chunkType": "METHOD",
+          "signature": "processEvent(PluginEvent)",
+          "evidenceForm": "BODY",
+          "startLine": 75,
+          "endLine": 139,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Decompiler/src/main/java/ghidra/app/plugin/core/decompile/DecompilePlugin.java",
+          "owner": "ghidra.app.plugin.core.decompile.DecompilePlugin",
+          "symbol": "processEvent",
+          "chunkType": "METHOD",
+          "signature": "processEvent(PluginEvent)",
+          "evidenceForm": "BODY",
+          "startLine": 233,
+          "endLine": 275,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/codebrowser/CodeBrowserPlugin.java",
+          "owner": "ghidra.app.plugin.core.codebrowser.CodeBrowserPlugin",
+          "symbol": "processEvent",
+          "chunkType": "METHOD",
+          "signature": "processEvent(PluginEvent)",
+          "evidenceForm": "BODY",
+          "startLine": 119,
+          "endLine": 186,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "PluginTool.firePluginEvent queues and forwards events to EventManager.sendToolEvent, sendEvents, and sendLocalEvent, delivering ProgramLocationPluginEvent and ProgramActivatedPluginEvent updates to registered listeners such as ProgramPlugin, CodeBrowserPlugin, and DecompilePlugin.",
+      "expectedCitations": [
+        "PluginTool.java",
+        "EventManager.java",
+        "ProgramPlugin.java",
+        "DecompilePlugin.java",
+        "CodeBrowserPlugin.java"
+      ]
+    },
+    {
+      "queryId": "S21",
+      "query": "Trace SLEIGH instruction decoding and P-code emission across SleighLanguage, SleighInstructionPrototype, and DecompileCallback",
+      "category": "Multi-class execution flows",
+      "repositoryId": "ghidra",
+      "sourceRevision": "5cf2bde4c2de5dcbd386e259a25d49e812e56846",
+      "expectedIntent": "WORKFLOW",
+      "relevantChunks": [
+        {
+          "filePath": "Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/app/plugin/processors/sleigh/SleighLanguage.java",
+          "owner": "ghidra.app.plugin.processors.sleigh.SleighLanguage",
+          "symbol": "initialize",
+          "chunkType": "METHOD",
+          "signature": "initialize(boolean,ghidra.util.task.TaskMonitor)",
+          "evidenceForm": "BODY",
+          "startLine": 123,
+          "endLine": 206,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/app/plugin/processors/sleigh/SleighInstructionPrototype.java",
+          "owner": "ghidra.app.plugin.processors.sleigh.SleighInstructionPrototype",
+          "symbol": "resolve",
+          "chunkType": "METHOD",
+          "signature": "resolve(ghidra.app.plugin.processors.sleigh.DecisionNode,ghidra.app.plugin.processors.sleigh.SleighParserContext,ghidra.app.plugin.processors.sleigh.SleighDebugLogger)",
+          "evidenceForm": "BODY",
+          "startLine": 1354,
+          "endLine": 1429,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/app/plugin/processors/sleigh/SleighInstructionPrototype.java",
+          "owner": "ghidra.app.plugin.processors.sleigh.SleighInstructionPrototype",
+          "symbol": "getPcode",
+          "chunkType": "METHOD",
+          "signature": "getPcode(InstructionContext,PcodeOverride)",
+          "evidenceForm": "BODY",
+          "startLine": 1001,
+          "endLine": 1038,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Decompiler/src/main/java/ghidra/app/decompiler/DecompileCallback.java",
+          "owner": "ghidra.app.decompiler.DecompileCallback",
+          "symbol": "getPcode",
+          "chunkType": "METHOD",
+          "signature": "getPcode(Address,PatchEncoder)",
+          "evidenceForm": "BODY",
+          "startLine": 214,
+          "endLine": 244,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Decompiler/src/main/java/ghidra/app/decompiler/DecompileProcess.java",
+          "owner": "ghidra.app.decompiler.DecompileProcess",
+          "symbol": "getPcode",
+          "chunkType": "METHOD",
+          "signature": "getPcode()",
+          "evidenceForm": "BODY",
+          "startLine": 761,
+          "endLine": 770,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "SleighLanguage.initialize loads compiled SLEIGH specifications and decision trees; SleighInstructionPrototype.resolve matches instruction bits and getPcode emits PcodeOp sequences, which DecompileCallback.getPcode encodes for DecompileProcess during native decompilation.",
+      "expectedCitations": [
+        "SleighLanguage.java",
+        "SleighInstructionPrototype.java",
+        "DecompileCallback.java",
+        "DecompileProcess.java"
+      ]
+    },
+    {
+      "queryId": "S22",
+      "query": "Trace program difference computation and merge application across ProgramDiff, ProgramMergeManager, MergeManager, and ApplyDiffCommand",
+      "category": "Multi-class execution flows",
+      "repositoryId": "ghidra",
+      "sourceRevision": "5cf2bde4c2de5dcbd386e259a25d49e812e56846",
+      "expectedIntent": "WORKFLOW",
+      "relevantChunks": [
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/program/util/ProgramDiff.java",
+          "owner": "ghidra.program.util.ProgramDiff",
+          "symbol": "getDifferences",
+          "chunkType": "METHOD",
+          "signature": "getDifferences(ghidra.program.util.ProgramDiffFilter,ghidra.util.task.TaskMonitor)",
+          "evidenceForm": "BODY",
+          "startLine": 487,
+          "endLine": 537,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/program/util/ProgramMergeManager.java",
+          "owner": "ghidra.program.util.ProgramMergeManager",
+          "symbol": "merge",
+          "chunkType": "METHOD",
+          "signature": "merge(AddressSetView,ghidra.program.util.ProgramMergeFilter,ghidra.util.task.TaskMonitor)",
+          "evidenceForm": "BODY",
+          "startLine": 418,
+          "endLine": 473,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/ProgramDiff/src/main/java/ghidra/app/plugin/core/diff/ApplyDiffCommand.java",
+          "owner": "ghidra.app.plugin.core.diff.ApplyDiffCommand",
+          "symbol": "applyTo",
+          "chunkType": "METHOD",
+          "signature": "applyTo(ghidra.program.model.listing.Program,ghidra.util.task.TaskMonitor)",
+          "evidenceForm": "BODY",
+          "startLine": 71,
+          "endLine": 128,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/merge/MergeManager.java",
+          "owner": "ghidra.app.merge.MergeManager",
+          "symbol": "merge",
+          "chunkType": "METHOD",
+          "signature": "merge(TaskMonitor)",
+          "evidenceForm": "BODY",
+          "startLine": 121,
+          "endLine": 203,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/program/util/ProgramMerge.java",
+          "owner": "ghidra.program.util.ProgramMerge",
+          "symbol": "ProgramMerge",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 51,
+          "endLine": 3994,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "ProgramDiff.getDifferences identifies address-level discrepancies under a filter; ProgramMergeManager.merge applies selected changes through ProgramMerge, while ApplyDiffCommand runs diffs inside background transactions and MergeManager coordinates interactive multi-user conflict resolution.",
+      "expectedCitations": [
+        "ProgramDiff.java",
+        "ProgramMergeManager.java",
+        "ApplyDiffCommand.java",
+        "MergeManager.java",
+        "ProgramMerge.java"
+      ]
+    },
+    {
+      "queryId": "S23",
+      "query": "Explain the Java-to-native decompiler bridge and Clang AST architecture in Ghidra",
+      "category": "Architectural and subsystem design",
+      "repositoryId": "ghidra",
+      "sourceRevision": "5cf2bde4c2de5dcbd386e259a25d49e812e56846",
+      "expectedIntent": "ARCHITECTURE",
+      "relevantChunks": [
+        {
+          "filePath": "Ghidra/Features/Decompiler/src/main/java/ghidra/app/decompiler/DecompInterface.java",
+          "owner": "ghidra.app.decompiler.DecompInterface",
+          "symbol": "DecompInterface",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 82,
+          "endLine": 1116,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Decompiler/src/main/java/ghidra/app/decompiler/DecompileProcess.java",
+          "owner": "ghidra.app.decompiler.DecompileProcess",
+          "symbol": "DecompileProcess",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 49,
+          "endLine": 947,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Decompiler/src/main/java/ghidra/app/decompiler/DecompileCallback.java",
+          "owner": "ghidra.app.decompiler.DecompileCallback",
+          "symbol": "DecompileCallback",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 49,
+          "endLine": 1210,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Decompiler/src/main/java/ghidra/app/decompiler/DecompileResults.java",
+          "owner": "ghidra.app.decompiler.DecompileResults",
+          "symbol": "DecompileResults",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 54,
+          "endLine": 261,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Decompiler/src/main/java/ghidra/app/decompiler/ClangTokenGroup.java",
+          "owner": "ghidra.app.decompiler.ClangTokenGroup",
+          "symbol": "ClangTokenGroup",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 30,
+          "endLine": 202,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Decompiler/src/main/java/ghidra/app/decompiler/parallel/ParallelDecompiler.java",
+          "owner": "ghidra.app.decompiler.parallel.ParallelDecompiler",
+          "symbol": "ParallelDecompiler",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 27,
+          "endLine": 151,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Decompiler/src/main/java/ghidra/app/plugin/core/decompile/DecompilerProvider.java",
+          "owner": "ghidra.app.plugin.core.decompile.DecompilerProvider",
+          "symbol": "DecompilerProvider",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 62,
+          "endLine": 1402,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "DecompInterface manages per-program communication with an out-of-process C++ decompiler managed by DecompileProcess, handling bidirectional program/P-code queries via DecompileCallback and decoding C AST output into ClangTokenGroup and DecompileResults, scaled across cores by ParallelDecompiler and rendered in DecompilerProvider.",
+      "expectedCitations": [
+        "DecompInterface.java",
+        "DecompileProcess.java",
+        "DecompileCallback.java",
+        "DecompileResults.java",
+        "ClangTokenGroup.java",
+        "ParallelDecompiler.java"
+      ]
+    },
+    {
+      "queryId": "S24",
+      "query": "Describe the database-backed Program modeling architecture connecting ProgramDB, DomainObjectAdapterDB, ListingDB, and managers",
+      "category": "Architectural and subsystem design",
+      "repositoryId": "ghidra",
+      "sourceRevision": "5cf2bde4c2de5dcbd386e259a25d49e812e56846",
+      "expectedIntent": "ARCHITECTURE",
+      "relevantChunks": [
+        {
+          "filePath": "Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/model/listing/Program.java",
+          "owner": "ghidra.program.model.listing.Program",
+          "symbol": "Program",
+          "chunkType": "INTERFACE",
+          "evidenceForm": "DECLARATION",
+          "startLine": 59,
+          "endLine": 648,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/database/ProgramDB.java",
+          "owner": "ghidra.program.database.ProgramDB",
+          "symbol": "ProgramDB",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 72,
+          "endLine": 2509,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Framework/Project/src/main/java/ghidra/framework/data/DomainObjectAdapterDB.java",
+          "owner": "ghidra.framework.data.DomainObjectAdapterDB",
+          "symbol": "DomainObjectAdapterDB",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 42,
+          "endLine": 647,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/model/listing/Listing.java",
+          "owner": "ghidra.program.model.listing.Listing",
+          "symbol": "Listing",
+          "chunkType": "INTERFACE",
+          "evidenceForm": "DECLARATION",
+          "startLine": 39,
+          "endLine": 1041,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/database/ListingDB.java",
+          "owner": "ghidra.program.database.ListingDB",
+          "symbol": "ListingDB",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 39,
+          "endLine": 544,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/database/ProgramAddressFactory.java",
+          "owner": "ghidra.program.database.ProgramAddressFactory",
+          "symbol": "ProgramAddressFactory",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 25,
+          "endLine": 297,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/database/map/AddressMapDB.java",
+          "owner": "ghidra.program.database.map.AddressMapDB",
+          "symbol": "AddressMapDB",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 49,
+          "endLine": 1024,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/model/listing/FunctionManager.java",
+          "owner": "ghidra.program.model.listing.FunctionManager",
+          "symbol": "FunctionManager",
+          "chunkType": "INTERFACE",
+          "evidenceForm": "DECLARATION",
+          "startLine": 36,
+          "endLine": 291,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "ProgramDB extends DomainObjectAdapterDB and implements Program, providing transactional DBHandle persistence and delegating address translation (ProgramAddressFactory, AddressMapDB), code/data listing views (ListingDB / Listing), and subsystem managers (FunctionManager, ReferenceManager, SymbolTable, Memory).",
+      "expectedCitations": [
+        "Program.java",
+        "ProgramDB.java",
+        "DomainObjectAdapterDB.java",
+        "ListingDB.java",
+        "ProgramAddressFactory.java",
+        "AddressMapDB.java",
+        "FunctionManager.java"
+      ]
+    },
+    {
+      "queryId": "S25",
+      "query": "Explain the priority-driven AutoAnalysis framework and background scheduling architecture",
+      "category": "Architectural and subsystem design",
+      "repositoryId": "ghidra",
+      "sourceRevision": "5cf2bde4c2de5dcbd386e259a25d49e812e56846",
+      "expectedIntent": "ARCHITECTURE",
+      "relevantChunks": [
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/analysis/AutoAnalysisManager.java",
+          "owner": "ghidra.app.plugin.core.analysis.AutoAnalysisManager",
+          "symbol": "AutoAnalysisManager",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 63,
+          "endLine": 1801,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/services/Analyzer.java",
+          "owner": "ghidra.app.services.Analyzer",
+          "symbol": "Analyzer",
+          "chunkType": "INTERFACE",
+          "evidenceForm": "DECLARATION",
+          "startLine": 33,
+          "endLine": 151,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/services/AbstractAnalyzer.java",
+          "owner": "ghidra.app.services.AbstractAnalyzer",
+          "symbol": "AbstractAnalyzer",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 29,
+          "endLine": 218,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/services/AnalysisPriority.java",
+          "owner": "ghidra.app.services.AnalysisPriority",
+          "symbol": "AnalysisPriority",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 22,
+          "endLine": 199,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/analysis/AnalysisScheduler.java",
+          "owner": "ghidra.app.plugin.core.analysis.AnalysisScheduler",
+          "symbol": "AnalysisScheduler",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 28,
+          "endLine": 210,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/analysis/AnalysisWorker.java",
+          "owner": "ghidra.app.plugin.core.analysis.AnalysisWorker",
+          "symbol": "AnalysisWorker",
+          "chunkType": "INTERFACE",
+          "evidenceForm": "DECLARATION",
+          "startLine": 27,
+          "endLine": 52,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/analysis/AutoAnalysisPlugin.java",
+          "owner": "ghidra.app.plugin.core.analysis.AutoAnalysisPlugin",
+          "symbol": "AutoAnalysisPlugin",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 58,
+          "endLine": 437,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "AutoAnalysisManager coordinates per-program AnalysisScheduler queues ordered by AnalysisPriority, dispatching discovered Analyzer instances (implementing Analyzer / AbstractAnalyzer) and exclusive AnalysisWorker tasks under shared transaction monitors and AutoAnalysisPlugin triggers.",
+      "expectedCitations": [
+        "AutoAnalysisManager.java",
+        "Analyzer.java",
+        "AbstractAnalyzer.java",
+        "AnalysisPriority.java",
+        "AnalysisScheduler.java",
+        "AnalysisWorker.java",
+        "AutoAnalysisPlugin.java"
+      ]
+    },
+    {
+      "queryId": "S26",
+      "query": "Describe Ghidra's PluginTool, PluginManager, EventManager, and ToolTaskManager component and service architecture",
+      "category": "Architectural and subsystem design",
+      "repositoryId": "ghidra",
+      "sourceRevision": "5cf2bde4c2de5dcbd386e259a25d49e812e56846",
+      "expectedIntent": "ARCHITECTURE",
+      "relevantChunks": [
+        {
+          "filePath": "Ghidra/Framework/Project/src/main/java/ghidra/framework/plugintool/PluginTool.java",
+          "owner": "ghidra.framework.plugintool.PluginTool",
+          "symbol": "PluginTool",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 79,
+          "endLine": 1702,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Framework/Project/src/main/java/ghidra/framework/plugintool/PluginManager.java",
+          "owner": "ghidra.framework.plugintool.PluginManager",
+          "symbol": "PluginManager",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 37,
+          "endLine": 798,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Framework/Project/src/main/java/ghidra/framework/plugintool/Plugin.java",
+          "owner": "ghidra.framework.plugintool.Plugin",
+          "symbol": "Plugin",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 207,
+          "endLine": 883,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Framework/Project/src/main/java/ghidra/framework/plugintool/mgr/EventManager.java",
+          "owner": "ghidra.framework.plugintool.mgr.EventManager",
+          "symbol": "EventManager",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 37,
+          "endLine": 394,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Framework/Project/src/main/java/ghidra/framework/plugintool/mgr/ToolTaskManager.java",
+          "owner": "ghidra.framework.plugintool.mgr.ToolTaskManager",
+          "symbol": "ToolTaskManager",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 40,
+          "endLine": 610,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Framework/Utility/src/main/java/ghidra/framework/plugintool/ServiceProvider.java",
+          "owner": "ghidra.framework.plugintool.ServiceProvider",
+          "symbol": "ServiceProvider",
+          "chunkType": "INTERFACE",
+          "evidenceForm": "DECLARATION",
+          "startLine": 23,
+          "endLine": 45,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/plugin/ProgramPlugin.java",
+          "owner": "ghidra.app.plugin.ProgramPlugin",
+          "symbol": "ProgramPlugin",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 44,
+          "endLine": 283,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "PluginTool hosts plugins orchestrated by PluginManager with ServiceProvider-based dependency resolution, delegates asynchronous and transactional commands to ToolTaskManager, and broadcasts decoupled PluginEvents via EventManager to Plugin and ProgramPlugin extensions.",
+      "expectedCitations": [
+        "PluginTool.java",
+        "PluginManager.java",
+        "Plugin.java",
+        "EventManager.java",
+        "ToolTaskManager.java",
+        "ServiceProvider.java",
+        "ProgramPlugin.java"
+      ]
+    },
+    {
+      "queryId": "S27",
+      "query": "Explain Ghidra's DataType modeling, type resolution, and archive synchronization architecture",
+      "category": "Architectural and subsystem design",
+      "repositoryId": "ghidra",
+      "sourceRevision": "5cf2bde4c2de5dcbd386e259a25d49e812e56846",
+      "expectedIntent": "ARCHITECTURE",
+      "relevantChunks": [
+        {
+          "filePath": "Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/model/data/DataType.java",
+          "owner": "ghidra.program.model.data.DataType",
+          "symbol": "DataType",
+          "chunkType": "INTERFACE",
+          "evidenceForm": "DECLARATION",
+          "startLine": 32,
+          "endLine": 657,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/model/data/DataTypeManager.java",
+          "owner": "ghidra.program.model.data.DataTypeManager",
+          "symbol": "DataTypeManager",
+          "chunkType": "INTERFACE",
+          "evidenceForm": "DECLARATION",
+          "startLine": 47,
+          "endLine": 781,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/database/data/ProgramDataTypeManager.java",
+          "owner": "ghidra.program.database.data.ProgramDataTypeManager",
+          "symbol": "ProgramDataTypeManager",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 44,
+          "endLine": 328,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/model/data/Composite.java",
+          "owner": "ghidra.program.model.data.Composite",
+          "symbol": "Composite",
+          "chunkType": "INTERFACE",
+          "evidenceForm": "DECLARATION",
+          "startLine": 23,
+          "endLine": 520,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/model/data/StructureDataType.java",
+          "owner": "ghidra.program.model.data.StructureDataType",
+          "symbol": "StructureDataType",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 33,
+          "endLine": 1966,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/services/DataTypeManagerService.java",
+          "owner": "ghidra.app.services.DataTypeManagerService",
+          "symbol": "DataTypeManagerService",
+          "chunkType": "INTERFACE",
+          "evidenceForm": "DECLARATION",
+          "startLine": 32,
+          "endLine": 156,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/datamgr/ArchiveManager.java",
+          "owner": "ghidra.app.plugin.core.datamgr.ArchiveManager",
+          "symbol": "ArchiveManager",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 58,
+          "endLine": 952,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/datamgr/DataTypeSynchronizer.java",
+          "owner": "ghidra.app.plugin.core.datamgr.DataTypeSynchronizer",
+          "symbol": "DataTypeSynchronizer",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 41,
+          "endLine": 553,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "DataType and Composite/StructureDataType define Ghidra's type hierarchy managed via DataTypeManager and backed by ProgramDataTypeManager in programs. DataTypeManagerService, ArchiveManager, and DataTypeSynchronizer manage built-in, file, and project archives plus cross-archive synchronization.",
+      "expectedCitations": [
+        "DataType.java",
+        "DataTypeManager.java",
+        "ProgramDataTypeManager.java",
+        "Composite.java",
+        "StructureDataType.java",
+        "ArchiveManager.java",
+        "DataTypeSynchronizer.java"
+      ]
+    },
+    {
+      "queryId": "S28",
+      "query": "Describe the Loader hierarchy and binary format import architecture in Ghidra",
+      "category": "Architectural and subsystem design",
+      "repositoryId": "ghidra",
+      "sourceRevision": "5cf2bde4c2de5dcbd386e259a25d49e812e56846",
+      "expectedIntent": "ARCHITECTURE",
+      "relevantChunks": [
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/util/opinion/Loader.java",
+          "owner": "ghidra.app.util.opinion.Loader",
+          "symbol": "Loader",
+          "chunkType": "INTERFACE",
+          "evidenceForm": "DECLARATION",
+          "startLine": 44,
+          "endLine": 304,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/util/opinion/AbstractProgramLoader.java",
+          "owner": "ghidra.app.util.opinion.AbstractProgramLoader",
+          "symbol": "AbstractProgramLoader",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 53,
+          "endLine": 594,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/util/opinion/AbstractLibrarySupportLoader.java",
+          "owner": "ghidra.app.util.opinion.AbstractLibrarySupportLoader",
+          "symbol": "AbstractLibrarySupportLoader",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 52,
+          "endLine": 1330,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/util/opinion/ElfLoader.java",
+          "owner": "ghidra.app.util.opinion.ElfLoader",
+          "symbol": "ElfLoader",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 39,
+          "endLine": 218,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/util/opinion/PeLoader.java",
+          "owner": "ghidra.app.util.opinion.PeLoader",
+          "symbol": "PeLoader",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 60,
+          "endLine": 1121,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/util/opinion/MachoLoader.java",
+          "owner": "ghidra.app.util.opinion.MachoLoader",
+          "symbol": "MachoLoader",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 50,
+          "endLine": 675,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/util/opinion/BinaryLoader.java",
+          "owner": "ghidra.app.util.opinion.BinaryLoader",
+          "symbol": "BinaryLoader",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 33,
+          "endLine": 414,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "Loader defines the extension-point contract for finding supported LoadSpecs and importing binaries; AbstractProgramLoader provides shared program creation and transaction scaffolding, AbstractLibrarySupportLoader adds shared external library resolution, and ElfLoader, PeLoader, MachoLoader, and BinaryLoader implement format-specific parsing.",
+      "expectedCitations": [
+        "Loader.java",
+        "AbstractProgramLoader.java",
+        "AbstractLibrarySupportLoader.java",
+        "ElfLoader.java",
+        "PeLoader.java",
+        "MachoLoader.java",
+        "BinaryLoader.java"
+      ]
+    },
+    {
+      "queryId": "S29",
+      "query": "Explain the SLEIGH language, instruction prototype, P-code, and AddressSpace processor modeling architecture",
+      "category": "Architectural and subsystem design",
+      "repositoryId": "ghidra",
+      "sourceRevision": "5cf2bde4c2de5dcbd386e259a25d49e812e56846",
+      "expectedIntent": "ARCHITECTURE",
+      "relevantChunks": [
+        {
+          "filePath": "Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/app/plugin/processors/sleigh/SleighLanguage.java",
+          "owner": "ghidra.app.plugin.processors.sleigh.SleighLanguage",
+          "symbol": "SleighLanguage",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 58,
+          "endLine": 1523,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/app/plugin/processors/sleigh/SleighInstructionPrototype.java",
+          "owner": "ghidra.app.plugin.processors.sleigh.SleighInstructionPrototype",
+          "symbol": "SleighInstructionPrototype",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 44,
+          "endLine": 1634,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/app/plugin/processors/sleigh/PcodeEmit.java",
+          "owner": "ghidra.app.plugin.processors.sleigh.PcodeEmit",
+          "symbol": "PcodeEmit",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 38,
+          "endLine": 894,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/model/pcode/PcodeOp.java",
+          "owner": "ghidra.program.model.pcode.PcodeOp",
+          "symbol": "PcodeOp",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 41,
+          "endLine": 760,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/model/address/AddressSpace.java",
+          "owner": "ghidra.program.model.address.AddressSpace",
+          "symbol": "AddressSpace",
+          "chunkType": "INTERFACE",
+          "evidenceForm": "DECLARATION",
+          "startLine": 28,
+          "endLine": 552,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/model/address/GenericAddressSpace.java",
+          "owner": "ghidra.program.model.address.GenericAddressSpace",
+          "symbol": "GenericAddressSpace",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 21,
+          "endLine": 111,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/model/address/OverlayAddressSpace.java",
+          "owner": "ghidra.program.model.address.OverlayAddressSpace",
+          "symbol": "OverlayAddressSpace",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 20,
+          "endLine": 255,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "SleighLanguage loads XML/SLA processor definitions, register definitions, and AddressSpaces (GenericAddressSpace, SegmentedAddressSpace, OverlayAddressSpace); SleighInstructionPrototype resolves decoded machine instructions via decision trees and drives PcodeEmit to construct PcodeOp IR semantics.",
+      "expectedCitations": [
+        "SleighLanguage.java",
+        "SleighInstructionPrototype.java",
+        "PcodeEmit.java",
+        "PcodeOp.java",
+        "AddressSpace.java",
+        "GenericAddressSpace.java"
+      ]
+    },
+    {
+      "queryId": "S30",
+      "query": "Describe the ProgramDiff, ProgramMerge, and interactive MergeManager version-merging architecture",
+      "category": "Architectural and subsystem design",
+      "repositoryId": "ghidra",
+      "sourceRevision": "5cf2bde4c2de5dcbd386e259a25d49e812e56846",
+      "expectedIntent": "ARCHITECTURE",
+      "relevantChunks": [
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/program/util/ProgramDiff.java",
+          "owner": "ghidra.program.util.ProgramDiff",
+          "symbol": "ProgramDiff",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 54,
+          "endLine": 3306,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/program/util/ProgramMergeManager.java",
+          "owner": "ghidra.program.util.ProgramMergeManager",
+          "symbol": "ProgramMergeManager",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 45,
+          "endLine": 887,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/program/util/ProgramMergeFilter.java",
+          "owner": "ghidra.program.util.ProgramMergeFilter",
+          "symbol": "ProgramMergeFilter",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 33,
+          "endLine": 529,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/program/util/ProgramMerge.java",
+          "owner": "ghidra.program.util.ProgramMerge",
+          "symbol": "ProgramMerge",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 51,
+          "endLine": 3994,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/Base/src/main/java/ghidra/app/merge/MergeManager.java",
+          "owner": "ghidra.app.merge.MergeManager",
+          "symbol": "MergeManager",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 44,
+          "endLine": 641,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "Ghidra/Features/ProgramDiff/src/main/java/ghidra/app/plugin/core/diff/ApplyDiffCommand.java",
+          "owner": "ghidra.app.plugin.core.diff.ApplyDiffCommand",
+          "symbol": "ApplyDiffCommand",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 42,
+          "endLine": 153,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "ProgramDiff detects semantic differences between two Programs across configurable ProgramDiffFilter dimensions; ProgramMerge and ProgramMergeManager selectively apply differences using ProgramMergeFilter rules (or via ApplyDiffCommand), while MergeManager orchestrates phased multi-user merge conflict resolution.",
+      "expectedCitations": [
+        "ProgramDiff.java",
+        "ProgramMergeManager.java",
+        "ProgramMergeFilter.java",
+        "ProgramMerge.java",
+        "MergeManager.java",
+        "ApplyDiffCommand.java"
+      ]
+    }
+  ]
+}

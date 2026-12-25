@@ -54,6 +54,7 @@ import java.util.*;
  * peak heap), failure/fallback counts, and optionally delegates citation and faithfulness
  * judging to the existing revision-aware {@link GenerationBenchmarkRunner}.
  */
+@org.springframework.stereotype.Component
 public class AblationBenchmarkRunner {
 
     private static final Logger log = LoggerFactory.getLogger(AblationBenchmarkRunner.class);
@@ -97,6 +98,7 @@ public class AblationBenchmarkRunner {
                 codeGraphStore, generationBenchmarkRunner, luceneGenerationStore, configuredEmbeddingModel, null);
     }
 
+    @org.springframework.beans.factory.annotation.Autowired
     public AblationBenchmarkRunner(
             RetrievalService retrievalService,
             RetrievalEvaluator evaluator,
@@ -106,7 +108,7 @@ public class AblationBenchmarkRunner {
             CodeGraphStore codeGraphStore,
             GenerationBenchmarkRunner generationBenchmarkRunner,
             LuceneGenerationStore luceneGenerationStore,
-            String configuredEmbeddingModel,
+            @org.springframework.beans.factory.annotation.Value("${astra.embedding.model:unknown}") String configuredEmbeddingModel,
             RepositoryEnrichmentStateStore repositoryEnrichmentStateStore
     ) {
         this.retrievalService = Objects.requireNonNull(retrievalService, "retrievalService must not be null");
@@ -151,6 +153,16 @@ public class AblationBenchmarkRunner {
      * Executes the requested list of {@link AblationArm}s against {@code suite} under identical invariants.
      */
     public AblationSuiteReport runArms(BenchmarkSuite suite, List<AblationArm> arms, ArmInvariantConfig invariants) {
+        ConfigSnapshot snapshot = ConfigSnapshot.capture(retrievalConfig, intentConfig, promptBuilder);
+        try {
+            return runArms(suite, arms, invariants, null);
+        } finally {
+            snapshot.restore(retrievalConfig, intentConfig, promptBuilder);
+        }
+    }
+
+    public AblationSuiteReport runArms(BenchmarkSuite suite, List<AblationArm> arms, ArmInvariantConfig invariants,
+                                      AblationRunOptions options) {
         Objects.requireNonNull(suite, "suite must not be null");
         Objects.requireNonNull(invariants, "invariants must not be null");
         if (arms == null || arms.isEmpty()) {
@@ -260,43 +272,28 @@ public class AblationBenchmarkRunner {
             }
         }
 
-        // Snapshot caller configuration so shared beans are always cleanly restored
-        ConfigSnapshot origSnapshot = ConfigSnapshot.capture(retrievalConfig, intentConfig, promptBuilder);
-        try {
-            // Pin uniform rendered prompt limits across ALL arms A2..A10 (<=20 docs, <=16,000 rendered chars)
-            promptBuilder.setMaxContextDocuments(effectiveMaxDocs);
-            promptBuilder.setMaxContextSize(effectiveMaxContextSize);
-            promptBuilder.setReservedResponseSize(invariants.reservedResponseSize());
+        Boolean priorBudget = promptBuilder.getBenchmarkUniformBudgetOverride();
+        var effectiveOptions = options == null ? new AblationRunOptions(1, 0, 0, false, false, null) : options;
+        try (var scope = new EvaluationScope(effectiveOptions, effectiveMaxDocs, effectiveMaxContextSize,
+                invariants.reservedResponseSize())) {
             promptBuilder.setBenchmarkUniformBudgetOverride(Boolean.TRUE);
+            scope.graphGeneration = initialStorePub.graphGenId();
             // Derive shared benchmark min score threshold from intended Tier 3 path weight and configured hop budget
             // so Tier 3 paths remain eligible (or explicitly flagged if threshold exceeds Tier 3 path weight) identically across all arms.
-            int effectiveGraphMaxHops = arms.stream()
-                    .filter(AblationArm::isGraphEnabled)
-                    .mapToInt(AblationArm::getGraphMaxHops)
-                    .max()
-                    .orElse(retrievalConfig.getGraphMaxHops());
-            double hopDecay = Math.max(0.0, Math.min(1.0, retrievalConfig.getGraphHopDecay()));
-            double tier3BaseWeight = com.shravan.jcode_intelligence.graph.GraphEdgeRecord.defaultWeight(
-                    com.shravan.jcode_intelligence.graph.GraphEdgeKind.CALLS, "HEURISTIC");
-            double tier3PathWeight = tier3BaseWeight * Math.pow(hopDecay, Math.min(2, Math.max(1, effectiveGraphMaxHops)));
-            double derivedTier3Threshold = Math.max(0.0, tier3PathWeight - 1e-4);
-            double sharedMinScoreThreshold = Math.min(retrievalConfig.getGraphMinScoreThreshold(), derivedTier3Threshold);
+            double tier3PathWeight = tier3PathScore(arms);
+            double sharedMinScoreThreshold = sharedThreshold(arms, options);
             if (tier3ComparisonStatus != null && tier3ComparisonStatus.startsWith("AVAILABLE")
                     && (sharedMinScoreThreshold <= 0.0 || sharedMinScoreThreshold > tier3PathWeight + 1e-9)) {
                 tier3ComparisonStatus = "INELIGIBLE (" + tier3ComparisonStatus
                         + "; shared minScoreThreshold=" + sharedMinScoreThreshold
                         + " > tier3PathScore=" + round4(tier3PathWeight) + ")";
             }
-            retrievalConfig.setGraphMinScoreThreshold(sharedMinScoreThreshold);
-
             String repoId = invariants.repositoryId();
             int armCount = arms.size();
             List<ArmExecutionAccumulator> accumulators = new ArrayList<>(armCount);
             for (AblationArm arm : arms) {
-                arm.applyTo(retrievalConfig, intentConfig);
-                retrievalConfig.setGraphEnabledOverride(arm.isGraphEnabled());
-                retrievalConfig.setCallSitesEnabledOverride(arm.isCallSitesEnabled());
-                retrievalConfig.setGraphMinScoreThreshold(sharedMinScoreThreshold);
+                scope.select(arm, sharedMinScoreThreshold);
+                scope.trace = new EvaluationScope.Trace();
                 String policyChecksum = arm.computePolicyChecksum(retrievalConfig, intentConfig, preRunInvariants);
                 accumulators.add(new ArmExecutionAccumulator(arm, policyChecksum, queries.size()));
 
@@ -324,25 +321,32 @@ public class AblationBenchmarkRunner {
 
             int execSeq = 0;
             int retrievalDepth = baseEffectiveInvariants.finalTopK();
-            for (int qIdx = 0; qIdx < queries.size(); qIdx++) {
-                BenchmarkQueryDefinition bq = queries.get(qIdx);
-                for (int step = 0; step < armCount; step++) {
-                    int armIdx = (qIdx + step) % armCount;
-                    ArmExecutionAccumulator acc = accumulators.get(armIdx);
-                    acc.arm.applyTo(retrievalConfig, intentConfig);
-                    retrievalConfig.setGraphEnabledOverride(acc.arm.isGraphEnabled());
-                    retrievalConfig.setCallSitesEnabledOverride(acc.arm.isCallSitesEnabled());
-                    retrievalConfig.setGraphMinScoreThreshold(sharedMinScoreThreshold);
-                    if (usesGraphArms && baseEffectiveInvariants.warmColdState() == WarmColdState.COLD && codeGraphStore != null) {
-                        codeGraphStore.evictCache(repoId);
+            // Keep the original one-pass Java API. Explicit experiments use complete Latin squares.
+            int repetitions = options == null ? 1 : Math.multiplyExact(armCount, options.cycles());
+            List<Integer> permutation = new ArrayList<>();
+            for (int i = 0; i < armCount; i++) permutation.add(i);
+            Random random = new Random(effectiveOptions.seed());
+            for (int repetition = 0; repetition < repetitions; repetition++) {
+                if (options != null && repetition % armCount == 0) Collections.shuffle(permutation, random);
+                for (int qIdx = 0; qIdx < queries.size(); qIdx++) {
+                    BenchmarkQueryDefinition bq = queries.get(qIdx);
+                    for (int step = 0; step < armCount; step++) {
+                        int armIdx = permutation.get((qIdx + step + repetition) % armCount);
+                        ArmExecutionAccumulator acc = accumulators.get(armIdx);
+                        scope.select(acc.arm, sharedMinScoreThreshold);
+                        if (usesGraphArms && baseEffectiveInvariants.warmColdState() == WarmColdState.COLD && codeGraphStore != null) {
+                            codeGraphStore.evictCache(repoId);
+                        }
+                        scope.trace = new EvaluationScope.Trace();
+                        long rawLatency = executeSingleQueryForArm(
+                                bq, acc, baseEffectiveInvariants, retrievalDepth);
+                        executionOrder.add(new ArmExecutionTiming(
+                                acc.arm.getArmId(), bq.getQueryId(), execSeq++, rawLatency));
                     }
-                    long rawLatency = executeSingleQueryForArm(
-                            bq, acc, baseEffectiveInvariants, retrievalDepth);
-                    executionOrder.add(new ArmExecutionTiming(
-                            acc.arm.getArmId(), bq.getQueryId(), execSeq++, rawLatency));
                 }
             }
 
+            scope.trace = null;
             StorePublicationState afterRunPub = captureStorePublication(repoId, usesGraphArms);
             if (!afterRunPub.sameObservedPublication(initialStorePub, usesGraphArms)) {
                 throw new IllegalStateException("Indexed publication changed during ablation run for repository '"
@@ -399,10 +403,7 @@ public class AblationBenchmarkRunner {
             );
 
             for (ArmExecutionAccumulator acc : accumulators) {
-                acc.arm.applyTo(retrievalConfig, intentConfig);
-                retrievalConfig.setGraphEnabledOverride(acc.arm.isGraphEnabled());
-                retrievalConfig.setCallSitesEnabledOverride(acc.arm.isCallSitesEnabled());
-                retrievalConfig.setGraphMinScoreThreshold(sharedMinScoreThreshold);
+                scope.select(acc.arm, sharedMinScoreThreshold);
                 String alignedChecksum = acc.arm.computePolicyChecksum(retrievalConfig, intentConfig, finalDigestInvariants);
                 ArmEvaluationResult armRes = finalizeArmResult(
                         suite, queries, acc, finalDigestInvariants, hardware,
@@ -410,7 +411,7 @@ public class AblationBenchmarkRunner {
                 armResults.add(armRes);
             }
         } finally {
-            origSnapshot.restore(retrievalConfig, intentConfig, promptBuilder);
+            promptBuilder.setBenchmarkUniformBudgetOverride(priorBudget);
         }
 
         PinnedRunMetadata firstPinned = !armResults.isEmpty() ? armResults.get(0).pinnedMetadata() : null;
@@ -442,6 +443,35 @@ public class AblationBenchmarkRunner {
                 executionOrder,
                 tier3ComparisonStatus
         );
+    }
+
+    private double tier3PathScore(List<AblationArm> arms) {
+        int effectiveGraphMaxHops = arms.stream()
+                .filter(AblationArm::isGraphEnabled)
+                .mapToInt(AblationArm::getGraphMaxHops)
+                .max()
+                .orElse(retrievalConfig.getGraphMaxHops());
+        double hopDecay = Math.max(0.0, Math.min(1.0, retrievalConfig.getGraphHopDecay()));
+        double tier3BaseWeight = com.shravan.jcode_intelligence.graph.GraphEdgeRecord.defaultWeight(
+                com.shravan.jcode_intelligence.graph.GraphEdgeKind.CALLS, "HEURISTIC");
+        return tier3BaseWeight * Math.pow(hopDecay, Math.min(2, Math.max(1, effectiveGraphMaxHops)));
+    }
+
+    Map<String, Object> effectivePolicy(AblationArm arm, List<AblationArm> arms,
+                                        AblationRunOptions options, ArmInvariantConfig limits) {
+        try (var scope = new EvaluationScope(options, limits.maxContextDocuments(), limits.maxContextSize(),
+                limits.reservedResponseSize())) {
+            scope.select(arm, sharedThreshold(arms, options));
+            return arm.resolvedPolicy(retrievalConfig, intentConfig, limits);
+        }
+    }
+
+    private double sharedThreshold(List<AblationArm> arms, AblationRunOptions options) {
+        double tier3PathWeight = tier3PathScore(arms);
+        double derivedTier3Threshold = Math.max(0.0, tier3PathWeight - 1e-4);
+        return options != null && !arms.contains(AblationArm.A10)
+                ? retrievalConfig.getGraphMinScoreThreshold() : Math.min(retrievalConfig.getGraphMinScoreThreshold(), derivedTier3Threshold);
+
     }
 
     private static final class ArmExecutionAccumulator {
@@ -484,6 +514,11 @@ public class AblationBenchmarkRunner {
         boolean hasGroundTruth = bq.getRelevantChunks() != null && !bq.getRelevantChunks().isEmpty();
 
         try {
+            var trace = EvaluationScope.trace();
+            trace.requestedDepth = retrievalDepth;
+            long startNanos = System.nanoTime();
+            trace.inputCap = retrievalConfig.getMaxCandidateDepth();
+            trace.sampleHeap();
             RetrievalService.RetrievalDiagnostics diag = retrievalService.retrieveWithDiagnostics(
                     bq.getQuery(),
                     retrievalConfig.getMaxCandidateDepth(),
@@ -494,6 +529,9 @@ public class AblationBenchmarkRunner {
                     invariants.rerankingStrategy()
             );
 
+            if (trace.inputCap > 0 && diag.rawDocuments() != null && diag.rawDocuments().size() > trace.inputCap) {
+                throw new GenerationInvariantException("Candidate cap exceeded for " + arm + " / " + bq.getQueryId());
+            }
             long qLatency = Math.max(diag.durationMs(), System.currentTimeMillis() - qStart);
             acc.totalElapsedMs += qLatency;
             List<Document> rankedDocs = diag.documents() != null ? diag.documents() : List.of();
@@ -539,7 +577,8 @@ public class AblationBenchmarkRunner {
             }
 
             // Enforce identical final top K boundary before evaluation & prompt building
-            int topKLimit = Math.min(invariants.finalTopK(), rankedDocs.size());
+            int topKLimit = EvaluationScope.current().options.productionDepth() ? rankedDocs.size()
+                    : Math.min(invariants.finalTopK(), rankedDocs.size());
             List<Document> finalTopKDocs = new ArrayList<>(rankedDocs.subList(0, topKLimit));
 
             // Evaluate retrieval metrics (Recall@5/10/20, MRR, nDCG@10, Context Precision, All-Evidence Hit Rate)
@@ -551,8 +590,8 @@ public class AblationBenchmarkRunner {
             }
 
             // Build prompt under uniform benchmark limits (<=20 docs, <=16,000 rendered chars)
-            PromptContextResult promptResult = promptBuilder.buildBenchmarkPromptContext(
-                    bq.getQuery(), finalTopKDocs, repoId, intent, true);
+            PromptContextResult promptResult = EvaluationScope.timed("promptAssembly", () -> promptBuilder.buildBenchmarkPromptContext(
+                    bq.getQuery(), finalTopKDocs, repoId, intent, true));
             List<Document> suppliedDocs = promptResult.suppliedDocuments();
 
             RetrievalEvaluator.SuppliedAndEdgeMetrics suppliedMetrics = evaluator.evaluateSuppliedAndEdges(
@@ -565,6 +604,10 @@ public class AblationBenchmarkRunner {
             qm.setSignatureOnlyMatchedCount(suppliedMetrics.signatureOnlyMatchedCount());
             acc.totalSigOnlyMatches += suppliedMetrics.signatureOnlyMatchedCount();
 
+            if (suppliedDocs.size() > invariants.maxContextDocuments()
+                    || trace.renderedContextChars > invariants.maxContextSize() - invariants.reservedResponseSize()) {
+                throw new GenerationInvariantException("Delivered context budget exceeded");
+            }
             int estPromptTokens = estimatePromptTokens(promptResult.promptText());
             acc.totalEstimatedPromptTokens += estPromptTokens;
 
@@ -590,6 +633,15 @@ public class AblationBenchmarkRunner {
                     hasGroundTruth || (bq.getExpectedEdges() != null && !bq.getExpectedEdges().isEmpty()) ? qm : null,
                     op
             );
+            trace.nanos.put("endToEnd", System.nanoTime() - startNanos);
+            if (codeGraphStore != null && arm.isGraphEnabled()) {
+                trace.graphCacheBytes = codeGraphStore.estimatedCachedBytes(repoId);
+                trace.cachedSnapshots = codeGraphStore.getSnapshotCacheSize();
+                trace.graphSnapshotOversized = codeGraphStore.isGenerationMarkedOversized(repoId, EvaluationScope.current().graphGeneration);
+            }
+            resDto.setReturnedDepth(finalTopKDocs.size());
+            resDto.setObservation(QueryObservation.measure(evaluator, bq, diag, finalTopKDocs,
+                    promptResult, estPromptTokens, trace));
             resDto.setHasGroundTruth(hasGroundTruth);
             if (!invariants.evaluateGeneration()) {
                 resDto.setPromptTokens(estPromptTokens);
@@ -629,6 +681,7 @@ public class AblationBenchmarkRunner {
                     hasValidGroundTruth ? RetrievalEvaluator.zeroMetricsForGroundTruths(safeGroundTruths) : null,
                     new QueryOperationalMetricsDTO(qLatency, 0L, 0L, 0L, 0, null)
             );
+            failDto.setReturnedDepth(0);
             failDto.setHasGroundTruth(hasValidGroundTruth);
             if (hasValidGroundTruth) failDto.setUnmatchedGroundTruths(safeGroundTruths);
             RetrievalEvaluator.SuppliedAndEdgeMetrics emptySupplied = evaluator.evaluateSuppliedAndEdges(

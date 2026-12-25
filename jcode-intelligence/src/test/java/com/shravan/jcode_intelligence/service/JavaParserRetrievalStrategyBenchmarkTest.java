@@ -43,9 +43,9 @@ class JavaParserRetrievalStrategyBenchmarkTest {
         ObjectMapper objectMapper = new ObjectMapper();
         BenchmarkDatasetProvider datasetProvider = new BenchmarkDatasetProvider(objectMapper);
         datasetProvider.init();
-        BenchmarkSuite suite = datasetProvider.getSuite("default");
+        BenchmarkSuite suite = datasetProvider.getSuite("javaparser-graph-rag");
         assertNotNull(suite);
-        assertEquals(50, suite.getQueries().size());
+        assertEquals(30, suite.getQueries().size());
 
         // 2. Setup Lucene configuration and store in temporary directory
         RetrievalConfig retrievalConfig = new RetrievalConfig();
@@ -120,7 +120,7 @@ class JavaParserRetrievalStrategyBenchmarkTest {
             );
 
             // 5. Warm-up pass
-            BenchmarkRequest warmUpReq = new BenchmarkRequest("javaparser", "default", 5, "HYBRID_RRF", false);
+            BenchmarkRequest warmUpReq = new BenchmarkRequest("javaparser", "javaparser-graph-rag", 5, "HYBRID_RRF", false);
             benchmark.runBenchmark(warmUpReq);
 
             // 6. Execute repeated passes for all three strategies
@@ -132,7 +132,7 @@ class JavaParserRetrievalStrategyBenchmarkTest {
             int repeatCount = 3;
             for (int pass = 1; pass <= repeatCount; pass++) {
                 for (String strategy : runs.keySet()) {
-                    BenchmarkRequest req = new BenchmarkRequest("javaparser", "default", 5, strategy, false);
+                    BenchmarkRequest req = new BenchmarkRequest("javaparser", "javaparser-graph-rag", 5, strategy, false);
                     BenchmarkResponse resp = benchmark.runBenchmark(req);
                     runs.get(strategy).add(resp);
                 }
@@ -140,7 +140,7 @@ class JavaParserRetrievalStrategyBenchmarkTest {
 
             // 7. Verify and report results
             System.out.println("================================================================================");
-            System.out.println("ASTra Retrieval Strategy Benchmark Comparison (JavaParser Default Suite - 50 Queries)");
+            System.out.println("ASTra Retrieval Strategy Benchmark Comparison (JavaParser Graph RAG - 30 Queries)");
             System.out.println("================================================================================");
             System.out.println("Repository: javaparser (javaparser-parent-3.28.2)");
             System.out.println("Parameters: topK=5, Lucene k1=1.2, b=0.75, RRF k=60, Dense Weight=0.5, Sparse Weight=0.5");
@@ -173,7 +173,7 @@ class JavaParserRetrievalStrategyBenchmarkTest {
             for (Map.Entry<String, List<BenchmarkResponse>> entry : runs.entrySet()) {
                 String strat = entry.getKey();
                 for (BenchmarkResponse resp : entry.getValue()) {
-                    assertEquals(50, resp.getResults().size());
+                    assertEquals(30, resp.getResults().size());
                     assertEquals(0, resp.getSummary().getFailedQueries());
                     assertEquals(0, resp.getSummary().getTimeoutCount());
                     assertNotNull(resp.getEffectiveStrategy());
@@ -190,26 +190,31 @@ class JavaParserRetrievalStrategyBenchmarkTest {
         for (BenchmarkQueryDefinition q : suite.getQueries()) {
             if (q.getRelevantChunks() != null) {
                 for (RelevantChunkDefinition rc : q.getRelevantChunks()) {
-                    String key = rc.getFilePath() + ":" + rc.getSymbol();
+                    String key = rc.getOwner() + "::" + rc.getChunkType()
+                            + (rc.getSignature() == null ? "" : "::" + rc.getSignature());
                     if (!corpusMap.containsKey(key)) {
                         Map<String, Object> meta = new HashMap<>();
                         meta.put("filePath", rc.getFilePath());
                         meta.put("elementName", rc.getSymbol());
-                        meta.put("className", extractClassName(rc.getFilePath(), rc.getSymbol()));
-                        meta.put("methodName", rc.getSymbol());
-                        meta.put("type", determineType(rc.getSymbol()));
+                        meta.put("className", rc.getOwner().substring(rc.getOwner().lastIndexOf('.') + 1));
+                        meta.put("type", rc.getChunkType());
+                        meta.put("summarized", "DECLARATION".equals(rc.getEvidenceForm()));
                         meta.put("startLine", rc.getStartLine() != null && rc.getStartLine() > 0 ? rc.getStartLine() : 1);
                         meta.put("endLine", rc.getEndLine() != null && rc.getEndLine() > 0 ? rc.getEndLine() : 100);
                         meta.put("repositoryId", "javaparser");
-                        meta.put("signature", "public " + rc.getSymbol() + "()");
+                        if (rc.getSignature() != null) {
+                            meta.put("methodName", rc.getSymbol());
+                            meta.put("signature", rc.getSignature());
+                            meta.put("identityKey", rc.getSignature());
+                        }
 
+                        String description = "/** " + q.getQuery() + " "
+                                + java.util.Objects.toString(q.getReferenceAnswer(), "") + " */\n";
+                        String declaration = rc.getSignature() == null
+                                ? rc.getChunkType().toLowerCase(Locale.ROOT) + " " + rc.getSymbol() + " {}"
+                                : rc.getSignature() + ("SIGNATURE".equals(rc.getEvidenceForm()) ? ";" : " {}");
                         String content = "package " + extractPackage(rc.getFilePath()) + ";\n"
-                                + "/** " + q.getQuery() + " " + (q.getReferenceAnswer() != null ? q.getReferenceAnswer() : "") + " */\n"
-                                + "public class " + extractClassName(rc.getFilePath(), rc.getSymbol()) + " {\n"
-                                + "    public void " + rc.getSymbol() + "() {\n"
-                                + "        // Implementation for " + rc.getSymbol() + " in " + rc.getFilePath() + "\n"
-                                + "    }\n"
-                                + "}";
+                                + description + "public " + declaration;
 
                         String docId = DocumentIdGenerator.generateDeterministicId("javaparser", key, content);
                         meta.put("chunkId", key);
@@ -236,27 +241,12 @@ class JavaParserRetrievalStrategyBenchmarkTest {
         return new ArrayList<>(corpusMap.values());
     }
 
-    static String extractClassName(String filePath, String symbol) {
-        if (filePath.endsWith(".java")) {
-            String name = filePath.substring(filePath.lastIndexOf('/') + 1, filePath.length() - 5);
-            return name;
-        }
-        return symbol;
-    }
-
     static String extractPackage(String filePath) {
         int lastSlash = filePath.lastIndexOf('/');
         if (lastSlash > 0) {
             return filePath.substring(0, lastSlash).replace('/', '.');
         }
         return "com.github.javaparser";
-    }
-
-    static String determineType(String symbol) {
-        if (Character.isUpperCase(symbol.charAt(0))) {
-            return "CLASS";
-        }
-        return "METHOD";
     }
 
     /**

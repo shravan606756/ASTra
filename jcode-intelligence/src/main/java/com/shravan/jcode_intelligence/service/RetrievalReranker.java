@@ -1,5 +1,7 @@
 package com.shravan.jcode_intelligence.service;
 
+import com.shravan.jcode_intelligence.service.evaluation.ablation.EvaluationScope;
+
 import com.shravan.jcode_intelligence.config.IntentRetrievalConfig;
 import com.shravan.jcode_intelligence.config.RetrievalConfig;
 import com.shravan.jcode_intelligence.model.QualifiedTarget;
@@ -420,7 +422,8 @@ public class RetrievalReranker implements RerankingStrategy {
 
     double structuredScore(double hybrid, StructuralEvidenceAssessment evidence, double redundancy) {
         return hybrid + config.getWStructuralRelation() * evidence.relation()
-                + config.getWStructuralPath() * evidence.confidence()
+                + (EvaluationScope.mechanisms().confidenceDependentRerankingEnabled()
+                    ? config.getWStructuralPath() * evidence.confidence() : 0.0)
                 + config.getWStructuralSeedSupport() * evidence.seedSupport()
                 + config.getWStructuralRole() * evidence.role()
                 - config.getWStructuralRedundancy() * redundancy;
@@ -891,6 +894,7 @@ public class RetrievalReranker implements RerankingStrategy {
     }
 
     private boolean isSelectiveOneHopGraphDiscovery(Document doc) {
+        if (EvaluationScope.rankOnly()) return false;
         if (doc == null || doc.getMetadata() == null) {
             return false;
         }
@@ -922,6 +926,7 @@ public class RetrievalReranker implements RerankingStrategy {
     }
 
     private boolean isStrongGraphDiscovery(Document doc, int finalTopK) {
+        if (EvaluationScope.rankOnly()) return false;
         if (doc == null || doc.getMetadata() == null) {
             return false;
         }
@@ -1634,6 +1639,8 @@ public class RetrievalReranker implements RerankingStrategy {
         if (meta != null) {
             Double rrfScore = firstFiniteDouble(meta, RetrievalConstants.METADATA_RRF_SCORE, "rrf_score");
             if (rrfScore != null) {
+                // Preserve rank fusion for graph-only hits too. No raw graph strength or second graph nudge.
+                if (EvaluationScope.rankOnly()) return new ScoreExtraction(ScoreChannel.RRF, rrfScore);
                 Double textRrfScore = firstFiniteDouble(meta, RetrievalConstants.METADATA_TEXT_RRF_SCORE, "text_rrf_score");
                 Integer denseRank = firstInteger(meta, RetrievalConstants.METADATA_DENSE_RANK, "dense_rank");
                 Integer sparseRank = firstInteger(meta, RetrievalConstants.METADATA_SPARSE_RANK, "sparse_rank");
@@ -1665,6 +1672,7 @@ public class RetrievalReranker implements RerankingStrategy {
             }
             Double graphScore = firstFiniteDouble(meta, RetrievalConstants.METADATA_GRAPH_SCORE, "graphScore");
             if (graphScore != null) {
+                if (EvaluationScope.rankOnly()) return ScoreExtraction.NONE;
                 return new ScoreExtraction(ScoreChannel.GRAPH, graphScore);
             }
         }
@@ -1734,6 +1742,8 @@ public class RetrievalReranker implements RerankingStrategy {
     private static double computePartialGraphConsensusBonus(Map<String, Object> meta,
                                                             Integer denseRank,
                                                             Integer sparseRank) {
+        if (EvaluationScope.rankOnly()) return 0.0;
+        if (!EvaluationScope.mechanisms().confidenceDependentRerankingEnabled()) return CONSENSUS_PARTIAL_BASE_RATIO;
         if (hasOnlyWeakTextBranchRanks(denseRank, sparseRank)) {
             return 0.0;
         }
@@ -1751,6 +1761,7 @@ public class RetrievalReranker implements RerankingStrategy {
     }
 
     private static double computeCallSiteProvenanceBonus(Map<String, Object> meta) {
+        if (!EvaluationScope.mechanisms().edgeConfidenceAndCallSiteCategoryEnabled()) return 25.0;
         if (meta == null) {
             return 25.0;
         }
@@ -1766,8 +1777,9 @@ public class RetrievalReranker implements RerankingStrategy {
         }
         int bestRank = Integer.MAX_VALUE;
         for (var ev : evidence) {
-            if (ev.category().rankOrder() < bestRank) {
-                bestRank = ev.category().rankOrder();
+            int rank = EvaluationScope.mechanisms().edgeConfidenceAndCallSiteCategoryEnabled() ? ev.category().rankOrder() : 1;
+            if (rank < bestRank) {
+                bestRank = rank;
             }
         }
         return switch (bestRank) {

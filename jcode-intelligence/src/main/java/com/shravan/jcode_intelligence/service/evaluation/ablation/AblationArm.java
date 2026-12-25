@@ -6,6 +6,8 @@ import com.shravan.jcode_intelligence.model.RetrievalStrategy;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.util.Collections;
+import java.util.TreeMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -25,7 +27,16 @@ public enum AblationArm {
     A7("A7", "Hybrid + Code Graph 1-hop (Tier 1 exact edges)", RetrievalStrategy.HYBRID, true, true, true, 1, 1),
     A8("A8", "Hybrid + Code Graph 2-hop (Tier 1 exact edges)", RetrievalStrategy.HYBRID, true, true, true, 2, 1),
     A9("A9", "Hybrid + Code Graph 2-hop (Tier 1-2 dispatch & fanout)", RetrievalStrategy.HYBRID, true, true, true, 2, 2),
-    A10("A10", "Hybrid + Code Graph 2-hop (Tier 1-3 including heuristic)", RetrievalStrategy.HYBRID, true, true, true, 2, 3);
+    A10("A10", "Hybrid + Code Graph 2-hop (Tier 1-3 including heuristic)", RetrievalStrategy.HYBRID, true, true, true, 2, 3),
+    PRODUCTION_HYBRID("PRODUCTION_HYBRID", "production hybrid", RetrievalStrategy.HYBRID, true, false, false, 2, 2),
+    UNWEIGHTED_SEEDS("UNWEIGHTED_SEEDS", "unweighted seeds", RetrievalStrategy.HYBRID, true, true, true, 2, 2),
+    NO_QUERY_PLAN("NO_QUERY_PLAN", "no query plan", RetrievalStrategy.HYBRID, true, true, true, 2, 2),
+    UNIFORM_CONFIDENCE("UNIFORM_CONFIDENCE", "uniform confidence", RetrievalStrategy.HYBRID, true, true, true, 2, 2),
+    NO_CONFIDENCE_RERANK("NO_CONFIDENCE_RERANK", "no confidence rerank", RetrievalStrategy.HYBRID, true, true, true, 2, 2),
+    NO_FOCUSED_ARCHITECTURE("NO_FOCUSED_ARCHITECTURE", "no focused architecture", RetrievalStrategy.HYBRID, true, true, true, 2, 2),
+    CALLS_ONLY("CALLS_ONLY", "calls only", RetrievalStrategy.HYBRID, true, true, true, 2, 2),
+    NO_OVERRIDE("NO_OVERRIDE", "no override", RetrievalStrategy.HYBRID, true, true, true, 2, 2),
+    NO_INHERITANCE("NO_INHERITANCE", "no inheritance", RetrievalStrategy.HYBRID, true, true, true, 2, 2);
 
     private final String armId;
     private final String description;
@@ -52,6 +63,11 @@ public enum AblationArm {
         this.graphEnabled = graphEnabled;
         this.graphMaxHops = graphMaxHops;
         this.graphMaxTier = graphMaxTier;
+    }
+
+    public static List<AblationArm> mechanisms() {
+        return List.of(A9, UNWEIGHTED_SEEDS, NO_QUERY_PLAN, UNIFORM_CONFIDENCE, NO_CONFIDENCE_RERANK,
+                NO_FOCUSED_ARCHITECTURE, CALLS_ONLY, NO_OVERRIDE, NO_INHERITANCE);
     }
 
     public static List<AblationArm> standardSequence() {
@@ -83,6 +99,16 @@ public enum AblationArm {
     public String computePolicyChecksum(RetrievalConfig retrievalConfig,
                                         IntentRetrievalConfig intentConfig,
                                         AblationReport.ArmInvariantConfig invariants) {
+        Map<String, Object> canonical = resolvedPolicy(retrievalConfig, intentConfig, invariants);
+        StringBuilder sb = new StringBuilder();
+        for (Map.Entry<String, Object> e : canonical.entrySet()) {
+            sb.append(e.getKey()).append('=').append(e.getValue()).append('\n');
+        }
+        return sha256Hex(sb.toString());
+    }
+
+    public Map<String, Object> resolvedPolicy(RetrievalConfig retrievalConfig, IntentRetrievalConfig intentConfig,
+                                               AblationReport.ArmInvariantConfig invariants) {
         Map<String, Object> canonical = new LinkedHashMap<>();
         canonical.put("arm", armId);
         canonical.put("strategy", strategy.name());
@@ -137,11 +163,27 @@ public enum AblationArm {
             canonical.put("indexedContentDigest", invariants.indexedContentDigest());
             canonical.put("sourceRevision", invariants.sourceRevision());
         }
-        StringBuilder sb = new StringBuilder();
-        for (Map.Entry<String, Object> e : canonical.entrySet()) {
-            sb.append(e.getKey()).append('=').append(e.getValue()).append('\n');
+        if (EvaluationScope.current() != null && intentConfig != null && retrievalConfig != null) {
+            canonical.put("mechanisms", EvaluationScope.mechanisms());
+            canonical.put("legacyRankOnly", EvaluationScope.rankOnly());
+            canonical.put("graphMaxHops", retrievalConfig.getGraphMaxHops());
+            canonical.put("graphMaxTier", retrievalConfig.getGraphMaxTier());
+            canonical.put("fixedTraversal", EvaluationScope.current().options.fixedTraversal());
+            canonical.put("productionDepth", EvaluationScope.current().options.productionDepth());
+            canonical.put("candidateCap", retrievalConfig.getMaxCandidateDepth());
+            canonical.put("parentSlotStrategy", intentConfig.getParentSlotStrategy());
+            canonical.put("retrievalWeight", intentConfig.getWRetrieval());
+            canonical.put("symbolWeight", intentConfig.getWSymbol());
+            canonical.put("completenessWeight", intentConfig.getWCompleteness());
+            for (var intent : com.shravan.jcode_intelligence.model.QueryIntent.values()) {
+                canonical.put("productionK." + intent, intentConfig.getFinalTopK(intent));
+                canonical.put("threshold." + intent, intentConfig.getEffectiveThreshold(intent));
+                canonical.put("rawK." + intent, intentConfig.getRawTopK(intent));
+                canonical.put("chunkWeights." + intent, new TreeMap<>(intentConfig.getChunkTypeWeights(intent)));
+                canonical.put("candidateDepth." + intent, intentConfig.getEffectiveCandidateDepth(intent));
+            }
         }
-        return sha256Hex(sb.toString());
+        return Collections.unmodifiableMap(canonical);
     }
 
     public static String sha256Hex(String input) {

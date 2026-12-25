@@ -1,5 +1,7 @@
 package com.shravan.jcode_intelligence.sparse.fusion;
 
+import com.shravan.jcode_intelligence.service.evaluation.ablation.EvaluationScope;
+
 import com.shravan.jcode_intelligence.config.RetrievalConfig;
 import com.shravan.jcode_intelligence.model.QueryIntent;
 import com.shravan.jcode_intelligence.service.RetrievalConstants;
@@ -135,6 +137,16 @@ public class ReciprocalRankFusion {
      * delegates strictly to two-list {@link #fuse(List, List, double, double, int)}.
      */
     public List<Document> fuse(List<Document> denseDocs, List<Document> sparseDocs, List<Document> graphDocs,
+                               double denseWeight, double sparseWeight, double graphWeight, int limit) {
+        if (EvaluationScope.trace() != null) {
+            EvaluationScope.fusionInput(denseDocs);
+            EvaluationScope.fusionInput(sparseDocs);
+            EvaluationScope.fusionInput(graphDocs);
+        }
+        return EvaluationScope.timed("rrf", () -> executeFuse(denseDocs, sparseDocs, graphDocs, denseWeight, sparseWeight, graphWeight, limit));
+    }
+
+    private List<Document> executeFuse(List<Document> denseDocs, List<Document> sparseDocs, List<Document> graphDocs,
                                double denseWeight, double sparseWeight, double graphWeight, int limit) {
         if (!config.isGraphEnabled() || graphWeight <= 0.0 || graphDocs == null || graphDocs.isEmpty()) {
             return fuse(denseDocs, sparseDocs, denseWeight, sparseWeight, limit);
@@ -327,6 +339,15 @@ public class ReciprocalRankFusion {
      * @return fused, ranked documents with canonical dense representations and deterministic tie-breaking
      */
     public List<Document> fuse(List<Document> denseDocs, List<Document> sparseDocs,
+                               double denseWeight, double sparseWeight, int limit) {
+        if (EvaluationScope.trace() != null) {
+            EvaluationScope.fusionInput(denseDocs);
+            EvaluationScope.fusionInput(sparseDocs);
+        }
+        return EvaluationScope.timed("rrf", () -> executeFuse(denseDocs, sparseDocs, denseWeight, sparseWeight, limit));
+    }
+
+    private List<Document> executeFuse(List<Document> denseDocs, List<Document> sparseDocs,
                                double denseWeight, double sparseWeight, int limit) {
         if ((denseDocs == null || denseDocs.isEmpty()) && (sparseDocs == null || sparseDocs.isEmpty())) {
             return Collections.emptyList();

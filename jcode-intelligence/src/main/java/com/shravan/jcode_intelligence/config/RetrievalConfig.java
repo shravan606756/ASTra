@@ -1,5 +1,7 @@
 package com.shravan.jcode_intelligence.config;
 
+import com.shravan.jcode_intelligence.service.evaluation.ablation.EvaluationScope;
+
 import com.shravan.jcode_intelligence.model.QueryIntent;
 import com.shravan.jcode_intelligence.model.RetrievalStrategy;
 import jakarta.annotation.PostConstruct;
@@ -405,6 +407,8 @@ public class RetrievalConfig {
     }
 
     public RetrievalStrategy getStrategy() {
+        var evaluation = EvaluationScope.current();
+        if (evaluation != null && evaluation.arm != null) return evaluation.arm.getStrategy();
         return strategy;
     }
 
@@ -509,6 +513,8 @@ public class RetrievalConfig {
     }
 
     public int getMaxCandidateDepth() {
+        var evaluation = EvaluationScope.current();
+        if (evaluation != null && evaluation.options.candidateCap() > 0) return evaluation.options.candidateCap();
         return maxCandidateDepth;
     }
 
@@ -575,11 +581,20 @@ public class RetrievalConfig {
     }
 
     public boolean isGraphEnabled() {
+        var evaluation = EvaluationScope.current();
+        if (evaluation != null && evaluation.arm != null) return evaluation.arm.isGraphEnabled();
         Boolean override = graphEnabledThreadOverride.get();
         return override != null ? override : graphEnabled;
     }
 
     public Boolean getGraphEnabledOverride() {
+        var evaluation = EvaluationScope.current();
+        if (evaluation != null && evaluation.arm != null) return evaluation.arm.isGraphEnabled();
+        return graphEnabledThreadOverride.get();
+    }
+
+    /** Returns the raw thread-local graph override without reading an active {@link EvaluationScope} arm. */
+    public Boolean getStoredGraphEnabledOverride() {
         return graphEnabledThreadOverride.get();
     }
 
@@ -600,11 +615,20 @@ public class RetrievalConfig {
     }
 
     public boolean isCallSitesEnabled() {
+        var evaluation = EvaluationScope.current();
+        if (evaluation != null && evaluation.arm != null) return evaluation.arm.isCallSitesEnabled();
         Boolean override = callSitesEnabledThreadOverride.get();
         return override != null ? override : callSitesEnabled;
     }
 
     public Boolean getCallSitesEnabledOverride() {
+        var evaluation = EvaluationScope.current();
+        if (evaluation != null && evaluation.arm != null) return evaluation.arm.isCallSitesEnabled();
+        return callSitesEnabledThreadOverride.get();
+    }
+
+    /** Returns the raw thread-local call-sites override without reading an active {@link EvaluationScope} arm. */
+    public Boolean getStoredCallSitesEnabledOverride() {
         return callSitesEnabledThreadOverride.get();
     }
 
@@ -725,6 +749,8 @@ public class RetrievalConfig {
     }
 
     public int getGraphMaxHops() {
+        var evaluation = EvaluationScope.current();
+        if (evaluation != null && evaluation.arm != null) return evaluation.arm.getGraphMaxHops();
         return graphMaxHops;
     }
 
@@ -741,6 +767,8 @@ public class RetrievalConfig {
     }
 
     public double getGraphMinScoreThreshold() {
+        var evaluation = EvaluationScope.current();
+        if (evaluation != null && evaluation.arm != null) return evaluation.threshold;
         return graphMinScoreThreshold;
     }
 
@@ -749,6 +777,8 @@ public class RetrievalConfig {
     }
 
     public int getGraphMaxTier() {
+        var evaluation = EvaluationScope.current();
+        if (evaluation != null && evaluation.arm != null) return evaluation.arm.getGraphMaxTier();
         return graphMaxTier;
     }
 
@@ -785,6 +815,8 @@ public class RetrievalConfig {
     }
 
     public HeuristicRankingMode resolveHeuristicRankingMode() {
+        var evaluation = EvaluationScope.current();
+        if (evaluation != null && evaluation.options.scoringMode() != null) return evaluation.options.scoringMode();
         HeuristicRankingMode override = heuristicRankingModeThreadOverride.get();
         if (override != null) {
             return override;
@@ -904,7 +936,7 @@ public class RetrievalConfig {
         GraphActivationDecision graphDecision = resolveGraphActivation(plan, effectiveStrategy);
         boolean graphTraversalPermitted = graphDecision.activation() != GraphActivation.OFF
                 && graphDecision.weight() > 0.0;
-        boolean explicitCallSitesOverride = Boolean.TRUE.equals(callSitesEnabledThreadOverride.get());
+        boolean explicitCallSitesOverride = Boolean.TRUE.equals(getCallSitesEnabledOverride());
         boolean callSitesPermitted = isCallSitesEnabled() && (isGraphEnabled() || explicitCallSitesOverride);
         boolean independentCallSiteOnlyOverride = !isGraphEnabled() && explicitCallSitesOverride && isCallSitesEnabled();
         boolean structuredAdjustmentsApplicable = effectiveMode == HeuristicRankingMode.STRUCTURED

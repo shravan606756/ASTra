@@ -31,8 +31,13 @@ public class BenchmarkRequest {
     private String repositoryName;
     private String repositoryId;
 
+    private String suiteBase64;
+
+    public String getSuiteBase64() { return suiteBase64; }
+    public void setSuiteBase64(String suiteBase64) { this.suiteBase64 = suiteBase64; }
+
     @JsonAlias({"suite", "dataset"})
-    private String suiteName = "default";
+    private String suiteName = "javaparser-graph-rag";
 
     private List<String> questions = new ArrayList<>();
     private List<CustomBenchmarkQuestionDTO> customQuestions = new ArrayList<>();
@@ -101,7 +106,7 @@ public class BenchmarkRequest {
             boolean async) {
         this.repositoryName = repositoryName;
         this.repositoryId = repositoryName;
-        this.suiteName = (suiteName != null && !suiteName.isBlank()) ? suiteName : "default";
+        this.suiteName = (suiteName != null && !suiteName.isBlank()) ? suiteName : "javaparser-graph-rag";
         this.topK = (topK > 0) ? topK : 5;
         this.retrievalConfiguration = (retrievalConfiguration != null && !retrievalConfiguration.isBlank())
                 ? retrievalConfiguration
@@ -159,7 +164,7 @@ public class BenchmarkRequest {
     }
 
     public void setSuiteName(String suiteName) {
-        this.suiteName = (suiteName != null && !suiteName.isBlank()) ? suiteName : "default";
+        this.suiteName = (suiteName != null && !suiteName.isBlank()) ? suiteName : "javaparser-graph-rag";
     }
 
     public List<String> getQuestions() {

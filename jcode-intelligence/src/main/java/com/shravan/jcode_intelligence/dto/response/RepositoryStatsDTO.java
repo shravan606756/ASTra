@@ -23,6 +23,11 @@ public class RepositoryStatsDTO {
     private long indexingTimeMs;
     private String status = "CONSISTENT";
     private String enrichmentStatus;
+    private String sourceLocation;
+    private String sourceType;
+    private String commitSha;
+    private Long graphNodeCount;
+    private Long graphEdgeCount;
 
     public RepositoryStatsDTO() {
     }
@@ -97,4 +102,19 @@ public class RepositoryStatsDTO {
 
     public String getEnrichmentStatus() { return enrichmentStatus; }
     public void setEnrichmentStatus(String enrichmentStatus) { this.enrichmentStatus = enrichmentStatus; }
+
+    public String getSourceLocation() { return sourceLocation; }
+    public void setSourceLocation(String sourceLocation) { this.sourceLocation = sourceLocation; }
+
+    public String getSourceType() { return sourceType; }
+    public void setSourceType(String sourceType) { this.sourceType = sourceType; }
+
+    public String getCommitSha() { return commitSha; }
+    public void setCommitSha(String commitSha) { this.commitSha = commitSha; }
+
+    public Long getGraphNodeCount() { return graphNodeCount; }
+    public void setGraphNodeCount(Long graphNodeCount) { this.graphNodeCount = graphNodeCount; }
+
+    public Long getGraphEdgeCount() { return graphEdgeCount; }
+    public void setGraphEdgeCount(Long graphEdgeCount) { this.graphEdgeCount = graphEdgeCount; }
 }

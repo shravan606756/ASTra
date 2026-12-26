@@ -1,5 +1,7 @@
 package com.shravan.jcode_intelligence.service;
 
+import com.shravan.jcode_intelligence.service.evaluation.ablation.EvaluationScope;
+
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.ObjectReader;
 import com.shravan.jcode_intelligence.enrichment.RepositoryEnrichmentStateStore;
@@ -8,6 +10,7 @@ import com.shravan.jcode_intelligence.graph.EdgeTraversalProfile;
 import com.shravan.jcode_intelligence.graph.GraphCoherenceResult;
 import com.shravan.jcode_intelligence.graph.GraphPath;
 import com.shravan.jcode_intelligence.graph.GraphTraversalHit;
+import com.shravan.jcode_intelligence.graph.WeightedGraphSeed;
 import com.shravan.jcode_intelligence.graph.GraphTraversalOptions;
 import com.shravan.jcode_intelligence.model.calls.CallSiteRecord;
 import com.shravan.jcode_intelligence.model.calls.CallTarget;
@@ -823,6 +826,9 @@ public class RetrievalStrategySelector {
     private static final int SELECTIVE_CLASS_METHOD_MAX_CANDIDATES = 6;
 
     public StructuralQueryPlan preparePlan(String query, QueryIntent intent, String repositoryId) {
+        if (!EvaluationScope.mechanisms().queryPlanningEnabled()) {
+            return new StructuralQueryPlan(query, intent, List.of(), List.of());
+        }
         StructuralQueryPlan plan = StructuralQueryPlanner.plan(query, intent);
         if (repositoryId == null || repositoryId.isBlank() || jdbcTemplate == null) {
             return plan;
@@ -1116,6 +1122,7 @@ public class RetrievalStrategySelector {
         RetrievalConfig.GraphActivationDecision activation = retrievalConfig != null
                 ? retrievalConfig.resolveGraphActivation(plan, strategy)
                 : new RetrievalConfig.GraphActivationDecision(RetrievalConfig.GraphActivation.OFF, 0.0);
+        if (EvaluationScope.trace() != null) EvaluationScope.trace().policy = policy;
         return new GraphRequest(plan, activation, policy,
                 new AtomicReference<>(List.of()), new AtomicReference<>(List.of()), new AtomicReference<>(null));
     }
@@ -1180,16 +1187,16 @@ public class RetrievalStrategySelector {
         RetrievalStrategy effectiveStrategy = resolveStrategy(strategy);
 
         return switch (effectiveStrategy) {
-            case DENSE -> CompletableFuture.supplyAsync(
-                    () -> filterStaleRevisions(performVectorSearch(query, rawTopK, repositoryId), repositoryId),
+            case DENSE -> CompletableFuture.supplyAsync(EvaluationScope.propagate(
+                    () -> filterStaleRevisions(performVectorSearch(query, rawTopK, repositoryId), repositoryId)),
                     retrievalExecutor
             ).exceptionally(ex -> {
                 log.warn("Vector candidate search failed: {}", ex.getMessage());
                 return List.of();
             });
 
-            case SPARSE -> CompletableFuture.supplyAsync(
-                    () -> filterStaleRevisions(performSparseSearch(query, rawTopK, repositoryId), repositoryId),
+            case SPARSE -> CompletableFuture.supplyAsync(EvaluationScope.propagate(
+                    () -> filterStaleRevisions(performSparseSearch(query, rawTopK, repositoryId), repositoryId)),
                     retrievalExecutor
             ).exceptionally(ex -> {
                 log.warn("Sparse candidate search failed: {}", ex.getMessage());
@@ -1198,17 +1205,17 @@ public class RetrievalStrategySelector {
 
             case HYBRID -> {
                 final Boolean callerGraphOverride = (retrievalConfig != null)
-                        ? retrievalConfig.getGraphEnabledOverride()
+                        ? retrievalConfig.getStoredGraphEnabledOverride()
                         : null;
                 final Boolean callerCallSitesOverride = (retrievalConfig != null)
-                        ? retrievalConfig.getCallSitesEnabledOverride()
+                        ? retrievalConfig.getStoredCallSitesEnabledOverride()
                         : null;
                 final RetrievalConfig.HeuristicRankingMode callerRankingModeOverride = (retrievalConfig != null)
                         ? retrievalConfig.getHeuristicRankingModeOverride()
                         : null;
                 boolean sparseReady = isSparseGenerationReady(repositoryId);
-                CompletableFuture<BranchResult> denseFuture = CompletableFuture.supplyAsync(
-                        () -> new BranchResult(performVectorSearch(query, rawTopK, repositoryId), false),
+                CompletableFuture<BranchResult> denseFuture = CompletableFuture.supplyAsync(EvaluationScope.propagate(
+                        () -> new BranchResult(performVectorSearch(query, rawTopK, repositoryId), false)),
                         retrievalExecutor
                 ).exceptionally(ex -> {
                     log.warn("Dense branch failed in hybrid search: {}", ex.getMessage());
@@ -1216,8 +1223,8 @@ public class RetrievalStrategySelector {
                 });
 
                 CompletableFuture<BranchResult> sparseFuture = sparseReady
-                        ? CompletableFuture.supplyAsync(
-                                () -> new BranchResult(performSparseSearch(query, rawTopK, repositoryId), false),
+                        ? CompletableFuture.supplyAsync(EvaluationScope.propagate(
+                                () -> new BranchResult(performSparseSearch(query, rawTopK, repositoryId), false)),
                                 retrievalExecutor
                         ).exceptionally(ex -> {
                             log.warn("Sparse branch failed in hybrid search: {}", ex.getMessage());
@@ -1225,16 +1232,18 @@ public class RetrievalStrategySelector {
                         })
                         : CompletableFuture.completedFuture(new BranchResult(List.of(), true));
 
+                var evaluation = EvaluationScope.snapshot();
                 yield denseFuture.thenCombine(sparseFuture, (denseRes, sparseRes) -> {
                     Boolean previousWorkerOverride = (retrievalConfig != null)
-                            ? retrievalConfig.getGraphEnabledOverride()
+                            ? retrievalConfig.getStoredGraphEnabledOverride()
                             : null;
                     Boolean previousWorkerCallSitesOverride = (retrievalConfig != null)
-                            ? retrievalConfig.getCallSitesEnabledOverride()
+                            ? retrievalConfig.getStoredCallSitesEnabledOverride()
                             : null;
                     RetrievalConfig.HeuristicRankingMode previousWorkerRankingMode = (retrievalConfig != null)
                             ? retrievalConfig.getHeuristicRankingModeOverride()
                             : null;
+                    var worker = evaluation == null ? null : evaluation.fork();
                     if (retrievalConfig != null) {
                         retrievalConfig.setGraphEnabledOverride(callerGraphOverride);
                         retrievalConfig.setCallSitesEnabledOverride(callerCallSitesOverride);
@@ -1367,6 +1376,7 @@ public class RetrievalStrategySelector {
                             retrievalConfig.setCallSitesEnabledOverride(previousWorkerCallSitesOverride);
                             retrievalConfig.setHeuristicRankingModeOverride(previousWorkerRankingMode);
                         }
+                        if (worker != null) worker.close();
                     }
                 });
             }
@@ -1457,6 +1467,10 @@ public class RetrievalStrategySelector {
      * @return sparse matching documents
      */
     List<Document> performSparseSearch(String query, int limit, String repositoryId) {
+        return EvaluationScope.timed("sparse", () -> executePerformSparseSearch(query, limit, repositoryId));
+    }
+
+    private List<Document> executePerformSparseSearch(String query, int limit, String repositoryId) {
         if (luceneStore == null || !retrievalConfig.isSparseEnabled()) {
             return List.of();
         }
@@ -1487,7 +1501,7 @@ public class RetrievalStrategySelector {
                                              AtomicReference<CodeGraphService.GraphRetrievalOutcome> queryGraphOutcome, GraphRequest graphRequest) {
         Optional<String> symbol = symbolExtractor.extract(query);
 
-        CompletableFuture<List<Document>> metadataFuture = CompletableFuture.supplyAsync(
+        CompletableFuture<List<Document>> metadataFuture = CompletableFuture.supplyAsync(EvaluationScope.propagate(
                 () -> {
                     List<Document> qualified = lookupQualifiedTargetsCached(graphRequest, repositoryId);
                     if (!qualified.isEmpty()) return qualified;
@@ -1496,7 +1510,7 @@ public class RetrievalStrategySelector {
                     log.info("METHOD strategy: exact lookup for '{}' returned {} doc(s)", s, exact.size());
                     return exact;
                 }).orElseGet(List::of);
-                },
+                }),
                 retrievalExecutor
         );
 
@@ -1531,7 +1545,7 @@ public class RetrievalStrategySelector {
                                             AtomicReference<CodeGraphService.GraphRetrievalOutcome> queryGraphOutcome, GraphRequest graphRequest) {
         Optional<String> symbol = symbolExtractor.extract(query);
 
-        CompletableFuture<List<Document>> metadataFuture = CompletableFuture.supplyAsync(
+        CompletableFuture<List<Document>> metadataFuture = CompletableFuture.supplyAsync(EvaluationScope.propagate(
                 () -> {
                     List<Document> classDocs = new ArrayList<>();
                     if (symbol.isPresent()) {
@@ -1548,7 +1562,7 @@ public class RetrievalStrategySelector {
                         }
                     }
                     return classDocs;
-                },
+                }),
                 retrievalExecutor
         );
 
@@ -1580,7 +1594,7 @@ public class RetrievalStrategySelector {
      */
     private List<Document> retrieveForPackage(String query, int rawTopK, String repositoryId, RetrievalStrategy strategy,
                                               AtomicReference<CodeGraphService.GraphRetrievalOutcome> queryGraphOutcome, GraphRequest graphRequest) {
-        CompletableFuture<List<Document>> structuralFuture = CompletableFuture.supplyAsync(
+        CompletableFuture<List<Document>> structuralFuture = CompletableFuture.supplyAsync(EvaluationScope.propagate(
                 () -> {
                     List<Document> structural = new ArrayList<>();
                     // 1. ALL package summaries for the repository
@@ -1593,7 +1607,7 @@ public class RetrievalStrategySelector {
                     structural.addAll(lookupByType("INTERFACE", repositoryId));
                     structural.addAll(lookupByType("RECORD", repositoryId));
                     return structural;
-                },
+                }),
                 retrievalExecutor
         );
 
@@ -1632,6 +1646,7 @@ public class RetrievalStrategySelector {
                 architectureContextBuilder.buildContext(repositoryId);
 
         List<Document> structuralDocs = context.toFlatDocumentList();
+        if (!EvaluationScope.mechanisms().focusedArchitectureRetrievalEnabled()) return deduplicate(structuralDocs);
 
         // Supplementary candidate search for specific terms in user query (e.g. "security", "jwt", "kafka")
         if (query != null && !query.isBlank()) {
@@ -1661,25 +1676,25 @@ public class RetrievalStrategySelector {
 
         List<String> boundedSymbols = symbols.stream().limit(3).toList();
 
-        CompletableFuture<List<Document>> exactMetadataFuture = CompletableFuture.supplyAsync(
+        CompletableFuture<List<Document>> exactMetadataFuture = CompletableFuture.supplyAsync(EvaluationScope.propagate(
                 () -> {
                     List<Document> exactDocs = new ArrayList<>();
                     for (String s : boundedSymbols) {
                         exactDocs.addAll(lookupByMetadata(s, repositoryId));
                     }
                     return exactDocs;
-                },
+                }),
                 retrievalExecutor
         );
 
-        CompletableFuture<List<Document>> classMembersFuture = CompletableFuture.supplyAsync(
+        CompletableFuture<List<Document>> classMembersFuture = CompletableFuture.supplyAsync(EvaluationScope.propagate(
                 () -> {
                     List<Document> memberDocs = new ArrayList<>();
                     for (String s : boundedSymbols) {
                         memberDocs.addAll(lookupClassMembers(s, repositoryId));
                     }
                     return memberDocs;
-                },
+                }),
                 retrievalExecutor
         );
 
@@ -1722,22 +1737,22 @@ public class RetrievalStrategySelector {
 
         final boolean allowCallSiteLookup = shouldLookupCallSitesForPlan(graphRequest.plan(), graphRequest.policy());
         final Boolean callerCallSitesOverride = (retrievalConfig != null)
-                ? retrievalConfig.getCallSitesEnabledOverride()
+                ? retrievalConfig.getStoredCallSitesEnabledOverride()
                 : null;
         final Boolean callerGraphOverride = (retrievalConfig != null)
-                ? retrievalConfig.getGraphEnabledOverride()
+                ? retrievalConfig.getStoredGraphEnabledOverride()
                 : null;
         final RetrievalConfig.HeuristicRankingMode callerRankingMode = (retrievalConfig != null)
                 ? retrievalConfig.getHeuristicRankingModeOverride()
                 : null;
         CompletableFuture<List<Document>> callSiteFuture = allowCallSiteLookup
-                ? CompletableFuture.supplyAsync(
+                ? CompletableFuture.supplyAsync(EvaluationScope.propagate(
                         () -> {
                             Boolean prevCallSitesOverride = (retrievalConfig != null)
-                                    ? retrievalConfig.getCallSitesEnabledOverride()
+                                    ? retrievalConfig.getStoredCallSitesEnabledOverride()
                                     : null;
                             Boolean prevGraphOverride = (retrievalConfig != null)
-                                    ? retrievalConfig.getGraphEnabledOverride()
+                                    ? retrievalConfig.getStoredGraphEnabledOverride()
                                     : null;
                             RetrievalConfig.HeuristicRankingMode prevRankingMode = (retrievalConfig != null)
                                     ? retrievalConfig.getHeuristicRankingModeOverride()
@@ -1756,12 +1771,12 @@ public class RetrievalStrategySelector {
                                     retrievalConfig.setHeuristicRankingModeOverride(prevRankingMode);
                                 }
                             }
-                        },
+                        }),
                         retrievalExecutor
                 )
                 : CompletableFuture.completedFuture(List.of());
 
-        CompletableFuture<List<Document>> metadataFuture = CompletableFuture.supplyAsync(
+        CompletableFuture<List<Document>> metadataFuture = CompletableFuture.supplyAsync(EvaluationScope.propagate(
                 () -> {
                     List<Document> metaDocs = new ArrayList<>();
                     for (String s : symbols.stream().limit(3).toList()) {
@@ -1770,7 +1785,7 @@ public class RetrievalStrategySelector {
                         log.info("RELATIONSHIP strategy: symbol '{}' returned {} doc(s)", s, exact.size());
                     }
                     return metaDocs;
-                },
+                }),
                 retrievalExecutor
         );
 
@@ -1881,6 +1896,14 @@ public class RetrievalStrategySelector {
     }
 
     private List<Document> lookupCallSiteCallerChunks(StructuralQueryPlan plan,
+                                                      List<String> symbols,
+                                                      int rawTopK,
+                                                      String repositoryId,
+                                                      RetrievalConfig.EffectiveRetrievalPolicy policy) {
+        return EvaluationScope.timed("callSite", () -> executeLookupCallSiteCallerChunks(plan, symbols, rawTopK, repositoryId, policy));
+    }
+
+    private List<Document> executeLookupCallSiteCallerChunks(StructuralQueryPlan plan,
                                                       List<String> symbols,
                                                       int rawTopK,
                                                       String repositoryId,
@@ -2153,7 +2176,7 @@ public class RetrievalStrategySelector {
             appendCategoryEvidence(items, com.shravan.jcode_intelligence.model.calls.CallSiteEvidence.CallSiteCategory.SPRING_USAGE, sr.target(), sr.relatedSpringUsages(), sr.inspection());
             appendCategoryEvidence(items, com.shravan.jcode_intelligence.model.calls.CallSiteEvidence.CallSiteCategory.UNRESOLVED_CANDIDATE, sr.target(), sr.unresolvedCandidates(), sr.inspection());
             items.sort(Comparator
-                    .comparingInt((com.shravan.jcode_intelligence.model.calls.CallSiteEvidence e) -> e.category().rankOrder())
+                    .comparingInt((com.shravan.jcode_intelligence.model.calls.CallSiteEvidence e) -> EvaluationScope.mechanisms().edgeConfidenceAndCallSiteCategoryEnabled() ? e.category().rankOrder() : 0)
                     .thenComparing(e -> e.answerClassification() == com.shravan.jcode_intelligence.model.calls.CallSiteEvidence.AnswerClassification.DIRECT_ANSWER ? 0 : 1)
                     .thenComparingInt(com.shravan.jcode_intelligence.model.calls.CallSiteEvidence::callLine));
             perTargetOrdered.add(items);
@@ -2304,7 +2327,7 @@ public class RetrievalStrategySelector {
                                               AtomicReference<CodeGraphService.GraphRetrievalOutcome> queryGraphOutcome, GraphRequest graphRequest) {
         Optional<String> symbol = symbolExtractor.extract(query);
 
-        CompletableFuture<List<Document>> metadataFuture = CompletableFuture.supplyAsync(
+        CompletableFuture<List<Document>> metadataFuture = CompletableFuture.supplyAsync(EvaluationScope.propagate(
                 () -> {
                     List<Document> metaDocs = new ArrayList<>();
                     symbol.ifPresent(s -> {
@@ -2313,7 +2336,7 @@ public class RetrievalStrategySelector {
                         log.info("UNKNOWN strategy: symbol '{}' metadata lookup returned {} doc(s)", s, metadataResults.size());
                     });
                     return metaDocs;
-                },
+                }),
                 retrievalExecutor
         );
 
@@ -2371,6 +2394,10 @@ public class RetrievalStrategySelector {
      * @return list of similar documents
      */
     List<Document> performVectorSearch(String query, int limit, String repositoryId, double similarityThreshold) {
+        return EvaluationScope.timed("dense", () -> executePerformVectorSearch(query, limit, repositoryId, similarityThreshold));
+    }
+
+    private List<Document> executePerformVectorSearch(String query, int limit, String repositoryId, double similarityThreshold) {
         try {
             SearchRequest.Builder builder = SearchRequest.builder()
                     .query(query)
@@ -2860,7 +2887,7 @@ public class RetrievalStrategySelector {
     }
 
     record WeightedSeedFrontier(
-            List<com.shravan.jcode_intelligence.graph.WeightedGraphSeed> seeds,
+            List<WeightedGraphSeed> seeds,
             List<Document> frontierDocs,
             Set<String> explicitAnchorIds
     ) {
@@ -2885,26 +2912,29 @@ public class RetrievalStrategySelector {
         if (plan != null) {
             for (QualifiedTarget target : plan.targets()) {
                 if (deduplicated.values().stream().anyMatch(c -> target.symbol().equals(c.seed().targetKey()))) continue;
-                double weight = com.shravan.jcode_intelligence.graph.WeightedGraphSeed.SeedOrigin.SYMBOL_FALLBACK.baseWeight();
+                double weight = WeightedGraphSeed.SeedOrigin.SYMBOL_FALLBACK.baseWeight();
                 if (target.owner() == null && target.member() != null) {
                     int count = plan.declarationCounts().getOrDefault(target.member(), 1);
                     if (count > 3) weight = Math.max(0.40, weight / (1.0 + 0.15 * Math.log(count)));
                 }
-                var seed = new com.shravan.jcode_intelligence.graph.WeightedGraphSeed(
+                var seed = new WeightedGraphSeed(
                         "sym:" + target.symbol(), null, target.symbol(), target.symbol(), target.owner(),
-                        com.shravan.jcode_intelligence.graph.WeightedGraphSeed.SeedOrigin.SYMBOL_FALLBACK,
+                        WeightedGraphSeed.SeedOrigin.SYMBOL_FALLBACK,
                         weight, target.owner() != null || plan.targets().size() == 1);
                 deduplicated.put(seed.seedKey(), new SeedCandidate(seed, null, false, false));
             }
         }
         List<SeedCandidate> selected = allocateBoundedFrontier(deduplicated, plan, maxTotal);
 
-        List<com.shravan.jcode_intelligence.graph.WeightedGraphSeed> weightedSeeds = new ArrayList<>(selected.size());
+        List<WeightedGraphSeed> weightedSeeds = new ArrayList<>(selected.size());
         List<Document> frontierDocs = new ArrayList<>(selected.size());
         Set<String> anchorIds = new LinkedHashSet<>();
 
         for (SeedCandidate sc : selected) {
-            weightedSeeds.add(sc.seed());
+            var seed = sc.seed();
+            weightedSeeds.add(EvaluationScope.mechanisms().weightedSeedsEnabled() ? seed :
+                    new WeightedGraphSeed(seed.seedKey(), seed.nodeId(), seed.symbol(),
+                            seed.targetKey(), seed.ownerKey(), seed.origin(), 1.0, seed.explicitQueryAnchor()));
             if (sc.doc() != null) {
                 frontierDocs.add(sc.doc());
             }
@@ -2917,7 +2947,7 @@ public class RetrievalStrategySelector {
     }
 
     private record SeedCandidate(
-            com.shravan.jcode_intelligence.graph.WeightedGraphSeed seed,
+            WeightedGraphSeed seed,
             Document doc,
             boolean supplementaryCallSite,
             boolean supplementaryMetadata
@@ -2970,23 +3000,23 @@ public class RetrievalStrategySelector {
                             && ev.answerClassification() == com.shravan.jcode_intelligence.model.calls.CallSiteEvidence.AnswerClassification.DIRECT_ANSWER);
             boolean metadataSupplement = routes.contains(RetrievalConstants.ROUTE_METADATA);
 
-            com.shravan.jcode_intelligence.graph.WeightedGraphSeed.SeedOrigin origin;
+            WeightedGraphSeed.SeedOrigin origin;
             double weight;
             if (exactQualifiedMatch) {
-                origin = com.shravan.jcode_intelligence.graph.WeightedGraphSeed.SeedOrigin.EXACT_QUALIFIED_DECLARATION;
+                origin = WeightedGraphSeed.SeedOrigin.EXACT_QUALIFIED_DECLARATION;
                 weight = origin.baseWeight();
             } else if (dualConsensus) {
-                origin = com.shravan.jcode_intelligence.graph.WeightedGraphSeed.SeedOrigin.DENSE_SPARSE_CONSENSUS;
+                origin = WeightedGraphSeed.SeedOrigin.DENSE_SPARSE_CONSENSUS;
                 weight = Math.max(0.86, origin.baseWeight() - Math.min(0.05, (rank - 1) * 0.005));
             } else if (verifiedCallSite && (!supplementary || !hasNonCallSiteSupport)) {
-                origin = com.shravan.jcode_intelligence.graph.WeightedGraphSeed.SeedOrigin.VERIFIED_CALL_SITE;
+                origin = WeightedGraphSeed.SeedOrigin.VERIFIED_CALL_SITE;
                 boolean directAns = meta != null && Boolean.TRUE.equals(meta.get(RetrievalConstants.METADATA_CALL_SITE_DIRECT_ANSWER));
                 weight = directAns ? origin.baseWeight() : 0.76;
             } else if (metadataSupplement && supplementary) {
-                origin = com.shravan.jcode_intelligence.graph.WeightedGraphSeed.SeedOrigin.SUPPLEMENTARY_METADATA;
+                origin = WeightedGraphSeed.SeedOrigin.SUPPLEMENTARY_METADATA;
                 weight = origin.baseWeight();
             } else {
-                origin = com.shravan.jcode_intelligence.graph.WeightedGraphSeed.SeedOrigin.SINGLE_BRANCH_TEXT_MATCH;
+                origin = WeightedGraphSeed.SeedOrigin.SINGLE_BRANCH_TEXT_MATCH;
                 weight = Math.max(0.54, origin.baseWeight() - Math.min(0.16, (rank - 1) * 0.015));
             }
 
@@ -3009,7 +3039,7 @@ public class RetrievalStrategySelector {
                     || (isTypeDeclarationMeta(meta) && plan != null && plan.targets().stream()
                             .anyMatch(t -> t.owner() != null && t.matchesOwner(meta))));
 
-            var seed = new com.shravan.jcode_intelligence.graph.WeightedGraphSeed(
+            var seed = new WeightedGraphSeed(
                     id, id, className, targetKey, ownerKey, origin, weight, explicitAnchor);
             SeedCandidate cand = new SeedCandidate(
                     seed,
@@ -3039,7 +3069,7 @@ public class RetrievalStrategySelector {
             return cand;
         }
         var oldSeed = cand.seed();
-        var updatedSeed = new com.shravan.jcode_intelligence.graph.WeightedGraphSeed(
+        var updatedSeed = new WeightedGraphSeed(
                 oldSeed.seedKey(), oldSeed.nodeId(), oldSeed.symbol(), oldSeed.targetKey(),
                 oldSeed.ownerKey(), oldSeed.origin(), oldSeed.weight(), anchor);
         return new SeedCandidate(updatedSeed, cand.doc(), cand.supplementaryCallSite(), cand.supplementaryMetadata());
@@ -3324,6 +3354,19 @@ public class RetrievalStrategySelector {
                 : (intent == QueryIntent.WORKFLOW
                         ? Math.min(retrievalConfig.getGraphMaxTier(), WORKFLOW_GRAPH_MAX_TIER)
                         : retrievalConfig.getGraphMaxTier());
+        var trace = EvaluationScope.trace();
+        if (EvaluationScope.current() != null) {
+            if (EvaluationScope.current().options.fixedTraversal()) {
+                maxHops = retrievalConfig.getGraphMaxHops();
+                maxTier = retrievalConfig.getGraphMaxTier();
+            }
+            if (trace != null) {
+                trace.traversalCandidateLimit = maxCand;
+                trace.traversalVisitLimit = configuredMaxVisited;
+                trace.hops = maxHops;
+                trace.tier = maxTier;
+            }
+        }
         return new GraphTraversalOptions(
                 maxHops,
                 retrievalConfig.getGraphHopDecay(),
@@ -3419,10 +3462,17 @@ public class RetrievalStrategySelector {
         }
         String genId = outcome.coherence() != null ? outcome.coherence().activeGenerationId() : null;
         String expGenId = outcome.coherence() != null ? outcome.coherence().expectedGenerationId() : null;
+        var trace = EvaluationScope.trace();
+        if (trace != null) {
+            trace.hits.addAll(hits);
+            trace.sampleHeap();
+        }
         List<Document> hydrated = hydrateGraphHits(repositoryId, genId, expGenId, hits, Set.of(), queryGraphOutcome);
+
         if (queryGraphOutcome != null && queryGraphOutcome.get() != null && !queryGraphOutcome.get().isUsable()) {
             return List.of();
         }
+        if (trace != null) trace.hydrated.addAll(hydrated);
         return hydrated;
     }
 
@@ -3431,6 +3481,11 @@ public class RetrievalStrategySelector {
      * traversal policies. Each expansion retains its own direction throughout the path.
      */
     private CodeGraphService.GraphRetrievalOutcome expandPlanRelations(StructuralQueryPlan plan, String repositoryId,
+            List<String> seedNodeIds, List<String> querySymbols, GraphTraversalOptions options) {
+        return EvaluationScope.timed("graphTraversal", () -> executeExpandPlanRelations(plan, repositoryId, seedNodeIds, querySymbols, options));
+    }
+
+    private CodeGraphService.GraphRetrievalOutcome executeExpandPlanRelations(StructuralQueryPlan plan, String repositoryId,
             List<String> seedNodeIds, List<String> querySymbols, GraphTraversalOptions options) {
         List<EdgeTraversalProfile.TraversalRelationPolicy> policies = plan.clauses().stream()
                 .filter(c -> c.confidence() >= 0.8)
@@ -3457,13 +3512,14 @@ public class RetrievalStrategySelector {
                     .filter(seed -> seed.targetKey() != null && anchorKeys.contains(seed.targetKey())).toList();
             if (boundSeeds.isEmpty() && !anchors.isEmpty()) {
                 boundSeeds = anchors.stream().limit(Math.max(1, Math.min(MAX_FRONTIER_SEEDS_DEFAULT, options.weightedSeeds().size())))
-                        .map(anchor -> new com.shravan.jcode_intelligence.graph.WeightedGraphSeed(
+                        .map(anchor -> new WeightedGraphSeed(
                                 "sym:" + anchor.symbol(), null, anchor.symbol(), anchor.symbol(), anchor.owner(),
-                                com.shravan.jcode_intelligence.graph.WeightedGraphSeed.SeedOrigin.SYMBOL_FALLBACK,
-                                com.shravan.jcode_intelligence.graph.WeightedGraphSeed.SeedOrigin.SYMBOL_FALLBACK.baseWeight(),
+                                WeightedGraphSeed.SeedOrigin.SYMBOL_FALLBACK,
+                                EvaluationScope.mechanisms().weightedSeedsEnabled()
+                                        ? WeightedGraphSeed.SeedOrigin.SYMBOL_FALLBACK.baseWeight() : 1.0,
                                 anchor.owner() != null)).toList();
             }
-            List<String> boundIds = boundSeeds.stream().map(com.shravan.jcode_intelligence.graph.WeightedGraphSeed::nodeId)
+            List<String> boundIds = boundSeeds.stream().map(WeightedGraphSeed::nodeId)
                     .filter(Objects::nonNull).distinct().toList();
             Set<String> boundAnchorIds = new HashSet<>(options.explicitAnchorIds());
             boundAnchorIds.retainAll(boundIds);
@@ -3549,6 +3605,15 @@ public class RetrievalStrategySelector {
     }
 
     private List<Document> hydrateGraphHits(String repositoryId,
+                                            String generationId,
+                                            String expectedGenerationId,
+                                            List<GraphTraversalHit> hits,
+                                            Set<String> excludeIds,
+                                            AtomicReference<CodeGraphService.GraphRetrievalOutcome> queryGraphOutcome) {
+        return EvaluationScope.timed("graphHydration", () -> executeHydrateGraphHits(repositoryId, generationId, expectedGenerationId, hits, excludeIds, queryGraphOutcome));
+    }
+
+    private List<Document> executeHydrateGraphHits(String repositoryId,
                                             String generationId,
                                             String expectedGenerationId,
                                             List<GraphTraversalHit> hits,
@@ -3908,6 +3973,10 @@ public class RetrievalStrategySelector {
      * @return documents prepended with newly discovered parent summaries
      */
     private List<Document> enrichWithParentContext(List<Document> documents, String repositoryId) {
+        return EvaluationScope.timed("parent", () -> executeEnrichWithParentContext(documents, repositoryId));
+    }
+
+    private List<Document> executeEnrichWithParentContext(List<Document> documents, String repositoryId) {
         if (documents == null || documents.isEmpty()) {
             return documents;
         }
@@ -4057,6 +4126,19 @@ public class RetrievalStrategySelector {
      * strict candidate-pool budgets.
      */
     private List<Document> admitStructuredEvidenceOnce(List<Document> referenceDocs,
+                                                     List<Document> graphDocs,
+                                                     List<Document> callSiteDocs,
+                                                     List<Document> qualifiedDocs,
+                                                     StructuralQueryPlan plan,
+                                                     RetrievalConfig.EffectiveRetrievalPolicy policy,
+                                                     String repositoryId) {
+        EvaluationScope.fusionInput(referenceDocs);
+        EvaluationScope.fusionInput(graphDocs);
+        EvaluationScope.fusionInput(callSiteDocs);
+        return EvaluationScope.timed("admission", () -> executeAdmitStructuredEvidenceOnce(referenceDocs, graphDocs, callSiteDocs, qualifiedDocs, plan, policy, repositoryId));
+    }
+
+    private List<Document> executeAdmitStructuredEvidenceOnce(List<Document> referenceDocs,
                                                      List<Document> graphDocs,
                                                      List<Document> callSiteDocs,
                                                      List<Document> qualifiedDocs,

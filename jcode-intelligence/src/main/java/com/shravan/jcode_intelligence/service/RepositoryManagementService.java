@@ -103,6 +103,14 @@ public interface RepositoryManagementService {
     }
 
     /**
+     * Returns distinct repository IDs that currently have uncommitted staged dense vector rows
+     * or durable pending-promotion markers awaiting startup recovery.
+     */
+    default Set<String> findRepositoriesWithPendingDensePromotions() {
+        return Collections.emptySet();
+    }
+
+    /**
      * Promotes staged dense vector rows for {@code (repositoryId, stagedGenerationId)} into their target
      * deterministic IDs after sparse publication succeeds.
      */

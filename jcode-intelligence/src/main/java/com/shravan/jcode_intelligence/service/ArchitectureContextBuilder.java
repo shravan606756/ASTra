@@ -4,13 +4,17 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.shravan.jcode_intelligence.model.ArchitectureContext;
 import com.shravan.jcode_intelligence.model.ArchitectureContext.DependencyEdge;
 import com.shravan.jcode_intelligence.model.ComponentRole;
+import com.shravan.jcode_intelligence.sparse.store.LuceneGenerationStore;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.ai.document.Document;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
 
 import java.util.*;
+import java.util.concurrent.TimeUnit;
+import java.util.function.LongSupplier;
 
 /**
  * Builds deterministic, repository-wide {@link ArchitectureContext} by querying
@@ -35,11 +39,48 @@ public class ArchitectureContextBuilder {
     private static final Logger log = LoggerFactory.getLogger(ArchitectureContextBuilder.class);
     private static final com.fasterxml.jackson.databind.ObjectReader jsonReader =
             new ObjectMapper().readerFor(Map.class);
+    private static final int MAX_TYPE_STATS_CACHE_ENTRIES = 64;
+    private static final long DEFAULT_UNPINNED_TTL_NANOS = TimeUnit.SECONDS.toNanos(30);
+    private static final String ALL_REPOS_KEY = "__ALL__";
+    private static final String UNPINNED_GENERATION_KEY = "__UNPINNED__";
+
+    private record StatsCacheKey(String repoKey, String generationKey) {}
+
+    private record CachedChunkTypeCounts(Map<String, Integer> typeCounts, int packageCount,
+                                         boolean pinnedToGeneration, long cachedAtNanos) {}
 
     private final JdbcTemplate jdbcTemplate;
+    private final LuceneGenerationStore luceneGenerationStore;
+    private final long unpinnedTtlNanos;
+    private final LongSupplier nanoTimeSupplier;
+    private long globalStatsCacheVersion = 0L;
+    private final Map<String, Long> repoStatsInvalidationVersions = new HashMap<>();
+    private final Map<StatsCacheKey, CachedChunkTypeCounts> chunkTypeStatsCache =
+            Collections.synchronizedMap(new LinkedHashMap<>(16, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<StatsCacheKey, CachedChunkTypeCounts> eldest) {
+                    return size() > MAX_TYPE_STATS_CACHE_ENTRIES;
+                }
+            });
 
     public ArchitectureContextBuilder(JdbcTemplate jdbcTemplate) {
+        this(jdbcTemplate, null);
+    }
+
+    @Autowired
+    public ArchitectureContextBuilder(JdbcTemplate jdbcTemplate,
+                                      @Autowired(required = false) LuceneGenerationStore luceneGenerationStore) {
+        this(jdbcTemplate, luceneGenerationStore, DEFAULT_UNPINNED_TTL_NANOS, System::nanoTime);
+    }
+
+    ArchitectureContextBuilder(JdbcTemplate jdbcTemplate,
+                               LuceneGenerationStore luceneGenerationStore,
+                               long unpinnedTtlNanos,
+                               LongSupplier nanoTimeSupplier) {
         this.jdbcTemplate = jdbcTemplate;
+        this.luceneGenerationStore = luceneGenerationStore;
+        this.unpinnedTtlNanos = Math.max(0L, unpinnedTtlNanos);
+        this.nanoTimeSupplier = nanoTimeSupplier != null ? nanoTimeSupplier : System::nanoTime;
     }
 
     /**
@@ -95,12 +136,12 @@ public class ArchitectureContextBuilder {
     }
 
     /**
-     * Queries lightweight package and repository statistics once per repository ID so callers such as
-     * bounded prompt prefix loops can reuse the snapshot without repeating identical SQL queries.
+     * Queries lightweight package and repository statistics once per repository generation so callers
+     * such as bounded prompt prefix loops reuse cached counts without repeating full-table scans.
      */
     public Map<String, Integer> fetchRepositoryStatisticsSnapshot(String repositoryId) {
-        int totalPackages = fetchPackageCount(repositoryId);
-        return computeRepositoryStatistics(repositoryId, totalPackages);
+        CachedChunkTypeCounts snapshot = getOrComputeChunkTypeCounts(repositoryId);
+        return buildStatisticsMap(snapshot.packageCount(), snapshot.typeCounts());
     }
 
     /**
@@ -330,15 +371,73 @@ public class ArchitectureContextBuilder {
     }
 
     private Map<String, Integer> computeRepositoryStatistics(String repositoryId, int packageCount) {
+        CachedChunkTypeCounts snapshot = getOrComputeChunkTypeCounts(repositoryId);
+        return buildStatisticsMap(packageCount, snapshot.typeCounts());
+    }
+
+    private Map<String, Integer> buildStatisticsMap(int packageCount, Map<String, Integer> typeCounts) {
         Map<String, Integer> stats = new LinkedHashMap<>();
         stats.put("Packages", packageCount);
+        typeCounts.forEach((type, cnt) -> stats.put(type + "s", cnt));
+        return stats;
+    }
 
+    /**
+     * Invalidates cached chunk-type counts for {@code repositoryId} (and the cross-repository
+     * aggregate entry). When {@code repositoryId} is null or blank, clears the entire stats cache.
+     */
+    public void invalidateChunkTypeStatsCache(String repositoryId) {
+        if (repositoryId == null || repositoryId.isBlank()) {
+            synchronized (chunkTypeStatsCache) {
+                globalStatsCacheVersion++;
+                chunkTypeStatsCache.clear();
+            }
+            return;
+        }
+        String normalized = repositoryId.trim();
+        synchronized (chunkTypeStatsCache) {
+            repoStatsInvalidationVersions.merge(normalized, 1L, Long::sum);
+            repoStatsInvalidationVersions.merge(ALL_REPOS_KEY, 1L, Long::sum);
+            chunkTypeStatsCache.keySet().removeIf(k -> k.repoKey().equals(normalized) || k.repoKey().equals(ALL_REPOS_KEY));
+        }
+    }
+
+    private CachedChunkTypeCounts getOrComputeChunkTypeCounts(String repositoryId) {
+        String normalizedRepo = (repositoryId != null && !repositoryId.isBlank()) ? repositoryId.trim() : null;
+        String repoKey = normalizedRepo != null ? normalizedRepo : ALL_REPOS_KEY;
+        String activeGenerationId = resolveActiveSparseGenerationId(normalizedRepo);
+        boolean pinned = activeGenerationId != null;
+        boolean promotionPending = hasPendingDensePromotion(normalizedRepo, activeGenerationId);
+        String generationKey = pinned ? activeGenerationId : UNPINNED_GENERATION_KEY;
+        StatsCacheKey key = new StatsCacheKey(repoKey, generationKey);
+        long now = nanoTimeSupplier.getAsLong();
+
+        final long capturedGlobalVersion;
+        final long capturedRepoVersion;
+        synchronized (chunkTypeStatsCache) {
+            if (promotionPending) {
+                chunkTypeStatsCache.keySet().removeIf(k -> k.repoKey().equals(repoKey));
+            } else {
+                CachedChunkTypeCounts cached = chunkTypeStatsCache.get(key);
+                if (cached != null) {
+                    if (cached.pinnedToGeneration() || (now - cached.cachedAtNanos() < unpinnedTtlNanos)) {
+                        return cached;
+                    }
+                    chunkTypeStatsCache.remove(key);
+                }
+            }
+            capturedGlobalVersion = globalStatsCacheVersion;
+            capturedRepoVersion = repoStatsInvalidationVersions.getOrDefault(repoKey, 0L);
+        }
+
+        Map<String, Integer> queriedCounts = new LinkedHashMap<>();
+        boolean querySucceeded = false;
         try {
             String sql = "SELECT metadata->>'type' as type, COUNT(*) as cnt FROM vector_store ";
             Object[] params;
-            if (repositoryId != null && !repositoryId.isBlank()) {
+            if (normalizedRepo != null) {
                 sql += "WHERE metadata->>'repositoryId' = ? GROUP BY metadata->>'type'";
-                params = new Object[]{repositoryId};
+                params = new Object[]{normalizedRepo};
             } else {
                 sql += "GROUP BY metadata->>'type'";
                 params = new Object[]{};
@@ -348,14 +447,78 @@ public class ArchitectureContextBuilder {
                 String type = rs.getString("type");
                 int cnt = rs.getInt("cnt");
                 if (type != null) {
-                    stats.put(type + "s", cnt);
+                    queriedCounts.put(type, cnt);
                 }
             });
+            querySucceeded = true;
         } catch (Exception e) {
             log.warn("Failed to compute repository statistics via SQL count: {}", e.getMessage());
         }
 
-        return stats;
+        int packageCount = (querySucceeded && !queriedCounts.isEmpty())
+                ? queriedCounts.getOrDefault("PACKAGE", 0)
+                : fetchPackageCount(normalizedRepo);
+        Map<String, Integer> immutableCounts = Collections.unmodifiableMap(new LinkedHashMap<>(queriedCounts));
+        boolean cacheable = querySucceeded && !promotionPending;
+        CachedChunkTypeCounts computed = new CachedChunkTypeCounts(immutableCounts, packageCount, pinned, now);
+
+        if (cacheable) {
+            synchronized (chunkTypeStatsCache) {
+                boolean invalidatedInFlight = globalStatsCacheVersion != capturedGlobalVersion
+                        || repoStatsInvalidationVersions.getOrDefault(repoKey, 0L) != capturedRepoVersion;
+                if (!invalidatedInFlight) {
+                    if (pinned) {
+                        chunkTypeStatsCache.keySet().removeIf(k -> k.repoKey().equals(repoKey) && !k.equals(key));
+                    }
+                    chunkTypeStatsCache.put(key, computed);
+                }
+            }
+        }
+        return computed;
+    }
+
+    /**
+     * Checks whether staged dense-vector promotion is currently pending for {@code normalizedRepo}
+     * (and {@code activeGenerationId} when known) so stale pre-promotion counts are never cached.
+     */
+    private boolean hasPendingDensePromotion(String normalizedRepo, String activeGenerationId) {
+        if (jdbcTemplate == null || normalizedRepo == null) {
+            return false;
+        }
+        try {
+            List<Integer> rows;
+            if (activeGenerationId != null) {
+                rows = jdbcTemplate.query(
+                        "SELECT 1 FROM repository_dense_promotion_pending WHERE repository_id = ? AND generation_id = ? LIMIT 1",
+                        new Object[]{normalizedRepo, activeGenerationId},
+                        (rs, rowNum) -> 1);
+            } else {
+                rows = jdbcTemplate.query(
+                        "SELECT 1 FROM repository_dense_promotion_pending WHERE repository_id = ? LIMIT 1",
+                        new Object[]{normalizedRepo},
+                        (rs, rowNum) -> 1);
+            }
+            return rows != null && !rows.isEmpty();
+        } catch (Exception e) {
+            log.debug("Unable to check pending dense promotion for repo='{}': {}", normalizedRepo, e.getMessage());
+            return false;
+        }
+    }
+
+    private String resolveActiveSparseGenerationId(String normalizedRepo) {
+        if (normalizedRepo == null || luceneGenerationStore == null) {
+            return null;
+        }
+        try {
+            return luceneGenerationStore.getCurrentGeneration(normalizedRepo)
+                    .map(String::trim)
+                    .filter(s -> !s.isEmpty())
+                    .orElse(null);
+        } catch (Exception e) {
+            log.debug("Unable to resolve sparse generation for chunk-type stats cache (repo={}): {}",
+                    normalizedRepo, e.getMessage());
+            return null;
+        }
     }
 
     private int fetchPackageCount(String repositoryId) {

@@ -1716,6 +1716,175 @@ class CodeGraphResolutionAndFallbackTest {
         assertEquals(EdgeTraversalProfile.TraversalRelationPolicy.CALLERS_INCOMING, optsCaptor.getValue().relationPolicy());
     }
 
+    @Test
+    @DisplayName("CodeGraphStore SQL fallback splits source/target predicates via UNION ALL, deduplicates edges, excludes self-loops, and paginates cursors")
+    void testSqlFallbackUnionAllPaginationDeduplicationAndDistinctDegrees() {
+        String repo = "repo-union-sql";
+        String gen = "gen-sql-1";
+        Map<String, GraphNodeRecord> nodeMap = new LinkedHashMap<>();
+        nodeMap.put("S", new GraphNodeRecord(repo, gen, "S", "S", "S", null, "CLASS", "p", "S", "S", "S", "S", "src/main/java/S.java", 1, 5, null, List.of(), List.of()));
+        nodeMap.put("B", new GraphNodeRecord(repo, gen, "B", "B", "B", null, "CLASS", "p", "B", "B", "B", "B", "src/main/java/B.java", 1, 5, null, List.of(), List.of()));
+
+        List<GraphEdgeRecord> allEdges = new ArrayList<>();
+        // Bidirectional edges between S and B + self-loop on S -> S (distinct degree of S wrt {B} + 513 N_i nodes)
+        allEdges.add(new GraphEdgeRecord(repo, gen, "e-0000-self", "S", "S", GraphEdgeKind.CALLS, "EXACT",
+                "S", "S", "src/main/java/S.java", 2, 1, "S", "s()", "", 1, 1.0));
+        allEdges.add(new GraphEdgeRecord(repo, gen, "e-0001-sb", "S", "B", GraphEdgeKind.CALLS, "EXACT",
+                "S", "B", "src/main/java/S.java", 3, 1, "B", "b()", "", 1, 1.0));
+        allEdges.add(new GraphEdgeRecord(repo, gen, "e-0002-bs", "B", "S", GraphEdgeKind.CALLS, "EXACT",
+                "B", "S", "src/main/java/B.java", 4, 1, "S", "s()", "", 1, 1.0));
+        // 513 incoming edges from unique nodes N_001..N_513 -> S so pagination requires 2 SQL pages (>512)
+        for (int i = 1; i <= 513; i++) {
+            String nid = String.format("N%03d", i);
+            nodeMap.put(nid, new GraphNodeRecord(repo, gen, nid, nid, nid, null, "METHOD", "p", nid, "m", "m()", "m()",
+                    "src/main/java/" + nid + ".java", 1, 5, null, List.of(), List.of()));
+            allEdges.add(new GraphEdgeRecord(repo, gen, String.format("e-%04d", i + 10), nid, "S", GraphEdgeKind.CALLS, "EXACT",
+                    nid, "S", "src/main/java/" + nid + ".java", 5, 1, "S", "s()", "", 1, 1.0));
+        }
+
+        List<String> capturedSql = new ArrayList<>();
+        List<String> capturedCursors = new ArrayList<>();
+        List<Integer> capturedParamCounts = new ArrayList<>();
+
+        JdbcTemplate sqlJdbc = new JdbcTemplate() {
+            @Override
+            public void execute(String sql) {}
+
+            @Override
+            @SuppressWarnings("unchecked")
+            public <T> List<T> query(String sql, org.springframework.jdbc.core.RowMapper<T> rowMapper, Object... args) {
+                if (sql != null && sql.contains("code_graph_generations")) {
+                    return (List<T>) List.of(1);
+                }
+                return List.of();
+            }
+
+            @Override
+            @SuppressWarnings("unchecked")
+            public <T> List<T> query(String sql,
+                                     org.springframework.jdbc.core.PreparedStatementSetter pss,
+                                     org.springframework.jdbc.core.RowMapper<T> rowMapper) {
+                try {
+                    List<String[]> arrays = new ArrayList<>();
+                    Map<Integer, String> strParams = new HashMap<>();
+                    Map<Integer, Integer> intParams = new HashMap<>();
+                    Map<Integer, java.sql.Array> arrParams = new HashMap<>();
+                    java.sql.Connection conn = mock(java.sql.Connection.class);
+                    when(conn.createArrayOf(eq("text"), any(Object[].class))).thenAnswer(inv -> {
+                        Object[] objs = inv.getArgument(1);
+                        String[] arr = Arrays.copyOf(objs, objs.length, String[].class);
+                        arrays.add(arr);
+                        return mock(java.sql.Array.class);
+                    });
+                    java.sql.PreparedStatement ps = mock(java.sql.PreparedStatement.class);
+                    when(ps.getConnection()).thenReturn(conn);
+                    org.mockito.Mockito.doAnswer(inv -> {
+                        strParams.put(inv.getArgument(0), inv.getArgument(1));
+                        return null;
+                    }).when(ps).setString(anyInt(), any());
+                    org.mockito.Mockito.doAnswer(inv -> {
+                        intParams.put(inv.getArgument(0), inv.getArgument(1));
+                        return null;
+                    }).when(ps).setInt(anyInt(), anyInt());
+                    org.mockito.Mockito.doAnswer(inv -> {
+                        arrParams.put(inv.getArgument(0), inv.getArgument(1));
+                        return null;
+                    }).when(ps).setArray(anyInt(), any());
+
+                    pss.setValues(ps);
+
+                    if (sql != null && sql.contains("FROM edge_page p")) {
+                        capturedSql.add(sql);
+                        String repoArg = strParams.get(1);
+                        String genArg = strParams.get(2);
+                        int maxTier = intParams.get(3);
+                        String cursor = strParams.get(5);
+                        assertNotNull(arrParams.get(4));
+                        assertNotNull(arrParams.get(9));
+                        assertEquals(repoArg, strParams.get(6));
+                        assertEquals(genArg, strParams.get(7));
+                        assertEquals(maxTier, intParams.get(8));
+                        assertEquals(cursor, strParams.get(10));
+                        assertEquals(maxTier, intParams.get(11));
+                        assertEquals(maxTier, intParams.get(12));
+                        capturedCursors.add(cursor);
+                        capturedParamCounts.add(strParams.size() + intParams.size() + arrParams.size());
+
+                        Set<String> batchIds = Set.of(arrays.get(0));
+                        // Simulate UNION ALL (source branch + target branch) then DISTINCT ON (edge_id) ORDER BY edge_id ASC LIMIT 512
+                        List<GraphEdgeRecord> unionCandidates = new ArrayList<>();
+                        for (GraphEdgeRecord e : allEdges) {
+                            if (e.edgeTier() <= maxTier && e.edgeId().compareTo(cursor) > 0 && batchIds.contains(e.sourceNodeId())) {
+                                unionCandidates.add(e);
+                            }
+                        }
+                        for (GraphEdgeRecord e : allEdges) {
+                            if (e.edgeTier() <= maxTier && e.edgeId().compareTo(cursor) > 0 && batchIds.contains(e.targetNodeId())) {
+                                unionCandidates.add(e);
+                            }
+                        }
+                        Map<String, GraphEdgeRecord> distinctByEdgeId = new LinkedHashMap<>();
+                        unionCandidates.stream()
+                                .sorted(Comparator.comparing(GraphEdgeRecord::edgeId))
+                                .forEach(e -> distinctByEdgeId.putIfAbsent(e.edgeId(), e));
+                        List<GraphEdgeRecord> page = distinctByEdgeId.values().stream().limit(512).toList();
+                        return (List<T>) page;
+                    }
+                    if (sql != null && sql.contains("AS neighbor_degree")) {
+                        Set<String> ids = Set.of(arrays.get(0));
+                        Map<String, Set<String>> degMap = new HashMap<>();
+                        for (GraphEdgeRecord e : allEdges) {
+                            if (!e.sourceNodeId().equals(e.targetNodeId())) {
+                                if (ids.contains(e.sourceNodeId())) {
+                                    degMap.computeIfAbsent(e.sourceNodeId(), k -> new HashSet<>()).add(e.targetNodeId());
+                                }
+                                if (ids.contains(e.targetNodeId())) {
+                                    degMap.computeIfAbsent(e.targetNodeId(), k -> new HashSet<>()).add(e.sourceNodeId());
+                                }
+                            }
+                        }
+                        List<Map.Entry<String, Integer>> rows = new ArrayList<>();
+                        degMap.forEach((k, v) -> rows.add(Map.entry(k, v.size())));
+                        return (List<T>) rows;
+                    }
+                    if (sql != null && sql.contains("FROM code_graph_nodes")) {
+                        Set<String> ids = Set.of(arrays.get(0));
+                        return (List<T>) ids.stream().map(nodeMap::get).filter(Objects::nonNull).toList();
+                    }
+                    return List.of();
+                } catch (Exception ex) {
+                    throw new RuntimeException(ex);
+                }
+            }
+        };
+
+        CodeGraphStore store = new CodeGraphStore(sqlJdbc);
+        GraphTraversalOptions opts = new GraphTraversalOptions(
+                1, 0.85, 0.0, 2, 1000, 1000, 1000, EdgeTraversalProfile.BALANCED);
+        List<GraphTraversalHit> hits = store.traverseGeneration(repo, gen, Set.of("S"), List.of(), opts, false);
+
+        // Verify SQL structure eliminates OR predicates and joins degrees via UNION ALL equality branches
+        assertEquals(2, capturedSql.size(), "516 distinct S-incident edges must paginate across 2 pages (512 + 4)");
+        String sql = capturedSql.get(0);
+        assertFalse(sql.contains("OR target_node_id"), "Must not use OR target_node_id predicate: " + sql);
+        assertFalse(sql.contains("OR e.target_node_id"), "Must not use OR e.target_node_id join predicate: " + sql);
+        assertTrue(sql.contains("DISTINCT ON (edge_id)"), "Must deduplicate unioned candidate edges on edge_id");
+        assertTrue(sql.contains("UNION ALL"), "Must split source and target branches with UNION ALL");
+        assertTrue(sql.contains("COUNT(DISTINCT neighbor_id)"), "Must count distinct endpoint neighbors");
+        assertEquals(List.of("", "e-0519"), capturedCursors, "Second page cursor must advance to 512th edge_id");
+        assertEquals(List.of(12, 12), capturedParamCounts, "Both cursor pages must bind all 12 SQL parameters");
+
+        // Self-loop S->S must be excluded; all 514 distinct neighbors (B + N001..N513) must be returned once each
+        assertEquals(514, hits.size(), "Expected B plus N001..N513 (excluding self-loop S->S)");
+        assertFalse(hits.stream().anyMatch(h -> "S".equals(h.nodeId())));
+        assertEquals(514, hits.stream().map(GraphTraversalHit::nodeId).distinct().count());
+
+        // Verify multi-seed batch containing both S and B deduplicates mutual edges (S->B, B->S) on edge_id
+        List<GraphTraversalHit> multiSeedHits = store.traverseGeneration(repo, gen, Set.of("S", "B"), List.of(), opts, false);
+        assertEquals(513, multiSeedHits.size(), "Expected N001..N513 when both S and B are seeds (excluding self-loop & seeds)");
+        assertEquals(513, multiSeedHits.stream().map(GraphTraversalHit::nodeId).distinct().count());
+    }
+
     private static java.sql.ResultSet mockGenerationResultSet(GraphGenerationRecord rec) throws java.sql.SQLException {
         java.sql.ResultSet rs = mock(java.sql.ResultSet.class);
         when(rs.getString("repository_id")).thenReturn(rec.repositoryId());

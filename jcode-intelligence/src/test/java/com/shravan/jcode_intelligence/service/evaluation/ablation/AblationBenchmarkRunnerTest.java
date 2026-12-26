@@ -545,6 +545,9 @@ class AblationBenchmarkRunnerTest {
         assertEquals(1, res.failuresAndFallbacks().graphFallbacks());
         assertEquals(1, res.failuresAndFallbacks().rerankerFallbacks());
         assertEquals(3, res.failuresAndFallbacks().totalFallbacks());
+        assertTrue(res.queryResults().get(0).getObservation().degradedSparseFallback());
+        assertFalse(res.queryResults().get(0).getObservation().degradedDenseFallback());
+        assertTrue(res.queryResults().get(0).getObservation().rerankerFallback());
         assertNull(res.metrics().faithfulness(), "No live LLM inference when evaluateGeneration=false");
         assertTrue(res.metrics().totalPromptTokens() > 0, "Deterministic prompt token estimate must still be populated");
     }
@@ -1261,6 +1264,30 @@ class AblationBenchmarkRunnerTest {
 
         // Q2 (zeroed GT failure) + Q3 (1.0) averaged across annotated queries -> 0.5
         assertEquals(0.5, armRes.metrics().cutoffMetrics().get(5).recall(), 1e-9);
+    }
+
+    @Test
+    @DisplayName("Clamps available context budget to zero when reservedResponseSize exceeds maxContextSize")
+    void testClampsBudgetWhenReservedResponseSizeExceedsMaxContextSize() {
+        Document doc = doc("d1", "src/main/java/com/acme/A.java", "A", "m", 1, 5, "void m() {}", Map.of());
+        BenchmarkQueryDefinition q = new BenchmarkQueryDefinition(
+                "Q1", "Explain m", "Method", "ablation-repo", "METHOD",
+                List.of(new RelevantChunkDefinition("src/main/java/com/acme/A.java", "m", 1, 5, 3)),
+                null, List.of());
+        BenchmarkSuite suite = new BenchmarkSuite("zero-budget", "", "1.0", "ablation-repo", List.of(q));
+        ArmInvariantConfig zeroBudgetConfig = new ArmInvariantConfig(
+                "ablation-repo", "idx-1", "heuristic", 5, 5, 100, 500,
+                null, "rev-1", "stub-embed", "none",
+                new JudgeSettings("none", 0.0, false, "none"),
+                WarmColdState.COLD, 1L, 1024L, false);
+
+        AblationBenchmarkRunner runner = new AblationBenchmarkRunner(
+                mockService(doc, "COHERENT", null), new RetrievalEvaluator(), createPromptBuilder(),
+                new RetrievalConfig(), new IntentRetrievalConfig(), null, null);
+        AblationSuiteReport report = runner.runArms(suite, List.of(AblationArm.A4), zeroBudgetConfig);
+        assertEquals(0, report.armResults().get(0).failuresAndFallbacks().failedQueries());
+        assertEquals("SUCCESS", report.armResults().get(0).queryResults().get(0).getStatus());
+        assertEquals(0, report.armResults().get(0).queryResults().get(0).getObservation().contextCharacters());
     }
 
     private static RetrievalService mockService(Document d, String graphStatus, String fallbackReason) {

@@ -2242,6 +2242,104 @@ class StructuralEnrichmentServiceTest {
         };
     }
 
+    @Test
+    @DisplayName("Stage 2 minReadyCoverageRatio classifies >=95% coverage as READY, <95% as DEGRADED, and preserves DEGRADED on store failure")
+    void testMinReadyCoverageRatioClassification() throws Exception {
+        assertEquals(0.95, StructuralEnrichmentService.DEFAULT_MIN_READY_COVERAGE_RATIO);
+
+        RetrievalConfig rc = new RetrievalConfig();
+        rc.setIndexDir(tempDir.resolve("sparse-cov").toString());
+        LuceneDocumentMapper mapper = new LuceneDocumentMapper();
+        LuceneGenerationStore luceneStore = new LuceneGenerationStore(rc, mapper, new LuceneQueryBuilder(rc));
+        CallSiteIndexStore callSiteStore = new CallSiteIndexStore(tempDir.resolve("cs-cov"), luceneStore);
+        InMemoryJdbc jdbc = new InMemoryJdbc();
+        RepositoryEnrichmentStateStore stateStore = new RepositoryEnrichmentStateStore(jdbc, noopTxManager());
+        CodeGraphStore graphStore = new CodeGraphStore(jdbc, noopTxManager());
+        graphStore.shutdownSnapshotWarmer();
+        CodeGraphService graphService = new CodeGraphService(new CodeGraphExtractor(), graphStore, luceneStore);
+        Stage1ChunkHydrator hydrator = new Stage1ChunkHydrator(luceneStore, jdbc, new EmbeddingQueueConfig(), mapper, rc);
+
+        StructuralEnrichmentService service = new StructuralEnrichmentService(
+                new RepositoryConcurrencyManager(), stateStore, luceneStore, hydrator,
+                new CallSiteExtractor(), callSiteStore,
+                new CodeGraphExtractor(), graphService,
+                new GitServiceImpl(), new JavaSourceDiscovery());
+        assertThrows(IllegalArgumentException.class, () -> service.setMinReadyCoverageRatio(-0.01));
+        assertThrows(IllegalArgumentException.class, () -> service.setMinReadyCoverageRatio(1.01));
+        assertThrows(IllegalArgumentException.class, () -> service.setMinReadyCoverageRatio(Double.NaN));
+
+        try {
+            // 1. 55 valid + 1 unparseable = 55/56 (~98.2% >= 95%) -> READY with skipped count preserved
+            Path projectAbove = tempDir.resolve("proj-cov-above");
+            Path pkgAbove = Files.createDirectories(projectAbove.resolve("src/main/java/com/cov"));
+            for (int i = 0; i < 55; i++) {
+                Files.writeString(pkgAbove.resolve("Ok" + i + ".java"),
+                        "package com.cov; public class Ok" + i + " { public int v" + i + "() { return " + i + "; } }",
+                        StandardCharsets.UTF_8);
+            }
+            Files.writeString(pkgAbove.resolve("Broken25.java"),
+                    "package com.cov; public class Broken25 { void bad( ",
+                    StandardCharsets.UTF_8);
+            String genAbove = publishStage1LocalRepo("repo-cov-above", projectAbove, luceneStore, stateStore, mock(VectorStore.class));
+
+            EnrichResponse aboveResp = service.enrich("repo-cov-above");
+            assertEquals("READY", aboveResp.getStatus(), "98.2% coverage must classify as READY at default 0.95 threshold");
+            assertEquals(EnrichmentStatus.READY, stateStore.getEffectiveStatus("repo-cov-above", genAbove));
+            assertTrue(aboveResp.getGraphNodeCount() > 0);
+            assertTrue(aboveResp.getMessage().contains("skippedFiles=1/56"), aboveResp.getMessage());
+            String persistedNote = stateStore.findByRepositoryId("repo-cov-above").orElseThrow().lastError();
+            assertNotNull(persistedNote);
+            assertTrue(persistedNote.contains("Broken25.java"), persistedNote);
+            assertTrue(persistedNote.contains("skipped/failed=1"), persistedNote);
+
+            // 2. 9 valid + 1 unparseable = 9/10 (90.0% < 95%) -> DEGRADED
+            Path projectBelow = tempDir.resolve("proj-cov-below");
+            Path pkgBelow = Files.createDirectories(projectBelow.resolve("src/main/java/com/cov"));
+            for (int i = 0; i < 9; i++) {
+                Files.writeString(pkgBelow.resolve("Small" + i + ".java"),
+                        "package com.cov; public class Small" + i + " { public int m() { return " + i + "; } }",
+                        StandardCharsets.UTF_8);
+            }
+            Files.writeString(pkgBelow.resolve("BrokenSmall.java"),
+                    "package com.cov; public class BrokenSmall { void bad( ",
+                    StandardCharsets.UTF_8);
+            String genBelow = publishStage1LocalRepo("repo-cov-below", projectBelow, luceneStore, stateStore, mock(VectorStore.class));
+
+            EnrichResponse belowResp = service.enrich("repo-cov-below");
+            assertEquals("DEGRADED", belowResp.getStatus(), "90.0% coverage must classify as DEGRADED at 0.95 threshold");
+            assertEquals(EnrichmentStatus.DEGRADED, stateStore.getEffectiveStatus("repo-cov-below", genBelow));
+
+            // 3. 100% file parse coverage + graph store publication failure -> still DEGRADED
+            CodeGraphStore failingGraphStore = spy(new CodeGraphStore(jdbc, noopTxManager()));
+            failingGraphStore.shutdownSnapshotWarmer();
+            doThrow(new IllegalStateException("Simulated graph publication failure"))
+                    .when(failingGraphStore).publishGeneration(any());
+            CodeGraphService failingGraphService = new CodeGraphService(
+                    new CodeGraphExtractor(), failingGraphStore, luceneStore);
+
+            Path projectHealthy = tempDir.resolve("proj-graph-fail");
+            Path pkgHealthy = Files.createDirectories(projectHealthy.resolve("src/main/java/com/cov"));
+            Files.writeString(pkgHealthy.resolve("HealthyOnly.java"),
+                    "package com.cov; public class HealthyOnly { public void run() {} }",
+                    StandardCharsets.UTF_8);
+            String genGraphFail = publishStage1LocalRepo("repo-graph-fail", projectHealthy, luceneStore, stateStore, mock(VectorStore.class));
+
+            StructuralEnrichmentService graphFailService = new StructuralEnrichmentService(
+                    new RepositoryConcurrencyManager(), stateStore, luceneStore, hydrator,
+                    new CallSiteExtractor(), callSiteStore,
+                    new CodeGraphExtractor(), failingGraphService,
+                    new GitServiceImpl(), new JavaSourceDiscovery());
+            EnrichResponse graphFailResp = graphFailService.enrich("repo-graph-fail");
+            assertEquals("DEGRADED", graphFailResp.getStatus(),
+                    "Graph store publication failure must remain DEGRADED even at 100% file coverage");
+            assertEquals(EnrichmentStatus.DEGRADED, stateStore.getEffectiveStatus("repo-graph-fail", genGraphFail));
+        } finally {
+            callSiteStore.close();
+            luceneStore.close();
+            graphStore.shutdownSnapshotWarmer();
+        }
+    }
+
     @SuppressWarnings("unchecked")
     static final class InMemoryJdbc extends JdbcTemplate {
         private final AtomicLong seqGen = new AtomicLong(0L);

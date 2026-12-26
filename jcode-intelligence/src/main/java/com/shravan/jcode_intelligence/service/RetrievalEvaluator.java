@@ -5,6 +5,9 @@ import com.shravan.jcode_intelligence.dto.response.CutoffMetricsDTO;
 import com.shravan.jcode_intelligence.dto.response.QueryBenchmarkResultDTO;
 import com.shravan.jcode_intelligence.dto.response.QueryBenchmarkResultDTO.QueryQualityMetricsDTO;
 import com.shravan.jcode_intelligence.dto.response.QueryBenchmarkResultDTO.RetrievedChunkDTO;
+import com.shravan.jcode_intelligence.graph.GraphPath;
+import com.shravan.jcode_intelligence.graph.GraphPathStep;
+import com.shravan.jcode_intelligence.model.benchmark.BenchmarkQueryDefinition;
 import com.shravan.jcode_intelligence.model.benchmark.ExpectedEdgeDefinition;
 import com.shravan.jcode_intelligence.model.benchmark.EvidenceRole;
 import com.shravan.jcode_intelligence.model.benchmark.RelevantChunkDefinition;
@@ -27,7 +30,7 @@ import java.util.regex.Pattern;
 @Component
 public class RetrievalEvaluator {
 
-    public static final List<Integer> CUTOFFS = List.of(3, 5, 10, 20, 25);
+    public static final List<Integer> CUTOFFS = List.of(3, 5, 10, 20, 25, 50);
     public static final int MAX_CUTOFF = CUTOFFS.getLast();
 
     private static final Pattern TEMP_PATH_PREFIX_PATTERN = Pattern.compile("(?i)(?:astra-repo-[^/\\\\]+|Temp[/\\\\]astra-[^/\\\\]+|AppData[/\\\\]Local[/\\\\]Temp|/tmp)[/\\\\](.*)");
@@ -86,6 +89,7 @@ public class RetrievalEvaluator {
         QueryQualityMetricsDTO metrics = new QueryQualityMetricsDTO();
         groundTruths = uniqueV2Judgments(groundTruths);
 
+        List<Integer> anchorGrades = new ArrayList<>(documents.size());
         List<Integer> answerGrades = new ArrayList<>(documents.size());
         List<Integer> relevanceGrades = new ArrayList<>(documents.size());
         Set<RelevantChunkDefinition> satisfiedGts = new LinkedHashSet<>();
@@ -138,6 +142,8 @@ public class RetrievalEvaluator {
             }
 
             relevanceGrades.add(metricGrade);
+            anchorGrades.add(metricMatchedGt != null && metricMatchedGt.getRole() == EvidenceRole.ANCHOR
+                    && metricGrade >= relevanceThreshold ? metricGrade : 0);
             answerGrades.add(metricMatchedGt != null && metricMatchedGt.getRole() == EvidenceRole.ANSWER
                     && metricGrade >= relevanceThreshold ? metricGrade : 0);
 
@@ -185,7 +191,8 @@ public class RetrievalEvaluator {
                     computeAveragePrecision(prefix, Math.min(cutoff, totalRelevantGt)),
                     hasRoles ? computeHitRate(answerPrefix, cutoff) : null,
                     hasRoles ? computeReciprocalRank(answerPrefix) : null,
-                    hasRoles ? computeNdcg(answerPrefix, cutoff, answers) : null
+                    hasRoles ? computeNdcg(answerPrefix, cutoff, answers) : null,
+                    hasRoles ? computeReciprocalRank(anchorGrades.subList(0, prefix.size())) : null
             ));
         }
         metrics.setCutoffMetrics(cutoffMetrics);
@@ -478,7 +485,212 @@ public class RetrievalEvaluator {
         return null;
     }
 
-    private static List<String> extractPredictedTriplets(List<Document> docs, List<String> renderedTriplets) {
+    public record EvidenceScore(Set<Integer> evidenceIds, Set<Integer> answerIds,
+                                Double requiredEvidenceGroupCoverage, Boolean completePathSuccess,
+                                Double edgePrecision, Double edgeRecall) {
+        @com.fasterxml.jackson.annotation.JsonProperty("allGroupsHit")
+        public Boolean allGroupsHit() {
+            return requiredEvidenceGroupCoverage == null ? null : requiredEvidenceGroupCoverage == 1.0;
+        }
+    }
+
+    public EvidenceScore scoreEvidence(BenchmarkQueryDefinition query,
+                                       List<Document> documents, List<String> renderedTriplets) {
+        if (documents == null) documents = List.of();
+        List<Document> shown = documents == null ? List.of() : documents;
+        Set<Integer> evidence = new TreeSet<>();
+        Set<Integer> answers = new TreeSet<>();
+        var chunks = query.getRelevantChunks();
+        for (int i = 0; chunks != null && i < chunks.size(); i++) {
+            var chunk = chunks.get(i);
+            if (chunk == null || chunk.getRelevance() < relevanceThreshold) continue;
+            if (shown.stream().anyMatch(d -> renderedTriplets == null ? matches(d, chunk)
+                    : matchesShownDocument(d, chunk))) {
+                evidence.add(i + 1);
+                if (chunk.getRole() == EvidenceRole.ANSWER) answers.add(i + 1);
+            }
+        }
+        var groups = query.getRequiredEvidenceGroups();
+        Double coverage = groups == null || groups.isEmpty() ? null : groups.stream()
+                .filter(g -> g.alternativeEvidenceSets().stream().anyMatch(evidence::containsAll))
+                .count() / (double) groups.size();
+        List<List<ExpectedEdgeDefinition>> paths = new ArrayList<>();
+        if (query.getExpectedEdges() != null && !query.getExpectedEdges().isEmpty()
+                && query.getExpectedEdges().stream().noneMatch(Objects::isNull)) paths.add(query.getExpectedEdges());
+        if (query.getAlternativeExpectedEdgePaths() != null) paths.addAll(query.getAlternativeExpectedEdgePaths());
+        List<String> triples = renderedTriplets == null ? extractPredictedTriplets(shown, null) : renderedTriplets;
+        Boolean success = evaluateCompletePathSuccess(paths, shown, renderedTriplets, triples);
+        // Compare precision/recall to the best matching valid path (F1, then original order).
+        Double precision = null;
+        Double recall = null;
+        double best = -1;
+        for (var path : paths) {
+            if (path == null || path.isEmpty()) continue;
+            long matches = triples.stream().distinct().filter(t -> path.stream().anyMatch(e -> e.matchesTriplet(t))).count();
+            double p = triples.isEmpty() ? 0 : (double) matches / triples.stream().distinct().count();
+            double r = path.stream().filter(e -> triples.stream().anyMatch(e::matchesTriplet)).count() / (double) path.size();
+            double f1 = p + r == 0 ? 0 : 2 * p * r / (p + r);
+            if (f1 > best) {
+                best = f1;
+                precision = p;
+                recall = r;
+            }
+        }
+        return new EvidenceScore(evidence, answers, coverage, success, precision, recall);
+    }
+
+    private record PredictedEdge(
+            String key,
+            String triplet,
+            String sourceNodeId,
+            String targetNodeId,
+            String sourceEndpoint,
+            String targetEndpoint
+    ) {}
+
+    /**
+     * Evaluates whether at least one expected path is satisfied by a connected chain of predicted
+     * edges, preferring structured {@link GraphPath} steps from retrieved documents (filtered by
+     * {@code renderedTriplets} when present) and falling back to parsed triplet strings.
+     */
+    private static Boolean evaluateCompletePathSuccess(List<List<ExpectedEdgeDefinition>> paths,
+                                                       List<Document> shown,
+                                                       List<String> renderedTriplets,
+                                                       List<String> triples) {
+        if (paths == null || paths.isEmpty()) {
+            return null;
+        }
+        Set<String> renderedFilter = null;
+        if (renderedTriplets != null) {
+            renderedFilter = new HashSet<>();
+            for (String t : renderedTriplets) {
+                if (t != null && !t.isBlank()) {
+                    renderedFilter.add(t.trim());
+                }
+            }
+        }
+        Map<String, PredictedEdge> structured = new LinkedHashMap<>();
+        boolean hasStructuredPaths = false;
+        if (shown != null) {
+            for (Document doc : shown) {
+                if (doc == null || doc.getMetadata() == null) {
+                    continue;
+                }
+                List<GraphPath> graphPaths = GraphEvidenceMerger.extractPaths(doc.getMetadata());
+                if (!graphPaths.isEmpty()) {
+                    hasStructuredPaths = true;
+                }
+                for (GraphPath gp : graphPaths) {
+                    for (GraphPathStep step : gp.steps()) {
+                        String triplet = step.toTriplet();
+                        if (renderedFilter != null && !renderedFilter.contains(triplet.trim())) {
+                            continue;
+                        }
+                        String sourceEndpoint = firstNonBlank(step.sourceBinding(), step.sourceLabel());
+                        String targetEndpoint = firstNonBlank(step.targetBinding(), step.targetLabel());
+                        String key = step.edgeId() + "|" + step.sourceNodeId() + "|" + step.targetNodeId() + "|" + triplet;
+                        structured.putIfAbsent(key, new PredictedEdge(
+                                key,
+                                triplet,
+                                step.sourceNodeId(),
+                                step.targetNodeId(),
+                                sourceEndpoint,
+                                targetEndpoint
+                        ));
+                    }
+                }
+            }
+        }
+        List<PredictedEdge> predictedEdges;
+        if (hasStructuredPaths) {
+            predictedEdges = List.copyOf(structured.values());
+        } else {
+            List<PredictedEdge> parsedTriplets = new ArrayList<>();
+            if (triples != null) {
+                for (String t : triples) {
+                    ExpectedEdgeDefinition parsed = ExpectedEdgeDefinition.parseTriplet(t);
+                    if (parsed != null) {
+                        parsedTriplets.add(new PredictedEdge(
+                                t, t, "", "", parsed.sourceSymbol(), parsed.targetSymbol()));
+                    }
+                }
+            }
+            predictedEdges = parsedTriplets;
+        }
+        if (predictedEdges.isEmpty()) {
+            return false;
+        }
+        return paths.stream().anyMatch(path ->
+                path != null && !path.isEmpty() && matchesConnectedChain(path, 0, null, predictedEdges, new boolean[predictedEdges.size()]));
+    }
+
+    /**
+     * Verifies recursively that consecutive predicted edges matching {@code expectedPath} connect at
+     * identical endpoints without reusing the same edge entry.
+     */
+    private static boolean matchesConnectedChain(List<ExpectedEdgeDefinition> expectedPath,
+                                                 int index,
+                                                 PredictedEdge previous,
+                                                 List<PredictedEdge> predictedEdges,
+                                                 boolean[] used) {
+        if (index == expectedPath.size()) {
+            return true;
+        }
+        ExpectedEdgeDefinition expected = expectedPath.get(index);
+        if (expected == null) {
+            return false;
+        }
+        for (int i = 0; i < predictedEdges.size(); i++) {
+            if (used[i]) {
+                continue;
+            }
+            PredictedEdge candidate = predictedEdges.get(i);
+            if (!expected.matchesTriplet(candidate.triplet())) {
+                continue;
+            }
+            if (previous != null && !consecutiveEndpointsMatch(previous, candidate)) {
+                continue;
+            }
+            used[i] = true;
+            if (matchesConnectedChain(expectedPath, index + 1, candidate, predictedEdges, used)) {
+                return true;
+            }
+            used[i] = false;
+        }
+        return false;
+    }
+
+    /**
+     * Compares the target endpoint of {@code previous} and the source endpoint of {@code next},
+     * preferring graph node IDs when both are non-blank and otherwise requiring exact normalized
+     * binding/label equality.
+     */
+    private static boolean consecutiveEndpointsMatch(PredictedEdge previous, PredictedEdge next) {
+        String prevNode = previous.targetNodeId();
+        String nextNode = next.sourceNodeId();
+        if (prevNode != null && !prevNode.isBlank() && nextNode != null && !nextNode.isBlank()) {
+            return prevNode.trim().equals(nextNode.trim());
+        }
+        String prevSymbol = normalizeEndpoint(previous.targetEndpoint());
+        String nextSymbol = normalizeEndpoint(next.sourceEndpoint());
+        return !prevSymbol.isEmpty() && prevSymbol.equals(nextSymbol);
+    }
+
+    private static String normalizeEndpoint(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return "";
+        }
+        return raw.trim().replace('#', '.').replaceAll("\\s+", "").toLowerCase(Locale.ROOT);
+    }
+
+    private static String firstNonBlank(String primary, String fallback) {
+        if (primary != null && !primary.isBlank()) {
+            return primary;
+        }
+        return fallback != null ? fallback : "";
+    }
+
+    static List<String> extractPredictedTriplets(List<Document> docs, List<String> renderedTriplets) {
         if (docs == null || docs.isEmpty()) {
             return List.of();
         }
@@ -661,7 +873,8 @@ public class RetrievalEvaluator {
                         mean(values, CutoffMetricsDTO::averagePrecision),
                         mean(values, CutoffMetricsDTO::answerHitRate),
                         mean(values, CutoffMetricsDTO::answerReciprocalRank),
-                        mean(values, CutoffMetricsDTO::answerNdcg)
+                        mean(values, CutoffMetricsDTO::answerNdcg),
+                        mean(values, CutoffMetricsDTO::anchorOnlyMrr)
                 ));
             }
             summary.setCutoffMetrics(cutoffs);
@@ -722,7 +935,7 @@ public class RetrievalEvaluator {
         Double answerZero = hasRoles ? 0.0 : null;
         for (int cutoff : CUTOFFS) {
             cutoffs.put(cutoff, new CutoffMetricsDTO(0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
-                    answerZero, answerZero, answerZero));
+                    answerZero, answerZero, answerZero, answerZero));
         }
         zero.setCutoffMetrics(cutoffs);
         zero.setReciprocalRank(0.0);

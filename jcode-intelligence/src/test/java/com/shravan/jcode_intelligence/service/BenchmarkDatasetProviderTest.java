@@ -36,39 +36,76 @@ class BenchmarkDatasetProviderTest {
     }
 
     @Test
-    @DisplayName("Loads default benchmark suite with 50 questions across 7 core categories")
-    void testLoadDefaultSuite() {
-        BenchmarkSuite suite = provider.getSuite("default");
-        assertNotNull(suite, "Default suite should be discovered and loaded");
-        assertEquals("default", suite.getSuiteName());
-        assertEquals(50, suite.getQueries().size(), "Should contain exactly 50 benchmark queries");
+    void loadsExactJavaParserGraphRagSuite() throws Exception {
+        var suite = provider.getSuite("javaparser-graph-rag.json");
+        assertEquals("javaparser-graph-rag", suite.getSuiteName());
+        assertEquals(Set.of("javaparser-graph-rag", "resilience4j-graph-rag", "ghidra-graph-rag"),
+                Set.copyOf(provider.getAvailableSuites()));
+        assertEquals(30, suite.getQueries().size());
+        assertEquals("79e3304f08baac72e2519300cfd174d80712ec7e5b51b7cc9e192afe8ee12254", provider.fingerprint(suite));
+        assertSame(suite, provider.getSuite(null));
+        assertSame(suite, provider.getSuite("  "));
+        assertSame(suite, provider.getSuite("javaparser"));
+        assertSame(suite, provider.getSuite("JAVAPARSER-GRAPH-RAG"));
+        try (var input = getClass().getResourceAsStream("/benchmarks/javaparser-graph-rag.json")) {
+            assertNotNull(input);
+            var validated = provider.readAndValidate(new ObjectMapper().readTree(input));
+            assertEquals(suite.getQueries().stream().map(BenchmarkQueryDefinition::getQueryId).toList(),
+                    validated.getQueries().stream().map(BenchmarkQueryDefinition::getQueryId).toList());
+        }
+    }
 
-        // Verify all 7 required query categories are represented
-        Set<String> categories = suite.getQueries().stream()
-                .map(BenchmarkQueryDefinition::getCategory)
-                .collect(Collectors.toSet());
-
-        Set<String> expectedCategories = Set.of(
-                "Class identification",
-                "Method implementation",
-                "Multi-class execution flows",
-                "Dependencies and caller relationships",
-                "Exception handling",
-                "Business logic",
-                "Configuration and initialization"
+    @Test
+    void loadsResilience4jAndGhidraGraphRagSuitesWithStrictParity() throws Exception {
+        Map<String, String> expectedRevisions = Map.of(
+                "resilience4j", "2671d78c7b9852f9947199a932b26e050c0c6d65",
+                "ghidra", "5cf2bde4c2de5dcbd386e259a25d49e812e56846"
         );
+        for (var entry : expectedRevisions.entrySet()) {
+            String repo = entry.getKey();
+            String revision = entry.getValue();
+            String suiteId = repo + "-graph-rag";
+            var suite = provider.getSuite(suiteId + ".json");
+            assertEquals(suiteId, suite.getSuiteName());
+            assertEquals("2.0.0", suite.getVersion());
+            assertEquals(repo, suite.getDefaultRepositoryId());
+            assertEquals(revision, suite.getSourceRevision());
+            assertEquals(30, suite.getQueries().size());
+            assertSame(suite, provider.getSuite(repo));
+            assertSame(suite, provider.getSuite(suiteId.toUpperCase(java.util.Locale.ROOT)));
 
-        assertTrue(categories.containsAll(expectedCategories),
-                "Dataset must cover all 7 required categories: " + categories);
+            Map<String, Long> intents = suite.getQueries().stream()
+                    .collect(java.util.stream.Collectors.groupingBy(BenchmarkQueryDefinition::getExpectedIntent,
+                            java.util.stream.Collectors.counting()));
+            assertEquals(Map.of("RELATIONSHIP", 12L, "WORKFLOW", 10L, "ARCHITECTURE", 8L), intents);
 
-        // Verify ground truth annotations exist for every query
-        for (BenchmarkQueryDefinition query : suite.getQueries()) {
-            assertNotNull(query.getQueryId(), "queryId must not be null");
-            assertNotNull(query.getQuery(), "query must not be null");
-            assertNotNull(query.getCategory(), "category must not be null");
-            assertNotNull(query.getExpectedIntent(), "expectedIntent must not be null");
-            assertFalse(query.getRelevantChunks().isEmpty(),
-                    "query " + query.getQueryId() + " must have at least one relevant ground-truth chunk");
+            Map<String, Long> categories = suite.getQueries().stream()
+                    .collect(java.util.stream.Collectors.groupingBy(BenchmarkQueryDefinition::getCategory,
+                            java.util.stream.Collectors.counting()));
+            assertEquals(Map.of(
+                    "Dependencies and caller relationships", 12L,
+                    "Multi-class execution flows", 10L,
+                    "Architectural and subsystem design", 8L), categories);
+
+            Set<String> seenIds = new java.util.HashSet<>();
+            for (var q : suite.getQueries()) {
+                assertTrue(seenIds.add(q.getQueryId()), "Duplicate queryId: " + q.getQueryId());
+                assertEquals(repo, q.getRepositoryId());
+                assertEquals(revision, q.getSourceRevision());
+                assertFalse(q.getRelevantChunks().isEmpty());
+                assertFalse(q.getExpectedCitations().isEmpty());
+                assertTrue(q.getRelevantChunks().stream().anyMatch(c -> c.getRole() == EvidenceRole.ANSWER), q.getQueryId());
+                if ("RELATIONSHIP".equals(q.getExpectedIntent())) {
+                    assertTrue(q.getRelevantChunks().stream().anyMatch(c -> c.getRole() == EvidenceRole.ANCHOR), q.getQueryId());
+                }
+            }
+
+            try (var input = getClass().getResourceAsStream("/benchmarks/" + suiteId + ".json")) {
+                assertNotNull(input);
+                var validated = provider.readAndValidate(new ObjectMapper().readTree(input));
+                assertEquals(suite.getQueries().stream().map(BenchmarkQueryDefinition::getQueryId).toList(),
+                        validated.getQueries().stream().map(BenchmarkQueryDefinition::getQueryId).toList());
+            }
         }
     }
 
@@ -82,26 +119,12 @@ class BenchmarkDatasetProviderTest {
     }
 
     @Test
-    @DisplayName("Loads structural multi-hop suite with 30 validated RELATIONSHIP/WORKFLOW/ARCHITECTURE queries and leaves default untouched")
-    void testLoadStructuralSuite() {
-        // Default resolution remains unchanged when suiteName is omitted/blank
-        BenchmarkSuite defaultFromNull = provider.getSuite(null);
-        BenchmarkSuite defaultFromBlank = provider.getSuite("   ");
-        assertEquals("default", defaultFromNull.getSuiteName());
-        assertEquals(50, defaultFromNull.getQueries().size());
-        assertEquals(50, defaultFromBlank.getQueries().size());
-
-        BenchmarkSuite structural = provider.getSuite("structural");
-        assertNotNull(structural, "Structural suite should be discovered from structural-benchmark.json");
-        assertSame(structural, provider.getSuite("structural-benchmark"));
-        assertEquals("structural", structural.getSuiteName());
-        assertEquals("1.0.0", structural.getVersion());
-        assertEquals("javaparser", structural.getDefaultRepositoryId());
-        assertEquals(30, structural.getQueries().size(), "Structural suite must contain exactly 30 queries");
+    void validatesGraphRagQueryIntentsAndEvidence() {
+        BenchmarkSuite graphRag = provider.getSuite("javaparser");
 
         Map<String, Integer> intentCounts = new HashMap<>();
         Set<String> seenIds = new HashSet<>();
-        for (BenchmarkQueryDefinition query : structural.getQueries()) {
+        for (BenchmarkQueryDefinition query : graphRag.getQueries()) {
             assertNotNull(query.getQueryId());
             assertFalse(query.getQueryId().isBlank());
             assertTrue(seenIds.add(query.getQueryId()), "Duplicate queryId: " + query.getQueryId());
@@ -112,15 +135,13 @@ class BenchmarkDatasetProviderTest {
             assertNotNull(query.getExpectedIntent());
             QueryIntent parsedIntent = QueryIntent.valueOf(query.getExpectedIntent());
             assertTrue(Set.of(QueryIntent.RELATIONSHIP, QueryIntent.WORKFLOW, QueryIntent.ARCHITECTURE).contains(parsedIntent),
-                    "Unexpected intent in structural suite: " + parsedIntent);
+                    "Unexpected intent in graphRag suite: " + parsedIntent);
             intentCounts.merge(query.getExpectedIntent(), 1, Integer::sum);
 
             assertNotNull(query.getRelevantChunks(), "relevantChunks must not be null for " + query.getQueryId());
             assertFalse(query.getRelevantChunks().isEmpty(), "relevantChunks must not be empty for " + query.getQueryId());
-            if (parsedIntent == QueryIntent.RELATIONSHIP) {
-                assertTrue(query.getRelevantChunks().size() >= 4 && query.getRelevantChunks().size() <= 8,
-                        "RELATIONSHIP query " + query.getQueryId() + " must have 4-8 relevantChunks, got " + query.getRelevantChunks().size());
-            }
+            assertTrue(query.getRelevantChunks().stream().anyMatch(chunk -> chunk.getRole() == EvidenceRole.ANSWER),
+                    query.getQueryId());
             for (RelevantChunkDefinition chunk : query.getRelevantChunks()) {
                 assertNotNull(chunk, "Null chunk in " + query.getQueryId());
                 assertNotNull(chunk.getFilePath(), "filePath must not be null in " + query.getQueryId());
@@ -161,7 +182,7 @@ class BenchmarkDatasetProviderTest {
     }
 
     @Test
-    void loadsV2UsingJacksonAndPreservesLegacySuites() throws Exception {
+    void loadsV2UsingJackson() throws Exception {
         BenchmarkSuite suite = new ObjectMapper().readValue("""
                 {
                   "suiteName": "v2-test", "version": "2.0.0", "defaultRepositoryId": "javaparser",
@@ -187,53 +208,30 @@ class BenchmarkDatasetProviderTest {
         assertEquals(12, gt.getStartLine());
         assertEquals(20, gt.getEndLine());
 
-        for (String suiteName : List.of("default", "javaparser-3.28.2-validated")) {
-            BenchmarkQueryDefinition q38 = query(provider.getSuite(suiteName), "Q38");
-            assertEquals("TypeSolver", q38.getRelevantChunks().getFirst().getSymbol());
-            assertNull(q38.getRelevantChunks().getFirst().getOwner());
-            assertNull(q38.getRelevantChunks().getFirst().getRole());
-        }
-        assertEquals(7, query(provider.getSuite("structural"), "S06").getRelevantChunks().size());
-        assertEquals("Observer", query(provider.getSuite("structural"), "S23")
-                .getRelevantChunks().getLast().getSymbol());
     }
 
     @Test
-    void loadsBothPinnedV2SuitesWithCanonicalJudgmentsAndRoles() {
-        BenchmarkSuite defaults = provider.getSuite("default-v2");
-        BenchmarkSuite structural = provider.getSuite("structural-v2");
-        assertEquals(50, defaults.getQueries().size());
-        assertEquals(30, structural.getQueries().size());
-
-        for (BenchmarkSuite suite : List.of(defaults, structural)) {
-            assertEquals("2.0.0", suite.getVersion());
-            assertEquals(BenchmarkV2Validator.PINNED_REVISION, suite.getSourceRevision());
-            assertEquals("jpAftGraphImpl", suite.getDefaultRepositoryId());
-            for (BenchmarkQueryDefinition query : suite.getQueries()) {
-                assertEquals(suite.getSourceRevision(), query.getSourceRevision(), query.getQueryId());
-                assertTrue(query.getRelevantChunks().stream().anyMatch(gt -> gt.getRole() == EvidenceRole.ANSWER),
-                        query.getQueryId());
-                for (RelevantChunkDefinition gt : query.getRelevantChunks()) {
-                    assertNotNull(gt.getOwner());
-                    assertNotNull(gt.getRole());
-                    assertNotNull(gt.getStartLine());
-                    assertNotNull(gt.getEndLine());
-                    assertFalse(gt.getFilePath().contains("/src/test/"), gt.getFilePath());
-                    if ("METHOD".equals(gt.getChunkType()) || "CONSTRUCTOR".equals(gt.getChunkType())) {
-                        assertTrue(gt.getSignature().startsWith(gt.getSymbol() + "("), gt.getSignature());
-                    }
+    void loadsPinnedGraphRagWithCanonicalJudgmentsAndRoles() {
+        BenchmarkSuite suite = provider.getSuite("javaparser-graph-rag");
+        assertEquals("2.0.0", suite.getVersion());
+        assertEquals(BenchmarkV2Validator.PINNED_REVISION, suite.getSourceRevision());
+        assertEquals("jpAftGraphImpl", suite.getDefaultRepositoryId());
+        for (BenchmarkQueryDefinition query : suite.getQueries()) {
+            assertEquals(suite.getSourceRevision(), query.getSourceRevision(), query.getQueryId());
+            assertTrue(query.getRelevantChunks().stream().anyMatch(gt -> gt.getRole() == EvidenceRole.ANSWER),
+                    query.getQueryId());
+            for (RelevantChunkDefinition gt : query.getRelevantChunks()) {
+                assertNotNull(gt.getOwner());
+                assertNotNull(gt.getRole());
+                assertNotNull(gt.getStartLine());
+                assertNotNull(gt.getEndLine());
+                assertFalse(gt.getFilePath().contains("/src/test/"), gt.getFilePath());
+                if ("METHOD".equals(gt.getChunkType()) || "CONSTRUCTOR".equals(gt.getChunkType())) {
+                    assertTrue(gt.getSignature().startsWith(gt.getSymbol() + "("), gt.getSignature());
                 }
             }
         }
-
-        var q38 = query(defaults, "Q38").getRelevantChunks();
-        assertTrue(q38.stream().anyMatch(gt -> "com.github.javaparser.resolution.TypeSolver".equals(gt.getOwner())
-                && "INTERFACE".equals(gt.getChunkType()) && gt.getRole() == EvidenceRole.ANSWER));
-        assertTrue(q38.stream().anyMatch(gt -> "solveWithCache(java.lang.String,java.util.function.Function)"
-                .equals(gt.getSignature())));
-        assertTrue(q38.stream().noneMatch(gt -> gt.getFilePath().contains("/symbolsolver/model/resolution/")));
-
-        var s06 = query(structural, "S06").getRelevantChunks();
+        var s06 = query(suite, "S06").getRelevantChunks();
         assertEquals(EvidenceRole.ANCHOR, s06.stream().filter(gt -> "GenericVisitor".equals(gt.getSymbol()))
                 .findFirst().orElseThrow().getRole());
         assertEquals(Set.of("CloneVisitor", "EqualsVisitor", "HashCodeVisitor", "GenericVisitorAdapter",
@@ -241,7 +239,7 @@ class BenchmarkDatasetProviderTest {
                 s06.stream().filter(gt -> gt.getRole() == EvidenceRole.ANSWER)
                         .map(RelevantChunkDefinition::getSymbol).collect(Collectors.toSet()));
 
-        var s23 = query(structural, "S23").getRelevantChunks();
+        var s23 = query(suite, "S23").getRelevantChunks();
         String observer = "com.github.javaparser.printer.lexicalpreservation.LexicalPreservingPrinter.Observer";
         assertTrue(s23.stream().anyMatch(gt -> observer.equals(gt.getOwner())
                 && "CLASS".equals(gt.getChunkType()) && "Observer".equals(gt.getSymbol())));
@@ -411,9 +409,9 @@ class BenchmarkDatasetProviderTest {
     }
 
     private BenchmarkQueryDefinition relationship(String id, RelevantChunkDefinition... judgments) {
-        BenchmarkQueryDefinition legacy = query(provider.getSuite("structural"), id);
-        return new BenchmarkQueryDefinition(id, legacy.getQuery(), legacy.getCategory(),
-                null, "RELATIONSHIP", List.of(judgments), legacy.getReferenceAnswer(), legacy.getExpectedCitations());
+        BenchmarkQueryDefinition source = query(provider.getSuite("javaparser"), id);
+        return new BenchmarkQueryDefinition(id, source.getQuery(), source.getCategory(),
+                null, "RELATIONSHIP", List.of(judgments), source.getReferenceAnswer(), source.getExpectedCitations());
     }
 
     private static RelevantChunkDefinition roleJudgment(String module, String owner, String symbol, String type,
@@ -490,11 +488,6 @@ class BenchmarkDatasetProviderTest {
         assertTrue(directErr.getMessage().contains("Q1"), directErr.getMessage());
         assertTrue(directErr.getMessage().contains("v2 annotation fields require version 2.x"), directErr.getMessage());
 
-        // Legacy v1 suites without v2 fields continue to load cleanly
-        assertEquals(50, provider.getSuite("default").getQueries().size());
-        assertEquals(30, provider.getSuite("structural").getQueries().size());
-        assertEquals(50, provider.getSuite("javaparser-3.28.2-validated").getQueries().size());
-
         // Legacy unversioned suite without v2 fields continues to load cleanly
         String validUnversioned = """
                 {
@@ -515,6 +508,29 @@ class BenchmarkDatasetProviderTest {
                 """;
         BenchmarkDatasetProvider validIsolated = loadResources(mapper, resource("legacy-unversioned.json", validUnversioned));
         assertEquals(1, validIsolated.getSuite("legacy-unversioned").getQueries().size());
+    }
+
+    @Test
+    void rejectsBlankPrimaryExpectedEdgesEvenWithoutAlternativePaths() {
+        BenchmarkSuite blankPrimary = v2Suite(List.of(validV2Annotation()));
+        blankPrimary.setVersion("2.1.0");
+        blankPrimary.getQueries().getFirst().setAlternativeExpectedEdgePaths(null);
+        blankPrimary.getQueries().getFirst().setExpectedEdges(List.of(
+                new ExpectedEdgeDefinition("  ", "CALLS", "Target.work")));
+        IllegalArgumentException blankSrcErr = assertThrows(IllegalArgumentException.class,
+                () -> provider.registerSuite(blankPrimary));
+        assertTrue(blankSrcErr.getMessage().contains("invalid primary edge"), blankSrcErr.getMessage());
+
+        blankPrimary.getQueries().getFirst().setExpectedEdges(List.of(
+                new ExpectedEdgeDefinition("Source.run", "CALLS", "")));
+        IllegalArgumentException blankTgtErr = assertThrows(IllegalArgumentException.class,
+                () -> provider.registerSuite(blankPrimary));
+        assertTrue(blankTgtErr.getMessage().contains("invalid primary edge"), blankTgtErr.getMessage());
+
+        blankPrimary.getQueries().getFirst().setExpectedEdges(List.of(
+                new ExpectedEdgeDefinition("Source.run", "CALLS", "Target.work")));
+        BenchmarkDatasetProvider isolated = new BenchmarkDatasetProvider(new ObjectMapper());
+        assertDoesNotThrow(() -> isolated.registerSuite(blankPrimary));
     }
 
     private static BenchmarkQueryDefinition query(BenchmarkSuite suite, String id) {

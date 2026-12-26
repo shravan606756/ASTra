@@ -10,9 +10,12 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.event.EventListener;
+import org.springframework.core.Ordered;
+import org.springframework.core.annotation.Order;
 import org.springframework.stereotype.Component;
 
 import java.time.Duration;
+import java.util.Set;
 
 /**
  * Best-effort startup crash recovery for two-stage indexing state and staging artifacts:
@@ -93,6 +96,7 @@ public class EnrichmentStartupRecovery {
      * Runs best-effort crash recovery once the Spring application context is ready.
      */
     @EventListener(ApplicationReadyEvent.class)
+    @Order(Ordered.LOWEST_PRECEDENCE)
     public void onApplicationReady() {
         recoverOnStartup();
     }
@@ -158,7 +162,20 @@ public class EnrichmentStartupRecovery {
                 || !luceneGenerationStore.isSparseEnabled()) {
             return;
         }
+        Set<String> pendingRepos;
+        try {
+            pendingRepos = repositoryManagementService.findRepositoriesWithPendingDensePromotions();
+            if (pendingRepos != null && pendingRepos.isEmpty()) {
+                return;
+            }
+        } catch (Exception e) {
+            log.warn("Pending dense-promotion discovery failed; falling back to per-repository scan: {}", e.getMessage());
+            pendingRepos = null;
+        }
         for (String repoId : luceneGenerationStore.listRepositories()) {
+            if (pendingRepos != null && !pendingRepos.contains(repoId)) {
+                continue;
+            }
             boolean locked = false;
             try {
                 if (repositoryConcurrencyManager != null) {

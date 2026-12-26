@@ -68,14 +68,14 @@ class BenchmarkControllerTest {
     @Test
     @DisplayName("runBenchmark returns HTTP 200 with typed BenchmarkResponse")
     void testRunBenchmarkSuccess() {
-        BenchmarkRequest request = new BenchmarkRequest("test-repo", "default", 10, "DENSE_ONLY", false);
+        BenchmarkRequest request = new BenchmarkRequest("test-repo", "javaparser-graph-rag", 10, "DENSE_ONLY", false);
 
         ResponseEntity<BenchmarkResponse> response = controller.runBenchmark(request);
 
         assertEquals(HttpStatus.OK, response.getStatusCode());
         assertNotNull(response.getBody());
         assertEquals("test-repo", response.getBody().getRepositoryId());
-        assertEquals("default", response.getBody().getSuiteName());
+        assertEquals("javaparser-graph-rag", response.getBody().getSuiteName());
         assertEquals(10, response.getBody().getTopK());
         assertEquals(1, response.getBody().getSummary().getTotalQueries());
         assertEquals(1.0, response.getBody().getSummary().getHitRateAt5(), 0.0001);
@@ -106,17 +106,17 @@ class BenchmarkControllerTest {
     }
 
     @Test
-    @DisplayName("BenchmarkRequest binds suiteName, suite, and dataset aliases while defaulting to default")
+    @DisplayName("BenchmarkRequest binds suiteName, suite, and dataset aliases while defaulting to JavaParser Graph RAG")
     void testBenchmarkRequestSuiteAliasesAndDefault() throws Exception {
         com.fasterxml.jackson.databind.ObjectMapper mapper = new com.fasterxml.jackson.databind.ObjectMapper();
         BenchmarkRequest omitted = mapper.readValue("{\"repositoryId\":\"jpAftGraphImpl\"}", BenchmarkRequest.class);
-        assertEquals("default", omitted.getSuiteName());
+        assertEquals("javaparser-graph-rag", omitted.getSuiteName());
 
-        BenchmarkRequest bySuite = mapper.readValue("{\"repositoryId\":\"jpAftGraphImpl\",\"suite\":\"structural\"}", BenchmarkRequest.class);
-        assertEquals("structural", bySuite.getSuiteName());
+        BenchmarkRequest bySuite = mapper.readValue("{\"repositoryId\":\"jpAftGraphImpl\",\"suite\":\"javaparser-graph-rag\"}", BenchmarkRequest.class);
+        assertEquals("javaparser-graph-rag", bySuite.getSuiteName());
 
-        BenchmarkRequest byDataset = mapper.readValue("{\"repositoryId\":\"jpAftGraphImpl\",\"dataset\":\"structural\"}", BenchmarkRequest.class);
-        assertEquals("structural", byDataset.getSuiteName());
+        BenchmarkRequest byDataset = mapper.readValue("{\"repositoryId\":\"jpAftGraphImpl\",\"dataset\":\"javaparser\"}", BenchmarkRequest.class);
+        assertEquals("javaparser", byDataset.getSuiteName());
 
         BenchmarkRequest structuredReq = mapper.readValue(
                 "{\"repositoryId\":\"jpAftGraphImpl\",\"rankingMode\":\"structured\"}", BenchmarkRequest.class);

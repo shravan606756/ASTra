@@ -3,6 +3,8 @@ package com.shravan.jcode_intelligence.service.evaluation.ablation;
 import com.shravan.jcode_intelligence.dto.response.QueryBenchmarkResultDTO;
 import com.shravan.jcode_intelligence.dto.response.CutoffMetricsDTO;
 
+import java.util.ArrayList;
+import java.util.EnumMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -231,6 +233,18 @@ public final class AblationReport {
             long rawLatencyMs
     ) {}
 
+    public record Percentiles(double p50, double p95, double p99) {
+        public static Percentiles of(List<Double> samples) {
+            var sorted = samples.stream().sorted().toList();
+            if (sorted.isEmpty()) throw new IllegalArgumentException("Empty sample");
+            return new Percentiles(at(sorted, 50), at(sorted, 95), at(sorted, 99));
+        }
+
+        private static double at(List<Double> sorted, int percentile) {
+            return sorted.get((int) Math.ceil(sorted.size() * percentile / 100.0) - 1);
+        }
+    }
+
     public record ArmEvaluationResult(
             AblationArm arm,
             PinnedRunMetadata pinnedMetadata,
@@ -238,6 +252,25 @@ public final class AblationReport {
             FailureAndFallbackCounts failuresAndFallbacks,
             List<QueryBenchmarkResultDTO> queryResults
     ) {
+        @com.fasterxml.jackson.annotation.JsonProperty("stageLatencyMs")
+        public Map<String, Percentiles> stageLatencyMs() {
+            Map<String, List<Double>> samples = new java.util.TreeMap<>();
+            queryResults.stream().map(QueryBenchmarkResultDTO::getObservation)
+                    .filter(java.util.Objects::nonNull).forEach(o -> o.latencyMs().forEach((stage, value) ->
+                        samples.computeIfAbsent(stage, ignored -> new java.util.ArrayList<>()).add(value)));
+            Map<String, Percentiles> result = new java.util.TreeMap<>();
+            samples.forEach((stage, values) -> result.put(stage, Percentiles.of(values)));
+            return result;
+        }
+
+        @com.fasterxml.jackson.annotation.JsonProperty("memoryHighWater")
+        public Map<String, Long> memoryHighWater() {
+            var samples = queryResults.stream().map(QueryBenchmarkResultDTO::getObservation)
+                    .filter(java.util.Objects::nonNull).toList();
+            return Map.of("sampledHeapBytes", samples.stream().mapToLong(QueryObservation::sampledPeakHeapBytes).max().orElse(0),
+                    "estimatedGraphCacheBytes", samples.stream().mapToLong(QueryObservation::estimatedGraphCacheBytes).max().orElse(0));
+        }
+
         public ArmEvaluationResult {
             queryResults = queryResults != null ? List.copyOf(queryResults) : List.of();
         }
@@ -257,6 +290,45 @@ public final class AblationReport {
                                    List<ArmEvaluationResult> armResults) {
             this(suiteName, repositoryId, invariants, armResults, List.of(), null);
         }
+
+        /** Pair corresponding occurrences of the same query. A failed baseline is never treated as empty evidence. */
+        @com.fasterxml.jackson.annotation.JsonProperty("graphExclusiveAnswers")
+        public List<ExclusiveAnswers> graphExclusiveAnswers() {
+            var arms = new EnumMap<AblationArm, ArmEvaluationResult>(AblationArm.class);
+            armResults.forEach(result -> arms.put(result.arm(), result));
+            var graph = arms.get(AblationArm.A9);
+            List<ExclusiveAnswers> result = new ArrayList<>();
+            if (graph == null) return result;
+            for (var baseline : List.of(AblationArm.A5, AblationArm.A6)) {
+                if (!arms.containsKey(baseline)) continue;
+                var control = arms.get(baseline).queryResults();
+                if (control.size() != graph.queryResults().size()) throw new IllegalStateException("Unpaired arms");
+                for (int i = 0; i < control.size(); i++) {
+                    var row = graph.queryResults().get(i);
+                    var ref = control.get(i);
+                    if (!java.util.Objects.equals(row.getQueryId(), ref.getQueryId()))
+                        throw new IllegalStateException("Unpaired query identifiers");
+                    var a = row.getObservation();
+                    var b = ref.getObservation();
+                    if (a == null || b == null) continue;
+                    result.add(new ExclusiveAnswers(row.getQueryId(), i, baseline,
+                            difference(a.candidates().answerIds(), b.candidates().answerIds()),
+                            difference(a.ranked().answerIds(), b.ranked().answerIds()),
+                            difference(a.delivered().answerIds(), b.delivered().answerIds())));
+                }
+            }
+            return result;
+        }
+
+        private static java.util.Set<Integer> difference(java.util.Set<Integer> ids, java.util.Set<Integer> other) {
+            var result = new java.util.TreeSet<>(ids);
+            result.removeAll(other);
+            return result;
+        }
+
+        public record ExclusiveAnswers(String queryId, int sampleIndex, AblationArm baseline,
+                                       java.util.Set<Integer> candidates, java.util.Set<Integer> ranked,
+                                       java.util.Set<Integer> delivered) {}
 
         public AblationSuiteReport {
             armResults = armResults != null ? List.copyOf(armResults) : List.of();

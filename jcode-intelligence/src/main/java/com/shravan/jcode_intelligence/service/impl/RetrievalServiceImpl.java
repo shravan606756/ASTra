@@ -1,5 +1,7 @@
 package com.shravan.jcode_intelligence.service.impl;
 
+import com.shravan.jcode_intelligence.service.evaluation.ablation.EvaluationScope;
+
 import com.shravan.jcode_intelligence.config.IntentRetrievalConfig;
 import com.shravan.jcode_intelligence.config.RetrievalConfig;
 import com.shravan.jcode_intelligence.dto.request.ChatMode;
@@ -151,19 +153,25 @@ public class RetrievalServiceImpl implements RetrievalService {
                 : reranker;
 
         // Step 1.7: Build immutable StructuralQueryPlan once at request entry
-        StructuralQueryPlan plan = (strategySelector != null)
+        StructuralQueryPlan plan = !EvaluationScope.mechanisms().queryPlanningEnabled()
+                ? new StructuralQueryPlan(query, intent, List.of(), List.of())
+                : (strategySelector != null)
                 ? strategySelector.preparePlan(query, intent, repositoryId)
                 : null;
         if (plan == null) {
             plan = StructuralQueryPlanner.plan(query, intent);
         }
 
+        var trace = EvaluationScope.trace();
+        if (trace != null) trace.plan = com.shravan.jcode_intelligence.model.benchmark.ExpectedQueryPlan.from(plan);
         // Step 2: Execute intent-specific retrieval strategy
         long candidateStartTime = System.currentTimeMillis();
         List<Document> rawDocuments;
         com.shravan.jcode_intelligence.graph.CodeGraphService.GraphRetrievalOutcome graphOutcome = null;
         if (strategySelector != null) {
-            int selectorTopK = candidateInputCap > 0 ? candidateInputCap : topK;
+            int selectorTopK = trace != null && EvaluationScope.current().options.productionDepth()
+                    ? resolveFinalTopK(intent, 0) : (candidateInputCap > 0 ? candidateInputCap : topK);
+            if (trace != null) trace.requestedDepth = selectorTopK;
             strategySelector.clearLastGraphOutcome();
             strategySelector.setRequestedTopKOverride(selectorTopK);
             try {
@@ -188,6 +196,7 @@ public class RetrievalServiceImpl implements RetrievalService {
         } else {
             rawDocuments = retrieve(query, topK, repositoryId, mode, strategy);
         }
+        if (trace != null) trace.rawPoolSize = rawDocuments.size();
         if (candidateInputCap > 0 && rawDocuments.size() > candidateInputCap) {
             rawDocuments = new ArrayList<>(rawDocuments.subList(0, candidateInputCap));
         }
@@ -202,7 +211,8 @@ public class RetrievalServiceImpl implements RetrievalService {
                 : new SymbolExtractor.ExtractedSymbols(Optional.empty(), List.of(), List.of(), List.of());
         String targetSymbol = detailedSymbols.primarySymbol().orElse(null);
         List<String> targetSymbols = detailedSymbols.allSymbols();
-        int finalTopK = resolveFinalTopK(intent, topK);
+        int finalTopK = trace != null && EvaluationScope.current().options.productionDepth()
+                ? resolveFinalTopK(intent, 0) : resolveFinalTopK(intent, topK);
         long rerankStartTime = System.currentTimeMillis();
         List<Document> ranked;
         String actualRerankerName = (selectedReranker != null) ? selectedReranker.name() : "heuristic";
@@ -259,6 +269,10 @@ public class RetrievalServiceImpl implements RetrievalService {
         }
         if (candidateInputCap > 0 && ranked != null && ranked.size() > finalTopK) {
             ranked = new ArrayList<>(ranked.subList(0, finalTopK));
+        }
+        if (trace != null) {
+            trace.pairs = "cross-encoder".equalsIgnoreCase(actualRerankerName) ? rerankedPrefix : 0;
+            trace.sampleHeap();
         }
         long rerankDuration = System.currentTimeMillis() - rerankStartTime;
 

@@ -645,6 +645,32 @@ public class LuceneGenerationStore implements AutoCloseable {
         return getCurrentGeneration(repositoryId).flatMap(gen -> readProvenance(repositoryId, gen));
     }
 
+    public record GenerationIdentity(String generationId, String revision) {}
+
+    /** Read a pre-provenance publication without opening a Lucene reader or changing the index. */
+    public Optional<GenerationIdentity> readActiveLegacyIdentity(String repositoryId) {
+        return getCurrentGeneration(repositoryId).map(id -> {
+            Path directory = resolveRepoDir(repositoryId).resolve(id).normalize();
+            // readActiveProvenance also returns empty for corrupt manifests. Never mask those.
+            if (!Files.notExists(directory.resolve(PROVENANCE_MANIFEST_FILE))) {
+                throw new IllegalStateException("Invalid or changed provenance.json for " + repositoryId);
+            }
+            var properties = new java.util.Properties();
+            try (var input = Files.newInputStream(directory.resolve("generation.properties"))) {
+                properties.load(input);
+            } catch (java.nio.file.NoSuchFileException e) {
+                throw new IllegalStateException("Missing provenance.json and active generation.properties for "
+                        + repositoryId, e);
+            } catch (IOException | IllegalArgumentException e) {
+                throw new IllegalStateException("Cannot read generation.properties for " + repositoryId, e);
+            }
+            if (!id.equals(properties.getProperty("generationId"))) {
+                throw new IllegalStateException("generation.properties generationId differs from CURRENT for " + repositoryId);
+            }
+            return new GenerationIdentity(id, properties.getProperty("revision"));
+        });
+    }
+
     private void atomicMoveWithRetry(Path source, Path target) throws IOException {
         IOException lastEx = null;
         for (int i = 0; i < 15; i++) {

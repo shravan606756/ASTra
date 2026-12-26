@@ -29,6 +29,13 @@ import com.shravan.jcode_intelligence.cli.shell.InteractiveShell;
 import com.shravan.jcode_intelligence.cli.shell.ShellContext;
 import com.shravan.jcode_intelligence.cli.ui.ConsoleUI;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.LoggerContext;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.Appender;
+import ch.qos.logback.core.ConsoleAppender;
+import org.slf4j.LoggerFactory;
+
 import java.util.List;
 
 /**
@@ -40,6 +47,8 @@ import java.util.List;
 public class AstraCli {
 
     public static void main(String[] args) {
+        configureCliLogging();
+
         // -- UI and session state -------------------------------------------
         ConsoleUI consoleUI = new ConsoleUI();
         ShellContext context = new ShellContext();
@@ -86,5 +95,31 @@ public class AstraCli {
         // -- Shell ----------------------------------------------------------
         InteractiveShell shell = new InteractiveShell(consoleUI, parser, dispatcher, context);
         shell.start();
+    }
+
+    /**
+     * Routes CLI SLF4J logs away from {@code System.out} to {@code System.err}
+     * and keeps interactive terminal output clean by defaulting {@code ROOT} to
+     * {@code WARN} when Logback falls back to {@code BasicConfigurator} (overridable
+     * via {@code -Dastra.cli.log.level=INFO|DEBUG}).
+     */
+    private static void configureCliLogging() {
+        if (!(LoggerFactory.getILoggerFactory() instanceof LoggerContext context)) {
+            return;
+        }
+        ch.qos.logback.classic.Logger root =
+                context.getLogger(org.slf4j.Logger.ROOT_LOGGER_NAME);
+        String configured = System.getProperty("astra.cli.log.level");
+        if (configured != null && !configured.isBlank()) {
+            root.setLevel(Level.toLevel(configured.trim(), Level.WARN));
+        } else if (root.getLevel() == null || root.getLevel() == Level.DEBUG) {
+            root.setLevel(Level.WARN);
+        }
+        Appender<ILoggingEvent> appender = root.getAppender("console");
+        if (appender instanceof ConsoleAppender<ILoggingEvent> consoleAppender) {
+            consoleAppender.stop();
+            consoleAppender.setTarget("System.err");
+            consoleAppender.start();
+        }
     }
 }

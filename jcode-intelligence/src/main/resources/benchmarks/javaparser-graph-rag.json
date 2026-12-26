@@ -1,5 +1,5 @@
 {
-  "suiteName": "structural-v2",
+  "suiteName": "javaparser-graph-rag",
   "description": "30-query structural benchmark with source-derived canonical judgments and evidence roles at JavaParser commit 6b7c17ec4b97509f36a88e651f6c95272164227c.",
   "version": "2.0.0",
   "defaultRepositoryId": "jpAftGraphImpl",

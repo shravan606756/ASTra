@@ -96,7 +96,7 @@ class GenerationBenchmarkIntegrationTest {
                 runner
         );
 
-        BenchmarkRequest request = new BenchmarkRequest("javaparser", "default", 5, "DENSE_ONLY", false);
+        BenchmarkRequest request = new BenchmarkRequest("javaparser", "javaparser-graph-rag", 5, "DENSE_ONLY", false);
         request.setEvaluateGeneration(false);
 
         BenchmarkResponse response = benchmark.runBenchmark(request);
@@ -230,8 +230,8 @@ class GenerationBenchmarkIntegrationTest {
     }
 
     @Test
-    @DisplayName("Evaluates 50 queries with stubbed generation and judge in batches")
-    void test50QueryStubbedGenerationBenchmark() {
+    @DisplayName("Evaluates 30 queries with stubbed generation and judge in batches")
+    void test30QueryStubbedGenerationBenchmark() {
         LLMClient stubLlm = new LLMClient(null) {
             @Override
             public LLMResponse generateWithUsage(String prompt, ChatOptions options) {
@@ -280,22 +280,22 @@ class GenerationBenchmarkIntegrationTest {
                 runner
         );
 
-        BenchmarkRequest request = new BenchmarkRequest("javaparser", "default", 5, "DENSE_ONLY", false);
+        BenchmarkRequest request = new BenchmarkRequest("javaparser", "javaparser-graph-rag", 5, "DENSE_ONLY", false);
         request.setEvaluateGeneration(true);
 
         BenchmarkResponse response = benchmark.runBenchmark(request);
 
         assertNotNull(response);
-        assertEquals(50, response.getSummary().getTotalQueries());
-        assertEquals(50, response.getSummary().getSuccessfulQueries());
+        assertEquals(30, response.getSummary().getTotalQueries());
+        assertEquals(30, response.getSummary().getSuccessfulQueries());
         assertEquals(0, response.getSummary().getFailedQueries());
 
         BenchmarkGenerationSummaryDTO genSummary = response.getSummary().getGenerationSummary();
         assertNotNull(genSummary, "generationSummary must be populated");
-        assertEquals(50, genSummary.getTotalQueriesEvaluated());
-        assertEquals(50, genSummary.getSuccessfulGenerations());
+        assertEquals(30, genSummary.getTotalQueriesEvaluated());
+        assertEquals(30, genSummary.getSuccessfulGenerations());
         assertEquals(0, genSummary.getFailedGenerations());
-        assertEquals(5, genSummary.getBatchCount(), "50 queries with batchSize 10 should yield 5 batches");
+        assertEquals(3, genSummary.getBatchCount(), "30 queries with batchSize 10 should yield 3 batches");
         assertNotNull(genSummary.getAverageGenerationLatencyMs());
         assertNotNull(genSummary.getAverageJudgeLatencyMs());
         assertNotNull(genSummary.getTotalTokens());

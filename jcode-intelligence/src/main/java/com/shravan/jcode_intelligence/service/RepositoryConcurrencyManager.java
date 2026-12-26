@@ -42,7 +42,7 @@ public class RepositoryConcurrencyManager {
         }
         boolean acquired = lock.tryLock();
         if (acquired) {
-            log.info("Acquired exclusive indexing lock for repository: {}", key);
+            log.debug("Acquired exclusive indexing lock for repository: {}", key);
         } else {
             log.warn("Failed to acquire exclusive lock for repository: {} (already in progress)", key);
         }
@@ -81,7 +81,7 @@ public class RepositoryConcurrencyManager {
         }
         boolean acquired = lock.tryLock(timeout, unit);
         if (acquired) {
-            log.info("Acquired exclusive indexing lock for repository: {} after waiting", key);
+            log.debug("Acquired exclusive indexing lock for repository: {} after waiting", key);
         } else {
             log.warn("Timed out waiting for exclusive lock for repository: {}", key);
         }
@@ -99,7 +99,7 @@ public class RepositoryConcurrencyManager {
         ReentrantLock lock = repositoryLocks.get(key);
         if (lock != null && lock.isHeldByCurrentThread()) {
             lock.unlock();
-            log.info("Released exclusive indexing lock for repository: {}", key);
+            log.debug("Released exclusive indexing lock for repository: {}", key);
         }
     }
 

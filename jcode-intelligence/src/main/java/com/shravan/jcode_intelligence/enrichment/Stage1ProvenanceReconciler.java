@@ -68,6 +68,9 @@ public final class Stage1ProvenanceReconciler {
         for (String repoId : repos) {
             boolean locked = false;
             try {
+                if (!needsReconciliation(repoId, stateStore, luceneStore)) {
+                    continue;
+                }
                 if (concurrencyManager != null) {
                     if (!concurrencyManager.tryAcquire(repoId)) {
                         log.debug("Skipping provenance reconciliation for repository '{}': lock held by active indexing/enrichment",
@@ -91,6 +94,33 @@ public final class Stage1ProvenanceReconciler {
             }
         }
         return updatedCount;
+    }
+
+    private static boolean needsReconciliation(String repositoryId,
+                                               RepositoryEnrichmentStateStore stateStore,
+                                               LuceneGenerationStore luceneStore) {
+        Optional<String> liveOpt = luceneStore.getCurrentGeneration(repositoryId);
+        if (liveOpt.isEmpty() || liveOpt.get().isBlank()) {
+            return false;
+        }
+        String liveGen = liveOpt.get().trim();
+        Optional<RepositoryEnrichmentState> stateOpt = stateStore.findByRepositoryId(repositoryId);
+        LuceneGenerationStore.ProvenanceLookupResult lookup = luceneStore.inspectProvenance(repositoryId, liveGen);
+        if (lookup.status() == LuceneGenerationStore.ProvenanceLookupStatus.INVALID) {
+            return true;
+        }
+        if (lookup.status() == LuceneGenerationStore.ProvenanceLookupStatus.MISSING) {
+            if (stateOpt.isEmpty()) {
+                return false;
+            }
+            RepositoryEnrichmentState existing = stateOpt.get();
+            return !liveGen.equals(existing.sparseGenerationId())
+                    || existing.enrichmentStatus() == EnrichmentStatus.PROVENANCE_MISSING;
+        }
+        // VALID manifest: only reconcile when DB row is absent, points at another generation, or is PROVENANCE_MISSING
+        return stateOpt.isEmpty()
+                || !liveGen.equals(stateOpt.get().sparseGenerationId())
+                || stateOpt.get().enrichmentStatus() == EnrichmentStatus.PROVENANCE_MISSING;
     }
 
     /**

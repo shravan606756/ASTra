@@ -3,6 +3,7 @@ package com.shravan.jcode_intelligence.service.impl;
 import com.shravan.jcode_intelligence.config.EmbeddingQueueConfig;
 import com.shravan.jcode_intelligence.enrichment.RepositoryEnrichmentStateStore;
 import com.shravan.jcode_intelligence.graph.CodeGraphService;
+import com.shravan.jcode_intelligence.service.ArchitectureContextBuilder;
 import com.shravan.jcode_intelligence.sparse.store.CallSiteIndexStore;
 import com.shravan.jcode_intelligence.service.RepositoryConcurrencyManager;
 import com.shravan.jcode_intelligence.service.RepositoryManagementService;
@@ -20,6 +21,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -36,6 +38,7 @@ public class RepositoryManagementServiceImpl implements RepositoryManagementServ
     private final CallSiteIndexStore callSiteIndexStore;
     private final CodeGraphService codeGraphService;
     private final RepositoryEnrichmentStateStore repositoryEnrichmentStateStore;
+    private final ArchitectureContextBuilder architectureContextBuilder;
     private final EmbeddingQueueConfig config;
     private final String targetTableName;
 
@@ -78,6 +81,17 @@ public class RepositoryManagementServiceImpl implements RepositoryManagementServ
         this(jdbcTemplate, concurrencyManager, luceneGenerationStore, config, callSiteIndexStore, codeGraphService, null);
     }
 
+    public RepositoryManagementServiceImpl(JdbcTemplate jdbcTemplate,
+            RepositoryConcurrencyManager concurrencyManager,
+            LuceneGenerationStore luceneGenerationStore,
+            EmbeddingQueueConfig config,
+            CallSiteIndexStore callSiteIndexStore,
+            CodeGraphService codeGraphService,
+            RepositoryEnrichmentStateStore repositoryEnrichmentStateStore) {
+        this(jdbcTemplate, concurrencyManager, luceneGenerationStore, config, callSiteIndexStore,
+                codeGraphService, repositoryEnrichmentStateStore, null);
+    }
+
     @Autowired
     public RepositoryManagementServiceImpl(JdbcTemplate jdbcTemplate,
             @Autowired(required = false) RepositoryConcurrencyManager concurrencyManager,
@@ -85,13 +99,15 @@ public class RepositoryManagementServiceImpl implements RepositoryManagementServ
             @Autowired(required = false) EmbeddingQueueConfig config,
             @Autowired(required = false) CallSiteIndexStore callSiteIndexStore,
             @Autowired(required = false) CodeGraphService codeGraphService,
-            @Autowired(required = false) RepositoryEnrichmentStateStore repositoryEnrichmentStateStore) {
+            @Autowired(required = false) RepositoryEnrichmentStateStore repositoryEnrichmentStateStore,
+            @Autowired(required = false) ArchitectureContextBuilder architectureContextBuilder) {
         this.jdbcTemplate = jdbcTemplate;
         this.concurrencyManager = concurrencyManager != null ? concurrencyManager : new RepositoryConcurrencyManager();
         this.luceneGenerationStore = luceneGenerationStore;
         this.callSiteIndexStore = callSiteIndexStore;
         this.codeGraphService = codeGraphService;
         this.repositoryEnrichmentStateStore = repositoryEnrichmentStateStore;
+        this.architectureContextBuilder = architectureContextBuilder;
         this.config = config != null ? config : new EmbeddingQueueConfig();
         this.targetTableName = this.config.getQualifiedTableName();
     }
@@ -332,18 +348,83 @@ public class RepositoryManagementServiceImpl implements RepositoryManagementServ
             }
             return new com.shravan.jcode_intelligence.dto.response.RepositoryStatsDTO();
         }, safeRepoId);
-        if (dto != null && repositoryEnrichmentStateStore != null) {
+        if (dto != null) {
             try {
                 String liveSparseGen = (luceneGenerationStore != null && LuceneGenerationStore.isValidRepositoryId(safeRepoId))
                         ? luceneGenerationStore.getCurrentGeneration(safeRepoId).orElse(null)
                         : null;
-                var stateOpt = repositoryEnrichmentStateStore.findByRepositoryId(safeRepoId);
-                if (stateOpt.isPresent() || liveSparseGen != null) {
-                    var eff = repositoryEnrichmentStateStore.getEffectiveStatus(safeRepoId, liveSparseGen);
-                    dto.setEnrichmentStatus(eff.name());
+                String stateGraphGenId = null;
+                boolean blockedByMissingPublishedGraph = false;
+                if (repositoryEnrichmentStateStore != null) {
+                    var stateOpt = repositoryEnrichmentStateStore.findByRepositoryId(safeRepoId);
+                    if (stateOpt.isPresent() || liveSparseGen != null) {
+                        var eff = repositoryEnrichmentStateStore.getEffectiveStatus(safeRepoId, liveSparseGen);
+                        dto.setEnrichmentStatus(eff.name());
+                        if (eff == com.shravan.jcode_intelligence.model.enrichment.EnrichmentStatus.ABSENT
+                                || eff == com.shravan.jcode_intelligence.model.enrichment.EnrichmentStatus.PROVENANCE_MISSING) {
+                            blockedByMissingPublishedGraph = true;
+                        }
+                    }
+                    if (stateOpt.isPresent()) {
+                        var state = stateOpt.get();
+                        boolean stateMatchesLiveSparse = liveSparseGen == null
+                                || liveSparseGen.equals(state.sparseGenerationId());
+                        if (stateMatchesLiveSparse) {
+                            if (state.sourceLocation() != null && !state.sourceLocation().isBlank()) {
+                                dto.setSourceLocation(state.sourceLocation().trim());
+                            }
+                            if (state.sourceType() != null) {
+                                dto.setSourceType(state.sourceType().name());
+                            }
+                            if (state.commitSha() != null && !state.commitSha().isBlank()) {
+                                dto.setCommitSha(state.commitSha().trim());
+                            }
+                        }
+                        if (state.graphGenerationId() == null || state.graphGenerationId().isBlank()) {
+                            blockedByMissingPublishedGraph = true;
+                        } else {
+                            stateGraphGenId = state.graphGenerationId().trim();
+                        }
+                    }
+                }
+                if (!blockedByMissingPublishedGraph && codeGraphService != null && codeGraphService.getStore() != null) {
+                    final String expectedGraphGenId = stateGraphGenId;
+                    codeGraphService.getStore().getActiveGeneration(safeRepoId).ifPresent(activeGraph -> {
+                        boolean graphGenMatches = expectedGraphGenId == null
+                                || expectedGraphGenId.equals(activeGraph.generationId());
+                        boolean sparseGenMatches = liveSparseGen == null
+                                || activeGraph.sparseGenerationId() == null
+                                || liveSparseGen.equals(activeGraph.sparseGenerationId());
+                        if (graphGenMatches && sparseGenMatches) {
+                            dto.setGraphNodeCount((long) activeGraph.nodeCount());
+                            dto.setGraphEdgeCount((long) activeGraph.edgeCount());
+                        }
+                    });
+                }
+                if (luceneGenerationStore != null && LuceneGenerationStore.isValidRepositoryId(safeRepoId)
+                        && (dto.getSourceLocation() == null || dto.getCommitSha() == null || dto.getSourceType() == null)) {
+                    luceneGenerationStore.readActiveProvenance(safeRepoId).ifPresent(prov -> {
+                        if (dto.getSourceLocation() == null && prov.location() != null && !prov.location().isBlank()) {
+                            dto.setSourceLocation(prov.location().trim());
+                        }
+                        if (dto.getSourceType() == null && prov.sourceType() != null) {
+                            dto.setSourceType(prov.sourceType().name());
+                        }
+                        if (dto.getCommitSha() == null && prov.commitSha() != null && !prov.commitSha().isBlank()) {
+                            dto.setCommitSha(prov.commitSha().trim());
+                        }
+                    });
+                    if (dto.getCommitSha() == null) {
+                        luceneGenerationStore.readActiveLegacyIdentity(safeRepoId).ifPresent(identity -> {
+                            if (identity.revision() != null && !identity.revision().isBlank()) {
+                                dto.setCommitSha(identity.revision().trim());
+                            }
+                        });
+                    }
                 }
             } catch (Exception e) {
-                log.debug("Unable to resolve enrichment status for repository '{}' stats: {}", safeRepoId, e.getMessage());
+                log.debug("Unable to resolve enrichment status or provenance for repository '{}' stats: {}",
+                        safeRepoId, e.getMessage());
             }
         }
         return dto;
@@ -483,6 +564,79 @@ public class RepositoryManagementServiceImpl implements RepositoryManagementServ
     }
 
     @Override
+    public Set<String> findRepositoriesWithPendingDensePromotions() {
+        if (jdbcTemplate == null) {
+            return Collections.emptySet();
+        }
+        Set<String> pending = new LinkedHashSet<>();
+        boolean markerOk = queryPendingRepoColumn(
+                "SELECT DISTINCT repository_id FROM repository_dense_promotion_pending WHERE repository_id IS NOT NULL",
+                "repository_dense_promotion_pending",
+                pending);
+        boolean stagedOk = queryPendingRepoColumn(
+                "SELECT DISTINCT metadata->>'_stagedRepoId' FROM " + targetTableName
+                        + " WHERE (metadata->>'_stagedRepoId') IS NOT NULL",
+                targetTableName,
+                pending);
+        if (!markerOk || !stagedOk) {
+            throw new IllegalStateException("Incomplete startup pending-promotion lookup (markerOk="
+                    + markerOk + ", stagedOk=" + stagedOk + ")");
+        }
+        return pending;
+    }
+
+    private boolean queryPendingRepoColumn(String sql, String sourceLabel, Set<String> out) {
+        for (int attempt = 1; attempt <= 2; attempt++) {
+            try {
+                List<String> rows = jdbcTemplate.queryForList(sql, String.class);
+                if (rows != null) {
+                    for (String repoId : rows) {
+                        if (repoId != null && !repoId.isBlank()) {
+                            out.add(repoId.trim());
+                        }
+                    }
+                }
+                return true;
+            } catch (Exception e) {
+                if (isMissingRelationError(e)) {
+                    log.debug("Skipping {} lookup during startup check (table not initialized): {}",
+                            sourceLabel, e.getMessage());
+                    return true;
+                }
+                if (attempt == 1) {
+                    log.debug("Retrying startup pending-promotion lookup on {} after error: {}",
+                            sourceLabel, e.getMessage());
+                } else {
+                    log.warn("Failed startup pending-promotion lookup on {}; falling back to per-repository scan: {}",
+                            sourceLabel, e.getMessage());
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean isMissingRelationError(Throwable error) {
+        Throwable cur = error;
+        while (cur != null) {
+            if (cur instanceof java.sql.SQLException sqlEx
+                    && ("42P01".equals(sqlEx.getSQLState()) || "42S02".equals(sqlEx.getSQLState()))) {
+                return true;
+            }
+            String msg = cur.getMessage();
+            if (msg != null) {
+                String lower = msg.toLowerCase(java.util.Locale.ROOT);
+                if ((lower.contains("relation") && lower.contains("does not exist"))
+                        || lower.contains("no such table")
+                        || (lower.contains("table") && lower.contains("not found"))) {
+                    return true;
+                }
+            }
+            cur = cur.getCause();
+        }
+        return false;
+    }
+
+    @Override
     @org.springframework.transaction.annotation.Transactional
     public int promoteStagedVectors(String repositoryId, String stagedGenerationId) {
         if (jdbcTemplate == null || repositoryId == null || repositoryId.isBlank()
@@ -513,13 +667,37 @@ public class RepositoryManagementServiceImpl implements RepositoryManagementServ
                 SELECT EXISTS(SELECT 1 FROM repository_dense_promotion_pending
                     WHERE repository_id = ? AND generation_id = ?)
                 """, Boolean.class, safeRepoId, safeGenId));
+        int deletedObsolete = 0;
         if (pending) {
-            jdbcTemplate.update("DELETE FROM " + targetTableName
+            deletedObsolete = jdbcTemplate.update("DELETE FROM " + targetTableName
                     + " WHERE metadata->>'repositoryId' = ? AND metadata->>'generationId' IS DISTINCT FROM ?",
                     safeRepoId, safeGenId);
             discardStagedVectors(safeRepoId, safeGenId);
         }
+        if (promoted > 0 || deletedObsolete > 0) {
+            invalidateArchitectureStatsCache(safeRepoId);
+        }
         return promoted;
+    }
+
+    /**
+     * Invalidates cached chunk-type statistics for {@code repositoryId} once the surrounding
+     * transaction commits (or immediately if no transaction synchronization is active).
+     */
+    private void invalidateArchitectureStatsCache(String repositoryId) {
+        if (architectureContextBuilder == null) {
+            return;
+        }
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    architectureContextBuilder.invalidateChunkTypeStatsCache(repositoryId);
+                }
+            });
+        } else {
+            architectureContextBuilder.invalidateChunkTypeStatsCache(repositoryId);
+        }
     }
 
     @Override

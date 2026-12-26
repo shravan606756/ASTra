@@ -1,5 +1,7 @@
 package com.shravan.jcode_intelligence.graph;
 
+import com.shravan.jcode_intelligence.service.evaluation.ablation.EvaluationScope;
+
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
@@ -268,6 +270,20 @@ public class CodeGraphStore {
 
     public int getSnapshotCacheMaxRepositories() {
         return snapshotCacheMaxRepositories;
+    }
+
+    private static boolean evaluationTraversal() {
+        if (EvaluationScope.current() == null) return false;
+        var mechanisms = EvaluationScope.mechanisms();
+        return !mechanisms.excludedEdges().isEmpty() || !mechanisms.edgeConfidenceAndCallSiteCategoryEnabled();
+    }
+
+    /** Approximate retained bytes, counting two directed adjacency entries per undirected edge. */
+    public long estimatedCachedBytes(String repositoryId) {
+        return snapshotCache.entrySet().stream().filter(e -> e.getKey().repositoryId().equals(repositoryId))
+                .mapToLong(e -> 256L * e.getValue().nodesById().size()
+                        + 96L * e.getValue().incidentEdgesByNode().values().stream().mapToLong(List::size).sum())
+                .sum();
     }
 
     public int getSnapshotCacheSize() {
@@ -1374,7 +1390,7 @@ public class CodeGraphStore {
             GenerationGraphSnapshot snapshot;
             synchronized (repoCacheLock(repo)) {
                 startEpoch = cacheEpochCounter(repo).get();
-                cachedHits = traversalCache.get(travKey);
+                cachedHits = evaluationTraversal() ? null : traversalCache.get(travKey);
                 snapshot = (cachedHits == null) ? snapshotCache.get(key) : null;
                 if (snapshot != null) {
                     touchSnapshotAccess(key);
@@ -1391,7 +1407,7 @@ public class CodeGraphStore {
                 List<GraphTraversalHit> computed = runBoundedTraversal(
                         gen, snapshot.nodesById(), snapshot.incidentEdgesByNode(), frontier, effective, null, null);
                 synchronized (repoCacheLock(repo)) {
-                    if (cacheEpochCounter(repo).get() == startEpoch && snapshotCache.containsKey(key)) {
+                    if (!evaluationTraversal() && cacheEpochCounter(repo).get() == startEpoch && snapshotCache.containsKey(key)) {
                         traversalCache.put(travKey, computed);
                     }
                 }
@@ -2079,30 +2095,49 @@ public class CodeGraphStore {
             Map<String, Boolean> blockTestPaths = new HashMap<>();
             List<GraphEdgeRecord> edges = jdbcTemplate.query(
                     """
-                    WITH edge_page AS (
+                    WITH edge_candidates AS (
                         SELECT * FROM code_graph_edges
                         WHERE repository_id = ?
                           AND generation_id = ?
                           AND edge_tier <= ?
-                          AND (source_node_id = ANY (?) OR target_node_id = ANY (?))
+                          AND source_node_id = ANY (?)
                           AND edge_id > ?
+                        UNION ALL
+                        SELECT * FROM code_graph_edges
+                        WHERE repository_id = ?
+                          AND generation_id = ?
+                          AND edge_tier <= ?
+                          AND target_node_id = ANY (?)
+                          AND edge_id > ?
+                    ), edge_page AS (
+                        SELECT DISTINCT ON (edge_id) *
+                        FROM edge_candidates
                         ORDER BY edge_id ASC
                         LIMIT 512
                     ), endpoints AS (
                         SELECT repository_id, generation_id, source_node_id AS node_id FROM edge_page
                         UNION
                         SELECT repository_id, generation_id, target_node_id AS node_id FROM edge_page
-                    ), degrees AS (
-                        SELECT n.node_id, COUNT(DISTINCT CASE
-                            WHEN e.source_node_id = n.node_id THEN e.target_node_id
-                            ELSE e.source_node_id END) AS endpoint_degree
+                    ), degree_edges AS (
+                        SELECT n.node_id, e.target_node_id AS neighbor_id
                         FROM endpoints n
                         JOIN code_graph_edges e ON e.repository_id = n.repository_id
                             AND e.generation_id = n.generation_id
-                            AND (e.source_node_id = n.node_id OR e.target_node_id = n.node_id)
+                            AND e.source_node_id = n.node_id
                         WHERE e.edge_tier <= ? AND e.edge_weight > 0
                           AND e.source_node_id <> e.target_node_id
-                        GROUP BY n.node_id
+                        UNION ALL
+                        SELECT n.node_id, e.source_node_id AS neighbor_id
+                        FROM endpoints n
+                        JOIN code_graph_edges e ON e.repository_id = n.repository_id
+                            AND e.generation_id = n.generation_id
+                            AND e.target_node_id = n.node_id
+                        WHERE e.edge_tier <= ? AND e.edge_weight > 0
+                          AND e.source_node_id <> e.target_node_id
+                    ), degrees AS (
+                        SELECT node_id, COUNT(DISTINCT neighbor_id) AS endpoint_degree
+                        FROM degree_edges
+                        GROUP BY node_id
                     )
                     SELECT p.*, COALESCE(sd.endpoint_degree, 0) AS source_degree,
                         COALESCE(td.endpoint_degree, 0) AS target_degree,
@@ -2122,9 +2157,14 @@ public class CodeGraphStore {
                         ps.setString(2, gen);
                         ps.setInt(3, options.maxTier());
                         ps.setArray(4, arr);
-                        ps.setArray(5, arr);
-                        ps.setString(6, cursor);
-                        ps.setInt(7, options.maxTier());
+                        ps.setString(5, cursor);
+                        ps.setString(6, repo);
+                        ps.setString(7, gen);
+                        ps.setInt(8, options.maxTier());
+                        ps.setArray(9, arr);
+                        ps.setString(10, cursor);
+                        ps.setInt(11, options.maxTier());
+                        ps.setInt(12, options.maxTier());
                     },
                     (rs, rowNum) -> {
                         GraphEdgeRecord edge = mapEdgeRow(rs, rowNum);
@@ -2883,6 +2923,11 @@ public class CodeGraphStore {
             return 0.0;
         }
         double base = clampWeight(incident.edge().edgeWeight());
+        if (EvaluationScope.current() != null) {
+            var ablation = EvaluationScope.mechanisms();
+            if (ablation.excludedEdges().contains(incident.edge().edgeKind())) return 0.0;
+            if (base > 0 && !ablation.edgeConfidenceAndCallSiteCategoryEnabled()) base = 1.0;
+        }
         if (base <= 0.0) {
             return 0.0;
         }

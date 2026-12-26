@@ -275,32 +275,50 @@ public class ConsoleUI {
         printInfo(answerFormatter.format(response.getAnswer()));
 
         if (response.getGroupedSources() != null && !response.getGroupedSources().isEmpty()) {
-            if (response.getSuppliedChunkCount() != null && response.getRetrievedChunkCount() != null) {
-                printSection(String.format("Sources (%d chunks supplied / %d chunks retrieved)",
-                        response.getSuppliedChunkCount(), response.getRetrievedChunkCount()));
-            } else {
-                printSection("Sources");
+            java.util.List<com.shravan.astra.dto.response.GroupedSourceResponse> citedGroups = new java.util.ArrayList<>();
+            java.util.List<com.shravan.astra.dto.response.GroupedSourceResponse> uncitedGroups = new java.util.ArrayList<>();
+            for (com.shravan.astra.dto.response.GroupedSourceResponse group : response.getGroupedSources()) {
+                if (group.getCitationIndex() != null) {
+                    citedGroups.add(group);
+                } else {
+                    uncitedGroups.add(group);
+                }
             }
 
-            for (com.shravan.astra.dto.response.GroupedSourceResponse group : response.getGroupedSources()) {
-                String path = group.getFilePath();
-                String filename = path;
-                if (filename != null && !filename.isBlank()) {
-                    filename = filename.replace("\\", "/");
-                    int lastSlash = filename.lastIndexOf('/');
-                    if (lastSlash >= 0) {
-                        filename = filename.substring(lastSlash + 1);
-                    }
-                } else if (group.getClassName() != null && !group.getClassName().isBlank()) {
-                    filename = group.getClassName();
+            if (!citedGroups.isEmpty()) {
+                citedGroups.sort(java.util.Comparator.comparingInt(
+                        com.shravan.astra.dto.response.GroupedSourceResponse::getCitationIndex));
+                if (response.getSuppliedChunkCount() != null && response.getRetrievedChunkCount() != null) {
+                    printSection(String.format("Sources (%d cited / %d chunks supplied / %d chunks retrieved)",
+                            citedGroups.size(), response.getSuppliedChunkCount(), response.getRetrievedChunkCount()));
                 } else {
-                    filename = "Package Summary";
+                    printSection(String.format("Sources (%d cited)", citedGroups.size()));
                 }
 
-                if (group.getLineRanges() != null && !group.getLineRanges().isEmpty()) {
-                    printInfo(String.format("  • %s (lines %s)", filename, String.join(", ", group.getLineRanges())));
+                for (com.shravan.astra.dto.response.GroupedSourceResponse group : citedGroups) {
+                    printInfo(String.format("  [%d] %s", group.getCitationIndex(), formatGroupedSourceEntry(group)));
+                }
+
+                if (!uncitedGroups.isEmpty()) {
+                    int additionalChunks = 0;
+                    for (com.shravan.astra.dto.response.GroupedSourceResponse group : uncitedGroups) {
+                        additionalChunks += (group.getChunks() != null && !group.getChunks().isEmpty())
+                                ? group.getChunks().size()
+                                : 1;
+                    }
+                    printInfo(String.format("  (+%d additional context chunk%s supplied)",
+                            additionalChunks, additionalChunks == 1 ? "" : "s"));
+                }
+            } else {
+                if (response.getSuppliedChunkCount() != null && response.getRetrievedChunkCount() != null) {
+                    printSection(String.format("Sources (%d chunks supplied / %d chunks retrieved)",
+                            response.getSuppliedChunkCount(), response.getRetrievedChunkCount()));
                 } else {
-                    printInfo("  • " + filename);
+                    printSection("Sources (context supplied)");
+                }
+
+                for (com.shravan.astra.dto.response.GroupedSourceResponse group : response.getGroupedSources()) {
+                    printInfo("  • " + formatGroupedSourceEntry(group));
                 }
             }
         } else if (response.getSources() != null && !response.getSources().isEmpty()) {
@@ -308,26 +326,89 @@ public class ConsoleUI {
                 printSection(String.format("Sources (%d chunks supplied / %d chunks retrieved)",
                         response.getSuppliedChunkCount(), response.getRetrievedChunkCount()));
             } else {
-                printSection("Sources");
+                printSection("Sources (context supplied)");
             }
 
             for (com.shravan.astra.dto.response.ChunkResponse source : response.getSources()) {
-                String loc = source.getFilePath();
-                if (loc != null) {
-                    loc = loc.replace("\\", "/");
-                    int lastSlash = loc.lastIndexOf('/');
-                    if (lastSlash >= 0) {
-                        loc = loc.substring(lastSlash + 1);
-                    }
-                }
-                if (loc != null && source.getStartLine() > 0) {
-                    loc += ":" + source.getStartLine();
-                }
-                printInfo("  • " + (loc != null && !loc.isBlank() ? loc : "Package Summary"));
+                printInfo("  • " + formatFlatSourceEntry(source));
             }
         }
 
         System.out.println();
+    }
+
+    private String formatGroupedSourceEntry(com.shravan.astra.dto.response.GroupedSourceResponse group) {
+        String rawPath = group.getFilePath() != null ? group.getFilePath().trim().replace("\\", "/") : "";
+        while (rawPath.startsWith("./")) {
+            rawPath = rawPath.substring(2);
+        }
+        String className = group.getClassName() != null ? group.getClassName().trim() : "";
+        String packageName = group.getPackageName() != null ? group.getPackageName().trim() : "";
+        boolean isPackage = "PACKAGE".equalsIgnoreCase(group.getSourceType())
+                || (rawPath.isEmpty() && className.isEmpty());
+
+        if (isPackage) {
+            return packageName.isEmpty()
+                    ? "unknown package (package summary)"
+                    : packageName + " (package summary)";
+        }
+
+        String label = !rawPath.isEmpty() ? rawPath : className;
+        StringBuilder sb = new StringBuilder(label);
+        if (group.getLineRanges() != null && !group.getLineRanges().isEmpty()) {
+            sb.append(" (lines ").append(String.join(", ", group.getLineRanges())).append(")");
+        }
+        String symbols = formatSymbolSummary(group.getSymbols());
+        if (!symbols.isEmpty()) {
+            sb.append(" — ").append(symbols);
+        }
+        return sb.toString();
+    }
+
+    private String formatFlatSourceEntry(com.shravan.astra.dto.response.ChunkResponse source) {
+        String rawPath = source.getFilePath() != null ? source.getFilePath().trim().replace("\\", "/") : "";
+        while (rawPath.startsWith("./")) {
+            rawPath = rawPath.substring(2);
+        }
+        boolean isPackage = "PACKAGE".equalsIgnoreCase(source.getType()) || rawPath.isEmpty();
+        if (isPackage) {
+            String pkg = source.getPackageName() != null ? source.getPackageName().trim() : "";
+            if (pkg.isEmpty() && source.getElementName() != null) {
+                pkg = source.getElementName().trim();
+            }
+            return pkg.isEmpty()
+                    ? "unknown package (package summary)"
+                    : pkg + " (package summary)";
+        }
+        StringBuilder sb = new StringBuilder(rawPath);
+        if (source.getStartLine() > 0) {
+            sb.append(":").append(source.getStartLine());
+        }
+        String elem = source.getElementName() != null ? source.getElementName().trim() : "";
+        if (!elem.isEmpty()) {
+            sb.append(" — ").append(elem);
+        }
+        return sb.toString();
+    }
+
+    private String formatSymbolSummary(java.util.List<String> symbols) {
+        if (symbols == null || symbols.isEmpty()) {
+            return "";
+        }
+        java.util.List<String> clean = new java.util.ArrayList<>();
+        for (String sym : symbols) {
+            if (sym != null && !sym.isBlank() && !clean.contains(sym.trim())) {
+                clean.add(sym.trim());
+            }
+        }
+        if (clean.isEmpty()) {
+            return "";
+        }
+        final int maxSymbols = 3;
+        if (clean.size() <= maxSymbols) {
+            return String.join(", ", clean);
+        }
+        return String.join(", ", clean.subList(0, maxSymbols)) + ", +" + (clean.size() - maxSymbols) + " more";
     }
 
     /**

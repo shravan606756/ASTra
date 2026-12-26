@@ -111,7 +111,82 @@ class ConsoleUITest {
 
         String output = outContent.toString();
         assertTrue(output.contains("OrderService (lines 10-20)"), "Must fallback to class name when file path is blank");
-        assertTrue(output.contains("Package Summary"), "Must fallback to Package Summary when file path and class name are both absent");
+        assertTrue(output.contains("unknown package (package summary)"), "Must label missing package cleanly without Package Summary (lines 1-1)");
+        assertFalse(output.contains("Package Summary"));
+        assertFalse(output.contains("lines 1-1"));
+    }
+
+    @Test
+    @DisplayName("printChatResponse renders numbered cited file and package sources with full paths, symbols, and compact uncited count")
+    void testPrintChatResponse_citedFileAndPackageSources() {
+        GroupedSourceResponse citedFile = new GroupedSourceResponse();
+        citedFile.setSourceType("FILE");
+        citedFile.setFilePath("src/main/java/com/shravan/backup/BackupServiceImpl.java");
+        citedFile.setClassName("BackupServiceImpl");
+        citedFile.setLineRanges(List.of("42-78", "80-110"));
+        citedFile.setSymbols(List.of("createBackup", "restoreBackup", "verifyChecksum", "cleanup"));
+        citedFile.setCitationIndex(1);
+
+        GroupedSourceResponse citedPackage = new GroupedSourceResponse();
+        citedPackage.setSourceType("PACKAGE");
+        citedPackage.setPackageName("com.shravan.resilientdb_engine.backup.strategy");
+        citedPackage.setFilePath("");
+        citedPackage.setLineRanges(List.of());
+        citedPackage.setCitationIndex(2);
+
+        GroupedSourceResponse uncited = new GroupedSourceResponse();
+        uncited.setSourceType("FILE");
+        uncited.setFilePath("src/main/java/com/shravan/backup/Helper.java");
+        uncited.setChunks(List.of(
+                new ChunkResponse("CLASS", "repo-1", "com.shravan.backup", "Helper", "Helper", "", "src/main/java/com/shravan/backup/Helper.java", 1, 10, ""),
+                new ChunkResponse("METHOD", "repo-1", "com.shravan.backup", "Helper", "run", "", "src/main/java/com/shravan/backup/Helper.java", 12, 20, "")
+        ));
+
+        ChatResponse response = new ChatResponse("Explain backup", "Backups run here [1] using strategies [2].", List.of());
+        response.setGroupedSources(List.of(citedPackage, uncited, citedFile));
+        response.setSuppliedChunkCount(4);
+        response.setRetrievedChunkCount(10);
+
+        consoleUI.printChatResponse(response);
+
+        String output = outContent.toString();
+        int idx1 = output.indexOf("[1] src/main/java/com/shravan/backup/BackupServiceImpl.java (lines 42-78, 80-110) — createBackup, restoreBackup, verifyChecksum, +1 more");
+        int idx2 = output.indexOf("[2] com.shravan.resilientdb_engine.backup.strategy (package summary)");
+        assertTrue(idx1 >= 0, "Expected numbered repo-relative file entry with lines and capped symbols, got:\n" + output);
+        assertTrue(idx2 >= 0, "Expected numbered package entry without lines 1-1, got:\n" + output);
+        assertTrue(idx1 < idx2, "Cited sources must be ordered by citationIndex ascending");
+        assertTrue(output.contains("(+2 additional context chunks supplied)"), "Must summarize uncited chunks compactly");
+        assertFalse(output.contains("Helper.java"), "Uncited files must not be dumped individually when cited sources exist");
+        assertFalse(output.contains("Package Summary"));
+        assertFalse(output.contains("lines 1-1"));
+    }
+
+    @Test
+    @DisplayName("printChatResponse falls back to context-supplied header when no inline citations exist")
+    void testPrintChatResponse_noCitationsFallback() {
+        GroupedSourceResponse pkg = new GroupedSourceResponse();
+        pkg.setSourceType("PACKAGE");
+        pkg.setPackageName("com.example.core");
+        pkg.setFilePath("");
+        pkg.setLineRanges(List.of());
+
+        GroupedSourceResponse file = new GroupedSourceResponse();
+        file.setSourceType("FILE");
+        file.setFilePath("src/main/java/com/example/core/Engine.java");
+        file.setLineRanges(List.of("10-40"));
+        file.setSymbols(List.of("start"));
+
+        ChatResponse response = new ChatResponse("Query", "Answer without citations", List.of());
+        response.setGroupedSources(List.of(pkg, file));
+
+        consoleUI.printChatResponse(response);
+
+        String output = outContent.toString();
+        assertTrue(output.contains("Sources (context supplied)"));
+        assertTrue(output.contains("com.example.core (package summary)"));
+        assertTrue(output.contains("src/main/java/com/example/core/Engine.java (lines 10-40) — start"));
+        assertFalse(output.contains("Package Summary"));
+        assertFalse(output.contains("lines 1-1"));
     }
 
     @Test

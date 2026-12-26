@@ -670,4 +670,42 @@ class RepositoryManagementServiceTransactionTest {
         assertNull(unenriched.getGraphEdgeCount());
         verify(graphStore, never()).getActiveGeneration("unenriched");
     }
+
+    @Test
+    @DisplayName("getRepositoryStats gates stale state provenance on liveSparseGen and startup discovery returns empty Optional on real SQL failures")
+    void testGetRepositoryStatsGatesStaleStateProvenanceAndStartupLookupFailureReturnsEmpty() {
+        JdbcTemplate jdbcTemplate = mock(JdbcTemplate.class);
+        LuceneGenerationStore store = mock(LuceneGenerationStore.class);
+        RepositoryEnrichmentStateStore stateStore = mock(RepositoryEnrichmentStateStore.class);
+        RepositoryManagementServiceImpl service = new RepositoryManagementServiceImpl(
+                jdbcTemplate, mock(RepositoryConcurrencyManager.class), store, null, null, null, stateStore);
+
+        when(jdbcTemplate.query(eq("SELECT * FROM repository_statistics WHERE repository_id = ?"),
+                any(ResultSetExtractor.class), eq("repo-g2")))
+                .thenReturn(new RepositoryStatsDTO());
+        when(store.getCurrentGeneration("repo-g2")).thenReturn(Optional.of("gen-2"));
+        when(stateStore.getEffectiveStatus("repo-g2", "gen-2")).thenReturn(EnrichmentStatus.ABSENT);
+        when(stateStore.findByRepositoryId("repo-g2")).thenReturn(Optional.of(
+                new RepositoryEnrichmentState(
+                        "repo-g2", "gen-1", EnrichmentSourceType.GIT,
+                        "https://github.com/old/origin.git", "main", "11111111",
+                        null, EnrichmentStatus.READY, "cs-1", "gr-1",
+                        null, Instant.now(), Instant.now(), null, null)));
+        when(store.readActiveProvenance("repo-g2")).thenReturn(Optional.of(
+                new Stage1Provenance("gen-2", EnrichmentSourceType.LOCAL, "/tmp/new-origin", null, "22222222", null, 10, Instant.now())));
+
+        RepositoryStatsDTO stats = service.getRepositoryStats("repo-g2");
+        assertEquals("ABSENT", stats.getEnrichmentStatus());
+        assertEquals("/tmp/new-origin", stats.getSourceLocation());
+        assertEquals("LOCAL", stats.getSourceType());
+        assertEquals("22222222", stats.getCommitSha());
+
+        // Non-missing-table SQL error returns Optional.empty() so EnrichmentStartupRecovery falls back to scanning repos
+        JdbcTemplate failingJdbc = mock(JdbcTemplate.class);
+        when(failingJdbc.queryForList(anyString(), eq(String.class)))
+                .thenThrow(new org.springframework.jdbc.CannotGetJdbcConnectionException("transient connection failure"));
+        RepositoryManagementServiceImpl failingSvc = new RepositoryManagementServiceImpl(
+                failingJdbc, mock(RepositoryConcurrencyManager.class), store);
+        assertTrue(failingSvc.findRepositoriesWithPendingDensePromotionsIfComplete().isEmpty());
+    }
 }

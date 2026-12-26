@@ -53,6 +53,8 @@ public class ArchitectureContextBuilder {
     private final LuceneGenerationStore luceneGenerationStore;
     private final long unpinnedTtlNanos;
     private final LongSupplier nanoTimeSupplier;
+    private long globalStatsCacheVersion = 0L;
+    private final Map<String, Long> repoStatsInvalidationVersions = new HashMap<>();
     private final Map<StatsCacheKey, CachedChunkTypeCounts> chunkTypeStatsCache =
             Collections.synchronizedMap(new LinkedHashMap<>(16, 0.75f, true) {
                 @Override
@@ -386,11 +388,16 @@ public class ArchitectureContextBuilder {
      */
     public void invalidateChunkTypeStatsCache(String repositoryId) {
         if (repositoryId == null || repositoryId.isBlank()) {
-            chunkTypeStatsCache.clear();
+            synchronized (chunkTypeStatsCache) {
+                globalStatsCacheVersion++;
+                chunkTypeStatsCache.clear();
+            }
             return;
         }
         String normalized = repositoryId.trim();
         synchronized (chunkTypeStatsCache) {
+            repoStatsInvalidationVersions.merge(normalized, 1L, Long::sum);
+            repoStatsInvalidationVersions.merge(ALL_REPOS_KEY, 1L, Long::sum);
             chunkTypeStatsCache.keySet().removeIf(k -> k.repoKey().equals(normalized) || k.repoKey().equals(ALL_REPOS_KEY));
         }
     }
@@ -405,6 +412,8 @@ public class ArchitectureContextBuilder {
         StatsCacheKey key = new StatsCacheKey(repoKey, generationKey);
         long now = nanoTimeSupplier.getAsLong();
 
+        final long capturedGlobalVersion;
+        final long capturedRepoVersion;
         synchronized (chunkTypeStatsCache) {
             if (promotionPending) {
                 chunkTypeStatsCache.keySet().removeIf(k -> k.repoKey().equals(repoKey));
@@ -417,6 +426,8 @@ public class ArchitectureContextBuilder {
                     chunkTypeStatsCache.remove(key);
                 }
             }
+            capturedGlobalVersion = globalStatsCacheVersion;
+            capturedRepoVersion = repoStatsInvalidationVersions.getOrDefault(repoKey, 0L);
         }
 
         Map<String, Integer> queriedCounts = new LinkedHashMap<>();
@@ -453,12 +464,14 @@ public class ArchitectureContextBuilder {
 
         if (cacheable) {
             synchronized (chunkTypeStatsCache) {
-                // Re-check pending status defensively before writing cache entry so we never freeze
-                // pre-promotion counts under the new generation ID.
-                if (pinned) {
-                    chunkTypeStatsCache.keySet().removeIf(k -> k.repoKey().equals(repoKey) && !k.equals(key));
+                boolean invalidatedInFlight = globalStatsCacheVersion != capturedGlobalVersion
+                        || repoStatsInvalidationVersions.getOrDefault(repoKey, 0L) != capturedRepoVersion;
+                if (!invalidatedInFlight) {
+                    if (pinned) {
+                        chunkTypeStatsCache.keySet().removeIf(k -> k.repoKey().equals(repoKey) && !k.equals(key));
+                    }
+                    chunkTypeStatsCache.put(key, computed);
                 }
-                chunkTypeStatsCache.put(key, computed);
             }
         }
         return computed;

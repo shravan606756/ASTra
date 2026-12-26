@@ -277,6 +277,39 @@ class ArchitectureContextBuilderTest {
         verify(spyBuilder).invalidateChunkTypeStatsCache("repo-a");
     }
 
+    @Test
+    @DisplayName("In-flight count query invalidated mid-flight does not repopulate stale counts into cache")
+    void testInFlightInvalidationPreventsStaleCachePopulation() {
+        LuceneGenerationStore lucene = mock(LuceneGenerationStore.class);
+        when(lucene.getCurrentGeneration("repo-race")).thenReturn(Optional.of("gen-1"));
+        AtomicReference<ArchitectureContextBuilder> builderRef = new AtomicReference<>();
+        StatsCountingJdbcTemplate raceJdbc = new StatsCountingJdbcTemplate(Map.of("CLASS", 5, "METHOD", 10)) {
+            private boolean invalidateOnce = true;
+
+            @Override
+            public void query(String sql, Object[] args, RowCallbackHandler rch) {
+                super.query(sql, args, rch);
+                if (invalidateOnce && sql != null && sql.contains("GROUP BY metadata->>'type'")) {
+                    invalidateOnce = false;
+                    // Simulate invalidation happening after SQL query finishes before cache put
+                    builderRef.get().invalidateChunkTypeStatsCache("repo-race");
+                    typeCounts = Map.of("CLASS", 9, "METHOD", 25);
+                }
+            }
+        };
+        ArchitectureContextBuilder builder = new ArchitectureContextBuilder(
+                raceJdbc, lucene, TimeUnit.SECONDS.toNanos(30), () -> 1_000L);
+        builderRef.set(builder);
+
+        // First call returns the in-flight query result, but must NOT cache it because invalidation occurred mid-flight
+        assertEquals(10, builder.fetchRepositoryStatisticsSnapshot("repo-race").get("METHODs"));
+        assertEquals(1, raceJdbc.groupByCount.get());
+
+        // Second call must re-query and observe updated counts (25) rather than stale cached (10)
+        assertEquals(25, builder.fetchRepositoryStatisticsSnapshot("repo-race").get("METHODs"));
+        assertEquals(2, raceJdbc.groupByCount.get());
+    }
+
     private static class StatsCountingJdbcTemplate extends JdbcTemplate {
         final AtomicInteger groupByCount = new AtomicInteger();
         final AtomicInteger packageCountQueryCount = new AtomicInteger();

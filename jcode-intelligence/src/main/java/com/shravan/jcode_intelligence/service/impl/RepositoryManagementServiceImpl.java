@@ -24,6 +24,7 @@ import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
 
@@ -367,14 +368,18 @@ public class RepositoryManagementServiceImpl implements RepositoryManagementServ
                     }
                     if (stateOpt.isPresent()) {
                         var state = stateOpt.get();
-                        if (state.sourceLocation() != null && !state.sourceLocation().isBlank()) {
-                            dto.setSourceLocation(state.sourceLocation().trim());
-                        }
-                        if (state.sourceType() != null) {
-                            dto.setSourceType(state.sourceType().name());
-                        }
-                        if (state.commitSha() != null && !state.commitSha().isBlank()) {
-                            dto.setCommitSha(state.commitSha().trim());
+                        boolean stateMatchesLiveSparse = liveSparseGen == null
+                                || liveSparseGen.equals(state.sparseGenerationId());
+                        if (stateMatchesLiveSparse) {
+                            if (state.sourceLocation() != null && !state.sourceLocation().isBlank()) {
+                                dto.setSourceLocation(state.sourceLocation().trim());
+                            }
+                            if (state.sourceType() != null) {
+                                dto.setSourceType(state.sourceType().name());
+                            }
+                            if (state.commitSha() != null && !state.commitSha().isBlank()) {
+                                dto.setCommitSha(state.commitSha().trim());
+                            }
                         }
                         if (state.graphGenerationId() == null || state.graphGenerationId().isBlank()) {
                             blockedByMissingPublishedGraph = true;
@@ -561,37 +566,84 @@ public class RepositoryManagementServiceImpl implements RepositoryManagementServ
 
     @Override
     public Set<String> findRepositoriesWithPendingDensePromotions() {
+        return findRepositoriesWithPendingDensePromotionsInternal().repositories();
+    }
+
+    @Override
+    public Optional<Set<String>> findRepositoriesWithPendingDensePromotionsIfComplete() {
+        PendingPromotionDiscovery discovery = findRepositoriesWithPendingDensePromotionsInternal();
+        return discovery.complete() ? Optional.of(discovery.repositories()) : Optional.empty();
+    }
+
+    private record PendingPromotionDiscovery(Set<String> repositories, boolean complete) {
+    }
+
+    private PendingPromotionDiscovery findRepositoriesWithPendingDensePromotionsInternal() {
         if (jdbcTemplate == null) {
-            return Collections.emptySet();
+            return new PendingPromotionDiscovery(Collections.emptySet(), true);
         }
         Set<String> pending = new LinkedHashSet<>();
-        try {
-            List<String> markerRepos = jdbcTemplate.queryForList(
-                    "SELECT DISTINCT repository_id FROM repository_dense_promotion_pending WHERE repository_id IS NOT NULL",
-                    String.class);
-            for (String repoId : markerRepos) {
-                if (repoId != null && !repoId.isBlank()) {
-                    pending.add(repoId.trim());
+        boolean markerOk = queryPendingRepoColumn(
+                "SELECT DISTINCT repository_id FROM repository_dense_promotion_pending WHERE repository_id IS NOT NULL",
+                "repository_dense_promotion_pending",
+                pending);
+        boolean stagedOk = queryPendingRepoColumn(
+                "SELECT DISTINCT metadata->>'_stagedRepoId' FROM " + targetTableName
+                        + " WHERE (metadata->>'_stagedRepoId') IS NOT NULL",
+                targetTableName,
+                pending);
+        return new PendingPromotionDiscovery(pending, markerOk && stagedOk);
+    }
+
+    private boolean queryPendingRepoColumn(String sql, String sourceLabel, Set<String> out) {
+        for (int attempt = 1; attempt <= 2; attempt++) {
+            try {
+                List<String> rows = jdbcTemplate.queryForList(sql, String.class);
+                if (rows != null) {
+                    for (String repoId : rows) {
+                        if (repoId != null && !repoId.isBlank()) {
+                            out.add(repoId.trim());
+                        }
+                    }
+                }
+                return true;
+            } catch (Exception e) {
+                if (isMissingRelationError(e)) {
+                    log.debug("Skipping {} lookup during startup check (table not initialized): {}",
+                            sourceLabel, e.getMessage());
+                    return true;
+                }
+                if (attempt == 1) {
+                    log.debug("Retrying startup pending-promotion lookup on {} after error: {}",
+                            sourceLabel, e.getMessage());
+                } else {
+                    log.warn("Failed startup pending-promotion lookup on {}; falling back to per-repository scan: {}",
+                            sourceLabel, e.getMessage());
                 }
             }
-        } catch (Exception e) {
-            log.debug("Skipping repository_dense_promotion_pending lookup during startup check: {}", e.getMessage());
         }
-        try {
-            List<String> stagedRepos = jdbcTemplate.queryForList(
-                    "SELECT DISTINCT metadata->>'_stagedRepoId' FROM " + targetTableName
-                            + " WHERE (metadata->>'_stagedRepoId') IS NOT NULL",
-                    String.class);
-            for (String repoId : stagedRepos) {
-                if (repoId != null && !repoId.isBlank()) {
-                    pending.add(repoId.trim());
+        return false;
+    }
+
+    private static boolean isMissingRelationError(Throwable error) {
+        Throwable cur = error;
+        while (cur != null) {
+            if (cur instanceof java.sql.SQLException sqlEx
+                    && ("42P01".equals(sqlEx.getSQLState()) || "42S02".equals(sqlEx.getSQLState()))) {
+                return true;
+            }
+            String msg = cur.getMessage();
+            if (msg != null) {
+                String lower = msg.toLowerCase(java.util.Locale.ROOT);
+                if ((lower.contains("relation") && lower.contains("does not exist"))
+                        || lower.contains("no such table")
+                        || (lower.contains("table") && lower.contains("not found"))) {
+                    return true;
                 }
             }
-        } catch (Exception e) {
-            log.debug("Skipping staged vector lookup on '{}' during startup check: {}",
-                    targetTableName, e.getMessage());
+            cur = cur.getCause();
         }
-        return pending;
+        return false;
     }
 
     @Override

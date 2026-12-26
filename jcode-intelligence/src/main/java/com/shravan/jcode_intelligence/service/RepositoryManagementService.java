@@ -4,6 +4,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 
 /**
@@ -108,6 +109,15 @@ public interface RepositoryManagementService {
      */
     default Set<String> findRepositoriesWithPendingDensePromotions() {
         return Collections.emptySet();
+    }
+
+    /**
+     * Discovers repositories awaiting pending dense-vector promotion, returning {@link Optional#empty()}
+     * when discovery failed so callers fall back to a per-repository startup scan instead of
+     * treating failed lookups as an empty set.
+     */
+    default Optional<Set<String>> findRepositoriesWithPendingDensePromotionsIfComplete() {
+        return Optional.ofNullable(findRepositoriesWithPendingDensePromotions());
     }
 
     /**

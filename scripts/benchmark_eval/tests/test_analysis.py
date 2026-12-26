@@ -394,6 +394,84 @@ class Contract(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     aa.paired(runs, "A6,A9")
 
+    def test_structured_stderr_logging_and_log_levels_preserve_stdout_contract(self):
+        # 1. Default INFO logs structured lifecycle milestones to stderr while stdout stays clean
+        verify_info = self.run_cli("verify_manifests", "--verbose")
+        self.assertEqual(verify_info.returncode, 0, verify_info.stderr)
+        parsed = json.loads(verify_info.stdout)
+        self.assertEqual(len(parsed["verified"]), 1)
+        self.assertIn("INFO [verify_manifests]", verify_info.stderr)
+        self.assertIn("durationMs=", verify_info.stderr)
+
+        analyze_debug = self.run_cli("analyze_ablation", "--log-level", "DEBUG")
+        self.assertEqual(analyze_debug.returncode, 0, analyze_debug.stderr)
+        self.assertIn("Paired analysis:", analyze_debug.stdout)
+        self.assertIn("DEBUG [analyze_ablation]", analyze_debug.stderr)
+        self.assertIn("bootstrapIterations=10000", analyze_debug.stderr)
+
+        power_debug = self.run_cli("power_analysis", "--log-level", "debug")
+        self.assertEqual(power_debug.returncode, 0, power_debug.stderr)
+        self.assertIn("|Nominal|", power_debug.stdout)
+        self.assertIn("DEBUG [power_analysis]", power_debug.stderr)
+
+        # 2. --log-level ERROR suppresses INFO/DEBUG on stderr while computing identical output
+        for script in ("verify_manifests", "analyze_ablation", "power_analysis"):
+            with self.subTest(script=script):
+                err_run = self.run_cli(script, "--log-level", "ERROR")
+                self.assertEqual(err_run.returncode, 0, err_run.stderr)
+                self.assertEqual(err_run.stderr.strip(), "")
+
+        # 3. Invalid --log-level fails cleanly
+        bad_level = self.run_cli("verify_manifests", "--log-level", "TRACE")
+        self.assertNotEqual(bad_level.returncode, 0)
+
+    def test_format_json_outputs_required_schemas_and_preserves_markdown_default(self):
+        verify_json = self.run_cli("verify_manifests", "--format", "json")
+        self.assertEqual(verify_json.returncode, 0, verify_json.stderr)
+        v_obj = json.loads(verify_json.stdout)
+        self.assertEqual(v_obj["status"], "PASS")
+        self.assertGreaterEqual(v_obj["durationMs"], 0.0)
+        for key in ("manifests", "comparisons", "queryRows", "repository", "commit",
+                    "sparseGeneration", "callSiteGeneration", "graphGeneration",
+                    "datasetSha256", "verifiedArms", "errors"):
+            self.assertIn(key, v_obj)
+        self.assertEqual(v_obj["verifiedArms"], ["A6", "A9"])
+        self.assertEqual(v_obj["errors"], [])
+
+        analyze_json = self.run_cli("analyze_ablation", "--format", "json", "--nim", "0.02")
+        self.assertEqual(analyze_json.returncode, 0, analyze_json.stderr)
+        a_obj = json.loads(analyze_json.stdout)
+        for key in ("armA", "armB", "seed", "repos", "pairedQueries", "holmScope", "metrics", "resources"):
+            self.assertIn(key, a_obj)
+        self.assertEqual(a_obj["armA"], "A6")
+        self.assertEqual(a_obj["armB"], "A9")
+        self.assertEqual(a_obj["repos"], ["example"])
+        self.assertTrue(len(a_obj["metrics"]) > 0)
+        first_metric = a_obj["metrics"][0]
+        for key in ("metric", "n", "baseline", "candidate", "delta", "wins", "losses", "ties",
+                    "signFlipP", "holmP", "ciLow", "ciHigh", "niVerdict", "lowerIsBetter"):
+            self.assertIn(key, first_metric)
+        self.assertTrue(any(m["lowerIsBetter"] for m in a_obj["metrics"]))
+        self.assertTrue(len(a_obj["resources"]) == 2)
+        for key in ("repo", "arm", "p50Ms", "p95Ms", "heapMiB", "graphCacheMiB"):
+            self.assertIn(key, a_obj["resources"][0])
+        self.assertIn("INFO [analyze_ablation]", analyze_json.stderr)
+
+        power_json = self.run_cli("power_analysis", "--format", "json")
+        self.assertEqual(power_json.returncode, 0, power_json.stderr)
+        p_obj = json.loads(power_json.stdout)
+        for key in ("metric", "seed", "n", "meanDelta", "sampleSd", "targetPower", "tests"):
+            self.assertIn(key, p_obj)
+        self.assertEqual(len(p_obj["tests"]), 2)
+        for key in ("test", "alpha", "normalN", "pairedTN"):
+            self.assertIn(key, p_obj["tests"][0])
+
+        # Default markdown output matches explicit --format markdown
+        default_analyze = self.run_cli("analyze_ablation")
+        explicit_analyze = self.run_cli("analyze_ablation", "--format", "markdown")
+        self.assertEqual(default_analyze.stdout, explicit_analyze.stdout)
+        self.assertEqual(default_analyze.returncode, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

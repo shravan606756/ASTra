@@ -1,9 +1,15 @@
 """Paired pilot planning; no dependence on scipy or an installed JVM."""
 import argparse
 import json
+import logging
 import math
+import time
 from pathlib import Path
 from statistics import NormalDist, mean, stdev
+
+from eval_logging import configure_cli_logging, parse_log_level
+
+logger = logging.getLogger("power_analysis")
 
 
 def t_cdf(x, df):
@@ -84,6 +90,27 @@ def markdown(result):
     return "\n".join(lines)+"\n"
 
 
+def power_json_payload(result):
+    """Build the JSON sample-size summary consumed by the interactive CLI renderer."""
+    return dict(
+        metric=result["metric"],
+        seed=result["seed"],
+        n=result.get("n"),
+        meanDelta=result["meanDifference"],
+        sampleSd=result["sampleSD"],
+        targetPower=result["power"],
+        tests=[
+            dict(
+                test=row["test"],
+                alpha=row["alpha"],
+                normalN=row["normal"],
+                pairedTN=row["pairedT"],
+            )
+            for row in result["rows"]
+        ],
+    )
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("run", nargs="?")
@@ -95,7 +122,15 @@ def main(argv=None):
     p.add_argument("--arms", default="A6,A9")
     p.add_argument("--comparison", type=int, default=0)
     p.add_argument("--output", type=Path, help="Write one .md or .json report instead of printing the table")
+    p.add_argument("--format", choices=("markdown", "json"), default="markdown",
+                   help="Stdout output format when --output is not set (default: markdown)")
+    p.add_argument("--log-level", default="INFO", type=parse_log_level,
+                   help="Logging verbosity on stderr (DEBUG, INFO, WARNING, ERROR)")
     a = p.parse_args(argv)
+    configure_cli_logging(a.log_level)
+    started = time.perf_counter()
+    logger.info("power_analysis started run=%s arms=%s comparison=%d metric=%s alpha=0.05 targetPower=0.80 m=%d delta=%s sd=%s",
+                a.run or "-", a.arms, a.comparison, a.metric, a.m, a.delta, a.sd)
     try:
         if a.run:
             import sys
@@ -107,14 +142,25 @@ def main(argv=None):
             if len(values) < 2 or a.sd is not None or a.delta is not None:
                 p.error("Provide a pilot with two or more paired queries, or supply --delta and --sd")
             a.delta, a.sd = mean(values), stdev(values)
+            logger.info("Pilot sample stats metric=%s n=%d meanDelta=%.6g sampleSd=%.6g",
+                        a.metric, len(values), a.delta, a.sd)
         if a.delta is None or a.sd is None:
             p.error("Specify --delta and --sd or an export directory")
+        logger.debug("Computing power table delta=%.6g sd=%.6g m=%d seed=%d", a.delta, a.sd, a.m, a.seed)
         result = power_table(a.delta, a.sd, a.m, a.seed)
         result.update(metric=a.metric, arms=a.arms, pilot=a.run)
         if a.run:
             result.update(n=len(values), provenance=dataset["provenance"])
+        nominal, holm_row = result["rows"][0], result["rows"][1]
+        logger.info("Power sample sizes nominalNormal=%s nominalPairedT=%s holmNormal=%s holmPairedT=%s",
+                    nominal["normal"], nominal["pairedT"], holm_row["normal"], holm_row["pairedT"])
         if a.output is None:
-            print(markdown(result), end="")
+            if a.format == "json":
+                print(json.dumps(power_json_payload(result), sort_keys=True, allow_nan=False))
+            else:
+                print(markdown(result), end="")
+            elapsed_ms = (time.perf_counter() - started) * 1000.0
+            logger.info("power_analysis completed mode=%s durationMs=%.1f", a.format, elapsed_ms)
             return
         suffix = a.output.suffix.lower()
         if suffix not in (".md", ".json") or a.output.is_dir():
@@ -123,8 +169,16 @@ def main(argv=None):
                    json.dumps(result, indent=2, allow_nan=False, sort_keys=True) + "\n")
         a.output.parent.mkdir(parents=True, exist_ok=True)
         a.output.write_text(content, encoding="utf8")
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        logger.info("power_analysis completed mode=file output=%s durationMs=%.1f", a.output, elapsed_ms)
     except (ValueError, KeyError, OSError, IndexError, TypeError) as exc:
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        logger.error("power_analysis failed durationMs=%.1f error=%s", elapsed_ms, exc)
         p.error(str(exc))
+    except Exception:
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        logger.exception("Unexpected error in power_analysis durationMs=%.1f", elapsed_ms)
+        raise SystemExit(1) from None
 
 
 if __name__ == "__main__":

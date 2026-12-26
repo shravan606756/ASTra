@@ -2,10 +2,16 @@
 import argparse
 import hashlib
 import json
+import logging
 import math
 import re
+import time
 from collections import Counter, defaultdict
 from pathlib import Path
+
+from eval_logging import configure_cli_logging, parse_log_level
+
+logger = logging.getLogger("verify_manifests")
 
 CUTOFFS = ("3", "5", "10", "20", "25", "50")
 FIELDS = ("hitRate", "recall", "precision", "reciprocalRank", "ndcg", "averagePrecision",
@@ -419,6 +425,48 @@ def summary(runs):
     return "\n".join(lines)
 
 
+def verification_json_payload(runs, elapsed_ms, errors=None):
+    """Build the compact machine-readable JSON summary for CLI manifest verification output."""
+    errors = list(errors or [])
+    if not runs:
+        return dict(
+            status="FAIL" if errors else "PASS",
+            durationMs=round(elapsed_ms, 1),
+            manifests=0,
+            comparisons=0,
+            queryRows=0,
+            repository=None,
+            commit=None,
+            sparseGeneration=None,
+            callSiteGeneration=None,
+            graphGeneration=None,
+            datasetSha256=None,
+            verifiedArms=[],
+            errors=errors,
+        )
+    comparisons_count = sum(len(reports) for _, reports in runs)
+    query_rows_count = sum(len(rows) for _, reports in runs for _, arms in reports for rows in arms.values())
+    repos = list(dict.fromkeys(m["before"]["repositoryId"] for m, _ in runs))
+    first_manifest = runs[0][0]
+    first_pin = first_manifest["before"]
+    verified_arms = sorted({name for _, reports in runs for _, arms in reports for name in arms})
+    return dict(
+        status="PASS" if not errors else "FAIL",
+        durationMs=round(elapsed_ms, 1),
+        manifests=len(runs),
+        comparisons=comparisons_count,
+        queryRows=query_rows_count,
+        repository=repos[0] if len(repos) == 1 else ", ".join(repos),
+        commit=first_pin.get("commitSha"),
+        sparseGeneration=first_pin.get("sparseGenerationId"),
+        callSiteGeneration=first_pin.get("callSitesGenerationId"),
+        graphGeneration=first_pin.get("graphGenerationId"),
+        datasetSha256=first_manifest.get("datasetSha256"),
+        verifiedArms=verified_arms,
+        errors=errors,
+    )
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("runs", nargs="+")
@@ -426,11 +474,33 @@ def main(argv=None):
     parser.add_argument("--multi-repo", action="store_true")
     parser.add_argument("--verbose", action="store_true", help="Print the full verification JSON")
     parser.add_argument("--output", type=Path, help="Write full JSON to this file")
+    parser.add_argument("--format", choices=("markdown", "json"), default="markdown",
+                        help="Stdout output format (default: markdown)")
+    parser.add_argument("--log-level", default="INFO", type=parse_log_level,
+                        help="Logging verbosity on stderr (DEBUG, INFO, WARNING, ERROR)")
     args = parser.parse_args(argv)
+    configure_cli_logging(args.log_level)
+    started = time.perf_counter()
+    logger.info("verify_manifests started dirs=%d multiRepo=%s paths=%s",
+                len(args.runs), args.multi_repo, ", ".join(args.runs))
     try:
         runs = verify(args.runs, args.multi_repo)
+        comparisons_count = sum(len(reports) for _, reports in runs)
+        query_rows_count = sum(len(rows) for _, reports in runs for _, arms in reports for rows in arms.values())
+        for manifest, reports in runs:
+            pin = manifest.get("before", {})
+            logger.debug("Verified run repo=%s commit=%s suite=%s comparisons=%d",
+                         pin.get("repositoryId"), pin.get("commitSha"),
+                         manifest.get("suiteName"), len(reports))
+        logger.info("Verified manifests=%d comparisons=%d queryRows=%d status=PASS",
+                    len(runs), comparisons_count, query_rows_count)
         if not args.verbose and not args.output:
-            print(summary(runs))
+            elapsed_ms = (time.perf_counter() - started) * 1000.0
+            if args.format == "json":
+                print(json.dumps(verification_json_payload(runs, elapsed_ms), sort_keys=True, allow_nan=False))
+            else:
+                print(summary(runs))
+            logger.info("verify_manifests completed status=PASS durationMs=%.1f", elapsed_ms)
             return
         payload = dict(seed=args.seed, verified=[dict(repository=m["before"], comparisons=len(reports),
                        observationMeans=[{name: observation_means(rows)
@@ -440,10 +510,24 @@ def main(argv=None):
         if args.output:
             args.output.parent.mkdir(parents=True, exist_ok=True)
             args.output.write_text(content + "\n", encoding="utf-8")
-        if args.verbose:
+            logger.debug("Wrote verification JSON output=%s", args.output)
+        if args.verbose and args.format == "markdown":
             print(content)
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        if args.format == "json":
+            print(json.dumps(verification_json_payload(runs, elapsed_ms), sort_keys=True, allow_nan=False))
+        logger.info("verify_manifests completed status=PASS durationMs=%.1f", elapsed_ms)
     except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError) as exc:
-        print(f"Verification: FAIL ({', '.join(args.runs)}) - {exc}")
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        logger.warning("verify_manifests failed status=FAIL durationMs=%.1f error=%s", elapsed_ms, exc)
+        if args.format == "json":
+            print(json.dumps(verification_json_payload(None, elapsed_ms, [str(exc)]), sort_keys=True, allow_nan=False))
+        else:
+            print(f"Verification: FAIL ({', '.join(args.runs)}) - {exc}")
+        raise SystemExit(1) from None
+    except Exception:
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        logger.exception("Unexpected error in verify_manifests durationMs=%.1f", elapsed_ms)
         raise SystemExit(1) from None
 
 

@@ -5,15 +5,20 @@ import sys
 sys.dont_write_bytecode = True
 import argparse
 import json
+import logging
 import math
 import random
 import statistics as st
+import time
 from collections import Counter, defaultdict
 from functools import lru_cache
 from pathlib import Path
 
+from eval_logging import configure_cli_logging, parse_log_level
 from verify_manifests import (COSTS, STAGES, query_metrics, compatible,
                               evidence, nearest, number, read_json, require, verify)
+
+logger = logging.getLogger("analyze_ablation")
 
 
 def flip(d, seed, right=False):
@@ -381,6 +386,84 @@ def terminal(result, displayed):
                   f"| graph cache {mib('estimatedGraphCacheBytes')} MiB")
 
 
+def is_lower_is_better_metric(name):
+    """Return True when lower numeric values represent better performance or lower cost."""
+    return (name.startswith("ms.") or name in COSTS
+            or name in ("fusionRerankLossCount", "queryLatencyMs",
+                        "candidateToRankingLoss.count", "graphToRankingLoss.count"))
+
+
+def terminal_json_payload(result, displayed):
+    """Build the structured JSON summary of paired metrics and resource usage for CLI rendering."""
+    baseline, candidate = [part.strip() for part in result["settings"]["arms"].split(",")]
+    repos = list(result["provenance"].keys())
+    paired_queries = next(iter(result["metrics"].values()))["micro"]["n"] if displayed else 0
+    holm_scope = ", ".join(result["families"]) or "displayed"
+    metrics_rows = []
+    for name in displayed:
+        row = result["metrics"][name]["micro"]
+        adjusted = row.get("holm", {})
+        if not adjusted:
+            holm_p = None
+        elif len(adjusted) == 1:
+            holm_p = next(iter(adjusted.values()))
+        else:
+            holm_p = min(adjusted.values())
+        lo, hi = row["ci"]
+        metrics_rows.append(dict(
+            metric=name,
+            n=row["n"],
+            baseline=row["A"],
+            candidate=row["B"],
+            delta=row["mean"],
+            wins=row["wins"],
+            losses=row["losses"],
+            ties=row["ties"],
+            signFlipP=row["p"],
+            holmP=holm_p,
+            ciLow=lo,
+            ciHigh=hi,
+            niVerdict=row.get("verdict"),
+            lowerIsBetter=is_lower_is_better_metric(name),
+        ))
+    resources = []
+    for repo, arms in result["costs"].items():
+        prov = result["provenance"].get(repo, {})
+        mode_a = (prov.get("optionsA") or {}).get("scoringMode")
+        mode_b = (prov.get("optionsB") or {}).get("scoringMode")
+        for arm_key, label, mode in (("A", baseline, mode_a), ("B", candidate, mode_b)):
+            costs = arms[arm_key]
+            latency = costs.get("ms.endToEnd") or costs.get("queryLatencyMs")
+            p50_ms = latency["nearestRank"]["p50"] if latency else None
+            p95_ms = latency["nearestRank"]["p95"] if latency else None
+            heap_mib = (costs["sampledPeakHeapBytes"]["peak"] / 2**20) if "sampledPeakHeapBytes" in costs else None
+            cache_mib = (costs["estimatedGraphCacheBytes"]["peak"] / 2**20) if "estimatedGraphCacheBytes" in costs else None
+            display_arm = f"{label} ({mode})" if (baseline == candidate and mode and mode_a != mode_b) else label
+            resources.append(dict(
+                repo=repo,
+                arm=display_arm,
+                p50Ms=p50_ms,
+                p95Ms=p95_ms,
+                heapMiB=heap_mib,
+                graphCacheMiB=cache_mib,
+            ))
+    first_prov = next(iter(result["provenance"].values()), {})
+    mode_a = (first_prov.get("optionsA") or {}).get("scoringMode")
+    mode_b = (first_prov.get("optionsB") or {}).get("scoringMode")
+    scoring_label = mode_a if mode_a == mode_b else f"{mode_a}->{mode_b}"
+    return dict(
+        armA=f"{baseline} ({mode_a})" if (baseline == candidate and mode_a and mode_a != mode_b) else baseline,
+        armB=f"{candidate} ({mode_b})" if (baseline == candidate and mode_b and mode_a != mode_b) else candidate,
+        seed=result["seed"],
+        repos=repos,
+        pairedQueries=paired_queries,
+        holmScope=holm_scope,
+        scoringMode=scoring_label,
+        metrics=metrics_rows,
+        resources=resources,
+    )
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("runs",nargs="+")
@@ -397,7 +480,15 @@ def main(argv=None):
     selection.add_argument("--all-metrics", action="store_true", help="Show every paired metric in the terminal")
     parser.add_argument("--localization",help="Comma-separated metrics for NI only")
     parser.add_argument("--output", type=Path, help="Write analysis.json and analysis.md instead of a terminal table")
+    parser.add_argument("--format", choices=("markdown", "json"), default="markdown",
+                        help="Stdout output format when --output is not set (default: markdown)")
+    parser.add_argument("--log-level", default="INFO", type=parse_log_level,
+                        help="Logging verbosity on stderr (DEBUG, INFO, WARNING, ERROR)")
     args=parser.parse_args(argv)
+    configure_cli_logging(args.log_level)
+    started = time.perf_counter()
+    logger.info("analyze_ablation started dirs=%s arms=%s comparisonA=%d comparisonB=%s",
+                ", ".join(args.runs), args.arms, args.comparison, args.comparison_b)
     try:
         families=read_json(args.families.read_bytes()) if args.families else {}
         for item in args.family:
@@ -406,6 +497,9 @@ def main(argv=None):
             families[name]=values.split(",")
         exports=verify(args.runs,True)
         data=paired(exports,args.arms,args.comparison,args.comparison_b)
+        paired_queries = len(next(iter(data["pairs"].values()))) if data["pairs"] else 0
+        logger.info("Paired dataset ready repos=%s pairedQueries=%d availableMetrics=%d bootstrapIterations=10000",
+                    ",".join(data["provenance"].keys()), paired_queries, len(data["pairs"]))
         selected = args.metrics.split(",") if args.metrics else None
         localization = args.localization.split(",") if args.localization else None
         if selected is None:
@@ -421,14 +515,39 @@ def main(argv=None):
                             and k not in ("fusionRerankLossCount", "queryLatencyMs")]
         result = analyze(data, args.seed, families, args.nim, args.tol, tested, localization)
         result["settings"] = vars(args)
+        for metric_name in selected[:4]:
+            micro = result["metrics"][metric_name]["micro"]
+            logger.info("Headline metric=%s n=%d baseline=%.5g candidate=%.5g delta=%+.4g p=%.4g verdict=%s",
+                        metric_name, micro["n"], micro["A"], micro["B"], micro["mean"], micro["p"],
+                        micro.get("verdict", "-"))
+        for metric_name in selected:
+            micro = result["metrics"][metric_name]["micro"]
+            logger.debug("Metric detail=%s n=%d ci=[%.4g,%.4g] wlt=%d/%d/%d",
+                         metric_name, micro["n"], micro["ci"][0], micro["ci"][1],
+                         micro["wins"], micro["losses"], micro["ties"])
         if args.output is None:
-            terminal(result, selected)
+            if args.format == "json":
+                print(json.dumps(terminal_json_payload(result, selected), sort_keys=True, allow_nan=False))
+            else:
+                terminal(result, selected)
+            elapsed_ms = (time.perf_counter() - started) * 1000.0
+            logger.info("analyze_ablation completed mode=%s displayedMetrics=%d durationMs=%.1f",
+                        args.format, len(selected), elapsed_ms)
             return
         args.output.mkdir(parents=True,exist_ok=True)
         (args.output/"analysis.json").write_text(json.dumps(result,indent=2,sort_keys=True,default=str,allow_nan=False)+"\n",encoding="utf8")
         (args.output/"analysis.md").write_text(markdown(result, selected),encoding="utf8")
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        logger.info("analyze_ablation completed mode=file outputDir=%s displayedMetrics=%d durationMs=%.1f",
+                    args.output, len(selected), elapsed_ms)
     except (OSError,KeyError,ValueError,IndexError,TypeError,AttributeError) as exc:
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        logger.error("analyze_ablation failed durationMs=%.1f error=%s", elapsed_ms, exc)
         parser.error(str(exc))
+    except Exception:
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        logger.exception("Unexpected error in analyze_ablation durationMs=%.1f", elapsed_ms)
+        raise SystemExit(1) from None
 
 
 if __name__=="__main__":

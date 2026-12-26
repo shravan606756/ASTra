@@ -1,16 +1,20 @@
 package com.shravan.astra.dto.request;
 
+import io.swagger.v3.oas.annotations.media.Schema;
+
 @ValidChatRequestTarget
 public class ChatRequest {
 
     private String query;
 
+    @Schema(description = "Number of results. Defaults to 5.", example = "5")
     private Integer topK;
 
     private String repositoryId;
 
     private ChatMode mode;
 
+    @Schema(description = "Symbol to look up in calls mode.", example = "parse")
     private String callTarget;
 
     private Boolean includeExplanation;
@@ -44,6 +48,7 @@ public class ChatRequest {
         return topK != null ? topK : 5;
     }
 
+    @Schema(accessMode = Schema.AccessMode.READ_ONLY)
     public Integer getRawTopK() {
         return topK;
     }

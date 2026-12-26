@@ -1,5 +1,11 @@
 package com.shravan.astra.controller;
 
+import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.tags.Tag;
+import io.swagger.v3.oas.annotations.responses.ApiResponse;
+import io.swagger.v3.oas.annotations.responses.ApiResponses;
+import io.swagger.v3.oas.annotations.media.Content;
+import io.swagger.v3.oas.annotations.media.Schema;
 import com.shravan.astra.dto.request.IndexRequest;
 import com.shravan.astra.dto.response.IndexResponse;
 import com.shravan.astra.service.IndexingService;
@@ -16,6 +22,7 @@ import java.io.IOException;
  * REST controller exposing endpoints for indexing Java codebases from local filesystem paths
  * or remote Git repositories.
  */
+@Tag(name = "Indexing", description = "Build searchable code indexes.")
 @RestController
 @RequestMapping("/api/v1/index")
 public class IndexController {
@@ -33,6 +40,16 @@ public class IndexController {
      * @return response indicating success or bad request
      * @throws IOException if reading local files fails
      */
+    @Operation(summary = "Index local sources", description = "Read projectPath on the server.")
+    @ApiResponses({
+            @ApiResponse(responseCode = "200", description = "OK", useReturnTypeSchema = true),
+            @ApiResponse(responseCode = "400", description = "Missing source or invalid repository identifier",
+                    content = @Content(schema = @Schema(anyOf = {IndexResponse.class, java.util.Map.class}))),
+            @ApiResponse(responseCode = "409", description = "Conflicting repository state",
+                    content = @Content(schema = @Schema(type = "object"))),
+            @ApiResponse(responseCode = "500", description = "Internal server error",
+                    content = @Content(schema = @Schema(type = "object")))
+    })
     @PostMapping("/local")
     public ResponseEntity<IndexResponse> indexLocal(@RequestBody IndexRequest request) throws IOException {
         if (request.getProjectPath() == null || request.getProjectPath().isBlank()) {
@@ -77,6 +94,16 @@ public class IndexController {
      * @return response indicating success or bad request
      * @throws IOException if repository cloning or file processing fails
      */
+    @Operation(summary = "Index a Git repository", description = "Clone gitUrl and index the requested branch.")
+    @ApiResponses({
+            @ApiResponse(responseCode = "200", description = "OK", useReturnTypeSchema = true),
+            @ApiResponse(responseCode = "400", description = "Missing source or invalid repository identifier",
+                    content = @Content(schema = @Schema(anyOf = {IndexResponse.class, java.util.Map.class}))),
+            @ApiResponse(responseCode = "409", description = "Conflicting repository state",
+                    content = @Content(schema = @Schema(type = "object"))),
+            @ApiResponse(responseCode = "500", description = "Internal server error",
+                    content = @Content(schema = @Schema(type = "object")))
+    })
     @PostMapping("/git")
     public ResponseEntity<IndexResponse> indexGit(@RequestBody IndexRequest request) throws IOException {
         if (request.getGitUrl() == null || request.getGitUrl().isBlank()) {
@@ -121,6 +148,16 @@ public class IndexController {
      * @return response indicating success or bad request
      * @throws IOException if indexing operations fail
      */
+    @Operation(summary = "Index a codebase", description = "Use gitUrl when supplied, otherwise use projectPath.")
+    @ApiResponses({
+            @ApiResponse(responseCode = "200", description = "OK", useReturnTypeSchema = true),
+            @ApiResponse(responseCode = "400", description = "Missing source or invalid repository identifier",
+                    content = @Content(schema = @Schema(anyOf = {IndexResponse.class, java.util.Map.class}))),
+            @ApiResponse(responseCode = "409", description = "Conflicting repository state",
+                    content = @Content(schema = @Schema(type = "object"))),
+            @ApiResponse(responseCode = "500", description = "Internal server error",
+                    content = @Content(schema = @Schema(type = "object")))
+    })
     @PostMapping
     public ResponseEntity<IndexResponse> indexUnified(@RequestBody IndexRequest request) throws IOException {
         if (request.getGitUrl() != null && !request.getGitUrl().isBlank()) {

@@ -1,5 +1,7 @@
 package com.shravan.astra.dto.request;
 
+import io.swagger.v3.oas.annotations.media.Schema;
+
 /**
  * Data Transfer Object representing an indexing request for local projects or remote Git repositories.
  */
@@ -8,6 +10,7 @@ public class IndexRequest {
     /**
      * Absolute or relative path to a local directory containing Java source files.
      */
+    @Schema(description = "Source directory on the server.", example = "/projects/demo")
     private String projectPath;
 
     /**
@@ -30,6 +33,7 @@ public class IndexRequest {
      * Opt-in flag to run Stage 2 structural enrichment (call sites and code graph)
      * immediately after Stage 1 completes. Defaults to {@code false}.
      */
+    @Schema(description = "Request graph enrichment after indexing.", example = "false")
     private boolean includeGraph = false;
 
     /**

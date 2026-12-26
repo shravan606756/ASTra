@@ -1,5 +1,7 @@
 package com.shravan.astra.dto.request;
 
+import io.swagger.v3.oas.annotations.media.Schema;
+
 import com.fasterxml.jackson.annotation.JsonAlias;
 import jakarta.validation.constraints.Positive;
 import java.util.ArrayList;
@@ -31,12 +33,14 @@ public class BenchmarkRequest {
     private String repositoryName;
     private String repositoryId;
 
+    @Schema(description = "Base64-encoded benchmark suite JSON.", example = "e30=")
     private String suiteBase64;
 
     public String getSuiteBase64() { return suiteBase64; }
     public void setSuiteBase64(String suiteBase64) { this.suiteBase64 = suiteBase64; }
 
     @JsonAlias({"suite", "dataset"})
+    @Schema(description = "Built-in suite name.", example = "javaparser-graph-rag")
     private String suiteName = "javaparser-graph-rag";
 
     private List<String> questions = new ArrayList<>();
@@ -118,6 +122,7 @@ public class BenchmarkRequest {
      * Resolves the target repository identifier preferring repositoryName over
      * repositoryId.
      */
+    @Schema(accessMode = Schema.AccessMode.READ_ONLY)
     public String getResolvedRepositoryName() {
         if (repositoryName != null && !repositoryName.isBlank()) {
             return repositoryName.trim();
@@ -132,6 +137,7 @@ public class BenchmarkRequest {
      * Checks whether this request is for custom question evaluation rather than a
      * predefined suite.
      */
+    @Schema(accessMode = Schema.AccessMode.READ_ONLY)
     public boolean isCustomQuestionMode() {
         return (questions != null && !questions.isEmpty())
                 || (customQuestions != null && !customQuestions.isEmpty());

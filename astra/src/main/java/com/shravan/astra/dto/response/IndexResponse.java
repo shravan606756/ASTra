@@ -1,5 +1,7 @@
 package com.shravan.astra.dto.response;
 
+import io.swagger.v3.oas.annotations.media.Schema;
+
 /**
  * Response payload returned by repository indexing endpoints carrying Stage 1 chunk counts
  * and optional inline Stage 2 structural enrichment outcomes.
@@ -10,6 +12,7 @@ public class IndexResponse {
     private String message;
     private int indexedChunksCount;
     private String repositoryId;
+    @Schema(description = "Outcome of the graph step, separate from indexing.", example = "SKIPPED")
     private String enrichmentStatus;
     private String enrichmentMessage;
 

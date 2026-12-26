@@ -472,6 +472,85 @@ class Contract(unittest.TestCase):
         self.assertEqual(default_analyze.stdout, explicit_analyze.stdout)
         self.assertEqual(default_analyze.returncode, 0)
 
+    def test_verify_reconstructs_nonzero_fallbacks_and_rejects_mismatches(self):
+        m, r = fixture()
+        obs0 = r["armResults"][0]["queryResults"][0]["observation"]
+        obs0["degradedDenseFallback"] = True
+        obs0["rerankerFallback"] = True
+        fails = r["armResults"][0]["failuresAndFallbacks"]
+        fails["degradedDenseFallbacks"] = 1
+        fails["rerankerFallbacks"] = 1
+        save(self.root, m, r)
+        runs = vm.verify([self.root])
+        self.assertEqual(len(runs), 1)
+
+        # Mismatched count (aggregate says 2 while only 1 query flagged) must fail verification
+        fails["degradedDenseFallbacks"] = 2
+        save(self.root, m, r)
+        with self.assertRaises(ValueError):
+            vm.verify([self.root])
+
+    def test_multi_family_holm_failed_latency_and_multi_repo_verify_json(self):
+        # 1. Multi-family Holm preserves holmByFamily without collapsing holmP to min()
+        multi_fam = self.run_cli("analyze_ablation", "--format", "json",
+                                 "--metrics", "answerReciprocalRank@10",
+                                 "--family", "f1=answerReciprocalRank@10,mrr",
+                                 "--family", "f2=answerReciprocalRank@10")
+        self.assertEqual(multi_fam.returncode, 0, multi_fam.stderr)
+        multi_obj = json.loads(multi_fam.stdout)
+        row = multi_obj["metrics"][0]
+        self.assertIsNone(row["holmP"])
+        self.assertEqual(set(row["holmByFamily"].keys()), {"f1", "f2"})
+
+        # 2. Failed query latency (77 ms) is included alongside success latency (10 ms) in resource percentiles
+        m, r = fixture()
+        for arm_res in r["armResults"]:
+            arm_res["queryResults"][1]["status"] = "FAILED"
+            arm_res["queryResults"][1]["operationalMetrics"]["totalLatencyMs"] = 77 if arm_res["arm"] == "A6" else 88
+            arm_res["failuresAndFallbacks"]["failedQueries"] = 1
+            rec = vm.reconstruct(arm_res["queryResults"], r["invariants"])
+            arm_res["stageLatencyMs"] = rec["stageLatencyMs"]
+            arm_res["memoryHighWater"] = rec["memoryHighWater"]
+            for key, val in rec["metrics"].items():
+                if key in arm_res["metrics"]:
+                    arm_res["metrics"][key] = val
+        fail_dir = self.root / "with-failure"
+        save(fail_dir, m, r)
+        lat_run = subprocess.run(
+            [sys.executable, "-B", str(ROOT / "analyze_ablation.py"), str(fail_dir),
+             "--seed", "7", "--format", "json"],
+            capture_output=True, text=True)
+        self.assertEqual(lat_run.returncode, 0, lat_run.stderr)
+        lat_obj = json.loads(lat_run.stdout)
+        res_a6 = next(x for x in lat_obj["resources"] if x["arm"] == "A6")
+        self.assertEqual(res_a6["p95Ms"], 77.0)
+
+        # 3. Multi-repo verify --format json clears single-repo fields and populates manifestDetails
+        m2, r2 = fixture()
+        for obj in (m2["before"], m2["after"], m2["comparisons"][0]["invariants"], m2["request"], r2["invariants"]):
+            obj["repositoryId"] = "second"
+        r2["repositoryId"] = "second"
+        m2["before"]["commitSha"] = "b" * 40
+        m2["after"]["commitSha"] = "b" * 40
+        m2["comparisons"][0]["invariants"]["sourceRevision"] = "b" * 40
+        for arm_res in r2["armResults"]:
+            arm_res["pinnedMetadata"]["sourceRevision"] = "b" * 40
+        m2["datasetSha256"] = "f" * 64
+        dir2 = self.root / "repo2"
+        save(dir2, m2, r2)
+        multi_verify = subprocess.run(
+            [sys.executable, "-B", str(ROOT / "verify_manifests.py"), str(self.root), str(dir2),
+             "--seed", "7", "--multi-repo", "--format", "json"],
+            capture_output=True, text=True)
+        self.assertEqual(multi_verify.returncode, 0, multi_verify.stderr)
+        mv = json.loads(multi_verify.stdout)
+        self.assertEqual(mv["repository"], "example, second")
+        self.assertIsNone(mv["commit"])
+        self.assertIsNone(mv["datasetSha256"])
+        self.assertEqual(len(mv["manifestDetails"]), 2)
+        self.assertEqual([d["repository"] for d in mv["manifestDetails"]], ["example", "second"])
+        self.assertEqual(mv["manifestDetails"][1]["commit"], "b" * 40)
+
 
 if __name__ == "__main__":
     unittest.main()

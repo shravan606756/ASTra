@@ -145,11 +145,22 @@ def percentiles(values):
 
 def performance(rows):
     raw = defaultdict(list)
+    combined_latencies = []
     for row in rows:
-        for k,v in query_metrics(row).items():
+        qm = query_metrics(row)
+        for k,v in qm.items():
             if k in COSTS or k=="queryLatencyMs" or k.startswith("ms."):
                 raw[k].append(v)
-    return {k:dict(mean=st.fmean(v),peak=max(v),**percentiles(v)) for k,v in sorted(raw.items())}
+        lat = qm.get("ms.endToEnd")
+        if lat is None:
+            lat = qm.get("queryLatencyMs")
+        if lat is not None:
+            combined_latencies.append(lat)
+    result = {k:dict(mean=st.fmean(v),peak=max(v),**percentiles(v)) for k,v in sorted(raw.items())}
+    if combined_latencies:
+        result["executionLatencyMs"] = dict(mean=st.fmean(combined_latencies), peak=max(combined_latencies),
+                                            **percentiles(combined_latencies))
+    return result
 
 
 def exclusive(left,right):
@@ -322,6 +333,8 @@ def markdown(result, displayed=None):
     for repo,arms in result["costs"].items():
         for arm,metrics in arms.items():
             for k,v in metrics.items():
+                if k == "executionLatencyMs":
+                    continue
                 def show(method):
                     return "/".join(fmt(v[method]["p"+str(p)]) for p in (50,95,99))
                 lines.append(f"|{repo}|{arm}|{k}|{v['n']}{'*' if v['smallN'] else ''}|{fmt(v['mean'])}|{show('nearestRank')}|{show('linear')}|")
@@ -375,7 +388,7 @@ def terminal(result, displayed):
     for repo, arms in result["costs"].items():
         for arm, label in (("A", baseline), ("B", candidate)):
             costs = arms[arm]
-            latency = costs.get("ms.endToEnd") or costs.get("queryLatencyMs")
+            latency = costs.get("executionLatencyMs") or costs.get("ms.endToEnd") or costs.get("queryLatencyMs")
             times = "-"
             if latency:
                 ranks = latency["nearestRank"]
@@ -402,13 +415,8 @@ def terminal_json_payload(result, displayed):
     metrics_rows = []
     for name in displayed:
         row = result["metrics"][name]["micro"]
-        adjusted = row.get("holm", {})
-        if not adjusted:
-            holm_p = None
-        elif len(adjusted) == 1:
-            holm_p = next(iter(adjusted.values()))
-        else:
-            holm_p = min(adjusted.values())
+        adjusted = dict(row.get("holm", {}))
+        holm_p = next(iter(adjusted.values())) if len(adjusted) == 1 else None
         lo, hi = row["ci"]
         metrics_rows.append(dict(
             metric=name,
@@ -421,6 +429,7 @@ def terminal_json_payload(result, displayed):
             ties=row["ties"],
             signFlipP=row["p"],
             holmP=holm_p,
+            holmByFamily=adjusted,
             ciLow=lo,
             ciHigh=hi,
             niVerdict=row.get("verdict"),
@@ -433,7 +442,7 @@ def terminal_json_payload(result, displayed):
         mode_b = (prov.get("optionsB") or {}).get("scoringMode")
         for arm_key, label, mode in (("A", baseline, mode_a), ("B", candidate, mode_b)):
             costs = arms[arm_key]
-            latency = costs.get("ms.endToEnd") or costs.get("queryLatencyMs")
+            latency = costs.get("executionLatencyMs") or costs.get("ms.endToEnd") or costs.get("queryLatencyMs")
             p50_ms = latency["nearestRank"]["p50"] if latency else None
             p95_ms = latency["nearestRank"]["p95"] if latency else None
             heap_mib = (costs["sampledPeakHeapBytes"]["peak"] / 2**20) if "sampledPeakHeapBytes" in costs else None

@@ -252,7 +252,8 @@ def verify_arm(arm, policy, inv, cap):
         o = row["observation"]
         equal(o["candidateCap"], cap, "candidateCap")
         require(0 <= o["candidateCount"] <= cap, "Candidate cap exceeded")
-        require(o["contextCharacters"] <= inv["maxContextSize"] - inv["reservedResponseSize"], "Context overflow")
+        available_context = max(0, inv["maxContextSize"] - inv["reservedResponseSize"])
+        require(o["contextCharacters"] <= available_context, "Context overflow")
         evidence(row)
         require(o["returnedDepth"] == row["returnedDepth"] and o["returnedDepth"] <= cap, "Returned depth")
         require(o["estimatedTokens"] == row["promptTokens"], "Prompt token mismatch")
@@ -275,9 +276,21 @@ def verify_arm(arm, policy, inv, cap):
                                            for t in ("timeout", "timed out")) for q in failures), "timeoutQueries")
     for key in ("failedGenerations", "skippedCitations"):
         equal(counts[key], 0, key)
-    for key in ("degradedDenseFallbacks", "degradedSparseFallbacks", "rerankerFallbacks"):
-        equal(counts[key], 0, key + " (nonzero count cannot be verified from the exported DTO)")
-    active = [q["graphStatus"] for q in rows if q["status"] == "SUCCESS"]
+    success_rows = [q for q in rows if q["status"] == "SUCCESS"]
+    for count_key, obs_key in (
+        ("degradedDenseFallbacks", "degradedDenseFallback"),
+        ("degradedSparseFallbacks", "degradedSparseFallback"),
+        ("rerankerFallbacks", "rerankerFallback"),
+    ):
+        reconstructed = 0
+        for q in success_rows:
+            flag = q["observation"].get(obs_key)
+            if flag is not None:
+                require(type(flag) is bool, f"Invalid {obs_key}: {flag!r}")
+                if flag:
+                    reconstructed += 1
+        equal(counts[count_key], reconstructed, count_key)
+    active = [q["graphStatus"] for q in success_rows]
     equal(counts["graphFallbacks"], sum(s not in GATES for s in active), "graphFallbacks")
     equal(counts["graphNotRunCount"], active.count("NOT_RUN"), "graphNotRunCount")
     return rows
@@ -441,15 +454,28 @@ def verification_json_payload(runs, elapsed_ms, errors=None):
             callSiteGeneration=None,
             graphGeneration=None,
             datasetSha256=None,
+            manifestDetails=[],
             verifiedArms=[],
             errors=errors,
         )
     comparisons_count = sum(len(reports) for _, reports in runs)
     query_rows_count = sum(len(rows) for _, reports in runs for _, arms in reports for rows in arms.values())
     repos = list(dict.fromkeys(m["before"]["repositoryId"] for m, _ in runs))
+    single_manifest = len(runs) == 1
     first_manifest = runs[0][0]
     first_pin = first_manifest["before"]
     verified_arms = sorted({name for _, reports in runs for _, arms in reports for name in arms})
+    manifest_details = [
+        dict(
+            repository=m["before"]["repositoryId"],
+            commit=m["before"].get("commitSha"),
+            sparseGeneration=m["before"].get("sparseGenerationId"),
+            callSiteGeneration=m["before"].get("callSitesGenerationId"),
+            graphGeneration=m["before"].get("graphGenerationId"),
+            datasetSha256=m.get("datasetSha256"),
+        )
+        for m, _ in runs
+    ]
     return dict(
         status="PASS" if not errors else "FAIL",
         durationMs=round(elapsed_ms, 1),
@@ -457,11 +483,12 @@ def verification_json_payload(runs, elapsed_ms, errors=None):
         comparisons=comparisons_count,
         queryRows=query_rows_count,
         repository=repos[0] if len(repos) == 1 else ", ".join(repos),
-        commit=first_pin.get("commitSha"),
-        sparseGeneration=first_pin.get("sparseGenerationId"),
-        callSiteGeneration=first_pin.get("callSitesGenerationId"),
-        graphGeneration=first_pin.get("graphGenerationId"),
-        datasetSha256=first_manifest.get("datasetSha256"),
+        commit=first_pin.get("commitSha") if single_manifest else None,
+        sparseGeneration=first_pin.get("sparseGenerationId") if single_manifest else None,
+        callSiteGeneration=first_pin.get("callSitesGenerationId") if single_manifest else None,
+        graphGeneration=first_pin.get("graphGenerationId") if single_manifest else None,
+        datasetSha256=first_manifest.get("datasetSha256") if single_manifest else None,
+        manifestDetails=manifest_details,
         verifiedArms=verified_arms,
         errors=errors,
     )

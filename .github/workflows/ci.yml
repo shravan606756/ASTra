@@ -52,11 +52,11 @@ jobs:
           java-version: '21'
           distribution: 'temurin'
           cache: 'maven'
-          cache-dependency-path: 'jcode-intelligence/pom.xml'
+          cache-dependency-path: 'astra/pom.xml'
 
       - name: Generate Surefire shard include files
         shell: bash
-        working-directory: ./jcode-intelligence
+        working-directory: ./astra
         env:
           SHARD_COUNT: ${{ needs.plan.outputs.shard_count }}
         run: |
@@ -70,12 +70,12 @@ jobs:
           fi
           "$MVN" -B -DskipTests -Dtest.shards.generate=true clean test-compile exec:java \
             -Dexec.classpathScope=test \
-            -Dexec.mainClass=com.shravan.jcode_intelligence.util.SurefireTestShardGenerator \
+            -Dexec.mainClass=com.shravan.astra.util.SurefireTestShardGenerator \
             -Dexec.args="target/test-classes ../.ci-test-shards ${SHARD_COUNT} src/test/resources/test-durations.csv"
 
       - name: Build and test shard with Maven
         shell: bash
-        working-directory: ./jcode-intelligence
+        working-directory: ./astra
         env:
           SHARD: ${{ matrix.shard }}
         run: |
@@ -94,7 +94,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: surefire-reports-${{ matrix.os }}-shard-${{ matrix.shard }}
-          path: jcode-intelligence/target/surefire-reports/
+          path: astra/target/surefire-reports/
           retention-days: 7
           if-no-files-found: ignore
 

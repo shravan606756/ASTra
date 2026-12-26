@@ -24,7 +24,6 @@ import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
 
@@ -566,21 +565,8 @@ public class RepositoryManagementServiceImpl implements RepositoryManagementServ
 
     @Override
     public Set<String> findRepositoriesWithPendingDensePromotions() {
-        return findRepositoriesWithPendingDensePromotionsInternal().repositories();
-    }
-
-    @Override
-    public Optional<Set<String>> findRepositoriesWithPendingDensePromotionsIfComplete() {
-        PendingPromotionDiscovery discovery = findRepositoriesWithPendingDensePromotionsInternal();
-        return discovery.complete() ? Optional.of(discovery.repositories()) : Optional.empty();
-    }
-
-    private record PendingPromotionDiscovery(Set<String> repositories, boolean complete) {
-    }
-
-    private PendingPromotionDiscovery findRepositoriesWithPendingDensePromotionsInternal() {
         if (jdbcTemplate == null) {
-            return new PendingPromotionDiscovery(Collections.emptySet(), true);
+            return Collections.emptySet();
         }
         Set<String> pending = new LinkedHashSet<>();
         boolean markerOk = queryPendingRepoColumn(
@@ -592,7 +578,11 @@ public class RepositoryManagementServiceImpl implements RepositoryManagementServ
                         + " WHERE (metadata->>'_stagedRepoId') IS NOT NULL",
                 targetTableName,
                 pending);
-        return new PendingPromotionDiscovery(pending, markerOk && stagedOk);
+        if (!markerOk || !stagedOk) {
+            throw new IllegalStateException("Incomplete startup pending-promotion lookup (markerOk="
+                    + markerOk + ", stagedOk=" + stagedOk + ")");
+        }
+        return pending;
     }
 
     private boolean queryPendingRepoColumn(String sql, String sourceLabel, Set<String> out) {

@@ -700,12 +700,12 @@ class RepositoryManagementServiceTransactionTest {
         assertEquals("LOCAL", stats.getSourceType());
         assertEquals("22222222", stats.getCommitSha());
 
-        // Non-missing-table SQL error returns Optional.empty() so EnrichmentStartupRecovery falls back to scanning repos
+        // Non-missing-table SQL error throws so EnrichmentStartupRecovery falls back to scanning repos
         JdbcTemplate failingJdbc = mock(JdbcTemplate.class);
         when(failingJdbc.queryForList(anyString(), eq(String.class)))
                 .thenThrow(new org.springframework.jdbc.CannotGetJdbcConnectionException("transient connection failure"));
         RepositoryManagementServiceImpl failingSvc = new RepositoryManagementServiceImpl(
                 failingJdbc, mock(RepositoryConcurrencyManager.class), store);
-        assertTrue(failingSvc.findRepositoriesWithPendingDensePromotionsIfComplete().isEmpty());
+        assertThrows(IllegalStateException.class, failingSvc::findRepositoriesWithPendingDensePromotions);
     }
 }

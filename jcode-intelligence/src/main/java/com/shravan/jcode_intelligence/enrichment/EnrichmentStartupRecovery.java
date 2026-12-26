@@ -162,11 +162,16 @@ public class EnrichmentStartupRecovery {
                 || !luceneGenerationStore.isSparseEnabled()) {
             return;
         }
-        java.util.Optional<Set<String>> discovered = repositoryManagementService.findRepositoriesWithPendingDensePromotionsIfComplete();
-        if (discovered.isPresent() && discovered.get().isEmpty()) {
-            return;
+        Set<String> pendingRepos;
+        try {
+            pendingRepos = repositoryManagementService.findRepositoriesWithPendingDensePromotions();
+            if (pendingRepos != null && pendingRepos.isEmpty()) {
+                return;
+            }
+        } catch (Exception e) {
+            log.warn("Pending dense-promotion discovery failed; falling back to per-repository scan: {}", e.getMessage());
+            pendingRepos = null;
         }
-        Set<String> pendingRepos = discovered.orElse(null);
         for (String repoId : luceneGenerationStore.listRepositories()) {
             if (pendingRepos != null && !pendingRepos.contains(repoId)) {
                 continue;

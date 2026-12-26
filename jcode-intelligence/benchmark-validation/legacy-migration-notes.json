@@ -1,0 +1,122 @@
+{
+  "sourceRevision": "6b7c17ec4b97509f36a88e651f6c95272164227c",
+  "inventoryGeneration": "gen_1797447600696_abe5fc6b9c5e4f4390bc7bd8190d9b64",
+  "sourceValidUnreachableLegacyItems": [
+    {
+      "suite": "default-v2",
+      "queryId": "Q38",
+      "legacySymbol": "TypeSolver",
+      "filePath": "javaparser-symbol-solver-testing/src/test/test_sourcecode/javasymbolsolver_0_6_0/src/java-symbol-solver-model/com/github/javaparser/symbolsolver/model/resolution/TypeSolver.java",
+      "owner": "com.github.javaparser.symbolsolver.model.resolution.TypeSolver",
+      "chunkType": "INTERFACE",
+      "startLine": 27,
+      "endLine": 68,
+      "indexStatus": "NO_INDEXED_CHUNK",
+      "reason": "The old package exists only in a historical symbol-solver test snapshot. It is not the production TypeSolver at the target revision.",
+      "replacement": "javaparser-core/src/main/java/com/github/javaparser/resolution/TypeSolver.java"
+    },
+    {
+      "suite": "structural-v2",
+      "queryId": "S01",
+      "legacySymbol": "postProcess",
+      "filePath": "javaparser-core/src/main/java/com/github/javaparser/ParserConfiguration.java",
+      "startLine": 396,
+      "endLine": 403,
+      "indexStatus": "NO_INDEPENDENT_CHUNK",
+      "reason": "Lexical preservation setup is implemented by an anonymous Processor inside the ParserConfiguration constructor. The index retains the enclosing constructor rather than a standalone anonymous method.",
+      "replacement": {
+        "owner": "com.github.javaparser.ParserConfiguration",
+        "chunkType": "CONSTRUCTOR",
+        "signature": "ParserConfiguration()",
+        "startLine": 349,
+        "endLine": 405
+      }
+    },
+    {
+      "suite": "structural-v2",
+      "queryId": "S19",
+      "legacySymbol": "postProcess",
+      "filePath": "javaparser-core/src/main/java/com/github/javaparser/ParserConfiguration.java",
+      "startLine": 366,
+      "endLine": 378,
+      "indexStatus": "NO_INDEPENDENT_CHUNK",
+      "reason": "Language-level validation and postprocessing is implemented by an anonymous Processor inside the ParserConfiguration constructor. The index retains the enclosing constructor rather than a standalone anonymous method.",
+      "replacement": {
+        "owner": "com.github.javaparser.ParserConfiguration",
+        "chunkType": "CONSTRUCTOR",
+        "signature": "ParserConfiguration()",
+        "startLine": 349,
+        "endLine": 405
+      }
+    },
+    {
+      "suite": "structural-v2",
+      "queryId": "S24",
+      "legacySymbol": "postProcess",
+      "filePath": "javaparser-core/src/main/java/com/github/javaparser/ParserConfiguration.java",
+      "startLine": 355,
+      "endLine": 361,
+      "indexStatus": "NO_INDEPENDENT_CHUNK",
+      "reason": "Comment attribution is implemented by an anonymous Processor inside the ParserConfiguration constructor. The index retains the enclosing constructor rather than a standalone anonymous method.",
+      "replacement": {
+        "owner": "com.github.javaparser.ParserConfiguration",
+        "chunkType": "CONSTRUCTOR",
+        "signature": "ParserConfiguration()",
+        "startLine": 349,
+        "endLine": 405
+      }
+    }
+  ],
+  "generatedOrIncorrectLegacyDeclarations": [
+    {
+      "queryId": "Q17",
+      "legacySymbol": "GeneratedJavaParser.CompilationUnit",
+      "reason": "The parser class is generated from the tracked JavaCC grammar and is not a tracked Java declaration at this revision.",
+      "replacement": "JavaParser.getParserForProvider and ParseStart.COMPILATION_UNIT"
+    },
+    {
+      "queryId": "Q37",
+      "legacySymbol": "GeneratedJavaParser.recoverFromError",
+      "reason": "The named method does not exist in tracked Java source at the target revision.",
+      "replacement": "GeneratedJavaParserBase.recover and recoverStatement in src/main/javacc-support"
+    },
+    {
+      "queryId": "Q20",
+      "legacySymbol": "Node.accept",
+      "reason": "Node inherits its accept contract from Visitable.",
+      "replacement": "Visitable.accept and CompilationUnit.accept"
+    },
+    {
+      "queryId": "Q25",
+      "legacySymbol": "ClassOrInterfaceDeclaration.getMembers",
+      "reason": "The member accessor is inherited from TypeDeclaration.",
+      "replacement": "TypeDeclaration.getMembers; NodeList uses in BlockStmt and MethodDeclaration"
+    },
+    {
+      "queryId": "Q36",
+      "legacySymbol": "LexicalPreservingPrinter.setup",
+      "reason": "Setup guards duplicate observer registration; the IllegalStateException cases are in comment mutation and NodeList lookup.",
+      "replacement": "Observer.concretePropertyChange, Observer.findChildTextElementForComment, LexicalPreservingPrinter.findNodeListName"
+    },
+    {
+      "queryId": "Q41",
+      "legacySymbol": "Node.contains",
+      "reason": "The named declaration is absent.",
+      "replacement": "Node.findByRange and Node.isAncestorOf"
+    },
+    {
+      "queryId": "S01",
+      "legacySymbol": "DefaultLexicalPreservingPrinter",
+      "reason": "It calls getOrCreateNodeText; it is called by LexicalPreservingPrinter.print rather than calling the requested setup or print methods.",
+      "replacement": "Verified callers ParserConfiguration constructor, AbstractGenerator.prettyPrint overloads, ChildTextElement.expand"
+    },
+    {
+      "queryId": "S04",
+      "legacySymbol": "Node.accept",
+      "reason": "The named accept contract is declared by Visitable.",
+      "replacement": "Visitable.accept overloads as anchors; verified CompilationUnit visit overloads as answers"
+    }
+  ],
+  "activeSourceValidUnreachableItems": [],
+  "migrationPolicy": "All active annotation identities and spans were emitted by the parser/converter from the clean pinned source. Overloads were selected by their actual declaration and query relevance. Erased signatures use the identityKey spelling emitted by the parser and recorded by Lucene, including simple type spellings for unresolved wildcard imports. The offline validator checked every retained judgment against both inventories."
+}

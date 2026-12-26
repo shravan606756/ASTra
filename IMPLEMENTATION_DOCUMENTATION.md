@@ -1782,6 +1782,34 @@ Following initial branch integration, five coordinated upgrades hardened AST ext
 
 - Covered across migrated integration suites ([RepositoryEnrichmentStateStoreTest.java](jcode-intelligence/src/test/java/com/shravan/jcode_intelligence/enrichment/RepositoryEnrichmentStateStoreTest.java), [StreamingIndexingServiceSparseTest.java](jcode-intelligence/src/test/java/com/shravan/jcode_intelligence/service/streaming/StreamingIndexingServiceSparseTest.java), [CallsFeatureIntegrationTest.java](jcode-intelligence/src/test/java/com/shravan/jcode_intelligence/service/calls/CallsFeatureIntegrationTest.java), [CodeGraphPgVectorIntegrationTest.java](jcode-intelligence/src/test/java/com/shravan/jcode_intelligence/graph/CodeGraphPgVectorIntegrationTest.java)) and dedicated Step 1–4 regression/integration suites (`EnrichmentControllerTest`, `Stage1ChunkHydratorTest`, `TypeSolverSupportStreamingTest`, `CodeGraphStreamingScaleAndParityTest`, `EnrichmentGenerationFenceTest`, `Stage1IsolationRegressionTest`, `Stage2ParityRegressionTest`, `UnenrichedGuardrailRegressionTest`, `TwoStageLifecycleIntegrationTest`), achieving `888 run, 0 failures, 0 errors, 15 pre-existing env/PG16-gated skipped` offline (`-Dtest=!CloneInstrumentTest`).
 
+---
+
+## 27. V2 Benchmark Evaluation Integrity & Canonical Matching (`fix/benchmark-evaluation-integrity`)
+
+### 27.1 Validated V2 Benchmark Suites & Schema Enforcement (`BenchmarkDatasetProvider`, `BenchmarkV2Validator`)
+
+- **Pinned Canonical V2 Suites (`default-v2.json`, `structural-v2.json`)**: Added curated v2 benchmark suites (`version: "2.0.0"`, `defaultRepositoryId: "jpAftGraphImpl"`, pinned to JavaParser commit `6b7c17ec4b97509f36a88e651f6c95272164227c`) with canonical declarations (`owner`, `chunkType`, `signature`, `evidenceForm`, `role`) verified against source AST parsing and the live Lucene inventory (`jcode-intelligence/benchmark-validation/v2-validation-results.json`, `jcode-intelligence/benchmark-validation/legacy-migration-notes.json`).
+- **Offline Source & Index Validator (`BenchmarkV2Validator`)**: Validates source checkout revision, indexed generation revision, declaration reachability, callable identity keys (`identityKey`), and line spans, reporting structured `AnnotationError` / `SuiteResult` outputs.
+- **Strict V1/V2 Schema Guardrails (`BenchmarkDatasetProvider`, `EvidenceRole`)**: Enforces `EvidenceRole` (`ANCHOR` vs `ANSWER`), valid declaration/member `ChunkType`s, `evidenceForm` (`DECLARATION`, `SIGNATURE`, `BODY`), non-overlapping duplicate checks, and at least one `ANSWER` judgment per v2 query; rejects non-v2 (`1.x` / unversioned) suites that populate v2 annotation fields (`owner`, `chunkType`, `signature`, `evidenceForm`, `role`) via `findV2AnnotationViolationContext` and `validateSuite`, while preserving legacy v1 suites (`default-benchmark.json`, `structural-benchmark.json`, `javaparser-3.28.2-validated.json`).
+
+### 27.2 Strict Canonical Matching, Role Separation & Cutoff Metrics (`RetrievalEvaluator`)
+
+- **V2 Canonical Declaration Matching (`RetrievalEvaluator.matchesV2`)**: When a ground-truth item carries v2 fields (`isV2Annotation`), enforces exact normalized `filePath`, `owner` prefix of `chunkId`, declaration `chunkType` (or `METHOD_FRAGMENT` parent callable ownership), erased callable `signature` matching `identityKey`, and optional line span intersection, deduplicating identical v2 judgments via `uniqueV2Judgments` and crediting each distinct retrieved document ID at most once (`creditedV2Documents`). Legacy v1 suites continue to use legacy matching.
+- **Answer-Only & Cutoff-Keyed Metrics (`CutoffMetricsDTO`, `BenchmarkSummaryDTO`, `RetrievalEvaluator`)**: Computes per-cutoff metrics across `CUTOFFS` (`3, 5, 10, 20, 25`) including `hitRate`, `recall`, `precision`, `reciprocalRank`, `ndcg`, `averagePrecision` (`MAP@K`), and answer-only `answerHitRate`, `answerMrr`, and `answerNdcg` (crediting only `EvidenceRole.ANSWER` judgments while treating `ANCHOR` targets as context anchors). Summary aggregation computes failure-inclusive averages across all evaluated queries.
+
+### 27.3 Exact Depth Enforcement, Safe Failure Recording & CLI V2 Defaults (`RetrievalBenchmark`, `AblationBenchmarkRunner`, `RetrievalServiceImpl`, `BenchmarkCommand`)
+
+- **Candidate Input Cap vs. Output Depth (`RetrievalService.retrieveWithDiagnostics`, `RetrievalServiceImpl`)**: Separates `candidateInputCap` (capping raw candidates from `RetrievalStrategySelector`) from `outputTopK` (`finalTopK`, governing reranker output truncation) via the 7-argument `retrieveWithDiagnostics(...)` overload without altering standard non-benchmark defaults.
+- **Zero Silent Output-Depth Floors (`RetrievalBenchmark`, `AblationBenchmarkRunner`)**: Removed `Math.max(..., RetrievalEvaluator.MAX_CUTOFF)` clamping across annotated benchmark runs, ablation warmups, and `retrievalDepth`, ensuring requested `topK` / `finalTopK` strictly governs reranker depth and evaluation slice truncation.
+- **Safe Failure-Metric Recording (`RetrievalBenchmark`)**: Replaced `evaluator.evaluateQuery(...)` in `evaluateSingleQuery`'s exception handler with null-safe `buildFailedQualityMetrics(...)` and filtered `unmatchedGroundTruths`, preventing malformed custom `relevantChunks` (such as `null` elements) from aborting subsequent benchmark queries.
+- **CLI Defaults & Rendering (`BenchmarkCommand`, `HelpCommand`)**: Switched interactive menu defaults and non-interactive default execution to `default-v2` and `structural-v2` (retaining explicit `--suite` support for v1 suites), added a `[1/2/3]` numbered strategy selector defaulting to `HYBRID_RRF`, and rendered `MAP@K` alongside answer-only hit rates.
+
+### 27.4 Verification & Deferred Issue #81 Tracking
+
+- **Test Coverage & Full Verify**: Verified via `BenchmarkDatasetProviderTest`, `RetrievalBenchmarkTest`, `AblationBenchmarkRunnerTest`, `UnenrichedGuardrailRegressionTest`, `RetrievalEvaluatorTest`, and `BenchmarkCommandTest`, with `./mvnw -B clean verify` completing cleanly (`1004 run, 0 failures, 0 errors, 17 pre-existing skipped`).
+- **Deferred Issue #81 Follow-Ups**: Issue #81 items outside PR #84 scope are tracked separately in follow-up PRs: **(a)** bare-RRF/A4–A10 isolation & live `jpAftGraphImpl` execution artifacts, **(b)** required evidence groups, alternative paths & populated graph-edge annotations, **(c)** store/generation provenance manifests across every `BenchmarkResponse` & `RetrievedChunkDTO`, **(d)** a live paired `--graph`/`--no-graph` baseline run artifact, and **(e)** fine-grained per-stage retrieval trace collectors for hop/edge filter drops and RRF/rerank deltas.
+
+
 
 
 

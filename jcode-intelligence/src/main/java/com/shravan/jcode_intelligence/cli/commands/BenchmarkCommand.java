@@ -9,11 +9,13 @@ import com.shravan.jcode_intelligence.cli.ui.BunnyState;
 import com.shravan.jcode_intelligence.cli.ui.ConsoleUI;
 import com.shravan.jcode_intelligence.cli.ui.TableRenderer;
 import com.shravan.jcode_intelligence.dto.request.BenchmarkRequest;
+import com.shravan.jcode_intelligence.dto.request.ChatMode;
 import com.shravan.jcode_intelligence.dto.request.EnrichRequest;
 import com.shravan.jcode_intelligence.dto.response.BenchmarkGenerationSummaryDTO;
 import com.shravan.jcode_intelligence.dto.response.BenchmarkResponse;
 import com.shravan.jcode_intelligence.dto.response.BenchmarkSummaryDTO;
 import com.shravan.jcode_intelligence.dto.response.CitationValidationDTO;
+import com.shravan.jcode_intelligence.dto.response.CutoffMetricsDTO;
 import com.shravan.jcode_intelligence.dto.response.EnrichResponse;
 import com.shravan.jcode_intelligence.dto.response.QueryBenchmarkResultDTO;
 import com.shravan.jcode_intelligence.dto.response.QueryBenchmarkResultDTO.RetrievedChunkDTO;
@@ -37,6 +39,8 @@ public class BenchmarkCommand implements Command {
     private static final int COLLAPSED_PREVIEW_LIMIT = 5;
     private static final int MAX_PREVIEW_QUERY_CHARS = 42;
     private static final String DETAILS_SUBCOMMAND = "details";
+    private static final String DEFAULT_SUITE = "default-v2";
+    private static final String DEFAULT_STRATEGY = "HYBRID_RRF";
 
     private final ApiClient apiClient;
     private final ShellContext context;
@@ -76,7 +80,7 @@ public class BenchmarkCommand implements Command {
         List<String> customQuestions = new ArrayList<>();
         String suiteName = null;
         int topK = 5;
-        String retrievalStrategy = "DENSE_ONLY";
+        String retrievalStrategy = DEFAULT_STRATEGY;
         boolean strategyFlagPassed = false;
         Boolean graphEnabled = null;
         boolean graphFlagPassed = false;
@@ -120,11 +124,13 @@ public class BenchmarkCommand implements Command {
                     showDetails = true;
                     i++;
                 } else if ("--strategy".equalsIgnoreCase(arg) || "--mode".equalsIgnoreCase(arg)) {
-                    if (i + 1 < args.size()) {
-                        retrievalStrategy = args.get(i + 1).trim();
-                        strategyFlagPassed = true;
+                    strategyFlagPassed = true;
+                    if (i + 1 < args.size() && !args.get(i + 1).startsWith("--")) {
+                        retrievalStrategy = parseRetrievalStrategy(args.get(i + 1));
                         i += 2;
                     } else {
+                        consoleUI.printWarning("Missing retrieval strategy, using " + DEFAULT_STRATEGY + ".");
+                        retrievalStrategy = DEFAULT_STRATEGY;
                         i++;
                     }
                 } else if ("--top-k".equalsIgnoreCase(arg) || "--topk".equalsIgnoreCase(arg)) {
@@ -155,7 +161,7 @@ public class BenchmarkCommand implements Command {
                         suiteName = args.get(i + 1).trim();
                         i += 2;
                     } else {
-                        suiteName = "default";
+                        suiteName = DEFAULT_SUITE;
                         i++;
                     }
                 } else {
@@ -172,11 +178,10 @@ public class BenchmarkCommand implements Command {
             }
         }
 
-        if (graphFlagPassed && !strategyFlagPassed) {
-            retrievalStrategy = "HYBRID_RRF";
-        }
-
-        boolean interactiveRun = (suiteName == null && customQuestions.isEmpty());
+        boolean hasExecutionOptions = args.stream().anyMatch(arg -> arg.startsWith("--")
+                && !"--repo".equalsIgnoreCase(arg) && !"--repository".equalsIgnoreCase(arg));
+        boolean promptForSuite = suiteName == null && customQuestions.isEmpty() && !hasExecutionOptions;
+        boolean interactiveRun = promptForSuite;
 
         // Interactive prompts for missing parameters
         if (repositoryName == null || repositoryName.isBlank()) {
@@ -197,12 +202,12 @@ public class BenchmarkCommand implements Command {
             return CommandResult.SUCCESS;
         }
 
-        // If neither suite nor questions were specified via args, prompt for execution
-        // mode
-        if (suiteName == null && customQuestions.isEmpty()) {
+        // Repository-only invocations select a suite interactively.
+        // Explicit execution options use the default suite unless another was supplied.
+        if (promptForSuite) {
             consoleUI.printInfo("Select benchmark mode:");
-            consoleUI.printInfo("  [1] Default suite (default-benchmark.json - 50 questions)");
-            consoleUI.printInfo("  [2] Structural multi-hop suite (structural-benchmark.json - 30 questions)");
+            consoleUI.printInfo("  [1] Default suite (default-v2.json - 50 questions)");
+            consoleUI.printInfo("  [2] Structural multi-hop suite (structural-v2.json - 30 questions)");
             consoleUI.printInfo("  [3] Custom questions");
             String modeChoice = prompt("Selection [1/2/3] (default: 1): ");
 
@@ -221,9 +226,12 @@ public class BenchmarkCommand implements Command {
                     return CommandResult.SUCCESS;
                 }
             } else if ("2".equals(modeChoice)) {
-                suiteName = "structural";
+                suiteName = "structural-v2";
             } else {
-                suiteName = "default";
+                if (!modeChoice.isBlank() && !"1".equals(modeChoice)) {
+                    consoleUI.printWarning("Invalid benchmark selection '" + modeChoice + "', using default 1.");
+                }
+                suiteName = DEFAULT_SUITE;
             }
 
             String topKInput = prompt("Enter topK (default: 5): ");
@@ -239,11 +247,11 @@ public class BenchmarkCommand implements Command {
             }
 
             if (!strategyFlagPassed) {
-                String strategyInput = prompt(
-                        "Enter retrieval strategy [DENSE_ONLY, SPARSE_ONLY, HYBRID_RRF] (default: DENSE_ONLY): ");
-                if (!strategyInput.isBlank()) {
-                    retrievalStrategy = strategyInput.trim();
-                }
+                consoleUI.printInfo("Select retrieval strategy:");
+                consoleUI.printInfo("  [1] HYBRID_RRF (Dense + BM25 keyword fusion)");
+                consoleUI.printInfo("  [2] DENSE_ONLY (Vector search only)");
+                consoleUI.printInfo("  [3] SPARSE_ONLY (BM25 keyword search only)");
+                retrievalStrategy = parseRetrievalStrategy(prompt("Selection [1/2/3] (default: 1): "));
             }
 
             if (!graphFlagPassed && supportsGraphToggle(retrievalStrategy)) {
@@ -308,7 +316,7 @@ public class BenchmarkCommand implements Command {
         if (!customQuestions.isEmpty()) {
             request = new BenchmarkRequest(repositoryName, customQuestions);
         } else {
-            request = new BenchmarkRequest(repositoryName, suiteName != null ? suiteName : "default", topK,
+            request = new BenchmarkRequest(repositoryName, suiteName != null && !suiteName.isBlank() ? suiteName : DEFAULT_SUITE, topK,
                     retrievalStrategy, false);
         }
         request.setTopK(topK);
@@ -344,6 +352,25 @@ public class BenchmarkCommand implements Command {
         }
 
         return CommandResult.SUCCESS;
+    }
+
+    private String parseRetrievalStrategy(String input) {
+        String normalized = input.trim().toUpperCase(Locale.ROOT);
+        return switch (normalized) {
+            case "", "1", "HYBRID_RRF", "HYBRID" -> DEFAULT_STRATEGY;
+            case "2", "DENSE_ONLY", "DENSE" -> "DENSE_ONLY";
+            case "3", "SPARSE_ONLY", "SPARSE" -> "SPARSE_ONLY";
+            default -> {
+                // Keep the existing explicit ChatMode and AUTO options available to CLI callers.
+                try {
+                    yield ChatMode.valueOf(normalized).name();
+                } catch (IllegalArgumentException e) {
+                    consoleUI.printWarning("Invalid retrieval strategy '" + input + "', using default "
+                            + DEFAULT_STRATEGY + " (1).");
+                    yield DEFAULT_STRATEGY;
+                }
+            }
+        };
     }
 
     private String resolveUnenrichedStatusBestEffort(String repositoryName) {
@@ -429,13 +456,16 @@ public class BenchmarkCommand implements Command {
         consoleUI.printInfo("Usage:");
         consoleUI.printInfo("  benchmark                                                    Interactive execution");
         consoleUI.printInfo("  benchmark <repository>                                       Interactive execution for repository");
-        consoleUI.printInfo("  benchmark <repository> --suite [default|structural] [--generate]  Run predefined suite");
+        consoleUI.printInfo("  benchmark <repository> --suite <name> [--generate]            Run predefined suite");
+        consoleUI.printInfo("  benchmark <repository> --strategy hybrid                     Run default-v2 without prompts");
         consoleUI.printInfo("  benchmark <repository> \"<q1>\" [\"<q2>\" ...] [--generate]           Run custom questions");
         consoleUI.printInfo("  benchmark details [all|<#>|<start-end>]                          Inspect Question Results from last run");
         consoleUI.printInfo("  Options:");
         consoleUI.printInfo("    --repo, --repository <id>  Target repository name (disambiguates from subcommands)");
-        consoleUI.printInfo("    --suite, --dataset <name>  Suite name: default (50) or structural (30) (default: default)");
-        consoleUI.printInfo("    --strategy <mode>          DENSE_ONLY, SPARSE_ONLY, HYBRID_RRF, AUTO, or ChatMode");
+        consoleUI.printInfo("    --suite, --dataset <name>  default-v2 (50) or structural-v2 (30); default: default-v2");
+        consoleUI.printInfo("                              Legacy suites: default, structural");
+        consoleUI.printInfo("    --strategy, --mode <mode>  1/hybrid/HYBRID_RRF (default), 2/dense/DENSE_ONLY, 3/sparse/SPARSE_ONLY");
+        consoleUI.printInfo("                              AUTO or ChatMode also accepted");
         consoleUI.printInfo("    --graph / --no-graph       Enable or disable Code Graph expansion (HYBRID_RRF/AUTO)");
         consoleUI.printInfo("    --top-k <n>                Override retrieval topK (default: 5)");
         consoleUI.printInfo("    --details                  Expand all Question Results tables immediately");
@@ -580,7 +610,7 @@ public class BenchmarkCommand implements Command {
         }
 
         // 2. Retrieval Quality Metrics Table (if ground truth available)
-        if (summary != null && summary.isHasGroundTruth() && summary.getHitRateAt5() != null) {
+        if (summary != null && summary.isHasGroundTruth()) {
             consoleUI.printSection("Retrieval Quality Metrics (Ground Truth)");
             TableRenderer qualityTable = new TableRenderer("Metric", "Cutoff @ 3", "Cutoff @ 5", "Cutoff @ 25");
             qualityTable.addRow("Hit Rate", formatPct(summary.getHitRateAt3()), formatPct(summary.getHitRateAt5()),
@@ -592,6 +622,7 @@ public class BenchmarkCommand implements Command {
             qualityTable.addRow("NDCG", formatNum(summary.getNdcgAt3()), formatNum(summary.getNdcgAt5()),
                     formatNum(summary.getNdcgAt25()));
             consoleUI.printTable(qualityTable);
+            printCutoffMetrics(summary);
 
             TableRenderer globalTable = new TableRenderer("MRR", "Context Precision", "Context Recall");
             globalTable.addRow(formatNum(summary.getMrr()), formatNum(summary.getContextPrecision()),
@@ -882,6 +913,27 @@ public class BenchmarkCommand implements Command {
             return base + " (COHERENT, 0 hits)";
         }
         return base + " (" + norm + ")";
+    }
+
+    private void printCutoffMetrics(BenchmarkSummaryDTO summary) {
+        TableRenderer metrics = new TableRenderer("Metric", "@3", "@5", "@10", "@20", "@25");
+        metrics.addRow("MAP@K", formatNum(mapAt(summary, 3)), formatNum(mapAt(summary, 5)),
+                formatNum(mapAt(summary, 10)), formatNum(mapAt(summary, 20)), formatNum(mapAt(summary, 25)));
+        metrics.addRow("Answer-only Hit Rate", formatPct(summary.getAnswerHitRateAt3()),
+                formatPct(summary.getAnswerHitRateAt5()), formatPct(summary.getAnswerHitRateAt10()),
+                formatPct(summary.getAnswerHitRateAt20()), formatPct(summary.getAnswerHitRateAt25()));
+        metrics.addRow("Answer-only MRR", formatNum(summary.getAnswerMrrAt3()),
+                formatNum(summary.getAnswerMrrAt5()), formatNum(summary.getAnswerMrrAt10()),
+                formatNum(summary.getAnswerMrrAt20()), formatNum(summary.getAnswerMrrAt25()));
+        metrics.addRow("Answer-only NDCG", formatNum(summary.getAnswerNdcgAt3()),
+                formatNum(summary.getAnswerNdcgAt5()), formatNum(summary.getAnswerNdcgAt10()),
+                formatNum(summary.getAnswerNdcgAt20()), formatNum(summary.getAnswerNdcgAt25()));
+        consoleUI.printTable(metrics);
+    }
+
+    private static Double mapAt(BenchmarkSummaryDTO summary, int cutoff) {
+        CutoffMetricsDTO metrics = summary.getCutoffMetrics() == null ? null : summary.getCutoffMetrics().get(cutoff);
+        return metrics == null ? null : metrics.averagePrecision();
     }
 
     private String formatPct(Double val) {

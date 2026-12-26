@@ -83,6 +83,15 @@ public class HelpCommand implements Command {
             System.out.println();
         }
 
+        if (groups.get("REPOSITORY").stream().anyMatch(command -> "benchmark".equals(command.name()))) {
+            System.out.println(text + "BENCHMARK" + reset);
+            System.out.println(text + "  benchmark <repository> --suite default-v2" + reset);
+            System.out.println(text + "  benchmark <repository> --suite structural-v2 --strategy hybrid" + reset);
+            System.out.println(text + "  Default suite: default-v2; default strategy: HYBRID_RRF (1)." + reset);
+            System.out.println(text + "  Legacy suites: --suite default or --suite structural." + reset);
+            System.out.println(text + "  Run 'benchmark --help' for all options." + reset);
+            System.out.println();
+        }
         System.out.println(muted + "────────────────────────────────────────────────────────" + reset);
         System.out.println();
 

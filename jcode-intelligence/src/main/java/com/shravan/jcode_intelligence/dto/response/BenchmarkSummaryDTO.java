@@ -1,6 +1,9 @@
 package com.shravan.jcode_intelligence.dto.response;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
+import java.util.Map;
+import java.util.LinkedHashMap;
+import java.util.Collections;
 
 /**
  * Summary metrics for an entire benchmark evaluation run.
@@ -14,6 +17,7 @@ public class BenchmarkSummaryDTO {
     private boolean hasGroundTruth = true;
 
     // ── Retrieval Quality Metrics (Only populated when ground truth exists) ──
+    private Map<Integer, CutoffMetricsDTO> cutoffMetrics;
     private Double hitRateAt3;
     private Double hitRateAt5;
     private Double hitRateAt25;
@@ -44,6 +48,22 @@ public class BenchmarkSummaryDTO {
     private Double suppliedAllEvidenceHitRate;
     private Double edgePrecision;
     private Double edgeRecall;
+    private Double answerHitRateAt3;
+    private Double answerHitRateAt5;
+    private Double answerHitRateAt10;
+    private Double answerHitRateAt20;
+    private Double answerHitRateAt25;
+    private Double answerMrrAt3;
+    private Double answerMrrAt5;
+    private Double answerMrrAt10;
+    private Double answerMrrAt20;
+    private Double answerMrrAt25;
+    private Double answerNdcgAt3;
+    private Double answerNdcgAt5;
+    private Double answerNdcgAt10;
+    private Double answerNdcgAt20;
+    private Double answerNdcgAt25;
+    private Double map;
 
     private int totalQueries;
     private int successfulQueries;
@@ -81,6 +101,59 @@ public class BenchmarkSummaryDTO {
     }
 
     // Getters and setters for Retrieval Quality Metrics
+    public Map<Integer, CutoffMetricsDTO> getCutoffMetrics() { return cutoffMetrics; }
+    public void setCutoffMetrics(Map<Integer, CutoffMetricsDTO> cutoffMetrics) {
+        this.cutoffMetrics = cutoffMetrics == null ? null : Collections.unmodifiableMap(new LinkedHashMap<>(cutoffMetrics));
+        if (cutoffMetrics == null) return;
+        cutoffMetrics.forEach((k, values) -> {
+            switch (k) {
+                case 3 -> {
+                    if (values.hitRate() != null) hitRateAt3 = values.hitRate();
+                    if (values.recall() != null) recallAt3 = values.recall();
+                    if (values.precision() != null) precisionAt3 = values.precision();
+                    if (values.ndcg() != null) ndcgAt3 = values.ndcg();
+                    answerHitRateAt3 = values.answerHitRate();
+                    answerMrrAt3 = values.answerReciprocalRank();
+                    answerNdcgAt3 = values.answerNdcg();
+                }
+                case 5 -> {
+                    if (values.hitRate() != null) hitRateAt5 = values.hitRate();
+                    if (values.recall() != null) recallAt5 = values.recall();
+                    if (values.precision() != null) precisionAt5 = values.precision();
+                    if (values.ndcg() != null) ndcgAt5 = values.ndcg();
+                    answerHitRateAt5 = values.answerHitRate();
+                    answerMrrAt5 = values.answerReciprocalRank();
+                    answerNdcgAt5 = values.answerNdcg();
+                }
+                case 10 -> {
+                    if (values.hitRate() != null) hitRateAt10 = values.hitRate();
+                    if (values.recall() != null) recallAt10 = values.recall();
+                    if (values.ndcg() != null) ndcgAt10 = values.ndcg();
+                    answerHitRateAt10 = values.answerHitRate();
+                    answerMrrAt10 = values.answerReciprocalRank();
+                    answerNdcgAt10 = values.answerNdcg();
+                }
+                case 20 -> {
+                    if (values.hitRate() != null) hitRateAt20 = values.hitRate();
+                    if (values.recall() != null) recallAt20 = values.recall();
+                    answerHitRateAt20 = values.answerHitRate();
+                    answerMrrAt20 = values.answerReciprocalRank();
+                    answerNdcgAt20 = values.answerNdcg();
+                }
+                case 25 -> {
+                    if (values.hitRate() != null) hitRateAt25 = values.hitRate();
+                    if (values.recall() != null) recallAt25 = values.recall();
+                    if (values.precision() != null) precisionAt25 = values.precision();
+                    if (values.ndcg() != null) ndcgAt25 = values.ndcg();
+                    answerHitRateAt25 = values.answerHitRate();
+                    answerMrrAt25 = values.answerReciprocalRank();
+                    answerNdcgAt25 = values.answerNdcg();
+                }
+                default -> { }
+            }
+        });
+    }
+
     public Double getHitRateAt3() {
         return hitRateAt3;
     }
@@ -350,6 +423,38 @@ public class BenchmarkSummaryDTO {
     public void setEdgePrecision(Double edgePrecision) { this.edgePrecision = edgePrecision; }
     public Double getEdgeRecall() { return edgeRecall; }
     public void setEdgeRecall(Double edgeRecall) { this.edgeRecall = edgeRecall; }
+    public Double getAnswerHitRateAt3() { return answerHitRateAt3; }
+    public void setAnswerHitRateAt3(Double answerHitRateAt3) { this.answerHitRateAt3 = answerHitRateAt3; }
+    public Double getAnswerHitRateAt5() { return answerHitRateAt5; }
+    public void setAnswerHitRateAt5(Double answerHitRateAt5) { this.answerHitRateAt5 = answerHitRateAt5; }
+    public Double getAnswerHitRateAt10() { return answerHitRateAt10; }
+    public void setAnswerHitRateAt10(Double answerHitRateAt10) { this.answerHitRateAt10 = answerHitRateAt10; }
+    public Double getAnswerHitRateAt20() { return answerHitRateAt20; }
+    public void setAnswerHitRateAt20(Double answerHitRateAt20) { this.answerHitRateAt20 = answerHitRateAt20; }
+    public Double getAnswerHitRateAt25() { return answerHitRateAt25; }
+    public void setAnswerHitRateAt25(Double answerHitRateAt25) { this.answerHitRateAt25 = answerHitRateAt25; }
+    public Double getAnswerMrrAt3() { return answerMrrAt3; }
+    public void setAnswerMrrAt3(Double answerMrrAt3) { this.answerMrrAt3 = answerMrrAt3; }
+    public Double getAnswerMrrAt5() { return answerMrrAt5; }
+    public void setAnswerMrrAt5(Double answerMrrAt5) { this.answerMrrAt5 = answerMrrAt5; }
+    public Double getAnswerMrrAt10() { return answerMrrAt10; }
+    public void setAnswerMrrAt10(Double answerMrrAt10) { this.answerMrrAt10 = answerMrrAt10; }
+    public Double getAnswerMrrAt20() { return answerMrrAt20; }
+    public void setAnswerMrrAt20(Double answerMrrAt20) { this.answerMrrAt20 = answerMrrAt20; }
+    public Double getAnswerMrrAt25() { return answerMrrAt25; }
+    public void setAnswerMrrAt25(Double answerMrrAt25) { this.answerMrrAt25 = answerMrrAt25; }
+    public Double getAnswerNdcgAt3() { return answerNdcgAt3; }
+    public void setAnswerNdcgAt3(Double answerNdcgAt3) { this.answerNdcgAt3 = answerNdcgAt3; }
+    public Double getAnswerNdcgAt5() { return answerNdcgAt5; }
+    public void setAnswerNdcgAt5(Double answerNdcgAt5) { this.answerNdcgAt5 = answerNdcgAt5; }
+    public Double getAnswerNdcgAt10() { return answerNdcgAt10; }
+    public void setAnswerNdcgAt10(Double answerNdcgAt10) { this.answerNdcgAt10 = answerNdcgAt10; }
+    public Double getAnswerNdcgAt20() { return answerNdcgAt20; }
+    public void setAnswerNdcgAt20(Double answerNdcgAt20) { this.answerNdcgAt20 = answerNdcgAt20; }
+    public Double getAnswerNdcgAt25() { return answerNdcgAt25; }
+    public void setAnswerNdcgAt25(Double answerNdcgAt25) { this.answerNdcgAt25 = answerNdcgAt25; }
+    public Double getMap() { return map; }
+    public void setMap(Double map) { this.map = map; }
     public Integer getDegradedDenseFallbackCount() { return degradedDenseFallbackCount; }
     public void setDegradedDenseFallbackCount(Integer degradedDenseFallbackCount) { this.degradedDenseFallbackCount = degradedDenseFallbackCount; }
     public Integer getDegradedSparseFallbackCount() { return degradedSparseFallbackCount; }

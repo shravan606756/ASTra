@@ -1111,6 +1111,133 @@ class AblationBenchmarkRunnerTest {
                 sparseOnlyReport.armResults().get(1).pinnedMetadata().indexedContentDigest());
     }
 
+    @Test
+    @DisplayName("Ablation WARM run with finalTopK=5 passes depth 5 in warmup and evaluation without 20/25 floor")
+    void testFinalTopK5GovernsWarmupAndEvaluationWithoutDepthFloor() {
+        List<Document> eightDocs = new ArrayList<>();
+        for (int i = 1; i <= 5; i++) {
+            eightDocs.add(doc("f" + i, "src/main/java/com/acme/Filler" + i + ".java",
+                    "Filler" + i, "f" + i, 1, 5, "void f" + i + "() {}", Map.of()));
+        }
+        eightDocs.add(doc("target-6", "src/main/java/com/acme/Target.java",
+                "Target", "targetMethod", 1, 5, "void targetMethod() {}", Map.of()));
+        eightDocs.add(doc("f7", "src/main/java/com/acme/Filler7.java", "Filler7", "f7", 1, 5, "void f7() {}", Map.of()));
+        eightDocs.add(doc("f8", "src/main/java/com/acme/Filler8.java", "Filler8", "f8", 1, 5, "void f8() {}", Map.of()));
+
+        List<Integer> capturedOutputDepths = new ArrayList<>();
+        List<Integer> capturedCandidateCaps = new ArrayList<>();
+        RetrievalService capturingService = new RetrievalService() {
+            @Override
+            public RetrievalDiagnostics retrieveWithDiagnostics(String query, int candidateInputCap, int outputTopK,
+                                                                String repositoryId, ChatMode mode,
+                                                                RetrievalStrategy strategy, String rerankingStrategy) {
+                capturedCandidateCaps.add(candidateInputCap);
+                capturedOutputDepths.add(outputTopK);
+                return new RetrievalDiagnostics(eightDocs, eightDocs, Map.of("vector", 8),
+                        QueryIntent.METHOD, strategy, rerankingStrategy, 3L, 2L, 1L);
+            }
+
+            @Override
+            public RetrievalDiagnostics retrieveWithDiagnostics(String query, int topK, String repositoryId,
+                                                                ChatMode mode, RetrievalStrategy strategy,
+                                                                String rerankingStrategy) {
+                throw new AssertionError("Expected 7-arg benchmark overload");
+            }
+
+            @Override public List<Document> retrieve(String query, int topK, String repositoryId, ChatMode mode, RetrievalStrategy strategy) { return List.of(); }
+            @Override public List<Document> retrieve(String query, int topK, String repositoryId, ChatMode mode) { return List.of(); }
+            @Override public List<Document> retrieve(String query, int topK, String repositoryId) { return List.of(); }
+            @Override public List<Document> retrieve(String query, int topK) { return List.of(); }
+            @Override public List<Document> retrieve(String query) { return List.of(); }
+        };
+
+        BenchmarkQueryDefinition q1 = new BenchmarkQueryDefinition(
+                "Q1", "Explain targetMethod", "Method", "ablation-repo", "METHOD",
+                List.of(new RelevantChunkDefinition("src/main/java/com/acme/Target.java", "targetMethod", 1, 5, 3)),
+                null, List.of("src/main/java/com/acme/Target.java"));
+        BenchmarkQueryDefinition q2 = new BenchmarkQueryDefinition(
+                "Q2", "Explain f1", "Method", "ablation-repo", "METHOD",
+                List.of(new RelevantChunkDefinition("src/main/java/com/acme/Filler1.java", "f1", 1, 5, 3)),
+                null, List.of("src/main/java/com/acme/Filler1.java"));
+        BenchmarkSuite suite = new BenchmarkSuite("depth5-ablation", "", "1.0", "ablation-repo", List.of(q1, q2));
+
+        RetrievalConfig rc = new RetrievalConfig();
+        AblationBenchmarkRunner runner = new AblationBenchmarkRunner(
+                capturingService, new RetrievalEvaluator(), createPromptBuilder(),
+                rc, new IntentRetrievalConfig(), null, null);
+
+        ArmInvariantConfig warmDepth5Cfg = new ArmInvariantConfig(
+                "ablation-repo", "idx-depth5", "heuristic", 5, 5, 4000, 200,
+                null, "rev-1", "stub-embed", "none",
+                new JudgeSettings("none", 0.0, false, "none"),
+                WarmColdState.WARM, 1L, 1024L, false);
+
+        AblationSuiteReport report = runner.runArms(suite, List.of(AblationArm.A2), warmDepth5Cfg);
+
+        // 2 warmup queries + 2 timed queries = 4 calls, every one strictly passing finalTopK=5 (not 20 or 25)
+        assertEquals(List.of(5, 5, 5, 5), capturedOutputDepths);
+        assertEquals(Collections.nCopies(4, rc.getMaxCandidateDepth()), capturedCandidateCaps);
+        var q1Res = report.armResults().get(0).queryResults().get(0);
+        assertEquals(5, q1Res.getRetrievedChunks().size());
+        assertEquals(0.0, q1Res.getQualityMetrics().getContextRecall(), 1e-9);
+        assertEquals(0.0, q1Res.getQualityMetrics().getReciprocalRank(), 1e-9);
+        assertEquals(0.0, q1Res.getQualityMetrics().getCutoffMetrics().get(10).recall(), 1e-9);
+    }
+
+    @Test
+    @DisplayName("Legacy suite with null relevantChunks entry records FAILED safely without aborting subsequent ablation queries")
+    void testNullRelevantChunkEntryRecordsFailureSafelyAndContinuesArmExecution() {
+        Document okDoc = doc("ok-1", "src/main/java/com/acme/Ok.java", "Ok", "run", 1, 5, "void run() {}", Map.of());
+        RelevantChunkDefinition validGt = new RelevantChunkDefinition("src/main/java/com/acme/Ok.java", "run", 1, 5, 3);
+
+        BenchmarkQueryDefinition qNullOnly = new BenchmarkQueryDefinition(
+                "Q1", "Broken null-only GT", "Method", "ablation-repo", "METHOD",
+                Collections.singletonList(null), null, List.of());
+        BenchmarkQueryDefinition qMixedNull = new BenchmarkQueryDefinition(
+                "Q2", "Mixed null and valid GT", "Method", "ablation-repo", "METHOD",
+                Arrays.asList(null, validGt), null, List.of());
+        BenchmarkQueryDefinition qValid = new BenchmarkQueryDefinition(
+                "Q3", "Valid query continues", "Method", "ablation-repo", "METHOD",
+                List.of(validGt), null, List.of("src/main/java/com/acme/Ok.java"));
+        BenchmarkSuite suite = new BenchmarkSuite("null-gt-ablation", "", "1.0.0", "ablation-repo",
+                List.of(qNullOnly, qMixedNull, qValid));
+
+        AblationBenchmarkRunner runner = new AblationBenchmarkRunner(
+                mockService(okDoc, null, null), new RetrievalEvaluator(), createPromptBuilder(),
+                new RetrievalConfig(), new IntentRetrievalConfig(), null, null);
+
+        ArmInvariantConfig cfg = new ArmInvariantConfig(
+                "ablation-repo", "idx-null-gt", "heuristic", 5, 5, 4000, 200,
+                null, "rev-1", "stub-embed", "none",
+                new JudgeSettings("none", 0.0, false, "none"),
+                WarmColdState.COLD, 1L, 1024L, false);
+
+        AblationSuiteReport report = runner.runArms(suite, List.of(AblationArm.A2), cfg);
+        ArmEvaluationResult armRes = report.armResults().get(0);
+        assertEquals(3, armRes.queryResults().size());
+        assertEquals(2, armRes.failuresAndFallbacks().failedQueries());
+
+        var r1 = armRes.queryResults().get(0);
+        assertEquals("FAILED", r1.getStatus());
+        assertFalse(r1.isHasGroundTruth());
+        assertNull(r1.getQualityMetrics());
+
+        var r2 = armRes.queryResults().get(1);
+        assertEquals("FAILED", r2.getStatus());
+        assertTrue(r2.isHasGroundTruth());
+        assertEquals(List.of(validGt), r2.getUnmatchedGroundTruths());
+        assertNotNull(r2.getQualityMetrics());
+        assertEquals(0.0, r2.getQualityMetrics().getContextRecall(), 1e-9);
+        assertEquals(0.0, r2.getQualityMetrics().getSuppliedSpanFraction(), 1e-9);
+
+        var r3 = armRes.queryResults().get(2);
+        assertEquals("SUCCESS", r3.getStatus());
+        assertEquals(1.0, r3.getQualityMetrics().getContextRecall(), 1e-9);
+
+        // Q2 (zeroed GT failure) + Q3 (1.0) averaged across annotated queries -> 0.5
+        assertEquals(0.5, armRes.metrics().cutoffMetrics().get(5).recall(), 1e-9);
+    }
+
     private static RetrievalService mockService(Document d, String graphStatus, String fallbackReason) {
         return new RetrievalService() {
             @Override

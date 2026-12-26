@@ -19,6 +19,7 @@ import com.shravan.jcode_intelligence.model.QueryIntent;
 import com.shravan.jcode_intelligence.model.RetrievalStrategy;
 import com.shravan.jcode_intelligence.model.benchmark.BenchmarkQueryDefinition;
 import com.shravan.jcode_intelligence.model.benchmark.BenchmarkSuite;
+import com.shravan.jcode_intelligence.model.benchmark.RelevantChunkDefinition;
 import com.shravan.jcode_intelligence.model.enrichment.EnrichmentStatus;
 import com.shravan.jcode_intelligence.service.evaluation.generation.GenerationBenchmarkRunner;
 import com.shravan.jcode_intelligence.sparse.store.LuceneGenerationStore;
@@ -487,13 +488,21 @@ public class RetrievalBenchmark {
 
         try {
             // Step 1: Retrieve documents with configured topK and retrieval mode using retrieveWithDiagnostics
-            int retrievalTopK = hasGroundTruth ? Math.max(topK, 25) : topK;
+            int retrievalTopK = topK;
+            int candidateInputCap = retrievalConfig != null ? retrievalConfig.getMaxCandidateDepth()
+                    : RetrievalConfig.BASELINE_MAX_CANDIDATE_DEPTH;
             ChatMode effectiveChatMode = (chatMode != null) ? chatMode : ChatMode.AUTO;
 
             RetrievalService.RetrievalDiagnostics diagnostics = retrievalService.retrieveWithDiagnostics(
-                    bq.getQuery(), retrievalTopK, repositoryId, effectiveChatMode, strategyOverride, rerankingStrategy);
+                    bq.getQuery(), candidateInputCap, retrievalTopK, repositoryId, effectiveChatMode, strategyOverride, rerankingStrategy);
 
-            List<Document> documents = diagnostics.documents();
+            List<Document> rawReturnedDocuments = diagnostics.documents();
+            int prefixLimit = (rawReturnedDocuments != null && topK > 0)
+                    ? Math.min(topK, rawReturnedDocuments.size())
+                    : 0;
+            List<Document> documents = (rawReturnedDocuments != null && prefixLimit > 0)
+                    ? rawReturnedDocuments.subList(0, prefixLimit)
+                    : List.of();
             QueryIntent classified = (diagnostics.intent() != null) ? diagnostics.intent() : QueryIntent.UNKNOWN;
             Integer candidateCount = (diagnostics.rawDocuments() != null) ? diagnostics.rawDocuments().size() : null;
             long candidateRetrievalLatency = diagnostics.candidateRetrievalLatencyMs();
@@ -559,17 +568,18 @@ public class RetrievalBenchmark {
                 result.setUnmatchedGroundTruths(evaluator.findUnmatchedGroundTruths(documents, bq.getRelevantChunks()));
             }
 
-            int prefixLimit = (documents != null && topK > 0) ? Math.min(topK, documents.size()) : 0;
-            List<Document> topKPrefix = (documents != null && prefixLimit > 0)
-                    ? documents.subList(0, prefixLimit)
-                    : List.of();
-            return new SingleQueryEvaluation(result, topKPrefix, classified);
+            return new SingleQueryEvaluation(result, documents, classified);
         } catch (Exception ex) {
             long totalQueryLatency = System.currentTimeMillis() - queryStart;
             log.warn("Benchmark query '{}' failed: {}", bq.getQueryId(), ex.getMessage());
 
             QueryOperationalMetricsDTO operationalMetrics = new QueryOperationalMetricsDTO(
                     totalQueryLatency, 0L, 0L, 0L, 0, null);
+
+            List<RelevantChunkDefinition> safeGroundTruths = (bq.getRelevantChunks() != null)
+                    ? bq.getRelevantChunks().stream().filter(Objects::nonNull).toList()
+                    : List.of();
+            boolean hasValidGroundTruth = !safeGroundTruths.isEmpty();
 
             QueryBenchmarkResultDTO result = new QueryBenchmarkResultDTO(
                     bq.getQueryId(),
@@ -581,10 +591,11 @@ public class RetrievalBenchmark {
                     "FAILED",
                     ex.getMessage(),
                     retrievedChunks,
-                    null,
+                    hasValidGroundTruth ? RetrievalEvaluator.zeroMetricsForGroundTruths(safeGroundTruths) : null,
                     operationalMetrics);
             result.setCandidateCount(null);
-            result.setHasGroundTruth(hasGroundTruth);
+            result.setHasGroundTruth(hasValidGroundTruth);
+            if (hasValidGroundTruth) result.setUnmatchedGroundTruths(safeGroundTruths);
             if (!effectiveGraphEnabled) {
                 result.setGraphStatus("DISABLED");
             } else if (effectiveStrategy != RetrievalStrategy.HYBRID) {

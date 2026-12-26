@@ -116,6 +116,16 @@ public interface RetrievalService {
      */
     RetrievalDiagnostics retrieveWithDiagnostics(String query, int topK, String repositoryId, ChatMode mode, RetrievalStrategy strategy, String rerankingStrategy);
 
+    /**
+     * Benchmark retrieval with independent candidate input cap and reranked output depth.
+     * Implementations can override this entry point to enforce the cap before reranking.
+     */
+    default RetrievalDiagnostics retrieveWithDiagnostics(String query, int candidateInputCap, int outputTopK,
+                                                        String repositoryId, ChatMode mode, RetrievalStrategy strategy,
+                                                        String rerankingStrategy) {
+        return retrieveWithDiagnostics(query, outputTopK, repositoryId, mode, strategy, rerankingStrategy);
+    }
+
     default RetrievalDiagnostics retrieveWithDiagnostics(String query, int topK, String repositoryId, ChatMode mode, RetrievalStrategy strategy) {
         return retrieveWithDiagnostics(query, topK, repositoryId, mode, strategy, null);
     }

@@ -1,0 +1,2844 @@
+{
+  "suiteName": "structural-v2",
+  "description": "30-query structural benchmark with source-derived canonical judgments and evidence roles at JavaParser commit 6b7c17ec4b97509f36a88e651f6c95272164227c.",
+  "version": "2.0.0",
+  "defaultRepositoryId": "jpAftGraphImpl",
+  "sourceRevision": "6b7c17ec4b97509f36a88e651f6c95272164227c",
+  "queries": [
+    {
+      "queryId": "S01",
+      "query": "Which classes call LexicalPreservingPrinter.setup and LexicalPreservingPrinter.print across parsing and metamodel generation?",
+      "category": "Dependencies and caller relationships",
+      "repositoryId": "jpAftGraphImpl",
+      "expectedIntent": "RELATIONSHIP",
+      "relevantChunks": [
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/printer/lexicalpreservation/LexicalPreservingPrinter.java",
+          "owner": "com.github.javaparser.printer.lexicalpreservation.LexicalPreservingPrinter",
+          "symbol": "setup",
+          "chunkType": "METHOD",
+          "signature": "setup(com.github.javaparser.ast.Node)",
+          "evidenceForm": "BODY",
+          "startLine": 111,
+          "endLine": 124,
+          "relevance": 3,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/printer/lexicalpreservation/LexicalPreservingPrinter.java",
+          "owner": "com.github.javaparser.printer.lexicalpreservation.LexicalPreservingPrinter",
+          "symbol": "print",
+          "chunkType": "METHOD",
+          "signature": "print(com.github.javaparser.ast.Node)",
+          "evidenceForm": "BODY",
+          "startLine": 858,
+          "endLine": 861,
+          "relevance": 3,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ParserConfiguration.java",
+          "owner": "com.github.javaparser.ParserConfiguration",
+          "symbol": "ParserConfiguration",
+          "chunkType": "CONSTRUCTOR",
+          "signature": "ParserConfiguration()",
+          "evidenceForm": "BODY",
+          "startLine": 349,
+          "endLine": 405,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core-metamodel-generator/src/main/java/com/github/javaparser/generator/AbstractGenerator.java",
+          "owner": "com.github.javaparser.generator.AbstractGenerator",
+          "symbol": "prettyPrint",
+          "chunkType": "METHOD",
+          "signature": "prettyPrint(EnumDeclaration,java.lang.String)",
+          "evidenceForm": "BODY",
+          "startLine": 310,
+          "endLine": 318,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core-metamodel-generator/src/main/java/com/github/javaparser/generator/AbstractGenerator.java",
+          "owner": "com.github.javaparser.generator.AbstractGenerator",
+          "symbol": "prettyPrint",
+          "chunkType": "METHOD",
+          "signature": "prettyPrint(com.github.javaparser.ast.stmt.SwitchStmt,java.lang.String)",
+          "evidenceForm": "BODY",
+          "startLine": 324,
+          "endLine": 332,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/printer/lexicalpreservation/ChildTextElement.java",
+          "owner": "com.github.javaparser.printer.lexicalpreservation.ChildTextElement",
+          "symbol": "expand",
+          "chunkType": "METHOD",
+          "signature": "expand()",
+          "evidenceForm": "BODY",
+          "startLine": 39,
+          "endLine": 42,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "ParserConfiguration registers an anonymous post-processor in its constructor that calls setup. AbstractGenerator.prettyPrint calls setup for enum and switch declarations, and ChildTextElement.expand calls print.",
+      "expectedCitations": [
+        "LexicalPreservingPrinter.java",
+        "ParserConfiguration.java",
+        "AbstractGenerator.java",
+        "ChildTextElement.java"
+      ],
+      "sourceRevision": "6b7c17ec4b97509f36a88e651f6c95272164227c"
+    },
+    {
+      "queryId": "S02",
+      "query": "What callers invoke JavaParserFacade.get across the symbol solver and AST context classes?",
+      "category": "Dependencies and caller relationships",
+      "repositoryId": "jpAftGraphImpl",
+      "expectedIntent": "RELATIONSHIP",
+      "relevantChunks": [
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/javaparsermodel/JavaParserFacade.java",
+          "owner": "com.github.javaparser.symbolsolver.javaparsermodel.JavaParserFacade",
+          "symbol": "get",
+          "chunkType": "METHOD",
+          "signature": "get(TypeSolver)",
+          "evidenceForm": "BODY",
+          "startLine": 86,
+          "endLine": 88,
+          "relevance": 3,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/JavaSymbolSolver.java",
+          "owner": "com.github.javaparser.symbolsolver.JavaSymbolSolver",
+          "symbol": "resolveDeclaration",
+          "chunkType": "METHOD",
+          "signature": "resolveDeclaration(com.github.javaparser.ast.Node,java.lang.Class)",
+          "evidenceForm": "BODY",
+          "startLine": 100,
+          "endLine": 413,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/SourceFileInfoExtractor.java",
+          "owner": "com.github.javaparser.symbolsolver.SourceFileInfoExtractor",
+          "symbol": "solve",
+          "chunkType": "METHOD",
+          "signature": "solve(com.github.javaparser.ast.Node)",
+          "evidenceForm": "BODY",
+          "startLine": 131,
+          "endLine": 161,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/javaparsermodel/contexts/AbstractJavaParserContext.java",
+          "owner": "com.github.javaparser.symbolsolver.javaparsermodel.contexts.AbstractJavaParserContext",
+          "symbol": "findReceiverTypes",
+          "chunkType": "METHOD",
+          "signature": "findReceiverTypes(Optional)",
+          "evidenceForm": "BODY",
+          "startLine": 242,
+          "endLine": 265,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/javaparsermodel/contexts/CompilationUnitContext.java",
+          "owner": "com.github.javaparser.symbolsolver.javaparsermodel.contexts.CompilationUnitContext",
+          "symbol": "solveType",
+          "chunkType": "METHOD",
+          "signature": "solveType(java.lang.String,java.util.List)",
+          "evidenceForm": "BODY",
+          "startLine": 112,
+          "endLine": 221,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/javaparsermodel/contexts/FieldAccessContext.java",
+          "owner": "com.github.javaparser.symbolsolver.javaparsermodel.contexts.FieldAccessContext",
+          "symbol": "solveSymbol",
+          "chunkType": "METHOD",
+          "signature": "solveSymbol(java.lang.String)",
+          "evidenceForm": "BODY",
+          "startLine": 54,
+          "endLine": 71,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "JavaSymbolSolver, SourceFileInfoExtractor, and JavaParser contexts including AbstractJavaParserContext, CompilationUnitContext, and FieldAccessContext obtain facade instances via JavaParserFacade.get.",
+      "expectedCitations": [
+        "JavaParserFacade.java",
+        "JavaSymbolSolver.java",
+        "SourceFileInfoExtractor.java",
+        "CompilationUnitContext.java"
+      ],
+      "sourceRevision": "6b7c17ec4b97509f36a88e651f6c95272164227c"
+    },
+    {
+      "queryId": "S03",
+      "query": "Which classes call Node.getChildNodes for AST traversal, comment attribution, and printing?",
+      "category": "Dependencies and caller relationships",
+      "repositoryId": "jpAftGraphImpl",
+      "expectedIntent": "RELATIONSHIP",
+      "relevantChunks": [
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/Node.java",
+          "owner": "com.github.javaparser.ast.Node",
+          "symbol": "getChildNodes",
+          "chunkType": "METHOD",
+          "signature": "getChildNodes()",
+          "evidenceForm": "BODY",
+          "startLine": 401,
+          "endLine": 403,
+          "relevance": 3,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/CommentsInserter.java",
+          "owner": "com.github.javaparser.CommentsInserter",
+          "symbol": "insertComments",
+          "chunkType": "METHOD",
+          "signature": "insertComments(com.github.javaparser.ast.CompilationUnit,java.util.TreeSet)",
+          "evidenceForm": "BODY",
+          "startLine": 61,
+          "endLine": 77,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/CommentsInserter.java",
+          "owner": "com.github.javaparser.CommentsInserter",
+          "symbol": "insertComments",
+          "chunkType": "METHOD",
+          "signature": "insertComments(com.github.javaparser.ast.Node,java.util.TreeSet)",
+          "evidenceForm": "BODY",
+          "startLine": 83,
+          "endLine": 166,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/visitor/TreeVisitor.java",
+          "owner": "com.github.javaparser.ast.visitor.TreeVisitor",
+          "symbol": "visitPreOrder",
+          "chunkType": "METHOD",
+          "signature": "visitPreOrder(com.github.javaparser.ast.Node)",
+          "evidenceForm": "BODY",
+          "startLine": 49,
+          "endLine": 52,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/printer/DefaultPrettyPrinterVisitor.java",
+          "owner": "com.github.javaparser.printer.DefaultPrettyPrinterVisitor",
+          "symbol": "printOrphanCommentsBeforeThisChildNode",
+          "chunkType": "METHOD",
+          "signature": "printOrphanCommentsBeforeThisChildNode(Node)",
+          "evidenceForm": "BODY",
+          "startLine": 2030,
+          "endLine": 2060,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/printer/concretesyntaxmodel/CsmOrphanCommentsEnding.java",
+          "owner": "com.github.javaparser.printer.concretesyntaxmodel.CsmOrphanCommentsEnding",
+          "symbol": "prettyPrint",
+          "chunkType": "METHOD",
+          "signature": "prettyPrint(com.github.javaparser.ast.Node,com.github.javaparser.printer.SourcePrinter)",
+          "evidenceForm": "BODY",
+          "startLine": 33,
+          "endLine": 54,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/SourceFileInfoExtractor.java",
+          "owner": "com.github.javaparser.symbolsolver.SourceFileInfoExtractor",
+          "symbol": "solveMethodCalls",
+          "chunkType": "METHOD",
+          "signature": "solveMethodCalls(com.github.javaparser.ast.Node)",
+          "evidenceForm": "BODY",
+          "startLine": 163,
+          "endLine": 170,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "CommentsInserter.insertComments, TreeVisitor.visitPreOrder, DefaultPrettyPrinterVisitor, CsmOrphanCommentsEnding and SourceFileInfoExtractor traverse children by calling getChildNodes.",
+      "expectedCitations": [
+        "Node.java",
+        "CommentsInserter.java",
+        "TreeVisitor.java",
+        "DefaultPrettyPrinterVisitor.java"
+      ],
+      "sourceRevision": "6b7c17ec4b97509f36a88e651f6c95272164227c"
+    },
+    {
+      "queryId": "S04",
+      "query": "Which visitors and printers invoke Node.accept to dispatch across AST nodes?",
+      "category": "Dependencies and caller relationships",
+      "repositoryId": "jpAftGraphImpl",
+      "expectedIntent": "RELATIONSHIP",
+      "relevantChunks": [
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/visitor/Visitable.java",
+          "owner": "com.github.javaparser.ast.visitor.Visitable",
+          "symbol": "accept",
+          "chunkType": "METHOD",
+          "signature": "accept(com.github.javaparser.ast.visitor.GenericVisitor,java.lang.Object)",
+          "evidenceForm": "SIGNATURE",
+          "startLine": 34,
+          "endLine": 34,
+          "relevance": 3,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/visitor/Visitable.java",
+          "owner": "com.github.javaparser.ast.visitor.Visitable",
+          "symbol": "accept",
+          "chunkType": "METHOD",
+          "signature": "accept(com.github.javaparser.ast.visitor.VoidVisitor,java.lang.Object)",
+          "evidenceForm": "SIGNATURE",
+          "startLine": 43,
+          "endLine": 43,
+          "relevance": 3,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/visitor/VoidVisitorAdapter.java",
+          "owner": "com.github.javaparser.ast.visitor.VoidVisitorAdapter",
+          "symbol": "visit",
+          "chunkType": "METHOD",
+          "signature": "visit(CompilationUnit,java.lang.Object)",
+          "evidenceForm": "BODY",
+          "startLine": 172,
+          "endLine": 179,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/visitor/GenericVisitorAdapter.java",
+          "owner": "com.github.javaparser.ast.visitor.GenericVisitorAdapter",
+          "symbol": "visit",
+          "chunkType": "METHOD",
+          "signature": "visit(CompilationUnit,java.lang.Object)",
+          "evidenceForm": "BODY",
+          "startLine": 373,
+          "endLine": 397,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/visitor/GenericListVisitorAdapter.java",
+          "owner": "com.github.javaparser.ast.visitor.GenericListVisitorAdapter",
+          "symbol": "visit",
+          "chunkType": "METHOD",
+          "signature": "visit(CompilationUnit,java.lang.Object)",
+          "evidenceForm": "BODY",
+          "startLine": 443,
+          "endLine": 468,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/visitor/ModifierVisitor.java",
+          "owner": "com.github.javaparser.ast.visitor.ModifierVisitor",
+          "symbol": "visit",
+          "chunkType": "METHOD",
+          "signature": "visit(CompilationUnit,java.lang.Object)",
+          "evidenceForm": "BODY",
+          "startLine": 300,
+          "endLine": 316,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/printer/DefaultPrettyPrinterVisitor.java",
+          "owner": "com.github.javaparser.printer.DefaultPrettyPrinterVisitor",
+          "symbol": "visit",
+          "chunkType": "METHOD",
+          "signature": "visit(CompilationUnit,java.lang.Void)",
+          "evidenceForm": "BODY",
+          "startLine": 296,
+          "endLine": 317,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "Visitable declares the generic and void accept hooks. VoidVisitorAdapter, GenericVisitorAdapter, GenericListVisitorAdapter, ModifierVisitor and DefaultPrettyPrinterVisitor invoke accept on compilation unit children during visit.",
+      "expectedCitations": [
+        "Visitable.java",
+        "VoidVisitorAdapter.java",
+        "GenericVisitorAdapter.java",
+        "ModifierVisitor.java"
+      ],
+      "sourceRevision": "6b7c17ec4b97509f36a88e651f6c95272164227c"
+    },
+    {
+      "queryId": "S05",
+      "query": "Which components call TypeSolver.solveType and TypeSolver.tryToSolveType during symbol resolution?",
+      "category": "Dependencies and caller relationships",
+      "repositoryId": "jpAftGraphImpl",
+      "expectedIntent": "RELATIONSHIP",
+      "relevantChunks": [
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/resolution/TypeSolver.java",
+          "owner": "com.github.javaparser.resolution.TypeSolver",
+          "symbol": "solveType",
+          "chunkType": "METHOD",
+          "signature": "solveType(java.lang.String)",
+          "evidenceForm": "BODY",
+          "startLine": 68,
+          "endLine": 74,
+          "relevance": 3,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/resolution/TypeSolver.java",
+          "owner": "com.github.javaparser.resolution.TypeSolver",
+          "symbol": "tryToSolveType",
+          "chunkType": "METHOD",
+          "signature": "tryToSolveType(java.lang.String)",
+          "evidenceForm": "SIGNATURE",
+          "startLine": 63,
+          "endLine": 63,
+          "relevance": 3,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/resolution/typesolvers/CombinedTypeSolver.java",
+          "owner": "com.github.javaparser.symbolsolver.resolution.typesolvers.CombinedTypeSolver",
+          "symbol": "tryToSolveType",
+          "chunkType": "METHOD",
+          "signature": "tryToSolveType(java.lang.String)",
+          "evidenceForm": "BODY",
+          "startLine": 152,
+          "endLine": 155,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/javaparsermodel/JavaParserFacade.java",
+          "owner": "com.github.javaparser.symbolsolver.javaparsermodel.JavaParserFacade",
+          "symbol": "solve",
+          "chunkType": "METHOD",
+          "signature": "solve(ThisExpr)",
+          "evidenceForm": "BODY",
+          "startLine": 210,
+          "endLine": 230,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/javaparsermodel/TypeExtractor.java",
+          "owner": "com.github.javaparser.symbolsolver.javaparsermodel.TypeExtractor",
+          "symbol": "TypeExtractor",
+          "chunkType": "CONSTRUCTOR",
+          "signature": "TypeExtractor(TypeSolver,com.github.javaparser.symbolsolver.javaparsermodel.JavaParserFacade)",
+          "evidenceForm": "BODY",
+          "startLine": 81,
+          "endLine": 87,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/javaparsermodel/contexts/CompilationUnitContext.java",
+          "owner": "com.github.javaparser.symbolsolver.javaparsermodel.contexts.CompilationUnitContext",
+          "symbol": "solveType",
+          "chunkType": "METHOD",
+          "signature": "solveType(java.lang.String,java.util.List)",
+          "evidenceForm": "BODY",
+          "startLine": 112,
+          "endLine": 221,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/resolution/logic/MethodResolutionLogic.java",
+          "owner": "com.github.javaparser.resolution.logic.MethodResolutionLogic",
+          "symbol": "replaceTypeVariablesWithWildcards",
+          "chunkType": "METHOD",
+          "signature": "replaceTypeVariablesWithWildcards(ResolvedType,List,com.github.javaparser.resolution.TypeSolver)",
+          "evidenceForm": "BODY",
+          "startLine": 342,
+          "endLine": 361,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "TypeSolver declares tryToSolveType and implements solveType. CombinedTypeSolver delegates to its child solvers; JavaParserFacade, TypeExtractor, CompilationUnitContext and MethodResolutionLogic invoke type resolution.",
+      "expectedCitations": [
+        "TypeSolver.java",
+        "CombinedTypeSolver.java",
+        "JavaParserFacade.java",
+        "CompilationUnitContext.java"
+      ],
+      "sourceRevision": "6b7c17ec4b97509f36a88e651f6c95272164227c"
+    },
+    {
+      "queryId": "S06",
+      "query": "Which classes implement GenericVisitor across core AST utilities and symbol solver adapters?",
+      "category": "Dependencies and caller relationships",
+      "repositoryId": "jpAftGraphImpl",
+      "expectedIntent": "RELATIONSHIP",
+      "relevantChunks": [
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/visitor/GenericVisitor.java",
+          "owner": "com.github.javaparser.ast.visitor.GenericVisitor",
+          "symbol": "GenericVisitor",
+          "chunkType": "INTERFACE",
+          "evidenceForm": "DECLARATION",
+          "startLine": 39,
+          "endLine": 253,
+          "relevance": 3,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/visitor/CloneVisitor.java",
+          "owner": "com.github.javaparser.ast.visitor.CloneVisitor",
+          "symbol": "CloneVisitor",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 39,
+          "endLine": 1404,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/visitor/EqualsVisitor.java",
+          "owner": "com.github.javaparser.ast.visitor.EqualsVisitor",
+          "symbol": "EqualsVisitor",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 41,
+          "endLine": 1111,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/visitor/HashCodeVisitor.java",
+          "owner": "com.github.javaparser.ast.visitor.HashCodeVisitor",
+          "symbol": "HashCodeVisitor",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 38,
+          "endLine": 752,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/visitor/GenericVisitorAdapter.java",
+          "owner": "com.github.javaparser.ast.visitor.GenericVisitorAdapter",
+          "symbol": "GenericVisitorAdapter",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 41,
+          "endLine": 1963,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/visitor/ModifierVisitor.java",
+          "owner": "com.github.javaparser.ast.visitor.ModifierVisitor",
+          "symbol": "ModifierVisitor",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 53,
+          "endLine": 1347,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/javaparsermodel/DefaultVisitorAdapter.java",
+          "owner": "com.github.javaparser.symbolsolver.javaparsermodel.DefaultVisitorAdapter",
+          "symbol": "DefaultVisitorAdapter",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 37,
+          "endLine": 557,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/visitor/GenericListVisitorAdapter.java",
+          "owner": "com.github.javaparser.ast.visitor.GenericListVisitorAdapter",
+          "symbol": "GenericListVisitorAdapter",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 45,
+          "endLine": 2068,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/visitor/GenericVisitorWithDefaults.java",
+          "owner": "com.github.javaparser.ast.visitor.GenericVisitorWithDefaults",
+          "symbol": "GenericVisitorWithDefaults",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 38,
+          "endLine": 573,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "GenericVisitor is implemented by CloneVisitor, EqualsVisitor, HashCodeVisitor, GenericVisitorAdapter, GenericListVisitorAdapter, GenericVisitorWithDefaults, ModifierVisitor and the symbol solver DefaultVisitorAdapter.",
+      "expectedCitations": [
+        "GenericVisitor.java",
+        "CloneVisitor.java",
+        "EqualsVisitor.java",
+        "ModifierVisitor.java"
+      ],
+      "sourceRevision": "6b7c17ec4b97509f36a88e651f6c95272164227c"
+    },
+    {
+      "queryId": "S07",
+      "query": "Which classes implement or extend VoidVisitor and VoidVisitorAdapter?",
+      "category": "Dependencies and caller relationships",
+      "repositoryId": "jpAftGraphImpl",
+      "expectedIntent": "RELATIONSHIP",
+      "relevantChunks": [
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/visitor/VoidVisitor.java",
+          "owner": "com.github.javaparser.ast.visitor.VoidVisitor",
+          "symbol": "VoidVisitor",
+          "chunkType": "INTERFACE",
+          "evidenceForm": "DECLARATION",
+          "startLine": 39,
+          "endLine": 248,
+          "relevance": 3,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/visitor/VoidVisitorAdapter.java",
+          "owner": "com.github.javaparser.ast.visitor.VoidVisitorAdapter",
+          "symbol": "VoidVisitorAdapter",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 40,
+          "endLine": 781,
+          "relevance": 3,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/visitor/VoidVisitorWithDefaults.java",
+          "owner": "com.github.javaparser.ast.visitor.VoidVisitorWithDefaults",
+          "symbol": "VoidVisitorWithDefaults",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 38,
+          "endLine": 567,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/printer/DefaultPrettyPrinterVisitor.java",
+          "owner": "com.github.javaparser.printer.DefaultPrettyPrinterVisitor",
+          "symbol": "DefaultPrettyPrinterVisitor",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 52,
+          "endLine": 2106,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/printer/PrettyPrintVisitor.java",
+          "owner": "com.github.javaparser.printer.PrettyPrintVisitor",
+          "symbol": "PrettyPrintVisitor",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 52,
+          "endLine": 1964,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/visitor/NodeFinderVisitor.java",
+          "owner": "com.github.javaparser.ast.visitor.NodeFinderVisitor",
+          "symbol": "NodeFinderVisitor",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 131,
+          "endLine": 2225,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/validator/VisitorValidator.java",
+          "owner": "com.github.javaparser.ast.validator.VisitorValidator",
+          "symbol": "VisitorValidator",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 31,
+          "endLine": 37,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "VoidVisitor is implemented by VoidVisitorAdapter, VoidVisitorWithDefaults, DefaultPrettyPrinterVisitor, and PrettyPrintVisitor, while NodeFinderVisitor and VisitorValidator extend VoidVisitorAdapter.",
+      "expectedCitations": [
+        "VoidVisitor.java",
+        "VoidVisitorAdapter.java",
+        "DefaultPrettyPrinterVisitor.java",
+        "NodeFinderVisitor.java"
+      ],
+      "sourceRevision": "6b7c17ec4b97509f36a88e651f6c95272164227c"
+    },
+    {
+      "queryId": "S08",
+      "query": "How does ModifierVisitor relate to GenericVisitor and sibling transformation or structural visitor classes?",
+      "category": "Dependencies and caller relationships",
+      "repositoryId": "jpAftGraphImpl",
+      "expectedIntent": "RELATIONSHIP",
+      "relevantChunks": [
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/visitor/ModifierVisitor.java",
+          "owner": "com.github.javaparser.ast.visitor.ModifierVisitor",
+          "symbol": "ModifierVisitor",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 53,
+          "endLine": 1347,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/visitor/GenericVisitor.java",
+          "owner": "com.github.javaparser.ast.visitor.GenericVisitor",
+          "symbol": "GenericVisitor",
+          "chunkType": "INTERFACE",
+          "evidenceForm": "DECLARATION",
+          "startLine": 39,
+          "endLine": 253,
+          "relevance": 3,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/visitor/GenericVisitorAdapter.java",
+          "owner": "com.github.javaparser.ast.visitor.GenericVisitorAdapter",
+          "symbol": "GenericVisitorAdapter",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 41,
+          "endLine": 1963,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/visitor/GenericVisitorWithDefaults.java",
+          "owner": "com.github.javaparser.ast.visitor.GenericVisitorWithDefaults",
+          "symbol": "GenericVisitorWithDefaults",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 38,
+          "endLine": 573,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/visitor/CloneVisitor.java",
+          "owner": "com.github.javaparser.ast.visitor.CloneVisitor",
+          "symbol": "CloneVisitor",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 39,
+          "endLine": 1404,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/javaparsermodel/NormalCompletionVisitor.java",
+          "owner": "com.github.javaparser.symbolsolver.javaparsermodel.NormalCompletionVisitor",
+          "symbol": "NormalCompletionVisitor",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 65,
+          "endLine": 458,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "ModifierVisitor implements GenericVisitor<Visitable, A> for in-place AST rewriting alongside sibling GenericVisitor implementations such as GenericVisitorAdapter, CloneVisitor, and GenericVisitorWithDefaults.",
+      "expectedCitations": [
+        "ModifierVisitor.java",
+        "GenericVisitor.java",
+        "GenericVisitorAdapter.java",
+        "CloneVisitor.java"
+      ],
+      "sourceRevision": "6b7c17ec4b97509f36a88e651f6c95272164227c"
+    },
+    {
+      "queryId": "S09",
+      "query": "What concrete TypeSolver implementations exist in javaparser-symbol-solver-core?",
+      "category": "Dependencies and caller relationships",
+      "repositoryId": "jpAftGraphImpl",
+      "expectedIntent": "RELATIONSHIP",
+      "relevantChunks": [
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/resolution/TypeSolver.java",
+          "owner": "com.github.javaparser.resolution.TypeSolver",
+          "symbol": "TypeSolver",
+          "chunkType": "INTERFACE",
+          "evidenceForm": "DECLARATION",
+          "startLine": 32,
+          "endLine": 105,
+          "relevance": 3,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/resolution/typesolvers/CombinedTypeSolver.java",
+          "owner": "com.github.javaparser.symbolsolver.resolution.typesolvers.CombinedTypeSolver",
+          "symbol": "CombinedTypeSolver",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 40,
+          "endLine": 301,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/resolution/typesolvers/JavaParserTypeSolver.java",
+          "owner": "com.github.javaparser.symbolsolver.resolution.typesolvers.JavaParserTypeSolver",
+          "symbol": "JavaParserTypeSolver",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 64,
+          "endLine": 374,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/resolution/typesolvers/ReflectionTypeSolver.java",
+          "owner": "com.github.javaparser.symbolsolver.resolution.typesolvers.ReflectionTypeSolver",
+          "symbol": "ReflectionTypeSolver",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 37,
+          "endLine": 113,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/resolution/typesolvers/JarTypeSolver.java",
+          "owner": "com.github.javaparser.symbolsolver.resolution.typesolvers.JarTypeSolver",
+          "symbol": "JarTypeSolver",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 50,
+          "endLine": 382,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/resolution/typesolvers/ClassLoaderTypeSolver.java",
+          "owner": "com.github.javaparser.symbolsolver.resolution.typesolvers.ClassLoaderTypeSolver",
+          "symbol": "ClassLoaderTypeSolver",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 38,
+          "endLine": 155,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/resolution/typesolvers/MemoryTypeSolver.java",
+          "owner": "com.github.javaparser.symbolsolver.resolution.typesolvers.MemoryTypeSolver",
+          "symbol": "MemoryTypeSolver",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 36,
+          "endLine": 98,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/resolution/typesolvers/AarTypeSolver.java",
+          "owner": "com.github.javaparser.symbolsolver.resolution.typesolvers.AarTypeSolver",
+          "symbol": "AarTypeSolver",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 39,
+          "endLine": 83,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "TypeSolver is implemented by CombinedTypeSolver, JavaParserTypeSolver, ReflectionTypeSolver, JarTypeSolver, ClassLoaderTypeSolver, MemoryTypeSolver, and AarTypeSolver.",
+      "expectedCitations": [
+        "TypeSolver.java",
+        "CombinedTypeSolver.java",
+        "JavaParserTypeSolver.java",
+        "ReflectionTypeSolver.java"
+      ],
+      "sourceRevision": "6b7c17ec4b97509f36a88e651f6c95272164227c"
+    },
+    {
+      "queryId": "S10",
+      "query": "Which concrete AST node classes extend Statement?",
+      "category": "Dependencies and caller relationships",
+      "repositoryId": "jpAftGraphImpl",
+      "expectedIntent": "RELATIONSHIP",
+      "relevantChunks": [
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/stmt/Statement.java",
+          "owner": "com.github.javaparser.ast.stmt.Statement",
+          "symbol": "Statement",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 40,
+          "endLine": 508,
+          "relevance": 3,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/stmt/BlockStmt.java",
+          "owner": "com.github.javaparser.ast.stmt.BlockStmt",
+          "symbol": "BlockStmt",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 45,
+          "endLine": 163,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/stmt/IfStmt.java",
+          "owner": "com.github.javaparser.ast.stmt.IfStmt",
+          "symbol": "IfStmt",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 50,
+          "endLine": 261,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/stmt/ForStmt.java",
+          "owner": "com.github.javaparser.ast.stmt.ForStmt",
+          "symbol": "ForStmt",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 70,
+          "endLine": 299,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/stmt/TryStmt.java",
+          "owner": "com.github.javaparser.ast.stmt.TryStmt",
+          "symbol": "TryStmt",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 96,
+          "endLine": 323,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/stmt/ReturnStmt.java",
+          "owner": "com.github.javaparser.ast.stmt.ReturnStmt",
+          "symbol": "ReturnStmt",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 44,
+          "endLine": 180,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/stmt/SwitchStmt.java",
+          "owner": "com.github.javaparser.ast.stmt.SwitchStmt",
+          "symbol": "SwitchStmt",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 79,
+          "endLine": 226,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/stmt/ForEachStmt.java",
+          "owner": "com.github.javaparser.ast.stmt.ForEachStmt",
+          "symbol": "ForEachStmt",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 51,
+          "endLine": 236,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/stmt/ThrowStmt.java",
+          "owner": "com.github.javaparser.ast.stmt.ThrowStmt",
+          "symbol": "ThrowStmt",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 47,
+          "endLine": 148,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/stmt/ExpressionStmt.java",
+          "owner": "com.github.javaparser.ast.stmt.ExpressionStmt",
+          "symbol": "ExpressionStmt",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 46,
+          "endLine": 147,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "Statement is extended by BlockStmt, IfStmt, ForStmt, ForEachStmt, TryStmt, ReturnStmt, SwitchStmt, ThrowStmt, ExpressionStmt, and related statement nodes.",
+      "expectedCitations": [
+        "Statement.java",
+        "BlockStmt.java",
+        "IfStmt.java",
+        "TryStmt.java"
+      ],
+      "sourceRevision": "6b7c17ec4b97509f36a88e651f6c95272164227c"
+    },
+    {
+      "queryId": "S11",
+      "query": "Which concrete AST expression classes inherit from Expression?",
+      "category": "Dependencies and caller relationships",
+      "repositoryId": "jpAftGraphImpl",
+      "expectedIntent": "RELATIONSHIP",
+      "relevantChunks": [
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/expr/Expression.java",
+          "owner": "com.github.javaparser.ast.expr.Expression",
+          "symbol": "Expression",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 45,
+          "endLine": 966,
+          "relevance": 3,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/expr/MethodCallExpr.java",
+          "owner": "com.github.javaparser.ast.expr.MethodCallExpr",
+          "symbol": "MethodCallExpr",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 56,
+          "endLine": 401,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/expr/LambdaExpr.java",
+          "owner": "com.github.javaparser.ast.expr.LambdaExpr",
+          "symbol": "LambdaExpr",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 62,
+          "endLine": 283,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/expr/FieldAccessExpr.java",
+          "owner": "com.github.javaparser.ast.expr.FieldAccessExpr",
+          "symbol": "FieldAccessExpr",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 54,
+          "endLine": 278,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/expr/ObjectCreationExpr.java",
+          "owner": "com.github.javaparser.ast.expr.ObjectCreationExpr",
+          "symbol": "ObjectCreationExpr",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 61,
+          "endLine": 397,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/expr/BinaryExpr.java",
+          "owner": "com.github.javaparser.ast.expr.BinaryExpr",
+          "symbol": "BinaryExpr",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 47,
+          "endLine": 253,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/expr/MethodReferenceExpr.java",
+          "owner": "com.github.javaparser.ast.expr.MethodReferenceExpr",
+          "symbol": "MethodReferenceExpr",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 61,
+          "endLine": 316,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/expr/NameExpr.java",
+          "owner": "com.github.javaparser.ast.expr.NameExpr",
+          "symbol": "NameExpr",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 75,
+          "endLine": 226,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "Expression is extended by MethodCallExpr, LambdaExpr, FieldAccessExpr, ObjectCreationExpr, BinaryExpr, NameExpr, MethodReferenceExpr, and other expression AST nodes.",
+      "expectedCitations": [
+        "Expression.java",
+        "MethodCallExpr.java",
+        "LambdaExpr.java",
+        "ObjectCreationExpr.java"
+      ],
+      "sourceRevision": "6b7c17ec4b97509f36a88e651f6c95272164227c"
+    },
+    {
+      "queryId": "S12",
+      "query": "Which classes call JavaParser.parse across static facades, source roots, and symbol solvers?",
+      "category": "Dependencies and caller relationships",
+      "repositoryId": "jpAftGraphImpl",
+      "expectedIntent": "RELATIONSHIP",
+      "relevantChunks": [
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/JavaParser.java",
+          "owner": "com.github.javaparser.JavaParser",
+          "symbol": "parse",
+          "chunkType": "METHOD",
+          "signature": "parse(com.github.javaparser.ParseStart,Provider)",
+          "evidenceForm": "BODY",
+          "startLine": 115,
+          "endLine": 143,
+          "relevance": 3,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/JavaParser.java",
+          "owner": "com.github.javaparser.JavaParser",
+          "symbol": "parse",
+          "chunkType": "METHOD",
+          "signature": "parse(java.nio.file.Path)",
+          "evidenceForm": "BODY",
+          "startLine": 225,
+          "endLine": 231,
+          "relevance": 3,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/StaticJavaParser.java",
+          "owner": "com.github.javaparser.StaticJavaParser",
+          "symbol": "parse",
+          "chunkType": "METHOD",
+          "signature": "parse(java.nio.file.Path,java.nio.charset.Charset)",
+          "evidenceForm": "BODY",
+          "startLine": 195,
+          "endLine": 200,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/StaticJavaParser.java",
+          "owner": "com.github.javaparser.StaticJavaParser",
+          "symbol": "parse",
+          "chunkType": "METHOD",
+          "signature": "parse(java.nio.file.Path)",
+          "evidenceForm": "BODY",
+          "startLine": 211,
+          "endLine": 214,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/JavaParserAdapter.java",
+          "owner": "com.github.javaparser.JavaParserAdapter",
+          "symbol": "parse",
+          "chunkType": "METHOD",
+          "signature": "parse(java.nio.file.Path)",
+          "evidenceForm": "BODY",
+          "startLine": 95,
+          "endLine": 97,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/utils/SourceRoot.java",
+          "owner": "com.github.javaparser.utils.SourceRoot",
+          "symbol": "tryToParse",
+          "chunkType": "METHOD",
+          "signature": "tryToParse(java.lang.String,java.lang.String,com.github.javaparser.ParserConfiguration)",
+          "evidenceForm": "BODY",
+          "startLine": 120,
+          "endLine": 134,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/utils/CollectionStrategy.java",
+          "owner": "com.github.javaparser.utils.CollectionStrategy",
+          "symbol": "getRoot",
+          "chunkType": "METHOD",
+          "signature": "getRoot(java.nio.file.Path)",
+          "evidenceForm": "BODY",
+          "startLine": 44,
+          "endLine": 77,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/resolution/typesolvers/JavaParserTypeSolver.java",
+          "owner": "com.github.javaparser.symbolsolver.resolution.typesolvers.JavaParserTypeSolver",
+          "symbol": "parse",
+          "chunkType": "METHOD",
+          "signature": "parse(java.nio.file.Path)",
+          "evidenceForm": "BODY",
+          "startLine": 219,
+          "endLine": 248,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/utils/SourceZip.java",
+          "owner": "com.github.javaparser.utils.SourceZip",
+          "symbol": "parse",
+          "chunkType": "METHOD",
+          "signature": "parse(com.github.javaparser.utils.SourceZip.Callback)",
+          "evidenceForm": "BODY",
+          "startLine": 101,
+          "endLine": 127,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "StaticJavaParser, JavaParserAdapter, SourceRoot, CollectionStrategy, SourceZip, Storage.reparse, and JavaParserTypeSolver invoke JavaParser.parse.",
+      "expectedCitations": [
+        "JavaParser.java",
+        "StaticJavaParser.java",
+        "JavaParserAdapter.java",
+        "SourceRoot.java"
+      ],
+      "sourceRevision": "6b7c17ec4b97509f36a88e651f6c95272164227c"
+    },
+    {
+      "queryId": "S13",
+      "query": "Trace the end-to-end parsing workflow from StaticJavaParser through JavaParser and GeneratedJavaParser to ParseResult",
+      "category": "Multi-class execution flows",
+      "repositoryId": "jpAftGraphImpl",
+      "expectedIntent": "WORKFLOW",
+      "relevantChunks": [
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/StaticJavaParser.java",
+          "owner": "com.github.javaparser.StaticJavaParser",
+          "symbol": "parse",
+          "chunkType": "METHOD",
+          "signature": "parse(java.lang.String)",
+          "evidenceForm": "BODY",
+          "startLine": 294,
+          "endLine": 297,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/JavaParserAdapter.java",
+          "owner": "com.github.javaparser.JavaParserAdapter",
+          "symbol": "parse",
+          "chunkType": "METHOD",
+          "signature": "parse(java.lang.String)",
+          "evidenceForm": "BODY",
+          "startLine": 103,
+          "endLine": 105,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/JavaParser.java",
+          "owner": "com.github.javaparser.JavaParser",
+          "symbol": "parse",
+          "chunkType": "METHOD",
+          "signature": "parse(com.github.javaparser.ParseStart,Provider)",
+          "evidenceForm": "BODY",
+          "startLine": 115,
+          "endLine": 143,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/JavaParser.java",
+          "owner": "com.github.javaparser.JavaParser",
+          "symbol": "parse",
+          "chunkType": "METHOD",
+          "signature": "parse(java.lang.String)",
+          "evidenceForm": "BODY",
+          "startLine": 297,
+          "endLine": 299,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ParseStart.java",
+          "owner": "com.github.javaparser.ParseStart",
+          "symbol": "ParseStart",
+          "chunkType": "INTERFACE",
+          "evidenceForm": "DECLARATION",
+          "startLine": 49,
+          "endLine": 99,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ParserConfiguration.java",
+          "owner": "com.github.javaparser.ParserConfiguration",
+          "symbol": "ParserConfiguration",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 48,
+          "endLine": 543,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/CompilationUnit.java",
+          "owner": "com.github.javaparser.ast.CompilationUnit",
+          "symbol": "CompilationUnit",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 79,
+          "endLine": 912,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ParseResult.java",
+          "owner": "com.github.javaparser.ParseResult",
+          "symbol": "ParseResult",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 33,
+          "endLine": 143,
+          "relevance": 3,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "StaticJavaParser delegates through JavaParserAdapter to JavaParser.parse, which applies ParserConfiguration, invokes ParseStart to produce the CompilationUnit AST, and wraps it in a ParseResult.",
+      "expectedCitations": [
+        "StaticJavaParser.java",
+        "JavaParser.java",
+        "ParserConfiguration.java",
+        "ParseResult.java"
+      ],
+      "sourceRevision": "6b7c17ec4b97509f36a88e651f6c95272164227c"
+    },
+    {
+      "queryId": "S14",
+      "query": "Trace the execution workflow when MethodCallExpr.resolve resolves a method call via JavaSymbolSolver and JavaParserFacade",
+      "category": "Multi-class execution flows",
+      "repositoryId": "jpAftGraphImpl",
+      "expectedIntent": "WORKFLOW",
+      "relevantChunks": [
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/expr/MethodCallExpr.java",
+          "owner": "com.github.javaparser.ast.expr.MethodCallExpr",
+          "symbol": "resolve",
+          "chunkType": "METHOD",
+          "signature": "resolve()",
+          "evidenceForm": "BODY",
+          "startLine": 330,
+          "endLine": 333,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/JavaSymbolSolver.java",
+          "owner": "com.github.javaparser.symbolsolver.JavaSymbolSolver",
+          "symbol": "resolveDeclaration",
+          "chunkType": "METHOD",
+          "signature": "resolveDeclaration(com.github.javaparser.ast.Node,java.lang.Class)",
+          "evidenceForm": "BODY",
+          "startLine": 100,
+          "endLine": 413,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/javaparsermodel/JavaParserFacade.java",
+          "owner": "com.github.javaparser.symbolsolver.javaparsermodel.JavaParserFacade",
+          "symbol": "solve",
+          "chunkType": "METHOD",
+          "signature": "solve(MethodCallExpr)",
+          "evidenceForm": "BODY",
+          "startLine": 141,
+          "endLine": 143,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/javaparsermodel/JavaParserFacade.java",
+          "owner": "com.github.javaparser.symbolsolver.javaparsermodel.JavaParserFacade",
+          "symbol": "solve",
+          "chunkType": "METHOD",
+          "signature": "solve(MethodCallExpr,boolean)",
+          "evidenceForm": "BODY",
+          "startLine": 327,
+          "endLine": 339,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/javaparsermodel/contexts/MethodCallExprContext.java",
+          "owner": "com.github.javaparser.symbolsolver.javaparsermodel.contexts.MethodCallExprContext",
+          "symbol": "solveMethod",
+          "chunkType": "METHOD",
+          "signature": "solveMethod(java.lang.String,List,boolean)",
+          "evidenceForm": "BODY",
+          "startLine": 201,
+          "endLine": 236,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/resolution/logic/MethodResolutionLogic.java",
+          "owner": "com.github.javaparser.resolution.logic.MethodResolutionLogic",
+          "symbol": "MethodResolutionLogic",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 40,
+          "endLine": 1334,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "MethodCallExpr.resolve delegates through Node.getSymbolResolver to JavaSymbolSolver.resolveDeclaration, which invokes JavaParserFacade.solve, MethodCallExprContext, and MethodResolutionLogic.",
+      "expectedCitations": [
+        "MethodCallExpr.java",
+        "JavaSymbolSolver.java",
+        "JavaParserFacade.java",
+        "MethodCallExprContext.java"
+      ],
+      "sourceRevision": "6b7c17ec4b97509f36a88e651f6c95272164227c"
+    },
+    {
+      "queryId": "S15",
+      "query": "Trace the lexical preservation mutation workflow across LexicalPreservingPrinter, PropagatingAstObserver, LexicalDifferenceCalculator, and Difference",
+      "category": "Multi-class execution flows",
+      "repositoryId": "jpAftGraphImpl",
+      "expectedIntent": "WORKFLOW",
+      "relevantChunks": [
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/printer/lexicalpreservation/LexicalPreservingPrinter.java",
+          "owner": "com.github.javaparser.printer.lexicalpreservation.LexicalPreservingPrinter",
+          "symbol": "setup",
+          "chunkType": "METHOD",
+          "signature": "setup(com.github.javaparser.ast.Node)",
+          "evidenceForm": "BODY",
+          "startLine": 111,
+          "endLine": 124,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/observer/PropagatingAstObserver.java",
+          "owner": "com.github.javaparser.ast.observer.PropagatingAstObserver",
+          "symbol": "PropagatingAstObserver",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 29,
+          "endLine": 120,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/printer/lexicalpreservation/LexicalDifferenceCalculator.java",
+          "owner": "com.github.javaparser.printer.lexicalpreservation.LexicalDifferenceCalculator",
+          "symbol": "LexicalDifferenceCalculator",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 41,
+          "endLine": 487,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/printer/lexicalpreservation/Difference.java",
+          "owner": "com.github.javaparser.printer.lexicalpreservation.Difference",
+          "symbol": "Difference",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 49,
+          "endLine": 1369,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/printer/ConcreteSyntaxModel.java",
+          "owner": "com.github.javaparser.printer.ConcreteSyntaxModel",
+          "symbol": "ConcreteSyntaxModel",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 52,
+          "endLine": 1264,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/printer/lexicalpreservation/LexicalPreservingPrinter.java",
+          "owner": "com.github.javaparser.printer.lexicalpreservation.LexicalPreservingPrinter.Observer",
+          "symbol": "concretePropertyChange",
+          "chunkType": "METHOD",
+          "signature": "concretePropertyChange(com.github.javaparser.ast.Node,com.github.javaparser.ast.observer.ObservableProperty,java.lang.Object,java.lang.Object)",
+          "evidenceForm": "BODY",
+          "startLine": 142,
+          "endLine": 268,
+          "relevance": 3,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "LexicalPreservingPrinter.setup registers an Observer extending PropagatingAstObserver; AST mutations compute diffs via LexicalDifferenceCalculator against ConcreteSyntaxModel and apply them through Difference.apply.",
+      "expectedCitations": [
+        "LexicalPreservingPrinter.java",
+        "PropagatingAstObserver.java",
+        "LexicalDifferenceCalculator.java",
+        "Difference.java"
+      ],
+      "sourceRevision": "6b7c17ec4b97509f36a88e651f6c95272164227c"
+    },
+    {
+      "queryId": "S16",
+      "query": "How does LexicalPreservingPrinter.print expand NodeText and ChildTextElement instances using ConcreteSyntaxModel?",
+      "category": "Multi-class execution flows",
+      "repositoryId": "jpAftGraphImpl",
+      "expectedIntent": "WORKFLOW",
+      "relevantChunks": [
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/printer/lexicalpreservation/LexicalPreservingPrinter.java",
+          "owner": "com.github.javaparser.printer.lexicalpreservation.LexicalPreservingPrinter",
+          "symbol": "print",
+          "chunkType": "METHOD",
+          "signature": "print(com.github.javaparser.ast.Node)",
+          "evidenceForm": "BODY",
+          "startLine": 858,
+          "endLine": 861,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/printer/lexicalpreservation/DefaultLexicalPreservingPrinter.java",
+          "owner": "com.github.javaparser.printer.lexicalpreservation.DefaultLexicalPreservingPrinter",
+          "symbol": "DefaultLexicalPreservingPrinter",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 25,
+          "endLine": 37,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/printer/lexicalpreservation/ChildTextElement.java",
+          "owner": "com.github.javaparser.printer.lexicalpreservation.ChildTextElement",
+          "symbol": "ChildTextElement",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 31,
+          "endLine": 140,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/printer/lexicalpreservation/NodeText.java",
+          "owner": "com.github.javaparser.printer.lexicalpreservation.NodeText",
+          "symbol": "NodeText",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 36,
+          "endLine": 310,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/printer/ConcreteSyntaxModel.java",
+          "owner": "com.github.javaparser.printer.ConcreteSyntaxModel",
+          "symbol": "ConcreteSyntaxModel",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 52,
+          "endLine": 1264,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/printer/lexicalpreservation/DefaultLexicalPreservingPrinter.java",
+          "owner": "com.github.javaparser.printer.lexicalpreservation.DefaultLexicalPreservingPrinter",
+          "symbol": "print",
+          "chunkType": "METHOD",
+          "signature": "print(com.github.javaparser.ast.Node)",
+          "evidenceForm": "BODY",
+          "startLine": 30,
+          "endLine": 36,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/printer/lexicalpreservation/ChildTextElement.java",
+          "owner": "com.github.javaparser.printer.lexicalpreservation.ChildTextElement",
+          "symbol": "expand",
+          "chunkType": "METHOD",
+          "signature": "expand()",
+          "evidenceForm": "BODY",
+          "startLine": 39,
+          "endLine": 42,
+          "relevance": 3,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "LexicalPreservingPrinter.print delegates to DefaultLexicalPreservingPrinter and traverses NodeText elements, expanding ChildTextElement nodes recursively and falling back to ConcreteSyntaxModel when needed.",
+      "expectedCitations": [
+        "LexicalPreservingPrinter.java",
+        "DefaultLexicalPreservingPrinter.java",
+        "ChildTextElement.java",
+        "NodeText.java"
+      ],
+      "sourceRevision": "6b7c17ec4b97509f36a88e651f6c95272164227c"
+    },
+    {
+      "queryId": "S17",
+      "query": "Trace the workflow for discovering a project, parsing sources with SourceRoot, and injecting JavaSymbolSolver",
+      "category": "Multi-class execution flows",
+      "repositoryId": "jpAftGraphImpl",
+      "expectedIntent": "WORKFLOW",
+      "relevantChunks": [
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/utils/SymbolSolverCollectionStrategy.java",
+          "owner": "com.github.javaparser.symbolsolver.utils.SymbolSolverCollectionStrategy",
+          "symbol": "SymbolSolverCollectionStrategy",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 44,
+          "endLine": 135,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/utils/CollectionStrategy.java",
+          "owner": "com.github.javaparser.utils.CollectionStrategy",
+          "symbol": "CollectionStrategy",
+          "chunkType": "INTERFACE",
+          "evidenceForm": "DECLARATION",
+          "startLine": 38,
+          "endLine": 82,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/utils/SourceRoot.java",
+          "owner": "com.github.javaparser.utils.SourceRoot",
+          "symbol": "tryToParse",
+          "chunkType": "METHOD",
+          "signature": "tryToParse(java.lang.String,java.lang.String,com.github.javaparser.ParserConfiguration)",
+          "evidenceForm": "BODY",
+          "startLine": 120,
+          "endLine": 134,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/utils/SourceRoot.java",
+          "owner": "com.github.javaparser.utils.SourceRoot",
+          "symbol": "tryToParse",
+          "chunkType": "METHOD",
+          "signature": "tryToParse(java.lang.String)",
+          "evidenceForm": "BODY",
+          "startLine": 156,
+          "endLine": 177,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/resolution/typesolvers/JavaParserTypeSolver.java",
+          "owner": "com.github.javaparser.symbolsolver.resolution.typesolvers.JavaParserTypeSolver",
+          "symbol": "JavaParserTypeSolver",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 64,
+          "endLine": 374,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/JavaSymbolSolver.java",
+          "owner": "com.github.javaparser.symbolsolver.JavaSymbolSolver",
+          "symbol": "inject",
+          "chunkType": "METHOD",
+          "signature": "inject(com.github.javaparser.ast.CompilationUnit)",
+          "evidenceForm": "BODY",
+          "startLine": 96,
+          "endLine": 98,
+          "relevance": 3,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "SymbolSolverCollectionStrategy configures ParserConfiguration with a CombinedTypeSolver and JavaSymbolSolver, discovers SourceRoot instances via ProjectRoot, parses Java files, and injects the solver into CompilationUnits.",
+      "expectedCitations": [
+        "SymbolSolverCollectionStrategy.java",
+        "SourceRoot.java",
+        "JavaParserTypeSolver.java",
+        "JavaSymbolSolver.java"
+      ],
+      "sourceRevision": "6b7c17ec4b97509f36a88e651f6c95272164227c"
+    },
+    {
+      "queryId": "S18",
+      "query": "Trace the expression type calculation flow from JavaSymbolSolver.calculateType through JavaParserFacade to TypeExtractor",
+      "category": "Multi-class execution flows",
+      "repositoryId": "jpAftGraphImpl",
+      "expectedIntent": "WORKFLOW",
+      "relevantChunks": [
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/JavaSymbolSolver.java",
+          "owner": "com.github.javaparser.symbolsolver.JavaSymbolSolver",
+          "symbol": "calculateType",
+          "chunkType": "METHOD",
+          "signature": "calculateType(Expression)",
+          "evidenceForm": "BODY",
+          "startLine": 498,
+          "endLine": 501,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/javaparsermodel/JavaParserFacade.java",
+          "owner": "com.github.javaparser.symbolsolver.javaparsermodel.JavaParserFacade",
+          "symbol": "getType",
+          "chunkType": "METHOD",
+          "signature": "getType(com.github.javaparser.ast.Node)",
+          "evidenceForm": "BODY",
+          "startLine": 407,
+          "endLine": 424,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/javaparsermodel/JavaParserFacade.java",
+          "owner": "com.github.javaparser.symbolsolver.javaparsermodel.JavaParserFacade",
+          "symbol": "getType",
+          "chunkType": "METHOD",
+          "signature": "getType(com.github.javaparser.ast.Node,boolean)",
+          "evidenceForm": "BODY",
+          "startLine": 432,
+          "endLine": 468,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/javaparsermodel/TypeExtractor.java",
+          "owner": "com.github.javaparser.symbolsolver.javaparsermodel.TypeExtractor",
+          "symbol": "TypeExtractor",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 73,
+          "endLine": 950,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/javaparsermodel/JavaParserFactory.java",
+          "owner": "com.github.javaparser.symbolsolver.javaparsermodel.JavaParserFactory",
+          "symbol": "JavaParserFactory",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 44,
+          "endLine": 224,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/resolution/types/ResolvedType.java",
+          "owner": "com.github.javaparser.resolution.types.ResolvedType",
+          "symbol": "ResolvedType",
+          "chunkType": "INTERFACE",
+          "evidenceForm": "DECLARATION",
+          "startLine": 50,
+          "endLine": 247,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "JavaSymbolSolver.calculateType obtains a JavaParserFacade and calls getType, which uses TypeExtractor and JavaParserFactory contexts to return a ResolvedType.",
+      "expectedCitations": [
+        "JavaSymbolSolver.java",
+        "JavaParserFacade.java",
+        "TypeExtractor.java",
+        "JavaParserFactory.java"
+      ],
+      "sourceRevision": "6b7c17ec4b97509f36a88e651f6c95272164227c"
+    },
+    {
+      "queryId": "S19",
+      "query": "Trace the post-parsing validation and post-processor workflow triggered during JavaParser.parse",
+      "category": "Multi-class execution flows",
+      "repositoryId": "jpAftGraphImpl",
+      "expectedIntent": "WORKFLOW",
+      "relevantChunks": [
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/JavaParser.java",
+          "owner": "com.github.javaparser.JavaParser",
+          "symbol": "parse",
+          "chunkType": "METHOD",
+          "signature": "parse(com.github.javaparser.ParseStart,Provider)",
+          "evidenceForm": "BODY",
+          "startLine": 115,
+          "endLine": 143,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ParserConfiguration.java",
+          "owner": "com.github.javaparser.ParserConfiguration",
+          "symbol": "ParserConfiguration",
+          "chunkType": "CONSTRUCTOR",
+          "signature": "ParserConfiguration()",
+          "evidenceForm": "BODY",
+          "startLine": 349,
+          "endLine": 405,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/validator/Validators.java",
+          "owner": "com.github.javaparser.ast.validator.Validators",
+          "symbol": "Validators",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 31,
+          "endLine": 65,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/validator/TreeVisitorValidator.java",
+          "owner": "com.github.javaparser.ast.validator.TreeVisitorValidator",
+          "symbol": "TreeVisitorValidator",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 28,
+          "endLine": 40,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/validator/postprocessors/PostProcessors.java",
+          "owner": "com.github.javaparser.ast.validator.postprocessors.PostProcessors",
+          "symbol": "PostProcessors",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 34,
+          "endLine": 67,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/validator/ProblemReporter.java",
+          "owner": "com.github.javaparser.ast.validator.ProblemReporter",
+          "symbol": "ProblemReporter",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 34,
+          "endLine": 65,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "JavaParser.parse runs ParserConfiguration processors, executing Validators (such as TreeVisitorValidator with ProblemReporter) and language-level PostProcessors on the parsed AST.",
+      "expectedCitations": [
+        "JavaParser.java",
+        "ParserConfiguration.java",
+        "Validators.java",
+        "PostProcessors.java"
+      ],
+      "sourceRevision": "6b7c17ec4b97509f36a88e651f6c95272164227c"
+    },
+    {
+      "queryId": "S20",
+      "query": "Trace the AST pretty-printing workflow across DefaultPrettyPrinter, DefaultPrettyPrinterVisitor, DefaultPrinterConfiguration, and Indentation",
+      "category": "Multi-class execution flows",
+      "repositoryId": "jpAftGraphImpl",
+      "expectedIntent": "WORKFLOW",
+      "relevantChunks": [
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/printer/DefaultPrettyPrinter.java",
+          "owner": "com.github.javaparser.printer.DefaultPrettyPrinter",
+          "symbol": "print",
+          "chunkType": "METHOD",
+          "signature": "print(com.github.javaparser.ast.Node)",
+          "evidenceForm": "BODY",
+          "startLine": 91,
+          "endLine": 97,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/printer/DefaultPrettyPrinterVisitor.java",
+          "owner": "com.github.javaparser.printer.DefaultPrettyPrinterVisitor",
+          "symbol": "DefaultPrettyPrinterVisitor",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 52,
+          "endLine": 2106,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/printer/configuration/DefaultPrinterConfiguration.java",
+          "owner": "com.github.javaparser.printer.configuration.DefaultPrinterConfiguration",
+          "symbol": "DefaultPrinterConfiguration",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 33,
+          "endLine": 188,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/printer/configuration/Indentation.java",
+          "owner": "com.github.javaparser.printer.configuration.Indentation",
+          "symbol": "Indentation",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 25,
+          "endLine": 154,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/printer/SourcePrinter.java",
+          "owner": "com.github.javaparser.printer.SourcePrinter",
+          "symbol": "SourcePrinter",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 34,
+          "endLine": 294,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "DefaultPrettyPrinter.print configures a DefaultPrettyPrinterVisitor with DefaultPrinterConfiguration and Indentation, traverses the AST via accept, and emits formatted code through SourcePrinter.",
+      "expectedCitations": [
+        "DefaultPrettyPrinter.java",
+        "DefaultPrettyPrinterVisitor.java",
+        "DefaultPrinterConfiguration.java",
+        "Indentation.java"
+      ],
+      "sourceRevision": "6b7c17ec4b97509f36a88e651f6c95272164227c"
+    },
+    {
+      "queryId": "S21",
+      "query": "Trace how constructor calls and object creations are resolved across JavaParserFacade, ObjectCreationContext, and ConstructorResolutionLogic",
+      "category": "Multi-class execution flows",
+      "repositoryId": "jpAftGraphImpl",
+      "expectedIntent": "WORKFLOW",
+      "relevantChunks": [
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/javaparsermodel/JavaParserFacade.java",
+          "owner": "com.github.javaparser.symbolsolver.javaparsermodel.JavaParserFacade",
+          "symbol": "solve",
+          "chunkType": "METHOD",
+          "signature": "solve(ObjectCreationExpr)",
+          "evidenceForm": "BODY",
+          "startLine": 149,
+          "endLine": 151,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/javaparsermodel/JavaParserFacade.java",
+          "owner": "com.github.javaparser.symbolsolver.javaparsermodel.JavaParserFacade",
+          "symbol": "solve",
+          "chunkType": "METHOD",
+          "signature": "solve(ObjectCreationExpr,boolean)",
+          "evidenceForm": "BODY",
+          "startLine": 235,
+          "endLine": 263,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/javaparsermodel/contexts/ObjectCreationContext.java",
+          "owner": "com.github.javaparser.symbolsolver.javaparsermodel.contexts.ObjectCreationContext",
+          "symbol": "ObjectCreationContext",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 42,
+          "endLine": 79,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/resolution/logic/ConstructorResolutionLogic.java",
+          "owner": "com.github.javaparser.resolution.logic.ConstructorResolutionLogic",
+          "symbol": "ConstructorResolutionLogic",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 39,
+          "endLine": 217,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/resolution/logic/MethodResolutionLogic.java",
+          "owner": "com.github.javaparser.resolution.logic.MethodResolutionLogic",
+          "symbol": "isMoreSpecific",
+          "chunkType": "METHOD",
+          "signature": "isMoreSpecific(ResolvedMethodLikeDeclaration,ResolvedMethodLikeDeclaration,List)",
+          "evidenceForm": "BODY",
+          "startLine": 901,
+          "endLine": 907,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/resolution/logic/MethodResolutionLogic.java",
+          "owner": "com.github.javaparser.resolution.logic.MethodResolutionLogic",
+          "symbol": "isMoreSpecific",
+          "chunkType": "METHOD",
+          "signature": "isMoreSpecific(ResolvedMethodLikeDeclaration,List,ResolvedMethodLikeDeclaration,List,List)",
+          "evidenceForm": "BODY",
+          "startLine": 914,
+          "endLine": 1027,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/expr/ObjectCreationExpr.java",
+          "owner": "com.github.javaparser.ast.expr.ObjectCreationExpr",
+          "symbol": "ObjectCreationExpr",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 61,
+          "endLine": 397,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "JavaParserFacade.solve resolves ObjectCreationExpr types and arguments via ObjectCreationContext and delegates overload applicability and specificity checks to ConstructorResolutionLogic and MethodResolutionLogic.",
+      "expectedCitations": [
+        "JavaParserFacade.java",
+        "ObjectCreationContext.java",
+        "ConstructorResolutionLogic.java",
+        "MethodResolutionLogic.java"
+      ],
+      "sourceRevision": "6b7c17ec4b97509f36a88e651f6c95272164227c"
+    },
+    {
+      "queryId": "S22",
+      "query": "Trace the delegation chain when CombinedTypeSolver resolves a type across source and classpath solvers",
+      "category": "Multi-class execution flows",
+      "repositoryId": "jpAftGraphImpl",
+      "expectedIntent": "WORKFLOW",
+      "relevantChunks": [
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/resolution/typesolvers/CombinedTypeSolver.java",
+          "owner": "com.github.javaparser.symbolsolver.resolution.typesolvers.CombinedTypeSolver",
+          "symbol": "tryToSolveType",
+          "chunkType": "METHOD",
+          "signature": "tryToSolveType(java.lang.String)",
+          "evidenceForm": "BODY",
+          "startLine": 152,
+          "endLine": 155,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/resolution/typesolvers/JavaParserTypeSolver.java",
+          "owner": "com.github.javaparser.symbolsolver.resolution.typesolvers.JavaParserTypeSolver",
+          "symbol": "tryToSolveTypeUncached",
+          "chunkType": "METHOD",
+          "signature": "tryToSolveTypeUncached(java.lang.String)",
+          "evidenceForm": "BODY",
+          "startLine": 306,
+          "endLine": 358,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/resolution/typesolvers/ReflectionTypeSolver.java",
+          "owner": "com.github.javaparser.symbolsolver.resolution.typesolvers.ReflectionTypeSolver",
+          "symbol": "ReflectionTypeSolver",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 37,
+          "endLine": 113,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/resolution/typesolvers/JarTypeSolver.java",
+          "owner": "com.github.javaparser.symbolsolver.resolution.typesolvers.JarTypeSolver",
+          "symbol": "JarTypeSolver",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 50,
+          "endLine": 382,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/resolution/model/SymbolReference.java",
+          "owner": "com.github.javaparser.resolution.model.SymbolReference",
+          "symbol": "SymbolReference",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 34,
+          "endLine": 122,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/resolution/typesolvers/CombinedTypeSolver.java",
+          "owner": "com.github.javaparser.symbolsolver.resolution.typesolvers.CombinedTypeSolver",
+          "symbol": "solveWithCache",
+          "chunkType": "METHOD",
+          "signature": "solveWithCache(java.lang.String,java.util.function.Function)",
+          "evidenceForm": "BODY",
+          "startLine": 175,
+          "endLine": 200,
+          "relevance": 3,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "CombinedTypeSolver iterates through registered child TypeSolvers such as JavaParserTypeSolver, ReflectionTypeSolver, and JarTypeSolver via tryToSolveType until a solved SymbolReference is returned.",
+      "expectedCitations": [
+        "CombinedTypeSolver.java",
+        "JavaParserTypeSolver.java",
+        "ReflectionTypeSolver.java",
+        "SymbolReference.java"
+      ],
+      "sourceRevision": "6b7c17ec4b97509f36a88e651f6c95272164227c"
+    },
+    {
+      "queryId": "S23",
+      "query": "Explain the observer notification pipeline connecting Node, NodeList, AstObserver, PropagatingAstObserver, and LexicalPreservingPrinter",
+      "category": "Architectural and subsystem design",
+      "repositoryId": "jpAftGraphImpl",
+      "expectedIntent": "ARCHITECTURE",
+      "relevantChunks": [
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/Node.java",
+          "owner": "com.github.javaparser.ast.Node",
+          "symbol": "notifyPropertyChange",
+          "chunkType": "METHOD",
+          "signature": "notifyPropertyChange(com.github.javaparser.ast.observer.ObservableProperty,java.lang.Object,java.lang.Object)",
+          "evidenceForm": "BODY",
+          "startLine": 674,
+          "endLine": 676,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/NodeList.java",
+          "owner": "com.github.javaparser.ast.NodeList",
+          "symbol": "NodeList",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 47,
+          "endLine": 650,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/observer/AstObserver.java",
+          "owner": "com.github.javaparser.ast.observer.AstObserver",
+          "symbol": "AstObserver",
+          "chunkType": "INTERFACE",
+          "evidenceForm": "DECLARATION",
+          "startLine": 29,
+          "endLine": 69,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/observer/PropagatingAstObserver.java",
+          "owner": "com.github.javaparser.ast.observer.PropagatingAstObserver",
+          "symbol": "PropagatingAstObserver",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 29,
+          "endLine": 120,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/observer/ObservableProperty.java",
+          "owner": "com.github.javaparser.ast.observer.ObservableProperty",
+          "symbol": "ObservableProperty",
+          "chunkType": "ENUM",
+          "evidenceForm": "DECLARATION",
+          "startLine": 35,
+          "endLine": 312,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/printer/lexicalpreservation/LexicalPreservingPrinter.java",
+          "owner": "com.github.javaparser.printer.lexicalpreservation.LexicalPreservingPrinter.Observer",
+          "symbol": "Observer",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 140,
+          "endLine": 650,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/printer/lexicalpreservation/LexicalPreservingPrinter.java",
+          "owner": "com.github.javaparser.printer.lexicalpreservation.LexicalPreservingPrinter.Observer",
+          "symbol": "concretePropertyChange",
+          "chunkType": "METHOD",
+          "signature": "concretePropertyChange(com.github.javaparser.ast.Node,com.github.javaparser.ast.observer.ObservableProperty,java.lang.Object,java.lang.Object)",
+          "evidenceForm": "BODY",
+          "startLine": 142,
+          "endLine": 268,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/printer/lexicalpreservation/LexicalPreservingPrinter.java",
+          "owner": "com.github.javaparser.printer.lexicalpreservation.LexicalPreservingPrinter.Observer",
+          "symbol": "concreteListChange",
+          "chunkType": "METHOD",
+          "signature": "concreteListChange(com.github.javaparser.ast.NodeList,com.github.javaparser.ast.observer.AstObserver.ListChangeType,int,com.github.javaparser.ast.Node)",
+          "evidenceForm": "BODY",
+          "startLine": 621,
+          "endLine": 638,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/printer/lexicalpreservation/LexicalPreservingPrinter.java",
+          "owner": "com.github.javaparser.printer.lexicalpreservation.LexicalPreservingPrinter.Observer",
+          "symbol": "concreteListReplacement",
+          "chunkType": "METHOD",
+          "signature": "concreteListReplacement(com.github.javaparser.ast.NodeList,int,com.github.javaparser.ast.Node,com.github.javaparser.ast.Node)",
+          "evidenceForm": "BODY",
+          "startLine": 640,
+          "endLine": 649,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/NodeList.java",
+          "owner": "com.github.javaparser.ast.NodeList",
+          "symbol": "notifyElementAdded",
+          "chunkType": "METHOD",
+          "signature": "notifyElementAdded(int,com.github.javaparser.ast.Node)",
+          "evidenceForm": "BODY",
+          "startLine": 486,
+          "endLine": 488,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "Node.notifyPropertyChange and NodeList notification methods emit events to AstObserver. PropagatingAstObserver attaches observers to the subtree, and the nested LexicalPreservingPrinter.Observer computes lexical changes in concretePropertyChange, concreteListChange and concreteListReplacement.",
+      "expectedCitations": [
+        "Node.java",
+        "NodeList.java",
+        "AstObserver.java",
+        "PropagatingAstObserver.java",
+        "LexicalPreservingPrinter.java"
+      ],
+      "sourceRevision": "6b7c17ec4b97509f36a88e651f6c95272164227c"
+    },
+    {
+      "queryId": "S24",
+      "query": "Explain the comment attribution architecture across ParserConfiguration, CommentsInserter, CommentsCollection, Comment, and Node",
+      "category": "Architectural and subsystem design",
+      "repositoryId": "jpAftGraphImpl",
+      "expectedIntent": "ARCHITECTURE",
+      "relevantChunks": [
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ParserConfiguration.java",
+          "owner": "com.github.javaparser.ParserConfiguration",
+          "symbol": "ParserConfiguration",
+          "chunkType": "CONSTRUCTOR",
+          "signature": "ParserConfiguration()",
+          "evidenceForm": "BODY",
+          "startLine": 349,
+          "endLine": 405,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/CommentsInserter.java",
+          "owner": "com.github.javaparser.CommentsInserter",
+          "symbol": "CommentsInserter",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 49,
+          "endLine": 297,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/comments/CommentsCollection.java",
+          "owner": "com.github.javaparser.ast.comments.CommentsCollection",
+          "symbol": "CommentsCollection",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 34,
+          "endLine": 108,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/comments/Comment.java",
+          "owner": "com.github.javaparser.ast.comments.Comment",
+          "symbol": "Comment",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 47,
+          "endLine": 280,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/Node.java",
+          "owner": "com.github.javaparser.ast.Node",
+          "symbol": "getAllContainedComments",
+          "chunkType": "METHOD",
+          "signature": "getAllContainedComments()",
+          "evidenceForm": "BODY",
+          "startLine": 446,
+          "endLine": 453,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/comments/BlockComment.java",
+          "owner": "com.github.javaparser.ast.comments.BlockComment",
+          "symbol": "BlockComment",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 43,
+          "endLine": 120,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "ParserConfiguration.postProcess triggers CommentsInserter with the parsed CommentsCollection; CommentsInserter matches source ranges against AST Node children, sets primary comments, and attaches unattributed entries as orphan comments.",
+      "expectedCitations": [
+        "ParserConfiguration.java",
+        "CommentsInserter.java",
+        "CommentsCollection.java",
+        "Comment.java",
+        "Node.java"
+      ],
+      "sourceRevision": "6b7c17ec4b97509f36a88e651f6c95272164227c"
+    },
+    {
+      "queryId": "S25",
+      "query": "Describe the cross-module architecture bridging core AST nodes to symbol solver resolution contexts and declarations",
+      "category": "Architectural and subsystem design",
+      "repositoryId": "jpAftGraphImpl",
+      "expectedIntent": "ARCHITECTURE",
+      "relevantChunks": [
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/resolution/SymbolResolver.java",
+          "owner": "com.github.javaparser.resolution.SymbolResolver",
+          "symbol": "SymbolResolver",
+          "chunkType": "INTERFACE",
+          "evidenceForm": "DECLARATION",
+          "startLine": 29,
+          "endLine": 50,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/JavaSymbolSolver.java",
+          "owner": "com.github.javaparser.symbolsolver.JavaSymbolSolver",
+          "symbol": "JavaSymbolSolver",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 59,
+          "endLine": 529,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/javaparsermodel/JavaParserFactory.java",
+          "owner": "com.github.javaparser.symbolsolver.javaparsermodel.JavaParserFactory",
+          "symbol": "JavaParserFactory",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 44,
+          "endLine": 224,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/javaparsermodel/contexts/AbstractJavaParserContext.java",
+          "owner": "com.github.javaparser.symbolsolver.javaparsermodel.contexts.AbstractJavaParserContext",
+          "symbol": "AbstractJavaParserContext",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 51,
+          "endLine": 356,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/javaparsermodel/JavaParserFacade.java",
+          "owner": "com.github.javaparser.symbolsolver.javaparsermodel.JavaParserFacade",
+          "symbol": "JavaParserFacade",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 65,
+          "endLine": 1061,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/Node.java",
+          "owner": "com.github.javaparser.ast.Node",
+          "symbol": "Node",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 123,
+          "endLine": 1302,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "Core AST Nodes store a SymbolResolver data key implemented by JavaSymbolSolver in javaparser-symbol-solver-core, which bridges AST nodes to Context scopes via JavaParserFactory and delegates resolution to JavaParserFacade.",
+      "expectedCitations": [
+        "SymbolResolver.java",
+        "JavaSymbolSolver.java",
+        "JavaParserFactory.java",
+        "JavaParserFacade.java"
+      ],
+      "sourceRevision": "6b7c17ec4b97509f36a88e651f6c95272164227c"
+    },
+    {
+      "queryId": "S26",
+      "query": "Explain the Concrete Syntax Model and lexical differencing subsystem architecture",
+      "category": "Architectural and subsystem design",
+      "repositoryId": "jpAftGraphImpl",
+      "expectedIntent": "ARCHITECTURE",
+      "relevantChunks": [
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/printer/ConcreteSyntaxModel.java",
+          "owner": "com.github.javaparser.printer.ConcreteSyntaxModel",
+          "symbol": "ConcreteSyntaxModel",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 52,
+          "endLine": 1264,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/printer/concretesyntaxmodel/CsmElement.java",
+          "owner": "com.github.javaparser.printer.concretesyntaxmodel.CsmElement",
+          "symbol": "CsmElement",
+          "chunkType": "INTERFACE",
+          "evidenceForm": "DECLARATION",
+          "startLine": 35,
+          "endLine": 178,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/printer/lexicalpreservation/LexicalDifferenceCalculator.java",
+          "owner": "com.github.javaparser.printer.lexicalpreservation.LexicalDifferenceCalculator",
+          "symbol": "LexicalDifferenceCalculator",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 41,
+          "endLine": 487,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/printer/lexicalpreservation/DifferenceElementCalculator.java",
+          "owner": "com.github.javaparser.printer.lexicalpreservation.DifferenceElementCalculator",
+          "symbol": "DifferenceElementCalculator",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 29,
+          "endLine": 423,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/printer/lexicalpreservation/ReshuffledDiffElementExtractor.java",
+          "owner": "com.github.javaparser.printer.lexicalpreservation.ReshuffledDiffElementExtractor",
+          "symbol": "ReshuffledDiffElementExtractor",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 27,
+          "endLine": 300,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/printer/lexicalpreservation/IndentationCalculator.java",
+          "owner": "com.github.javaparser.printer.lexicalpreservation.IndentationCalculator",
+          "symbol": "IndentationCalculator",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 44,
+          "endLine": 359,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "ConcreteSyntaxModel maps each AST node class to CsmElement rules; LexicalDifferenceCalculator and DifferenceElementCalculator compare pre- and post-mutation models, while ReshuffledDiffElementExtractor and IndentationCalculator preserve formatting.",
+      "expectedCitations": [
+        "ConcreteSyntaxModel.java",
+        "CsmElement.java",
+        "LexicalDifferenceCalculator.java",
+        "DifferenceElementCalculator.java"
+      ],
+      "sourceRevision": "6b7c17ec4b97509f36a88e651f6c95272164227c"
+    },
+    {
+      "queryId": "S27",
+      "query": "How does javaparser-symbol-solver-core unify source AST, Java reflection, and Javassist bytecode declarations under a shared resolution model?",
+      "category": "Architectural and subsystem design",
+      "repositoryId": "jpAftGraphImpl",
+      "expectedIntent": "ARCHITECTURE",
+      "relevantChunks": [
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/resolution/TypeSolver.java",
+          "owner": "com.github.javaparser.resolution.TypeSolver",
+          "symbol": "TypeSolver",
+          "chunkType": "INTERFACE",
+          "evidenceForm": "DECLARATION",
+          "startLine": 32,
+          "endLine": 105,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/javaparsermodel/declarations/JavaParserClassDeclaration.java",
+          "owner": "com.github.javaparser.symbolsolver.javaparsermodel.declarations.JavaParserClassDeclaration",
+          "symbol": "JavaParserClassDeclaration",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 49,
+          "endLine": 405,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/reflectionmodel/ReflectionClassDeclaration.java",
+          "owner": "com.github.javaparser.symbolsolver.reflectionmodel.ReflectionClassDeclaration",
+          "symbol": "ReflectionClassDeclaration",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 51,
+          "endLine": 409,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/javassistmodel/JavassistClassDeclaration.java",
+          "owner": "com.github.javaparser.symbolsolver.javassistmodel.JavassistClassDeclaration",
+          "symbol": "JavassistClassDeclaration",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 49,
+          "endLine": 334,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/logic/MemberResolutionLogic.java",
+          "owner": "com.github.javaparser.symbolsolver.logic.MemberResolutionLogic",
+          "symbol": "MemberResolutionLogic",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 61,
+          "endLine": 428,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/javaparsermodel/declarations/JavaParserTypeAdapter.java",
+          "owner": "com.github.javaparser.symbolsolver.javaparsermodel.declarations.JavaParserTypeAdapter",
+          "symbol": "JavaParserTypeAdapter",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 52,
+          "endLine": 309,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "TypeSolver backends produce ResolvedReferenceTypeDeclaration models backed by JavaParserClassDeclaration, ReflectionClassDeclaration, or JavassistClassDeclaration, sharing MemberResolutionLogic and JavaParserTypeAdapter utilities.",
+      "expectedCitations": [
+        "TypeSolver.java",
+        "JavaParserClassDeclaration.java",
+        "ReflectionClassDeclaration.java",
+        "JavassistClassDeclaration.java"
+      ],
+      "sourceRevision": "6b7c17ec4b97509f36a88e651f6c95272164227c"
+    },
+    {
+      "queryId": "S28",
+      "query": "Explain the visitor double-dispatch and AST traversal architecture across Visitable, GenericVisitor, VoidVisitor, TreeVisitor, and CloneVisitor",
+      "category": "Architectural and subsystem design",
+      "repositoryId": "jpAftGraphImpl",
+      "expectedIntent": "ARCHITECTURE",
+      "relevantChunks": [
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/visitor/Visitable.java",
+          "owner": "com.github.javaparser.ast.visitor.Visitable",
+          "symbol": "Visitable",
+          "chunkType": "INTERFACE",
+          "evidenceForm": "DECLARATION",
+          "startLine": 23,
+          "endLine": 44,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/visitor/GenericVisitor.java",
+          "owner": "com.github.javaparser.ast.visitor.GenericVisitor",
+          "symbol": "GenericVisitor",
+          "chunkType": "INTERFACE",
+          "evidenceForm": "DECLARATION",
+          "startLine": 39,
+          "endLine": 253,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/visitor/VoidVisitor.java",
+          "owner": "com.github.javaparser.ast.visitor.VoidVisitor",
+          "symbol": "VoidVisitor",
+          "chunkType": "INTERFACE",
+          "evidenceForm": "DECLARATION",
+          "startLine": 39,
+          "endLine": 248,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/visitor/TreeVisitor.java",
+          "owner": "com.github.javaparser.ast.visitor.TreeVisitor",
+          "symbol": "TreeVisitor",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 33,
+          "endLine": 96,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/visitor/CloneVisitor.java",
+          "owner": "com.github.javaparser.ast.visitor.CloneVisitor",
+          "symbol": "CloneVisitor",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 39,
+          "endLine": 1404,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/visitor/EqualsVisitor.java",
+          "owner": "com.github.javaparser.ast.visitor.EqualsVisitor",
+          "symbol": "EqualsVisitor",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 41,
+          "endLine": 1111,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "Every AST Node implements Visitable with GenericVisitor and VoidVisitor accept() double-dispatch hooks, complemented by imperative Node-child traversal in TreeVisitor and structural visitors like CloneVisitor and EqualsVisitor.",
+      "expectedCitations": [
+        "Visitable.java",
+        "GenericVisitor.java",
+        "VoidVisitor.java",
+        "TreeVisitor.java"
+      ],
+      "sourceRevision": "6b7c17ec4b97509f36a88e651f6c95272164227c"
+    },
+    {
+      "queryId": "S29",
+      "query": "Describe the modular project discovery and batch source parsing architecture across ProjectRoot, CollectionStrategy, SymbolSolverCollectionStrategy, and SourceRoot",
+      "category": "Architectural and subsystem design",
+      "repositoryId": "jpAftGraphImpl",
+      "expectedIntent": "ARCHITECTURE",
+      "relevantChunks": [
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/utils/ProjectRoot.java",
+          "owner": "com.github.javaparser.utils.ProjectRoot",
+          "symbol": "ProjectRoot",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 38,
+          "endLine": 75,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/utils/CollectionStrategy.java",
+          "owner": "com.github.javaparser.utils.CollectionStrategy",
+          "symbol": "CollectionStrategy",
+          "chunkType": "INTERFACE",
+          "evidenceForm": "DECLARATION",
+          "startLine": 38,
+          "endLine": 82,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-symbol-solver-core/src/main/java/com/github/javaparser/symbolsolver/utils/SymbolSolverCollectionStrategy.java",
+          "owner": "com.github.javaparser.symbolsolver.utils.SymbolSolverCollectionStrategy",
+          "symbol": "SymbolSolverCollectionStrategy",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 44,
+          "endLine": 135,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/utils/SourceRoot.java",
+          "owner": "com.github.javaparser.utils.SourceRoot",
+          "symbol": "SourceRoot",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 60,
+          "endLine": 659,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ParserConfiguration.java",
+          "owner": "com.github.javaparser.ParserConfiguration",
+          "symbol": "ParserConfiguration",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 48,
+          "endLine": 543,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "CollectionStrategy and SymbolSolverCollectionStrategy scan source roots into a ProjectRoot of SourceRoot containers, each holding a ParserConfiguration and caching parsed CompilationUnits.",
+      "expectedCitations": [
+        "ProjectRoot.java",
+        "CollectionStrategy.java",
+        "SymbolSolverCollectionStrategy.java",
+        "SourceRoot.java"
+      ],
+      "sourceRevision": "6b7c17ec4b97509f36a88e651f6c95272164227c"
+    },
+    {
+      "queryId": "S30",
+      "query": "Explain the language-level AST validation and post-processing subsystem architecture",
+      "category": "Architectural and subsystem design",
+      "repositoryId": "jpAftGraphImpl",
+      "expectedIntent": "ARCHITECTURE",
+      "relevantChunks": [
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/validator/Validator.java",
+          "owner": "com.github.javaparser.ast.validator.Validator",
+          "symbol": "Validator",
+          "chunkType": "INTERFACE",
+          "evidenceForm": "DECLARATION",
+          "startLine": 29,
+          "endLine": 36,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/validator/TypedValidator.java",
+          "owner": "com.github.javaparser.ast.validator.TypedValidator",
+          "symbol": "TypedValidator",
+          "chunkType": "INTERFACE",
+          "evidenceForm": "DECLARATION",
+          "startLine": 32,
+          "endLine": 52,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/validator/SingleNodeTypeValidator.java",
+          "owner": "com.github.javaparser.ast.validator.SingleNodeTypeValidator",
+          "symbol": "SingleNodeTypeValidator",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 28,
+          "endLine": 46,
+          "relevance": 2,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/validator/Validators.java",
+          "owner": "com.github.javaparser.ast.validator.Validators",
+          "symbol": "Validators",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 31,
+          "endLine": 65,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/validator/postprocessors/PostProcessors.java",
+          "owner": "com.github.javaparser.ast.validator.postprocessors.PostProcessors",
+          "symbol": "PostProcessors",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 34,
+          "endLine": 67,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "javaparser-core/src/main/java/com/github/javaparser/ast/validator/language_level_validations/chunks/CommonValidators.java",
+          "owner": "com.github.javaparser.ast.validator.language_level_validations.chunks.CommonValidators",
+          "symbol": "CommonValidators",
+          "chunkType": "CLASS",
+          "evidenceForm": "DECLARATION",
+          "startLine": 37,
+          "endLine": 89,
+          "relevance": 2,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "Language validation composes Validator, TypedValidator, SingleNodeTypeValidator, and CommonValidators inside Validators, paired with PostProcessors that normalize parsed AST constructs per Java version.",
+      "expectedCitations": [
+        "Validator.java",
+        "Validators.java",
+        "PostProcessors.java",
+        "CommonValidators.java"
+      ],
+      "sourceRevision": "6b7c17ec4b97509f36a88e651f6c95272164227c"
+    }
+  ]
+}

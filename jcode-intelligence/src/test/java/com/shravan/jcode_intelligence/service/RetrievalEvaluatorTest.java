@@ -1,10 +1,20 @@
 package com.shravan.jcode_intelligence.service;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.github.javaparser.StaticJavaParser;
+import com.shravan.jcode_intelligence.config.ChunkingConfig;
+import com.shravan.jcode_intelligence.converter.DocumentConverter;
+import com.shravan.jcode_intelligence.model.CodeChunk;
+import com.shravan.jcode_intelligence.parser.*;
 import com.shravan.jcode_intelligence.dto.response.BenchmarkSummaryDTO;
 import com.shravan.jcode_intelligence.dto.response.QueryBenchmarkResultDTO;
 import com.shravan.jcode_intelligence.dto.response.QueryBenchmarkResultDTO.QueryOperationalMetricsDTO;
 import com.shravan.jcode_intelligence.dto.response.QueryBenchmarkResultDTO.QueryQualityMetricsDTO;
 import com.shravan.jcode_intelligence.dto.response.QueryBenchmarkResultDTO.RetrievedChunkDTO;
+import com.shravan.jcode_intelligence.model.benchmark.ExpectedEdgeDefinition;
+import com.shravan.jcode_intelligence.model.benchmark.BenchmarkQueryDefinition;
+import com.shravan.jcode_intelligence.model.benchmark.BenchmarkSuite;
+import com.shravan.jcode_intelligence.model.benchmark.EvidenceRole;
 import com.shravan.jcode_intelligence.model.benchmark.RelevantChunkDefinition;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -660,6 +670,326 @@ class RetrievalEvaluatorTest {
         assertEquals(0.0, evaluator.evaluateQuery(List.of(shadowClass), List.of(gtType), new ArrayList<>()).getContextRecall(), 1e-6,
                 "shadow.com.acme.Service must NOT match package-qualified GT com.acme.Service");
         assertEquals(1.0, evaluator.evaluateQuery(List.of(exactClass), List.of(gtType), new ArrayList<>()).getContextRecall(), 1e-6);
+    }
+
+
+    @Test
+    void strictV2IdentityMatchesRealParserAndConverterMetadata() {
+        var cu = StaticJavaParser.parse("""
+                package p;
+                class Outer {
+                    static class Inner {
+                        int value, secondary;
+                        Inner(int n) { value = n; }
+                        void work(int n) { value = n; }
+                        void work(long n) { value = (int) n; }
+                    }
+                }
+                class Other {
+                    static class Inner {
+                        void work(int n) {}
+                    }
+                }
+                """);
+        String path = "module/src/main/java/p/Outer.java";
+        cu.setData(MetadataExtractor.RELATIVE_FILE_PATH_KEY, path);
+        var extractor = new MetadataExtractor();
+        var budget = new CharBasedBudgetEstimator(new ChunkingConfig());
+        var visitor = new AstVisitor(new ChunkGenerator(extractor, new ClassSummaryBuilder(),
+                new MethodFragmenter(extractor, budget), budget));
+        List<CodeChunk> chunks = new ArrayList<>();
+        visitor.visit(cu, chunks);
+        List<Document> docs = new DocumentConverter().convert(chunks);
+
+        RelevantChunkDefinition method = v2(path, "p.Outer.Inner", "work", "METHOD", "work(int)", "BODY");
+        RelevantChunkDefinition overload = v2(path, "p.Outer.Inner", "work", "METHOD", "work(long)", "BODY");
+        RelevantChunkDefinition constructor = v2(path, "p.Outer.Inner", "Inner", "CONSTRUCTOR", "Inner(int)", "BODY");
+        RelevantChunkDefinition field = v2(path, "p.Outer.Inner", "value", "FIELD", null, "DECLARATION");
+        RelevantChunkDefinition type = v2(path, "p.Outer.Inner", "Inner", "CLASS", null, "DECLARATION");
+        List<RelevantChunkDefinition> judgments = List.of(method, overload, constructor, field, type);
+        RelevantChunkDefinition secondaryField = v2(path, "p.Outer.Inner", "secondary", "FIELD", null, "DECLARATION");
+        assertEquals(1, docs.stream().filter(doc -> evaluator.matches(doc, secondaryField)).count());
+        for (RelevantChunkDefinition judgment : judgments) {
+            List<Document> matches = docs.stream().filter(doc -> evaluator.matches(doc, judgment)).toList();
+            assertEquals(1, matches.size(), judgment.getChunkType() + " " + judgment.getSymbol()
+                    + " " + judgment.getSignature());
+            assertTrue(evaluator.matchesShownDocument(matches.getFirst(), judgment));
+        }
+        Document intMethod = docs.stream().filter(doc -> evaluator.matches(doc, method)).findFirst().orElseThrow();
+        assertFalse(evaluator.matches(intMethod, overload));
+        method.setStartLine(Integer.parseInt(String.valueOf(intMethod.getMetadata().get("startLine"))));
+        method.setEndLine(Integer.parseInt(String.valueOf(intMethod.getMetadata().get("endLine"))));
+        BenchmarkSuite fixture = new BenchmarkSuite("regression-fixture", "Parsed regression evidence", "2.0.0",
+                "fixture", List.of(new BenchmarkQueryDefinition("Q1", "work", "Method", null, "METHOD",
+                List.of(method), "work", List.of())));
+        BenchmarkV2Validator validator = new BenchmarkV2Validator();
+        assertTrue(validator.validateJudgments(fixture, docs, true).isEmpty());
+        assertTrue(validator.validateJudgments(fixture, docs, false).isEmpty());
+        int originalEnd = method.getEndLine();
+        method.setEndLine(originalEnd + 1);
+        assertEquals("Q1", validator.validateJudgments(fixture, docs, true).getFirst().queryId());
+        method.setEndLine(originalEnd);
+
+        assertFalse(evaluator.matches(intMethod, constructor));
+        assertFalse(evaluator.matches(intMethod, type));
+        assertFalse(evaluator.matches(intMethod, v2("other/" + path, "p.Outer.Inner", "work",
+                "METHOD", "work(int)", "BODY")));
+
+        // Distinct overloads and type/member spans may overlap while ranking credit remains per judgment.
+        QueryQualityMetricsDTO metrics = evaluator.evaluateQuery(docs, judgments, null);
+        assertEquals(1.0, metrics.getContextRecall(), 0.0001);
+        assertEquals(1.0, evaluator.evaluateQuery(List.of(intMethod, intMethod), List.of(method), null).getRecallAt3(), 0.0001);
+        assertEquals(1.0 / 3.0, evaluator.evaluateQuery(List.of(intMethod, intMethod), List.of(method), null).getPrecisionAt3(), 0.0001);
+    }
+
+    @Test
+    void v2RequiresValidSpanAndRequestedEvidenceForm() {
+        String path = "module/src/main/java/p/Outer.java";
+        RelevantChunkDefinition gt = v2(path, "p.Outer.Inner", "work", "METHOD", "work(int)", "BODY");
+        gt.setStartLine(12);
+        gt.setEndLine(20);
+        Map<String, Object> meta = new HashMap<>(Map.of(
+                "filePath", path, "chunkId", "p.Outer.Inner::CLASS::METHOD::work(int)",
+                "identityKey", "work(int)", "className", "Inner", "elementName", "work",
+                "type", "METHOD", "startLine", 10, "endLine", 15));
+        assertTrue(evaluator.matches(new Document("void work(int n) {}", meta), gt));
+        for (Object invalid : List.of("bad", 0, 16)) {
+            meta.put("startLine", invalid);
+            assertFalse(evaluator.matches(new Document("void work(int n) {}", meta), gt));
+        }
+        meta.remove("startLine");
+        assertFalse(evaluator.matches(new Document("void work(int n) {}", meta), gt));
+        meta.put("startLine", 10);
+        gt.setEndLine(null);
+        assertFalse(evaluator.matches(new Document("void work(int n) {}", meta), gt));
+        gt.setEndLine(20);
+        assertFalse(evaluator.matches(new Document("void work(int n);", meta), gt));
+        meta.put("signatureOnly", true);
+        Document signature = new Document("void work(int n);", meta);
+        assertFalse(evaluator.matches(signature, gt));
+        assertFalse(evaluator.matchesShownDocument(signature, gt));
+        gt.setEvidenceForm("SIGNATURE");
+        assertTrue(evaluator.matchesShownDocument(signature, gt));
+        assertFalse(evaluator.matchesShownDocument(new Document("// ... work omitted", meta), gt));
+        assertEquals(1, evaluator.evaluateSuppliedAndEdges(List.of(signature), List.of(gt), List.of())
+                .signatureOnlyMatchedCount());
+    }
+
+    @Test
+    void repeatedV2DocumentCannotConsumeMultipleJudgments() {
+        String path = "module/src/main/java/p/Outer.java";
+        RelevantChunkDefinition first = v2(path, "p.Outer.Inner", "work", "METHOD", "work(int)", "BODY");
+        first.setStartLine(10);
+        first.setEndLine(11);
+        RelevantChunkDefinition second = v2(path, "p.Outer.Inner", "work", "METHOD", "work(int)", "BODY");
+        second.setStartLine(14);
+        second.setEndLine(15);
+        Document doc = new Document("void work(int n) {}", Map.of(
+                "filePath", path, "chunkId", "p.Outer.Inner::CLASS::METHOD::work(int)",
+                "identityKey", "work(int)", "type", "METHOD", "startLine", 10, "endLine", 15));
+        QueryQualityMetricsDTO metrics = evaluator.evaluateQuery(List.of(doc, doc), List.of(first, second), null);
+        assertEquals(0.5, metrics.getRecallAt3(), 0.0001);
+        assertEquals(0.5, metrics.getContextRecall(), 0.0001);
+        assertEquals(1.0 / 3.0, metrics.getPrecisionAt3(), 0.0001);
+    }
+
+    @Test
+    void legacyQ38S06AndS23RetainMatchingBehavior() {
+        BenchmarkDatasetProvider provider = new BenchmarkDatasetProvider();
+        provider.init();
+        for (String queryId : List.of("Q38", "S06", "S23")) {
+            var suite = provider.getSuite(queryId.startsWith("Q") ? "default" : "structural");
+            var query = suite.getQueries().stream().filter(q -> queryId.equals(q.getQueryId())).findFirst().orElseThrow();
+            RelevantChunkDefinition gt = query.getRelevantChunks().getLast();
+            String symbol = gt.getSymbol();
+            String type = queryId.equals("Q38") ? "METHOD" : "CLASS";
+            Document doc = new Document("class or member " + symbol, Map.of(
+                    "filePath", gt.getFilePath(), "className", queryId.equals("Q38") ? "CombinedTypeSolver" : symbol,
+                    "elementName", symbol, "type", type));
+            assertTrue(evaluator.matches(doc, gt), queryId);
+        }
+    }
+
+
+    @Test
+    void v2Q38S06S23RequireExactDeclarationKindsAndOwners() {
+        String typeSolverOwner = "com.github.javaparser.resolution.TypeSolver";
+        String typeSolverPath = "javaparser-core/src/main/java/com/github/javaparser/resolution/TypeSolver.java";
+        RelevantChunkDefinition q38 = v2(typeSolverPath, typeSolverOwner, "TypeSolver", "INTERFACE", null, "DECLARATION");
+        Document typeSolver = declaration(typeSolverPath, typeSolverOwner, "TypeSolver", "INTERFACE");
+        assertTrue(evaluator.matches(typeSolver, q38));
+        assertFalse(evaluator.matches(declaration(typeSolverPath, typeSolverOwner, "TypeSolver", "CLASS"), q38));
+        assertFalse(evaluator.matches(declaration("other/" + typeSolverPath, typeSolverOwner, "TypeSolver", "INTERFACE"), q38));
+
+        String visitorOwner = "com.github.javaparser.ast.visitor.GenericVisitor";
+        String visitorPath = "javaparser-core/src/main/java/com/github/javaparser/ast/visitor/GenericVisitor.java";
+        RelevantChunkDefinition s06 = v2(visitorPath, visitorOwner, "GenericVisitor", "INTERFACE", null, "DECLARATION");
+        assertTrue(evaluator.matches(declaration(visitorPath, visitorOwner, "GenericVisitor", "INTERFACE"), s06));
+        assertFalse(evaluator.matches(declaration(visitorPath, visitorOwner + "Adapter", "GenericVisitor", "INTERFACE"), s06));
+
+        String printer = "com.github.javaparser.printer.lexicalpreservation.LexicalPreservingPrinter";
+        String printerPath = "javaparser-core/src/main/java/" + printer.replace('.', '/') + ".java";
+        RelevantChunkDefinition s23 = v2(printerPath, printer + ".Observer", "Observer", "CLASS", null, "DECLARATION");
+        assertTrue(evaluator.matches(declaration(printerPath, printer + ".Observer", "Observer", "CLASS"), s23));
+        assertFalse(evaluator.matches(declaration(printerPath, printer + ".Other.Observer", "Observer", "CLASS"), s23));
+        assertFalse(evaluator.matches(declaration(printerPath, printer, "LexicalPreservingPrinter", "CLASS"), s23));
+    }
+
+    @Test
+    void cutoffLedgerAggregatesAveragePrecisionAndFailedAnnotatedQueries() {
+        List<RelevantChunkDefinition> gold = new ArrayList<>();
+        List<Document> ranked = new ArrayList<>();
+        for (int i = 0; i < 4; i++) {
+            String symbol = "C" + i;
+            String path = "src/p/" + symbol + ".java";
+            RelevantChunkDefinition gt = v2(path, "p." + symbol, symbol, "CLASS", null, "DECLARATION");
+            gold.add(gt);
+            if (i < 2) ranked.add(declaration(path, "p." + symbol, symbol, "CLASS"));
+        }
+        gold.getFirst().setRole(EvidenceRole.ANCHOR);
+        QueryQualityMetricsDTO success = evaluator.evaluateQuery(ranked, gold, null);
+        assertEquals(2.0 / 3.0, success.getCutoffMetrics().get(3).averagePrecision(), 1e-9);
+        assertEquals(0.5, success.getCutoffMetrics().get(5).averagePrecision(), 1e-9);
+        assertEquals(0.5, success.getCutoffMetrics().get(5).answerReciprocalRank());
+        assertEquals(0.5, success.getAveragePrecision());
+        QueryBenchmarkResultDTO failure = successfulResult(evaluator.evaluateQuery(List.of(), gold, null));
+        failure.setStatus("FAILED");
+        failure.setUnmatchedGroundTruths(gold);
+        BenchmarkSummaryDTO summary = evaluator.aggregateSummary(List.of(successfulResult(success), failure), 0, 0);
+        assertEquals(1, summary.getFailedQueries());
+        assertEquals(0.5, summary.getHitRateAt5());
+        assertEquals(0.25, summary.getRecallAt5());
+        assertEquals(0.25, summary.getAnswerMrrAt5());
+        assertEquals(0.25, summary.getMap());
+        assertEquals(0.3333, summary.getCutoffMetrics().get(3).averagePrecision());
+        assertEquals(0.25, summary.getCutoffMetrics().get(5).averagePrecision());
+    }
+
+    @Test
+    void answerMetricsUseSameRanksAndAllGoldStillContributesToConventionalMetrics() {
+        String anchorOwner = "p.GenericVisitor";
+        String answerOwner = "p.CloneVisitor";
+        RelevantChunkDefinition anchor = v2("src/p/GenericVisitor.java", anchorOwner, "GenericVisitor", "INTERFACE", null, "DECLARATION");
+        anchor.setRole(EvidenceRole.ANCHOR);
+        RelevantChunkDefinition answer = v2("src/p/CloneVisitor.java", answerOwner, "CloneVisitor", "CLASS", null, "DECLARATION");
+        answer.setRelevance(2);
+        Document anchorDoc = declaration(anchor.getFilePath(), anchorOwner, "GenericVisitor", "INTERFACE");
+        Document answerDoc = declaration(answer.getFilePath(), answerOwner, "CloneVisitor", "CLASS");
+        List<RelevantChunkDefinition> gold = List.of(anchor, answer);
+
+        QueryQualityMetricsDTO onlyAnchor = evaluator.evaluateQuery(List.of(anchorDoc), gold, null);
+        assertEquals(1.0, onlyAnchor.getHitRateAt5());
+        assertEquals(1.0, onlyAnchor.getReciprocalRank());
+        assertEquals(0.5, onlyAnchor.getAveragePrecision());
+        assertEquals(0.0, onlyAnchor.getAnswerHitRateAt5());
+        assertEquals(0.0, onlyAnchor.getAnswerReciprocalRankAt5());
+        assertEquals(0.0, onlyAnchor.getAnswerNdcgAt5());
+
+        QueryQualityMetricsDTO both = evaluator.evaluateQuery(List.of(anchorDoc, answerDoc), gold, null);
+        assertEquals(1.0, both.getContextRecall());
+        assertEquals(1.0, both.getNdcgAt5());
+        assertEquals(1.0, both.getAveragePrecision());
+        assertEquals(1.0, both.getAnswerHitRateAt5());
+        assertEquals(0.5, both.getAnswerReciprocalRankAt5());
+        assertEquals(1.0 / (Math.log(3) / Math.log(2)), both.getAnswerNdcgAt5(), 1e-9);
+
+        // The same answer at rank four must not count at cutoff three.
+        QueryQualityMetricsDTO delayed = evaluator.evaluateQuery(List.of(anchorDoc, anchorDoc, anchorDoc, answerDoc), gold, null);
+        assertEquals(0.0, delayed.getAnswerHitRateAt3());
+        assertEquals(0.0, delayed.getAnswerReciprocalRankAt3());
+        assertEquals(0.0, delayed.getAnswerNdcgAt3());
+        assertEquals(0.25, delayed.getAnswerReciprocalRankAt5());
+        assertEquals(1.0 / (Math.log(5) / Math.log(2)), delayed.getAnswerNdcgAt5(), 1e-9);
+    }
+
+    @Test
+    void answerMetricsCannotRematchADocumentAlreadyCreditedToAnAnchor() {
+        String path = "src/p/Fields.java";
+        RelevantChunkDefinition anchor = v2(path, "p.Fields", "first", "FIELD", null, "DECLARATION");
+        anchor.setRole(EvidenceRole.ANCHOR);
+        RelevantChunkDefinition answer = v2(path, "p.Fields", "second", "FIELD", null, "DECLARATION");
+        answer.setRelevance(2);
+        Document shared = new Document("int first, second;", Map.of(
+                "filePath", path, "chunkId", "p.Fields::CLASS::FIELD::first",
+                "elementName", "first", "type", "FIELD",
+                "relationships", Map.of("declaresVariables", List.of("first", "second"))));
+        assertTrue(evaluator.matches(shared, anchor));
+        assertTrue(evaluator.matches(shared, answer));
+        var metrics = evaluator.evaluateQuery(List.of(shared, shared), List.of(anchor, answer), null);
+        assertEquals(1.0, metrics.getHitRateAt5());
+        assertEquals(0.5, metrics.getContextRecall());
+        assertEquals(0.0, metrics.getAnswerHitRateAt5());
+        assertEquals(0.0, metrics.getAnswerReciprocalRankAt5());
+        assertEquals(0.0, metrics.getAnswerNdcgAt5());
+    }
+
+    @Test
+    void answerNdcgUsesUniqueEligibleGradedGoldAndLegacyMetricsAreUnavailable() {
+        RelevantChunkDefinition high = v2("src/p/A.java", "p.A", "A", "CLASS", null, "DECLARATION");
+        RelevantChunkDefinition duplicate = v2("src/p/A.java", "p.A", "A", "CLASS", null, "DECLARATION");
+        RelevantChunkDefinition low = v2("src/p/B.java", "p.B", "B", "CLASS", null, "DECLARATION");
+        low.setRelevance(2);
+        Document a = declaration("src/p/A.java", "p.A", "A", "CLASS");
+        Document b = declaration("src/p/B.java", "p.B", "B", "CLASS");
+        var graded = evaluator.evaluateQuery(List.of(b, a, a), List.of(high, duplicate, low), null);
+        double discount = Math.log(3) / Math.log(2);
+        assertEquals((3 + 7 / discount) / (7 + 3 / discount), graded.getAnswerNdcgAt5(), 1e-9);
+        assertEquals(1.0, graded.getAnswerReciprocalRankAt5());
+
+        evaluator.setRelevanceThreshold(3);
+        var thresholded = evaluator.evaluateQuery(List.of(b, a), List.of(high, duplicate, low), null);
+        assertEquals(0.5, thresholded.getAnswerReciprocalRankAt5());
+        assertEquals(1.0 / discount, thresholded.getAnswerNdcgAt5(), 1e-9);
+        var legacy = evaluator.evaluateQuery(List.of(a), List.of(new RelevantChunkDefinition("src/p/A.java", "A", 3)), null);
+        assertNull(legacy.getAnswerHitRateAt5());
+        assertNull(legacy.getAnswerReciprocalRankAt5());
+        assertNull(legacy.getAnswerNdcgAt5());
+        assertFalse(new ObjectMapper().valueToTree(legacy).has("answerHitRateAt5"));
+
+        QueryBenchmarkResultDTO legacyResult = successfulResult(legacy);
+        QueryBenchmarkResultDTO answerResult = successfulResult(thresholded);
+        BenchmarkSummaryDTO summary = evaluator.aggregateSummary(List.of(legacyResult, answerResult), 0, 0);
+        assertEquals(1.0, summary.getAnswerHitRateAt5());
+        assertEquals(0.5, summary.getAnswerMrrAt5());
+        assertEquals(0.6309, summary.getAnswerNdcgAt5(), 1e-4);
+        assertNull(evaluator.aggregateSummary(List.of(legacyResult), 0, 0).getAnswerMrrAt5());
+    }
+
+    private static QueryBenchmarkResultDTO successfulResult(QueryQualityMetricsDTO metrics) {
+        QueryBenchmarkResultDTO result = new QueryBenchmarkResultDTO();
+        result.setStatus("SUCCESS");
+        result.setHasGroundTruth(true);
+        result.setQualityMetrics(metrics);
+        return result;
+    }
+
+    @Test
+    void legacyEdgeMetricsStillUseExpectedEdgeDefinitions() {
+        Document doc = createDocument("src/Outer.java", "Outer", "work");
+        var expected = List.of(new ExpectedEdgeDefinition("Outer.work", "CALLS", "Helper.run"));
+        var metrics = evaluator.evaluateSuppliedAndEdges(List.of(doc),
+                List.of("p.Outer.work -[CALLS]-> p.Helper.run", "p.Outer.work -[CALLS]-> p.Helper.other"),
+                List.of(new RelevantChunkDefinition("src/Outer.java", "work", 3)), expected);
+        assertEquals(0.5, metrics.edgePrecision());
+        assertEquals(1.0, metrics.edgeRecall());
+        assertEquals(1.0, metrics.suppliedAllEvidenceHit());
+    }
+
+    private static Document declaration(String path, String owner, String symbol, String type) {
+        return new Document(type.toLowerCase(Locale.ROOT) + " " + symbol + " {}", Map.of(
+                "filePath", path, "chunkId", owner + "::" + type, "className", symbol,
+                "elementName", symbol, "type", type, "summarized", true));
+    }
+
+    private static RelevantChunkDefinition v2(String path, String owner, String symbol, String type,
+                                              String signature, String evidenceForm) {
+        RelevantChunkDefinition gt = new RelevantChunkDefinition(path, symbol, 3);
+        gt.setOwner(owner);
+        gt.setChunkType(type);
+        gt.setSignature(signature);
+        gt.setEvidenceForm(evidenceForm);
+        gt.setRole(EvidenceRole.ANSWER);
+        return gt;
     }
 
     private Document createDocument(String filePath, String className, String elementName) {

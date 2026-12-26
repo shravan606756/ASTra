@@ -3,6 +3,7 @@ package com.shravan.jcode_intelligence.cli.commands;
 import com.shravan.jcode_intelligence.cli.client.ApiClient;
 import com.shravan.jcode_intelligence.cli.client.ApiException;
 import com.shravan.jcode_intelligence.cli.shell.CommandResult;
+import com.shravan.jcode_intelligence.cli.shell.CommandDispatcher;
 import com.shravan.jcode_intelligence.cli.shell.ShellContext;
 import com.shravan.jcode_intelligence.cli.ui.ConsoleUI;
 import com.shravan.jcode_intelligence.dto.request.BenchmarkRequest;
@@ -11,6 +12,7 @@ import com.shravan.jcode_intelligence.dto.response.BenchmarkGenerationSummaryDTO
 import com.shravan.jcode_intelligence.dto.response.BenchmarkResponse;
 import com.shravan.jcode_intelligence.dto.response.BenchmarkSummaryDTO;
 import com.shravan.jcode_intelligence.dto.response.CitationValidationDTO;
+import com.shravan.jcode_intelligence.dto.response.CutoffMetricsDTO;
 import com.shravan.jcode_intelligence.dto.response.EnrichResponse;
 import com.shravan.jcode_intelligence.dto.response.QueryBenchmarkResultDTO;
 import com.shravan.jcode_intelligence.dto.response.QueryBenchmarkResultDTO.RetrievedChunkDTO;
@@ -26,6 +28,7 @@ import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Scanner;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -131,7 +134,7 @@ class BenchmarkCommandTest {
         // 3. Question 1: "Where is NodeList?"
         // 4. Blank line to terminate question input
         // 5. topK: "10"
-        // 6. strategy: "" (default DENSE_ONLY)
+        // 6. strategy: "" (default HYBRID_RRF)
         String simulatedInput = String.join("\n",
                 "javaparser",
                 "3",
@@ -151,7 +154,7 @@ class BenchmarkCommandTest {
         assertEquals(1, capturedRequest.get().getQuestions().size());
         assertEquals("Where is NodeList?", capturedRequest.get().getQuestions().get(0));
         assertEquals(10, capturedRequest.get().getTopK());
-        assertEquals("DENSE_ONLY", capturedRequest.get().getRetrievalConfiguration());
+        assertEquals("HYBRID_RRF", capturedRequest.get().getRetrievalConfiguration());
     }
 
     @Test
@@ -176,7 +179,7 @@ class BenchmarkCommandTest {
         // 1. Repo name: "" (press Enter to accept default active-repo-123)
         // 2. Mode: "1" (predefined)
         // 3. topK: "" (default 5)
-        // 4. strategy: "" (default DENSE_ONLY)
+        // 4. strategy: "" (default HYBRID_RRF)
         String simulatedInput = String.join("\n",
                 "",
                 "1",
@@ -191,7 +194,7 @@ class BenchmarkCommandTest {
         assertEquals(CommandResult.SUCCESS, result);
         assertNotNull(capturedRequest.get());
         assertEquals("active-repo-123", capturedRequest.get().getRepositoryName());
-        assertEquals("default", capturedRequest.get().getSuiteName());
+        assertEquals("default-v2", capturedRequest.get().getSuiteName());
     }
 
     @Test
@@ -251,10 +254,11 @@ class BenchmarkCommandTest {
             }
         };
 
-        // Inputs: repo, mode (1=predefined), topK (default 5), strategy (default), evaluateGen (y), sourceRoot
+        // Inputs: repo, suite, topK, strategy, graph (server default), evaluateGen (y), sourceRoot.
         String simulatedInput = String.join("\n",
                 "javaparser",
                 "1",
+                "",
                 "",
                 "",
                 "y",
@@ -937,10 +941,153 @@ class BenchmarkCommandTest {
                 new Scanner(new ByteArrayInputStream(interactiveInput.getBytes(StandardCharsets.UTF_8))));
         assertEquals(CommandResult.SUCCESS, interactiveCmd.execute(List.of()));
         assertEquals("jpAftGraphImpl", captured.get().getRepositoryName());
-        assertEquals("structural", captured.get().getSuiteName());
+        assertEquals("structural-v2", captured.get().getSuiteName());
         assertEquals(20, captured.get().getTopK());
         assertEquals("HYBRID_RRF", captured.get().getRetrievalConfiguration());
         assertEquals(Boolean.TRUE, captured.get().getGraphEnabled());
+    }
+
+    @Test
+    void v2MenuDefaultsAndExplicitSuiteOverrides() {
+        BenchmarkSummaryDTO summary = new BenchmarkSummaryDTO();
+        summary.setHasGroundTruth(false);
+        CommandCapture interactive = runBenchmarkCommand(List.of(), "repo\n\n\n\n\n\n", summary);
+        assertEquals("default-v2", interactive.request().getSuiteName());
+        assertEquals("HYBRID_RRF", interactive.request().getRetrievalConfiguration());
+        assertTrue(interactive.output().contains("[1] Default suite (default-v2.json - 50 questions)"));
+        assertTrue(interactive.output().contains("[2] Structural multi-hop suite (structural-v2.json - 30 questions)"));
+        assertTrue(interactive.output().contains("[3] Custom questions"));
+
+        CommandCapture nonInteractive = runBenchmarkCommand(List.of("repo", "--top-k", "10"), "", summary);
+        assertEquals("default-v2", nonInteractive.request().getSuiteName());
+        assertEquals("HYBRID_RRF", nonInteractive.request().getRetrievalConfiguration());
+        assertEquals(10, nonInteractive.request().getTopK());
+        assertFalse(nonInteractive.output().contains("Select benchmark mode:"));
+        for (String suite : List.of("default-v2", "structural-v2", "default", "structural")) {
+            CommandCapture explicit = runBenchmarkCommand(List.of("repo", "--suite", suite), "", summary);
+            assertEquals(suite, explicit.request().getSuiteName());
+            assertEquals("HYBRID_RRF", explicit.request().getRetrievalConfiguration());
+        }
+    }
+
+    @Test
+    void numberedAndNamedRetrievalStrategiesWorkInteractivelyAndViaFlags() {
+        BenchmarkSummaryDTO summary = new BenchmarkSummaryDTO();
+        summary.setHasGroundTruth(false);
+        Map<String, String> cases = Map.of("", "HYBRID_RRF", "1", "HYBRID_RRF", "2", "DENSE_ONLY",
+                "3", "SPARSE_ONLY", "dense", "DENSE_ONLY", "SPARSE_ONLY", "SPARSE_ONLY",
+                "hybrid_rrf", "HYBRID_RRF", "HYBRID", "HYBRID_RRF", "sparse", "SPARSE_ONLY");
+        cases.forEach((choice, expected) -> {
+            CommandCapture interactive = runBenchmarkCommand(List.of(),
+                    "repo\n1\n\n" + choice + "\n\n\n", summary);
+            assertEquals(expected, interactive.request().getRetrievalConfiguration(), choice);
+            assertTrue(interactive.output().contains("[1] HYBRID_RRF (Dense + BM25 keyword fusion)"));
+            assertTrue(interactive.output().contains("[2] DENSE_ONLY (Vector search only)"));
+            assertTrue(interactive.output().contains("[3] SPARSE_ONLY (BM25 keyword search only)"));
+            assertFalse(interactive.output().contains("Enter retrieval strategy ["));
+
+            CommandCapture flag = runBenchmarkCommand(List.of("repo", "--strategy", choice), "", summary);
+            assertEquals(expected, flag.request().getRetrievalConfiguration(), choice);
+            assertEquals("default-v2", flag.request().getSuiteName());
+            assertFalse(flag.output().contains("Select retrieval strategy:"));
+        });
+        assertEquals("EXPLAIN_CLASS", runBenchmarkCommand(List.of("repo", "--mode", "explain_class"), "", summary)
+                .request().getRetrievalConfiguration());
+    }
+
+    @Test
+    void invalidSelectionsWarnAndUseDefaults() {
+        BenchmarkSummaryDTO summary = new BenchmarkSummaryDTO();
+        summary.setHasGroundTruth(false);
+        CommandCapture interactive = runBenchmarkCommand(List.of(), "repo\n9\n\ninvalid\n\n\n", summary);
+        assertEquals("default-v2", interactive.request().getSuiteName());
+        assertEquals("HYBRID_RRF", interactive.request().getRetrievalConfiguration());
+        assertTrue(interactive.output().contains("Invalid benchmark selection '9'"));
+        assertTrue(interactive.output().contains("Invalid retrieval strategy 'invalid'"));
+        CommandCapture flag = runBenchmarkCommand(List.of("repo", "--strategy", "99"), "", summary);
+        assertEquals("HYBRID_RRF", flag.request().getRetrievalConfiguration());
+        assertTrue(flag.output().contains("Invalid retrieval strategy '99'"));
+        CommandCapture missing = runBenchmarkCommand(List.of("repo", "--strategy", "--suite", "structural"), "", summary);
+        assertEquals("structural", missing.request().getSuiteName());
+        assertEquals("HYBRID_RRF", missing.request().getRetrievalConfiguration());
+        assertTrue(missing.output().contains("Missing retrieval strategy"));
+    }
+
+    @Test
+    void rendersV2CutoffMetricsAndLegacyUnavailableValues() {
+        BenchmarkSummaryDTO summary = new BenchmarkSummaryDTO();
+        summary.setHasGroundTruth(true);
+        summary.setCutoffMetrics(Map.of(
+                5, new CutoffMetricsDTO(0.9, 0.7, 0.4, 0.6, 0.8, 0.1234, 0.75, 0.2345, 0.3456),
+                20, new CutoffMetricsDTO(1.0, 0.8, 0.2, 0.6, 0.9, 0.4321, 0.95, 0.5432, 0.6543)));
+        String output = runBenchmarkCommand(List.of("repo", "--suite", "default-v2"), "", summary).output();
+        assertTrue(metricRow(output, "MAP@K").contains("0.1234"));
+        assertTrue(metricRow(output, "MAP@K").contains("0.4321"));
+        assertTrue(metricRow(output, "Answer-only Hit Rate").contains("75.0%"));
+        assertTrue(metricRow(output, "Answer-only Hit Rate").contains("95.0%"));
+        assertTrue(metricRow(output, "Answer-only MRR").contains("0.2345"));
+        assertTrue(metricRow(output, "Answer-only MRR").contains("0.5432"));
+        assertTrue(metricRow(output, "Answer-only NDCG").contains("0.3456"));
+        assertTrue(metricRow(output, "Answer-only NDCG").contains("0.6543"));
+        assertTrue(metricRow(output, "MAP@K").contains("N/A"));
+
+        BenchmarkSummaryDTO legacy = new BenchmarkSummaryDTO();
+        legacy.setHasGroundTruth(true);
+        legacy.setHitRateAt5(1.0);
+        String legacyOutput = runBenchmarkCommand(List.of("repo", "--suite", "default"), "", legacy).output();
+        for (String metric : List.of("MAP@K", "Answer-only Hit Rate", "Answer-only MRR", "Answer-only NDCG")) {
+            assertEquals(5, metricRow(legacyOutput, metric).split("N/A", -1).length - 1, metric);
+        }
+    }
+
+    @Test
+    void benchmarkHelpListsV2SuitesAndHybridDefault() {
+        BenchmarkCommand command = new BenchmarkCommand(null, context, consoleUI, new Scanner(""));
+        HelpCommand help = new HelpCommand(new CommandDispatcher(List.of(command), consoleUI), consoleUI);
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        PrintStream original = System.out;
+        try {
+            System.setOut(new PrintStream(output, true, StandardCharsets.UTF_8));
+            assertEquals(CommandResult.SUCCESS, command.execute(List.of("--help")));
+            assertEquals(CommandResult.SUCCESS, help.execute(List.of()));
+        } finally {
+            System.setOut(original);
+        }
+        String text = output.toString(StandardCharsets.UTF_8);
+        assertTrue(text.contains("default-v2"));
+        assertTrue(text.contains("structural-v2"));
+        assertTrue(text.contains("Legacy suites"));
+        assertTrue(text.contains("HYBRID_RRF (default)"));
+        assertTrue(text.contains("benchmark <repository> --suite structural-v2 --strategy hybrid"));
+    }
+
+    private static String metricRow(String output, String label) {
+        return output.lines().filter(line -> line.contains("│ " + label)).findFirst().orElseThrow();
+    }
+
+    private record CommandCapture(BenchmarkRequest request, String output) {}
+
+    private CommandCapture runBenchmarkCommand(List<String> args, String stdin, BenchmarkSummaryDTO summary) {
+        AtomicReference<BenchmarkRequest> request = new AtomicReference<>();
+        ApiClient client = new ApiClient("http://localhost:8080") {
+            @Override
+            public BenchmarkResponse runBenchmark(BenchmarkRequest value) {
+                request.set(value);
+                return new BenchmarkResponse(value.getRepositoryName(), value.getSuiteName(),
+                        value.getRetrievalConfiguration(), value.getTopK(), summary, List.of());
+            }
+        };
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        PrintStream original = System.out;
+        try {
+            System.setOut(new PrintStream(output, true, StandardCharsets.UTF_8));
+            BenchmarkCommand command = new BenchmarkCommand(client, context, consoleUI, new Scanner(stdin));
+            assertEquals(CommandResult.SUCCESS, command.execute(args));
+        } finally {
+            System.setOut(original);
+        }
+        assertNotNull(request.get());
+        return new CommandCapture(request.get(), output.toString(StandardCharsets.UTF_8));
     }
 
     @Test

@@ -1,9 +1,11 @@
 package com.shravan.jcode_intelligence.service.evaluation.ablation;
 
 import com.shravan.jcode_intelligence.dto.response.QueryBenchmarkResultDTO;
+import com.shravan.jcode_intelligence.dto.response.CutoffMetricsDTO;
 
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 
 /**
  * Strongly typed reports, pinned provenance metadata, failure/fallback counts, and formatted
@@ -154,7 +156,9 @@ public final class AblationReport {
             long indexTimeMs,
             long peakHeapBytes,
             int signatureOnlyMatchedCount,
-            Double citationCorrectness
+            Double citationCorrectness,
+            Double map,
+            Map<Integer, CutoffMetricsDTO> cutoffMetrics
     ) {
         public ArmEvaluationMetrics(
                 Double recallAt5,
@@ -184,7 +188,39 @@ public final class AblationReport {
                     contextPrecision, edgePrecision, edgeRecall,
                     faithfulness, citationPrecision, citationRecall,
                     p50LatencyMs, p95LatencyMs, totalPromptTokens, avgPromptTokens,
-                    indexTimeMs, peakHeapBytes, signatureOnlyMatchedCount, null);
+                    indexTimeMs, peakHeapBytes, signatureOnlyMatchedCount, null, null, null);
+        }
+
+        public ArmEvaluationMetrics(
+                Double recallAt5,
+                Double recallAt10,
+                Double recallAt20,
+                Double mrr,
+                Double ndcgAt10,
+                Double suppliedSpanFraction,
+                Double allEvidenceHitRate,
+                Double suppliedAllEvidenceHitRate,
+                Double contextPrecision,
+                Double edgePrecision,
+                Double edgeRecall,
+                Double faithfulness,
+                Double citationPrecision,
+                Double citationRecall,
+                double p50LatencyMs,
+                double p95LatencyMs,
+                long totalPromptTokens,
+                double avgPromptTokens,
+                long indexTimeMs,
+                long peakHeapBytes,
+                int signatureOnlyMatchedCount,
+                Double citationCorrectness
+        ) {
+            this(recallAt5, recallAt10, recallAt20, mrr, ndcgAt10,
+                    suppliedSpanFraction, allEvidenceHitRate, suppliedAllEvidenceHitRate,
+                    contextPrecision, edgePrecision, edgeRecall,
+                    faithfulness, citationPrecision, citationRecall,
+                    p50LatencyMs, p95LatencyMs, totalPromptTokens, avgPromptTokens,
+                    indexTimeMs, peakHeapBytes, signatureOnlyMatchedCount, citationCorrectness, null, null);
         }
     }
 
@@ -265,6 +301,21 @@ public final class AblationReport {
                         f.failedQueries() + f.failedGenerations(),
                         f.degradedDenseFallbacks(), f.degradedSparseFallbacks(), f.graphFallbacks(), f.rerankerFallbacks(),
                         r.pinnedMetadata().policyChecksum().substring(0, 12)));
+            }
+            if (armResults.stream().anyMatch(r -> r.metrics().cutoffMetrics() != null)) {
+                sb.append("\n| Arm | Cutoff | Hit Rate | Recall | Precision | MRR | nDCG | MAP | Answer HR | Answer MRR | Answer nDCG |\n");
+                sb.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n");
+                for (ArmEvaluationResult result : armResults) {
+                    if (result.metrics().cutoffMetrics() == null) continue;
+                    result.metrics().cutoffMetrics().entrySet().stream().sorted(Map.Entry.comparingByKey())
+                            .forEach(entry -> {
+                                CutoffMetricsDTO m = entry.getValue();
+                                sb.append(String.format(Locale.ROOT, "| %s | %d | %s | %s | %s | %s | %s | %s | %s | %s | %s |%n",
+                                        result.arm().getArmId(), entry.getKey(), fmt(m.hitRate()), fmt(m.recall()),
+                                        fmt(m.precision()), fmt(m.reciprocalRank()), fmt(m.ndcg()), fmt(m.averagePrecision()),
+                                        fmt(m.answerHitRate()), fmt(m.answerReciprocalRank()), fmt(m.answerNdcg())));
+                            });
+                }
             }
             return sb.toString();
         }

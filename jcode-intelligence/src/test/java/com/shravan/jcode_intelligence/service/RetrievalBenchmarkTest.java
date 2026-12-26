@@ -535,6 +535,39 @@ class RetrievalBenchmarkTest {
     }
 
     @Test
+    void benchmarkRetrievalCapsCandidatesBeforeRerankingAndPreservesNormalDefaults() {
+        RetrievalStrategySelector selector = org.mockito.Mockito.mock(RetrievalStrategySelector.class);
+        RetrievalReranker reranker = org.mockito.Mockito.mock(RetrievalReranker.class);
+        org.mockito.Mockito.when(reranker.name()).thenReturn("heuristic");
+        List<Document> candidates = java.util.stream.IntStream.range(0, 6)
+                .mapToObj(i -> new Document("candidate-" + i, Map.of("type", "CLASS"))).toList();
+        org.mockito.Mockito.when(selector.retrieve("find class", QueryIntent.CLASS, "test", RetrievalStrategy.DENSE))
+                .thenReturn(candidates);
+        org.mockito.Mockito.when(reranker.rerank(org.mockito.ArgumentMatchers.anyList(),
+                        org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.any(),
+                        org.mockito.ArgumentMatchers.nullable(String.class), org.mockito.ArgumentMatchers.anyList(),
+                        org.mockito.ArgumentMatchers.anyInt()))
+                .thenAnswer(invocation -> {
+                    List<Document> input = invocation.getArgument(0);
+                    int output = invocation.getArgument(5);
+                    return input.subList(0, Math.min(output, input.size()));
+                });
+        RetrievalServiceImpl service = new RetrievalServiceImpl(intentClassifier, selector, reranker,
+                new SymbolExtractor(), new com.shravan.jcode_intelligence.config.IntentRetrievalConfig(), new RetrievalConfig());
+        var benchmark = service.retrieveWithDiagnostics("find class", 4, 2, "test", ChatMode.EXPLAIN_CLASS,
+                RetrievalStrategy.DENSE, "heuristic");
+        assertEquals(4, benchmark.rawDocuments().size());
+        assertEquals(4, benchmark.rerankedPrefix());
+        assertEquals(2, benchmark.documents().size());
+        org.mockito.Mockito.verify(selector).setRequestedTopKOverride(4);
+        var normal = service.retrieveWithDiagnostics("find class", 2, "test", ChatMode.EXPLAIN_CLASS,
+                RetrievalStrategy.DENSE, "heuristic");
+        assertEquals(6, normal.rawDocuments().size());
+        assertEquals(2, normal.documents().size());
+        org.mockito.Mockito.verify(selector).setRequestedTopKOverride(2);
+    }
+
+    @Test
     @DisplayName("Benchmark graphEnabled request flag overrides RetrievalConfig cleanly per run and restores prior state")
     void testGraphEnabledOverrideScopedPerBenchmarkRun() {
         RetrievalConfig rc = new RetrievalConfig();
@@ -543,7 +576,7 @@ class RetrievalBenchmarkTest {
         List<Boolean> observedGraphFlags = new ArrayList<>();
         RetrievalServiceImpl capturingService = new RetrievalServiceImpl(null, null, null, null, null, rc, null) {
             @Override
-            public RetrievalDiagnostics retrieveWithDiagnostics(String query, int topK, String repositoryId,
+            public RetrievalDiagnostics retrieveWithDiagnostics(String query, int candidateInputCap, int topK, String repositoryId,
                                                                 ChatMode mode, RetrievalStrategy strategy,
                                                                 String rerankingStrategyName) {
                 observedGraphFlags.add(rc.isGraphEnabled());
@@ -583,7 +616,7 @@ class RetrievalBenchmarkTest {
 
         RetrievalServiceImpl outcomeService = new RetrievalServiceImpl(null, null, null, null, null, rc, null) {
             @Override
-            public RetrievalDiagnostics retrieveWithDiagnostics(String query, int topK, String repositoryId,
+            public RetrievalDiagnostics retrieveWithDiagnostics(String query, int candidateInputCap, int topK, String repositoryId,
                                                                 ChatMode mode, RetrievalStrategy strategy,
                                                                 String rerankingStrategyName) {
                 if (query.contains("fallback")) {
@@ -770,7 +803,7 @@ class RetrievalBenchmarkTest {
         List<Boolean> observedGraph = new ArrayList<>();
         RetrievalServiceImpl capturingService = new RetrievalServiceImpl(null, null, null, null, null, rc) {
             @Override
-            public RetrievalDiagnostics retrieveWithDiagnostics(String query, int topK, String repositoryId,
+            public RetrievalDiagnostics retrieveWithDiagnostics(String query, int candidateInputCap, int topK, String repositoryId,
                                                                 ChatMode mode, RetrievalStrategy strategy,
                                                                 String rerankingStrategy) {
                 observedCallSites.add(rc.isCallSitesEnabled());
@@ -846,6 +879,140 @@ class RetrievalBenchmarkTest {
         assertThrows(IllegalStateException.class, () -> unenrichedCheckBenchmark.runBenchmark(hybridUnenrichedReq));
         assertNull(rc.getGraphEnabledOverride());
         assertNull(rc.getCallSitesEnabledOverride());
+    }
+
+    @Test
+    @DisplayName("Annotated topK=5 run passes exact depth 5 without floor inflation and evaluates strictly at cutoff 5")
+    void testAnnotatedTopK5HasNoOutputFloorAndEvaluatesAtDepth5(@org.junit.jupiter.api.io.TempDir java.nio.file.Path historyTempDir) {
+        BenchmarkSuite annotatedSuite = new BenchmarkSuite(
+                "depth5-suite", "Annotated depth 5 suite", "1.0.0", "depth-repo",
+                List.of(new BenchmarkQueryDefinition(
+                        "Q1", "How does targetMethod work?", "Method implementation", "depth-repo", "METHOD",
+                        List.of(new RelevantChunkDefinition("src/Target.java", "targetMethod", 1, 5, 3)),
+                        "Answer", List.of("src/Target.java"))));
+        datasetProvider.registerSuite(annotatedSuite);
+
+        List<Document> eightDocs = new ArrayList<>();
+        for (int i = 1; i <= 5; i++) {
+            eightDocs.add(new Document("filler-" + i, "void f" + i + "() {}", Map.of(
+                    "filePath", "src/Filler" + i + ".java",
+                    "className", "Filler" + i,
+                    "elementName", "f" + i,
+                    "type", "METHOD")));
+        }
+        eightDocs.add(new Document("target-6", "void targetMethod() {}", Map.of(
+                "filePath", "src/Target.java",
+                "className", "Target",
+                "elementName", "targetMethod",
+                "type", "METHOD",
+                "startLine", 1,
+                "endLine", 5)));
+        eightDocs.add(new Document("filler-7", "void f7() {}", Map.of("filePath", "src/Filler7.java", "type", "METHOD")));
+        eightDocs.add(new Document("filler-8", "void f8() {}", Map.of("filePath", "src/Filler8.java", "type", "METHOD")));
+
+        List<Integer> capturedOutputTopKs = new ArrayList<>();
+        List<Integer> capturedCandidateCaps = new ArrayList<>();
+        RetrievalConfig rc = new RetrievalConfig();
+        RetrievalServiceImpl capturingService = new RetrievalServiceImpl(null, null, null, null, null, rc) {
+            @Override
+            public RetrievalDiagnostics retrieveWithDiagnostics(String query, int candidateInputCap, int topK,
+                                                                String repositoryId, ChatMode mode,
+                                                                RetrievalStrategy strategy, String rerankingStrategy) {
+                capturedCandidateCaps.add(candidateInputCap);
+                capturedOutputTopKs.add(topK);
+                // Return all 8 docs to verify runner also strictly truncates/evaluates at requested topK=5
+                return new RetrievalDiagnostics(eightDocs, eightDocs, Map.of("vector", 8),
+                        QueryIntent.METHOD, strategy, "heuristic", 1L, 1L, 0L);
+            }
+        };
+
+        RetrievalBenchmark benchmark = new RetrievalBenchmark(
+                capturingService, intentClassifier, datasetProvider, evaluator,
+                null, null, historyTempDir.toString(), rc);
+
+        BenchmarkRequest request = new BenchmarkRequest("depth-repo", "depth5-suite", 5, "DENSE_ONLY", false);
+        BenchmarkResponse response = benchmark.runBenchmark(request);
+
+        assertEquals(List.of(5), capturedOutputTopKs, "Expected exact topK=5 without 20/25 minimum floor");
+        assertEquals(List.of(rc.getMaxCandidateDepth()), capturedCandidateCaps);
+        QueryBenchmarkResultDTO q1Result = response.getResults().get(0);
+        assertEquals("SUCCESS", q1Result.getStatus());
+        assertEquals(5, q1Result.getRetrievedChunks().size());
+        assertEquals(0.0, q1Result.getQualityMetrics().getContextRecall(), 1e-9);
+        assertEquals(0.0, q1Result.getQualityMetrics().getReciprocalRank(), 1e-9);
+        assertEquals(0.0, q1Result.getQualityMetrics().getCutoffMetrics().get(10).hitRate(), 1e-9);
+        assertEquals(0.0, q1Result.getQualityMetrics().getCutoffMetrics().get(10).recall(), 1e-9);
+    }
+
+    @Test
+    @DisplayName("Malformed null relevantChunks entry in custom question records FAILED query safely and lets remaining queries run")
+    void testNullRelevantChunkInCustomQuestionRecordsFailureWithoutAbortingSuite(@org.junit.jupiter.api.io.TempDir java.nio.file.Path historyTempDir) {
+        RetrievalServiceImpl stubService = new RetrievalServiceImpl(null, null, null, null, null) {
+            @Override
+            public RetrievalDiagnostics retrieveWithDiagnostics(String query, int candidateInputCap, int topK,
+                                                                String repositoryId, ChatMode mode,
+                                                                RetrievalStrategy strategy, String rerankingStrategy) {
+                Document doc = new Document("doc-ok", "class Ok { void run() {} }", Map.of(
+                        "filePath", "src/Ok.java",
+                        "className", "Ok",
+                        "elementName", "run",
+                        "type", "METHOD",
+                        "startLine", 1,
+                        "endLine", 5));
+                return new RetrievalDiagnostics(List.of(doc), List.of(doc), Map.of("vector", 1),
+                        QueryIntent.METHOD, strategy, "heuristic", 1L, 1L, 0L);
+            }
+        };
+
+        RetrievalBenchmark benchmark = new RetrievalBenchmark(
+                stubService, intentClassifier, datasetProvider, evaluator,
+                null, null, historyTempDir.toString());
+
+        com.shravan.jcode_intelligence.dto.request.CustomBenchmarkQuestionDTO malformedOnlyNull =
+                new com.shravan.jcode_intelligence.dto.request.CustomBenchmarkQuestionDTO();
+        malformedOnlyNull.setQueryId("custom-null-1");
+        malformedOnlyNull.setQuery("How does broken custom GT run?");
+        malformedOnlyNull.setRelevantChunks(Collections.singletonList(null));
+
+        com.shravan.jcode_intelligence.dto.request.CustomBenchmarkQuestionDTO malformedMixed =
+                new com.shravan.jcode_intelligence.dto.request.CustomBenchmarkQuestionDTO();
+        malformedMixed.setQueryId("custom-null-2");
+        malformedMixed.setQuery("How does mixed custom GT run?");
+        RelevantChunkDefinition validGt = new RelevantChunkDefinition("src/Ok.java", "run", 1, 5, 3);
+        malformedMixed.setRelevantChunks(Arrays.asList(null, validGt));
+
+        com.shravan.jcode_intelligence.dto.request.CustomBenchmarkQuestionDTO validCustom =
+                new com.shravan.jcode_intelligence.dto.request.CustomBenchmarkQuestionDTO();
+        validCustom.setQueryId("custom-ok-3");
+        validCustom.setQuery("How does Ok.run work?");
+        validCustom.setRelevantChunks(List.of(validGt));
+
+        BenchmarkRequest req = new BenchmarkRequest("custom-repo");
+        req.setRetrievalConfiguration("DENSE_ONLY");
+        req.setTopK(5);
+        req.setCustomQuestions(List.of(malformedOnlyNull, malformedMixed, validCustom));
+
+        BenchmarkResponse resp = benchmark.runBenchmark(req);
+        assertEquals(3, resp.getResults().size());
+
+        QueryBenchmarkResultDTO r1 = resp.getResults().get(0);
+        assertEquals("FAILED", r1.getStatus());
+        assertFalse(r1.isHasGroundTruth());
+        assertNull(r1.getQualityMetrics());
+
+        QueryBenchmarkResultDTO r2 = resp.getResults().get(1);
+        assertEquals("FAILED", r2.getStatus());
+        assertTrue(r2.isHasGroundTruth());
+        assertNotNull(r2.getQualityMetrics());
+        assertEquals(0.0, r2.getQualityMetrics().getContextRecall(), 1e-9);
+        assertEquals(List.of(validGt), r2.getUnmatchedGroundTruths());
+
+        QueryBenchmarkResultDTO r3 = resp.getResults().get(2);
+        assertEquals("SUCCESS", r3.getStatus());
+        assertEquals(1.0, r3.getQualityMetrics().getContextRecall(), 1e-9);
+
+        assertEquals(2, resp.getSummary().getFailedQueries());
+        assertEquals(1, resp.getSummary().getSuccessfulQueries());
     }
 
     // ── Stub Retrieval Service ────────────────────────────────

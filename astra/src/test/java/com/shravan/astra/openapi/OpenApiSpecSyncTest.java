@@ -21,11 +21,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
-@WebMvcTest(properties = {
-        "spring.config.location=optional:classpath:/openapi-test.properties",
-        "springdoc.writer-with-default-pretty-printer=true",
-        "springdoc.default-produces-media-type=application/json"
-})
+@WebMvcTest(properties = "spring.config.location=optional:classpath:/openapi-test.properties")
 @Import(OpenApiConfig.class)
 @ImportAutoConfiguration({SpringDocConfiguration.class, SpringDocConfigProperties.class, SpringDocWebMvcConfiguration.class})
 @MockitoBean(types = {ChatService.class, IndexingService.class, RepositoryManagementService.class,

@@ -360,6 +360,12 @@ paths:
                 type: object
         "404":
           description: Repository not found
+        "409":
+          description: Repository deletion conflicts with indexing
+          content:
+            application/json:
+              schema:
+                type: object
         "500":
           description: Internal server error
           content:
@@ -677,7 +683,6 @@ components:
         suiteBase64:
           type: string
           description: Base64-encoded benchmark suite JSON.
-          example: e30=
         suiteName:
           type: string
           description: Built-in suite name.
@@ -1024,6 +1029,20 @@ components:
             $ref: "#/components/schemas/CallEvidenceItem"
     ChatRequest:
       type: object
+      anyOf:
+      - properties:
+          query:
+            pattern: \S
+        required:
+        - query
+      - properties:
+          mode:
+            const: CALLS
+          callTarget:
+            pattern: \S
+        required:
+        - callTarget
+        - mode
       properties:
         callTarget:
           type: string
@@ -1047,6 +1066,8 @@ components:
           - CALLS
         query:
           type: string
+          description: A non-blank query is required unless mode is CALLS and callTarget
+            is non-blank.
         rawTopK:
           type: integer
           format: int32
@@ -1056,7 +1077,8 @@ components:
         topK:
           type: integer
           format: int32
-          description: Number of results. Defaults to 5.
+          description: "Number of results. When omitted, defaults to 50 for mode=CALLS\
+            \ and 5 for all other modes."
           example: 5
     ChatResponse:
       type: object
@@ -1482,9 +1504,13 @@ components:
       type: object
       properties:
         enrichmentMessage:
-          type: string
+          type:
+          - string
+          - "null"
         enrichmentStatus:
-          type: string
+          type:
+          - string
+          - "null"
           description: "Outcome of the graph step, separate from indexing."
           example: SKIPPED
         indexedChunksCount:

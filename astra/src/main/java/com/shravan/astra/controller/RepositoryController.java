@@ -49,6 +49,8 @@ public class RepositoryController {
                     content = @Content(schema = @Schema(type = "object"))),
             @ApiResponse(responseCode = "404", description = "Repository not found",
                     content = @Content),
+            @ApiResponse(responseCode = "409", description = "Repository deletion conflicts with indexing",
+                    content = @Content(schema = @Schema(type = "object"))),
             @ApiResponse(responseCode = "500", description = "Internal server error",
                     content = @Content(schema = @Schema(type = "object")))
     })

@@ -33,7 +33,7 @@ public class BenchmarkRequest {
     private String repositoryName;
     private String repositoryId;
 
-    @Schema(description = "Base64-encoded benchmark suite JSON.", example = "e30=")
+    @Schema(description = "Base64-encoded benchmark suite JSON.")
     private String suiteBase64;
 
     public String getSuiteBase64() { return suiteBase64; }

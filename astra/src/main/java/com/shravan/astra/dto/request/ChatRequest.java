@@ -5,9 +5,10 @@ import io.swagger.v3.oas.annotations.media.Schema;
 @ValidChatRequestTarget
 public class ChatRequest {
 
+    @Schema(description = "A non-blank query is required unless mode is CALLS and callTarget is non-blank.")
     private String query;
 
-    @Schema(description = "Number of results. Defaults to 5.", example = "5")
+    @Schema(description = "Number of results. When omitted, defaults to 50 for mode=CALLS and 5 for all other modes.", example = "5")
     private Integer topK;
 
     private String repositoryId;

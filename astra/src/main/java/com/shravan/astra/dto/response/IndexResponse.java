@@ -12,8 +12,9 @@ public class IndexResponse {
     private String message;
     private int indexedChunksCount;
     private String repositoryId;
-    @Schema(description = "Outcome of the graph step, separate from indexing.", example = "SKIPPED")
+    @Schema(types = {"string", "null"}, description = "Outcome of the graph step, separate from indexing.", example = "SKIPPED")
     private String enrichmentStatus;
+    @Schema(types = {"string", "null"})
     private String enrichmentMessage;
 
     /** Default constructor for JSON serialization. */

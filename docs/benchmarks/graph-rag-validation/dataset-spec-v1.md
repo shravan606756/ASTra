@@ -1,6 +1,6 @@
 # Dataset specification v1 — three-repository Graph RAG validation suites
 
-The three shipped suites under `jcode-intelligence/src/main/resources/benchmarks/` follow the standardized v2 schema (`version: 2.0.0`) with 30 multi-hop structural queries each (90 queries total: 12 `RELATIONSHIP`, 10 `WORKFLOW`, and 8 `ARCHITECTURE` per repository). Each suite targets one repository with source-derived chunk judgments grounded against pinned commits and the Stage 1 chunk inventory.
+The three shipped suites under `astra/src/main/resources/benchmarks/` follow the standardized v2 schema (`version: 2.0.0`) with 30 multi-hop structural queries each (90 queries total: 12 `RELATIONSHIP`, 10 `WORKFLOW`, and 8 `ARCHITECTURE` per repository). Each suite targets one repository with source-derived chunk judgments grounded against pinned commits and the Stage 1 chunk inventory.
 
 Roles identify the starting symbol (`ANCHOR`) and answering evidence (`ANSWER`). A declaration range identifies the header and a body range identifies a method or constructor. Answer-only metrics credit `ANSWER` roles while conventional metrics evaluate all relevant chunks.
 

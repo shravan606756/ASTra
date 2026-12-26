@@ -1,4 +1,4 @@
 @echo off
-pushd "%~dp0jcode-intelligence"
+pushd "%~dp0astra"
 call astra.bat %*
 popd

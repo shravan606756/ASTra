@@ -1,0 +1,3 @@
+# Fully qualified test class name, historical duration in milliseconds
+# Seeded from the baseline Surefire report; unmeasured classes use a 1-second estimate.
+com.shravan.astra.service.streaming.StreamingIndexingServiceTest,31400

@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="jcode-intelligence/assets/logo.png" alt="ASTra Logo" width="180">
+  <img src="astra/assets/logo.png" alt="ASTra Logo" width="180">
 </p>
 
 <h1 align="center">ASTra</h1>
@@ -55,10 +55,10 @@ curl -X POST http://localhost:8080/api/v1/index \
 - **Groq API Key** (or OpenAI key for LLM chat completion)
 
 ### 1. Start the Database
-From the `jcode-intelligence` directory, start PostgreSQL with `pgvector`:
+From the `astra` directory, start PostgreSQL with `pgvector`:
 
 ```bash
-cd jcode-intelligence
+cd astra
 docker compose -f docker-compose.yaml up -d
 ```
 *Maps to port `5432` and configures database `jcode_db` with default credentials.*
@@ -71,14 +71,14 @@ ollama pull nomic-embed-text
 ```
 
 ### 3. Configure API Keys
-Copy `jcode-intelligence/src/main/resources/application-example.properties` to `jcode-intelligence/src/main/resources/application.properties` and set your LLM API key (or export `SPRING_AI_OPENAI_API_KEY` as an environment variable):
+Copy `astra/src/main/resources/application-example.properties` to `astra/src/main/resources/application.properties` and set your LLM API key (or export `SPRING_AI_OPENAI_API_KEY` as an environment variable):
 
 ```properties
 spring.ai.openai.api-key=your_groq_api_key_here
 ```
 
 ### 4. Build and Run
-From the `jcode-intelligence` directory, build the project and start the backend server:
+From the `astra` directory, build the project and start the backend server:
 
 **Linux:**
 ```bash
@@ -95,30 +95,30 @@ From the `jcode-intelligence` directory, build the project and start the backend
 ### 5. Launch or Install the CLI Companion
 In a new terminal window, start the ASTra interactive shell directly:
 
-**Linux** (from the repository root or `jcode-intelligence/`):
+**Linux** (from the repository root or `astra/`):
 ```bash
 ./astra.sh
 ```
 
-**Windows** (from the repository root or `jcode-intelligence/`):
+**Windows** (from the repository root or `astra/`):
 ```cmd
 .\astra.bat
 ```
 
 #### Optional: Install Global `astra` Command
-To run `astra` from any directory, run the platform installer inside `jcode-intelligence/`:
+To run `astra` from any directory, run the platform installer inside `astra/`:
 
 **Linux:**
 ```bash
-cd jcode-intelligence
+cd astra
 ./install.sh
 ```
 *Symlinks `astra.sh` to `/usr/local/bin/astra` (or falls back to `~/.local/bin/astra`). Run `./uninstall.sh` to remove it.*
 
 **Windows:**
 ```cmd
-cd jcode-intelligence
+cd astra
 install.bat
 ```
-*Adds `jcode-intelligence` to your User `PATH` (restart your terminal afterward). Run `uninstall.bat` to remove it.*
+*Adds `astra` to your User `PATH` (restart your terminal afterward). Run `uninstall.bat` to remove it.*
 

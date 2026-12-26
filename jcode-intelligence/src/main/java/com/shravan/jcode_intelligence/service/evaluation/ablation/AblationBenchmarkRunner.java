@@ -550,6 +550,7 @@ public class AblationBenchmarkRunner {
                     || (!invariants.rerankingStrategy().equalsIgnoreCase(diag.actualReranker())
                     && "cross-encoder".equalsIgnoreCase(invariants.rerankingStrategy()))) {
                 acc.rerankerFallbacks++;
+                trace.rerankerFallback = true;
             }
             String effectiveQueryGraphStatus;
             String rawGraphStatus = (diag.graphStatus() != null)
@@ -571,9 +572,11 @@ public class AblationBenchmarkRunner {
             }
             if (hasRouteStatus(rankedDocs, RetrievalConstants.STATUS_DEGRADED_DENSE_FAILED)) {
                 acc.degradedDenseFallbacks++;
+                trace.degradedDenseFallback = true;
             }
             if (hasRouteStatus(rankedDocs, RetrievalConstants.STATUS_DEGRADED_SPARSE_UNAVAILABLE)) {
                 acc.degradedSparseFallbacks++;
+                trace.degradedSparseFallback = true;
             }
 
             // Enforce identical final top K boundary before evaluation & prompt building
@@ -604,8 +607,9 @@ public class AblationBenchmarkRunner {
             qm.setSignatureOnlyMatchedCount(suppliedMetrics.signatureOnlyMatchedCount());
             acc.totalSigOnlyMatches += suppliedMetrics.signatureOnlyMatchedCount();
 
+            int availableContextBudget = Math.max(0, invariants.maxContextSize() - invariants.reservedResponseSize());
             if (suppliedDocs.size() > invariants.maxContextDocuments()
-                    || trace.renderedContextChars > invariants.maxContextSize() - invariants.reservedResponseSize()) {
+                    || trace.renderedContextChars > availableContextBudget) {
                 throw new GenerationInvariantException("Delivered context budget exceeded");
             }
             int estPromptTokens = estimatePromptTokens(promptResult.promptText());

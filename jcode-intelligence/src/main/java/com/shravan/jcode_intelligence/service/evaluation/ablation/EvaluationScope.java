@@ -47,6 +47,9 @@ public final class EvaluationScope implements AutoCloseable {
         public volatile int pairs;
         public volatile com.shravan.jcode_intelligence.config.RetrievalConfig.EffectiveRetrievalPolicy policy;
         public long heapHighWater;
+        public boolean degradedDenseFallback;
+        public boolean degradedSparseFallback;
+        public boolean rerankerFallback;
 
         public void sampleHeap() {
             Runtime jvm = Runtime.getRuntime();

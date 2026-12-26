@@ -192,4 +192,40 @@ private static Document declaration(String symbol) {
         assertTrue(evaluator.scoreEvidence(q, List.of(docConnected), null).completePathSuccess());
         assertFalse(evaluator.scoreEvidence(q, List.of(docConnected), List.of(disconnectedStep1.toTriplet())).completePathSuccess());
     }
+
+    @Test void preHydrationMatchesMethodFragmentNodeForMethodAnswer() {
+        try (var scope = new EvaluationScope(new AblationRunOptions(1, 10, 50, false, false, null), 10, 500, 0)) {
+            scope.select(AblationArm.A9, 0);
+            var trace = new EvaluationScope.Trace();
+            var gt = new RelevantChunkDefinition("p/Foo.java", "run", 10, 40, 3);
+            gt.setOwner("p.Foo");
+            gt.setChunkType("METHOD");
+            gt.setSignature("run(int)");
+            gt.setEvidenceForm("BODY");
+            gt.setRole(EvidenceRole.ANSWER);
+            var q = new BenchmarkQueryDefinition();
+            q.setRelevantChunks(List.of(gt));
+
+            var fragNode = new GraphNodeRecord("r", "g", "frag-1",
+                    "p.Foo::METHOD_FRAGMENT::METHOD::run(int)#fragment0",
+                    "p.Foo::METHOD::run(int)",
+                    "p.Foo", "METHOD_FRAGMENT", "p", "Foo", "run#fragment0",
+                    "void run(int)", "run(int)", "p/Foo.java", 12, 20, null, List.of(), List.of());
+            trace.hits.add(new GraphTraversalHit("frag-1", 1.0, 1, fragNode, List.of()));
+
+            var fragDoc = new Document("body", Map.of(
+                    "chunkId", "p.Foo::METHOD_FRAGMENT::METHOD::run(int)#fragment0",
+                    "parentCallableId", "p.Foo::METHOD::run(int)",
+                    "filePath", "p/Foo.java", "className", "Foo", "elementName", "run#fragment0",
+                    "identityKey", "run(int)", "type", "METHOD_FRAGMENT", "startLine", 12, "endLine", 20));
+            trace.hydrated.add(fragDoc);
+
+            var diag = new RetrievalService.RetrievalDiagnostics(List.of(fragDoc), List.of(fragDoc), Map.of(),
+                    QueryIntent.METHOD, AblationArm.A9.getStrategy(), "heuristic", 10, 5, 5);
+            var obs = QueryObservation.measure(evaluator, q, diag, List.of(fragDoc),
+                    new PromptContextResult("body", List.of(), List.of(fragDoc)), 2, trace);
+            assertEquals(1.0, obs.preHydrationGraphRecall());
+            assertEquals(1.0, obs.postHydrationGraphRecall());
+        }
+    }
 }

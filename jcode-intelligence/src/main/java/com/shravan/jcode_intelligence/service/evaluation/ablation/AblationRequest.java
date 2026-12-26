@@ -6,7 +6,20 @@ import java.util.List;
 public record AblationRequest(String repositoryId, String suiteName, String datasetPath, String arms,
                               WarmColdState cacheMode, Integer cycles, Long seed, Integer candidateCap,
                               Integer topK, Integer contextDocuments, Integer contextCharacters,
-                              String outputDirectory, String scoring, String traversal, String depth) {
+                              String outputDirectory, String scoring, String traversal, String depth,
+                              Boolean persist) {
+    public AblationRequest(String repositoryId, String suiteName, String datasetPath, String arms,
+                           WarmColdState cacheMode, Integer cycles, Long seed, Integer candidateCap,
+                           Integer topK, Integer contextDocuments, Integer contextCharacters,
+                           String outputDirectory, String scoring, String traversal, String depth) {
+        this(repositoryId, suiteName, datasetPath, arms, cacheMode, cycles, seed, candidateCap,
+                topK, contextDocuments, contextCharacters, outputDirectory, scoring, traversal, depth, null);
+    }
+
+    public boolean persistExport() {
+        return persist == null || persist;
+    }
+
     public AblationRequest {
         if (repositoryId == null || !repositoryId.matches("[A-Za-z0-9_-][A-Za-z0-9_.-]*"))
             throw new IllegalArgumentException("Invalid repositoryId");

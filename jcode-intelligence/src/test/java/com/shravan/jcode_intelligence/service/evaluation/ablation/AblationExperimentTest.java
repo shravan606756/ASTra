@@ -291,4 +291,94 @@ class AblationExperimentTest {
                 new AblationRunOptions(1, 1, 75, true, false, null));
         assertEquals("custom-embed-model", report.armResults().getFirst().pinnedMetadata().embeddingModel());
     }
+
+    @Test void allowsAliasedLocalIndexMatchingOfficialSuiteProvenanceAndRejectsMismatchedRepo() throws Exception {
+        var runner = mock(AblationBenchmarkRunner.class);
+        var invConfig = new ArmInvariantConfig("jp-local", "g1", "heuristic", 50, 10, 10000, 0,
+                null, "a".repeat(40), "embed", null, null, WarmColdState.WARM, 0, 0, false);
+        when(runner.runArms(any(), anyList(), any(), any())).thenReturn(
+                new AblationSuiteReport("javaparser-graph-rag", "jp-local", invConfig, List.of()));
+        when(runner.effectivePolicy(any(), anyList(), any(), any())).thenReturn(Map.of());
+
+        var datasets = mock(BenchmarkDatasetProvider.class);
+        var q = new BenchmarkQueryDefinition();
+        q.setQueryId("S01");
+        q.setQuery("Where is CompilationUnit?");
+        q.setRepositoryId("javaparser");
+        var suite = new BenchmarkSuite("javaparser-graph-rag", "", "2.1.0", "javaparser", List.of(q));
+        when(datasets.getSuite("javaparser-graph-rag")).thenReturn(suite);
+        when(datasets.fingerprint(suite)).thenReturn("e".repeat(64));
+
+        var state = mock(com.shravan.jcode_intelligence.model.enrichment.RepositoryEnrichmentState.class);
+        when(state.sparseGenerationId()).thenReturn("s1");
+        when(state.callSitesGenerationId()).thenReturn("c1");
+        when(state.graphGenerationId()).thenReturn("g1");
+        when(state.commitSha()).thenReturn("a".repeat(40));
+        when(state.sourceLocation()).thenReturn("https://github.com/javaparser/javaparser.git");
+        var states = mock(RepositoryEnrichmentStateStore.class);
+        when(states.findByRepositoryId("jp-local")).thenReturn(Optional.of(state));
+        when(states.getEffectiveStatus("jp-local", "s1")).thenReturn(
+                com.shravan.jcode_intelligence.model.enrichment.EnrichmentStatus.READY);
+
+        var sparse = mock(LuceneGenerationStore.class);
+        var prov = mock(com.shravan.jcode_intelligence.model.enrichment.Stage1Provenance.class);
+        when(prov.sparseGenerationId()).thenReturn("s1");
+        when(prov.commitSha()).thenReturn("a".repeat(40));
+        when(prov.location()).thenReturn("https://github.com/javaparser/javaparser.git");
+        when(sparse.readActiveProvenance("jp-local")).thenReturn(Optional.of(prov));
+
+        var calls = mock(CallSiteIndexStore.class);
+        when(calls.inspectRepository("jp-local")).thenReturn(mock());
+        var call = calls.inspectRepository("jp-local");
+        when(call.isReady()).thenReturn(true);
+        when(call.generationId()).thenReturn("c1");
+        when(call.sparseGenerationId()).thenReturn("s1");
+        when(call.revision()).thenReturn("a".repeat(40));
+
+        var graphRecord = mock(com.shravan.jcode_intelligence.graph.GraphGenerationRecord.class);
+        when(graphRecord.coherent()).thenReturn(true);
+        when(graphRecord.generationId()).thenReturn("g1");
+        when(graphRecord.sparseGenerationId()).thenReturn("s1");
+        when(graphRecord.revision()).thenReturn("a".repeat(40));
+        var graph = mock(CodeGraphStore.class);
+        when(graph.getActiveGeneration("jp-local")).thenReturn(Optional.of(graphRecord));
+
+        var reader = new GenerationPin.Reader(states, sparse, calls, graph);
+        var expSvc = new AblationExperimentService(runner, datasets, new RetrievalConfig(), reader,
+                new ObjectMapper(), ".", directory.resolve("exports").toString(), "f".repeat(40));
+
+        var req = new AblationRequest("jp-local", "javaparser-graph-rag", null, "A6",
+                WarmColdState.WARM, 1, 83L, 50, 50, 10, 10000, "run1", "STRUCTURED", "fixed", "fixed");
+        var export = expSvc.run(req);
+        assertEquals(1, export.comparisons());
+        verify(runner).runArms(eq(suite), anyList(), argThat(inv -> "jp-local".equals(inv.repositoryId())), any());
+
+        // Mismatched repository suite still throws Repository mismatch
+        var r4jQ = new BenchmarkQueryDefinition();
+        r4jQ.setQueryId("R01");
+        r4jQ.setQuery("CircuitBreaker");
+        r4jQ.setRepositoryId("resilience4j");
+        var r4jSuite = new BenchmarkSuite("resilience4j-graph-rag", "", "2.1.0", "resilience4j", List.of(r4jQ));
+        when(datasets.getSuite("resilience4j-graph-rag")).thenReturn(r4jSuite);
+        when(datasets.fingerprint(r4jSuite)).thenReturn("e".repeat(64));
+        assertThrows(IllegalArgumentException.class, () -> expSvc.run(new AblationRequest(
+                "jp-local", "resilience4j-graph-rag", null, "A6",
+                WarmColdState.WARM, 1, 83L, 50, 50, 10, 10000, "run2", "STRUCTURED", "fixed", "fixed")));
+
+        // Ephemeral (persist=false) export uses system temp outside outputRoot instead of leaving runs under outputRoot
+        Path managedRoot = directory.resolve("managed-runs");
+        var ephemeralExport = expSvc.export(managedRoot, new AblationRequest("jp-local", "javaparser-graph-rag", null, "A6",
+                WarmColdState.WARM, 1, 83L, 50, 50, 10, 10000, "run3", "STRUCTURED", "fixed", "fixed", false),
+                new AblationExperimentService.Dataset(suite, "e".repeat(64)), "f".repeat(40), false,
+                reader.capture("jp-local"), reader.capture("jp-local"), List.of());
+        Path exportedPath = Path.of(ephemeralExport.directory());
+        try {
+            assertFalse(exportedPath.startsWith(managedRoot), "Ephemeral export should not reside under outputRoot");
+            assertFalse(Files.exists(managedRoot), "outputRoot must not be created for ephemeral exports");
+        } finally {
+            for (Path p : Files.walk(exportedPath).sorted(Comparator.reverseOrder()).toList()) {
+                Files.deleteIfExists(p);
+            }
+        }
+    }
 }

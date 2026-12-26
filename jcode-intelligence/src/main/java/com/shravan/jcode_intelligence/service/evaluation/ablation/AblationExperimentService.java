@@ -2,7 +2,11 @@ package com.shravan.jcode_intelligence.service.evaluation.ablation;
 
 import com.shravan.jcode_intelligence.config.RetrievalConfig;
 import com.shravan.jcode_intelligence.config.RetrievalConfig.HeuristicRankingMode;
+import com.shravan.jcode_intelligence.dto.response.RepositoryStatsDTO;
 import com.shravan.jcode_intelligence.model.benchmark.BenchmarkSuite;
+import com.shravan.jcode_intelligence.model.benchmark.OfficialBenchmarkRegistry;
+import com.shravan.jcode_intelligence.model.benchmark.OfficialBenchmarkRegistry.MatchedLocalIndex;
+import com.shravan.jcode_intelligence.model.benchmark.OfficialBenchmarkRegistry.OfficialBenchmarkSuite;
 import com.shravan.jcode_intelligence.service.BenchmarkDatasetProvider;
 import com.shravan.jcode_intelligence.service.evaluation.ablation.AblationReport.*;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -105,12 +109,16 @@ public class AblationExperimentService {
             throw new IllegalStateException("Repository must have a pinned commit");
         if (suite.getSourceRevision() != null && !matchesRevision(suite.getSourceRevision(), pin.commitSha()))
             throw new IllegalArgumentException("Suite revision differs from published commit");
+        String matchedOfficialRepo = resolveMatchedOfficialCanonicalRepo(repo, suite, pin);
         for (var query : suite.getQueries()) {
             if (query.getQueryId() == null || query.getQueryId().isBlank() || query.getQuery() == null
                     || query.getQuery().isBlank()) throw new IllegalArgumentException("Missing query identity or text");
             String repoId = query.getRepositoryId() == null || query.getRepositoryId().isBlank()
                     ? suite.getDefaultRepositoryId() : query.getRepositoryId();
-            if (repoId != null && !repo.equals(repoId)) throw new IllegalArgumentException("Repository mismatch: " + repoId);
+            if (repoId != null && !repo.equals(repoId)
+                    && (matchedOfficialRepo == null || !matchedOfficialRepo.equalsIgnoreCase(repoId))) {
+                throw new IllegalArgumentException("Repository mismatch: " + repoId);
+            }
             if (query.getSourceRevision() != null && !matchesRevision(query.getSourceRevision(), pin.commitSha()))
                 throw new IllegalArgumentException("Revision mismatch: " + query.getQueryId());
         }
@@ -142,6 +150,51 @@ public class AblationExperimentService {
         return export(directory, request, dataset, revision, dirty, pin, publications.capture(repo), runs);
     }
 
+    private String resolveMatchedOfficialCanonicalRepo(String localRepo, BenchmarkSuite suite, GenerationPin pin) {
+        if (publications == null || pin == null) {
+            return null;
+        }
+        RepositoryStatsDTO stats = new RepositoryStatsDTO();
+        stats.setCommitSha(pin.commitSha());
+        try {
+            if (publications.states() != null) {
+                publications.states().findByRepositoryId(localRepo).ifPresent(state -> {
+                    if (state.sourceLocation() != null && !state.sourceLocation().isBlank()) {
+                        stats.setSourceLocation(state.sourceLocation().trim());
+                    }
+                    if (state.commitSha() != null && !state.commitSha().isBlank()) {
+                        stats.setCommitSha(state.commitSha().trim());
+                    }
+                });
+            }
+            if ((stats.getSourceLocation() == null || stats.getSourceLocation().isBlank())
+                    && publications.sparse() != null) {
+                publications.sparse().readActiveProvenance(localRepo).ifPresent(prov -> {
+                    if (prov.location() != null && !prov.location().isBlank()) {
+                        stats.setSourceLocation(prov.location().trim());
+                    }
+                });
+            }
+        } catch (Exception ignored) {
+            // Fall through with available commitSha from GenerationPin
+        }
+        List<OfficialBenchmarkSuite> officialSuites = OfficialBenchmarkRegistry.officialSuites();
+        Map<OfficialBenchmarkSuite, List<MatchedLocalIndex>> matches =
+                OfficialBenchmarkRegistry.matchRepositories(officialSuites, Map.of(localRepo, stats));
+        for (OfficialBenchmarkSuite candidate : officialSuites) {
+            if (!matches.getOrDefault(candidate, List.of()).isEmpty()) {
+                if (suite != null && suite.getSuiteName() != null && !suite.getSuiteName().isBlank()
+                        && OfficialBenchmarkRegistry.officialSuites().stream()
+                                .anyMatch(s -> s.suiteName().equalsIgnoreCase(suite.getSuiteName()))
+                        && !candidate.suiteName().equalsIgnoreCase(suite.getSuiteName())) {
+                    return null;
+                }
+                return candidate.displayName().toLowerCase(Locale.ROOT);
+            }
+        }
+        return null;
+    }
+
     static boolean matchesRevision(String revision, String commit) {
         return revision.equalsIgnoreCase(commit) || revision.toLowerCase(Locale.ROOT)
                 .endsWith("@" + commit.toLowerCase(Locale.ROOT));
@@ -164,8 +217,14 @@ public class AblationExperimentService {
     Export export(Path root, AblationRequest request, Dataset dataset, String sha, boolean dirty,
                   GenerationPin before, GenerationPin after, List<Comparison> runs) throws IOException {
         before.assertSame(after);
-        Files.createDirectories(root);
-        Path run = Files.createTempDirectory(root, "ablation-");
+        Path run;
+        if (request.persistExport()) {
+            Files.createDirectories(root);
+            run = Files.createTempDirectory(root, "ablation-");
+        } else {
+            run = Files.createTempDirectory("astra-ablation-export-");
+            run.toFile().deleteOnExit();
+        }
         Map<String, Object> manifest = new LinkedHashMap<>();
         manifest.put("timestamp", Instant.now().toString());
         manifest.put("astraGitSha", sha);

@@ -23,7 +23,8 @@ public record QueryObservation(
         Set<Integer> fusionRerankEvidenceLoss, EvidenceScore fusionInput, EvidenceScore candidates, EvidenceScore ranked,
         EvidenceScore delivered, Map<Integer, StageHistory> candidateVsRankedVsDelivered,
         Map<String, Double> latencyMs, long usedHeapBytes, long sampledPeakHeapBytes,
-        long estimatedGraphCacheBytes, int cachedSnapshots, boolean oversizedSnapshot) {
+        long estimatedGraphCacheBytes, int cachedSnapshots, boolean oversizedSnapshot,
+        boolean degradedDenseFallback, boolean degradedSparseFallback, boolean rerankerFallback) {
     public record StageHistory(boolean candidate, boolean ranked, boolean delivered) {}
 
     @com.fasterxml.jackson.annotation.JsonProperty("candidateToRankingLoss")
@@ -73,14 +74,9 @@ public record QueryObservation(
             // Traversal has declaration metadata only. BODY can be verified only after hydration.
             for (var hit : hits) {
                 var node = hit.node();
-                if (node != null && node.chunkId() != null && node.chunkId().startsWith(chunk.getOwner() + "::")
-                        && Objects.equals(com.shravan.jcode_intelligence.util.DocumentIdGenerator.normalizeFilePath(node.filePath()),
-                            com.shravan.jcode_intelligence.util.DocumentIdGenerator.normalizeFilePath(chunk.getFilePath()))
-                        && Objects.equals(node.nodeType(), chunk.getChunkType())
-                        && (chunk.getSignature() == null ? Objects.equals(chunk.getSymbol(), node.elementName())
-                            : chunk.getSignature().equals(node.identityKey()))
-                        && (chunk.getStartLine() == null || (node.startLine() <= chunk.getEndLine()
-                            && node.endLine() >= chunk.getStartLine()))) discovered.add(id);
+                if (matchesPreHydrationNode(node, chunk)) {
+                    discovered.add(id);
+                }
             }
         }
         Set<Integer> lost = new TreeSet<>(hydrated.answerIds());
@@ -107,6 +103,58 @@ public record QueryObservation(
                 expected == null ? null : expected.equals(trace.plan), discovered, hydrated.answerIds(),
                 recall(answers, discovered), recall(answers, hydrated.answerIds()), recall(answers, ranked.answerIds()),
                 lost, fusionInput, candidates, ranked, delivered, history, stages, used, trace.heapHighWater,
-                trace.graphCacheBytes, trace.cachedSnapshots, trace.graphSnapshotOversized);
+                trace.graphCacheBytes, trace.cachedSnapshots, trace.graphSnapshotOversized,
+                trace.degradedDenseFallback, trace.degradedSparseFallback, trace.rerankerFallback);
+    }
+
+    private static boolean matchesPreHydrationNode(com.shravan.jcode_intelligence.graph.GraphNodeRecord node,
+                                                   RelevantChunkDefinition chunk) {
+        if (node == null || node.chunkId() == null || !node.chunkId().startsWith(chunk.getOwner() + "::")) {
+            return false;
+        }
+        if (!Objects.equals(
+                com.shravan.jcode_intelligence.util.DocumentIdGenerator.normalizeFilePath(node.filePath()),
+                com.shravan.jcode_intelligence.util.DocumentIdGenerator.normalizeFilePath(chunk.getFilePath()))) {
+            return false;
+        }
+        boolean typeMatches = Objects.equals(node.nodeType(), chunk.getChunkType());
+        if (!typeMatches && "METHOD_FRAGMENT".equals(node.nodeType()) && chunk.getChunkType() != null) {
+            String parentCallableId = node.logicalId();
+            if ((parentCallableId == null || parentCallableId.isBlank()) && node.chunkId().contains("::METHOD_FRAGMENT::")) {
+                parentCallableId = node.chunkId()
+                        .replace("::METHOD_FRAGMENT::", "::")
+                        .replaceAll("#fragment\\d+$", "");
+            }
+            if (parentCallableId == null
+                    || !parentCallableId.contains("::" + chunk.getChunkType() + "::")) {
+                return false;
+            }
+            String expectedCallablePrefix = chunk.getOwner() + "::" + chunk.getChunkType() + "::";
+            if (!parentCallableId.startsWith(expectedCallablePrefix)) {
+                return false;
+            }
+            if (chunk.getSignature() == null && !Objects.equals(chunk.getSymbol(), node.elementName())) {
+                String expectedMember = chunk.getSymbol();
+                String actualMember = parentCallableId.substring(expectedCallablePrefix.length());
+                if (expectedMember == null || (!actualMember.equals(expectedMember)
+                        && !actualMember.startsWith(expectedMember + "("))) {
+                    return false;
+                }
+            }
+            typeMatches = true;
+        }
+        if (!typeMatches) {
+            return false;
+        }
+        if (chunk.getSignature() != null) {
+            if (!chunk.getSignature().equals(node.identityKey())) {
+                return false;
+            }
+        } else if (!"METHOD_FRAGMENT".equals(node.nodeType())
+                && !Objects.equals(chunk.getSymbol(), node.elementName())) {
+            return false;
+        }
+        return chunk.getStartLine() == null
+                || (node.startLine() <= chunk.getEndLine() && node.endLine() >= chunk.getStartLine());
     }
 }

@@ -24,7 +24,7 @@ import java.io.IOException;
  */
 @Tag(name = "Indexing", description = "Build searchable code indexes.")
 @RestController
-@RequestMapping("/api/v1/index")
+@RequestMapping("/api/index")
 public class IndexController {
 
     private final IndexingService indexingService;

@@ -36,8 +36,8 @@ class OpenApiSpecSyncTest {
                 .andExpect(status().isOk()).andReturn().getResponse()
                 .getContentAsString(java.nio.charset.StandardCharsets.UTF_8)
                 .replace("\r\n", "\n").stripTrailing() + "\n";
-        assertThat(yaml).contains("openapi:", "/api/v1/chat:", "/api/v1/index:", "/api/v1/health:",
-                "/api/v1/repositories:", "/api/v1/repositories/{repositoryId}/enrich:", "/api/v1/benchmark/run:",
+        assertThat(yaml).contains("openapi:", "/api/chat:", "/api/index:", "/api/health:",
+                "/api/repositories:", "/api/repositories/{repositoryId}/enrich:", "/api/benchmark/run:",
                 "http://localhost:8080");
         Path module = Path.of("").toAbsolutePath();
         Path root = Files.exists(module.resolve("astra/pom.xml")) ? module : module.getParent();

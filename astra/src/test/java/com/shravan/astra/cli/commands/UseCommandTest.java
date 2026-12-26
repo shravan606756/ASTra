@@ -245,7 +245,7 @@ class UseCommandTest {
     void testApiClientRejectsMixedTypeJsonArrayFromHttpServer() throws Exception {
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         try {
-            server.createContext("/api/v1/repositories", exchange -> {
+            server.createContext("/api/repositories", exchange -> {
                 byte[] body = "[\"resi1\", 123]".getBytes(StandardCharsets.UTF_8);
                 exchange.getResponseHeaders().set("Content-Type", "application/json");
                 exchange.sendResponseHeaders(200, body.length);

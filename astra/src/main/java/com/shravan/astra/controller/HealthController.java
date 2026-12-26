@@ -14,7 +14,7 @@ import java.util.HashMap;
 
 @Tag(name = "Health", description = "Service availability.")
 @RestController
-@RequestMapping("/api/v1")
+@RequestMapping("/api")
 public class HealthController {
 
     @Operation(summary = "Check health", description = "Return the application status.")

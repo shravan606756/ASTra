@@ -20,7 +20,7 @@ tags:
 - name: Repositories
   description: Manage repository indexes.
 paths:
-  /api/v1/benchmark/ablation/compare:
+  /api/benchmark/ablation/compare:
     post:
       tags:
       - Evaluation
@@ -58,7 +58,7 @@ paths:
             application/json:
               schema:
                 type: object
-  /api/v1/benchmark/ablation/run:
+  /api/benchmark/ablation/run:
     post:
       tags:
       - Evaluation
@@ -96,7 +96,7 @@ paths:
             application/json:
               schema:
                 type: object
-  /api/v1/benchmark/run:
+  /api/benchmark/run:
     post:
       tags:
       - Evaluation
@@ -134,7 +134,7 @@ paths:
             application/json:
               schema:
                 type: object
-  /api/v1/chat:
+  /api/chat:
     post:
       tags:
       - Chat
@@ -166,7 +166,7 @@ paths:
             application/json:
               schema:
                 type: object
-  /api/v1/health:
+  /api/health:
     get:
       tags:
       - Health
@@ -188,7 +188,7 @@ paths:
             application/json:
               schema:
                 type: object
-  /api/v1/index:
+  /api/index:
     post:
       tags:
       - Indexing
@@ -228,7 +228,7 @@ paths:
             application/json:
               schema:
                 type: object
-  /api/v1/index/git:
+  /api/index/git:
     post:
       tags:
       - Indexing
@@ -268,7 +268,7 @@ paths:
             application/json:
               schema:
                 type: object
-  /api/v1/index/local:
+  /api/index/local:
     post:
       tags:
       - Indexing
@@ -308,7 +308,7 @@ paths:
             application/json:
               schema:
                 type: object
-  /api/v1/repositories:
+  /api/repositories:
     get:
       tags:
       - Repositories
@@ -336,7 +336,7 @@ paths:
             application/json:
               schema:
                 type: object
-  /api/v1/repositories/{id}:
+  /api/repositories/{id}:
     delete:
       tags:
       - Repositories
@@ -372,7 +372,7 @@ paths:
             application/json:
               schema:
                 type: object
-  /api/v1/repositories/{id}/stats:
+  /api/repositories/{id}/stats:
     get:
       tags:
       - Repositories
@@ -404,7 +404,7 @@ paths:
             application/json:
               schema:
                 type: object
-  /api/v1/repositories/{id}/usable:
+  /api/repositories/{id}/usable:
     get:
       tags:
       - Repositories
@@ -436,7 +436,7 @@ paths:
             application/json:
               schema:
                 type: object
-  /api/v1/repositories/{repositoryId}/enrich:
+  /api/repositories/{repositoryId}/enrich:
     post:
       tags:
       - Enrichment

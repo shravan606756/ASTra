@@ -31,17 +31,17 @@ Validated end-to-end on **[NSA's Ghidra](https://github.com/NationalSecurityAgen
 
 ```bash
 # Index from a local directory (Linux)
-curl -X POST http://localhost:8080/api/v1/index \
+curl -X POST http://localhost:8080/api/index \
   -H "Content-Type: application/json" \
   -d '{ "projectPath": "/path/to/my-java-app", "repositoryId": "my-java-app" }'
 
 # Index from a local directory (Windows)
-curl -X POST http://localhost:8080/api/v1/index \
+curl -X POST http://localhost:8080/api/index \
   -H "Content-Type: application/json" \
   -d '{ "projectPath": "C:/projects/my-java-app", "repositoryId": "my-java-app" }'
 
 # Index directly from GitHub
-curl -X POST http://localhost:8080/api/v1/index \
+curl -X POST http://localhost:8080/api/index \
   -H "Content-Type: application/json" \
   -d '{ "gitUrl": "https://github.com/javaparser/javaparser", "repositoryId": "javaparser" }'
 ```

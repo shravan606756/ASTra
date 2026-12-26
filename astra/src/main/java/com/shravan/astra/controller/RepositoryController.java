@@ -19,7 +19,7 @@ import java.util.Map;
  */
 @Tag(name = "Repositories", description = "Manage repository indexes.")
 @RestController
-@RequestMapping("/api/v1/repositories")
+@RequestMapping("/api/repositories")
 public class RepositoryController {
 
     private final RepositoryManagementService repositoryManagementService;

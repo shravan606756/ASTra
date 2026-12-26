@@ -31,7 +31,7 @@ import java.util.Map;
  *
  * <p>Usage:
  * <pre>
- *   POST /api/v1/benchmark/run
+ *   POST /api/benchmark/run
  *   Body: {
  *     "repositoryId": "javaparser",
  *     "suiteName": "javaparser-graph-rag",
@@ -43,7 +43,7 @@ import java.util.Map;
  */
 @Tag(name = "Evaluation", description = "Evaluate retrieval and generation.")
 @RestController
-@RequestMapping("/api/v1/benchmark")
+@RequestMapping("/api/benchmark")
 public class BenchmarkController {
 
     private final RetrievalBenchmark benchmark;

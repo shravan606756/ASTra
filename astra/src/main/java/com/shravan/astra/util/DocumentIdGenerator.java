@@ -42,7 +42,7 @@ public final class DocumentIdGenerator {
      *       (they will not be deduplicated in-place because their UUIDs differ).
      *       <br><b>Migration / Reindex steps:</b>
      *       <ol>
-     *         <li>Run a full repository reindex via {@code POST /api/v1/index} or CLI {@code astra index}.
+     *         <li>Run a full repository reindex via {@code POST /api/index} or CLI {@code astra index}.
      *             In streaming indexing, {@code StreamingIndexingService} removes stale dense vectors
      *             upon publish completion.</li>
      *         <li>Verify and sweep any remaining superseded rows directly after a successful reindex:

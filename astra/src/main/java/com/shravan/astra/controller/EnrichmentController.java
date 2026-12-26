@@ -25,7 +25,7 @@ import java.nio.file.Path;
  */
 @Tag(name = "Enrichment", description = "Structural analysis of indexed sources.")
 @RestController
-@RequestMapping("/api/v1/repositories")
+@RequestMapping("/api/repositories")
 public class EnrichmentController {
 
     private final StructuralEnrichmentService structuralEnrichmentService;

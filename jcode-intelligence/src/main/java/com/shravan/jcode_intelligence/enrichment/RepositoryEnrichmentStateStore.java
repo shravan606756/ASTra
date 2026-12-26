@@ -54,6 +54,7 @@ public class RepositoryEnrichmentStateStore {
                 graph_generation_id VARCHAR(255),
                 last_error TEXT,
                 attempt_status VARCHAR(32),
+                building_attempt_token VARCHAR(36),
                 attempt_error TEXT,
                 started_at TIMESTAMPTZ,
                 updated_at TIMESTAMPTZ NOT NULL
@@ -71,6 +72,7 @@ public class RepositoryEnrichmentStateStore {
             "ALTER TABLE repository_enrichment_state ADD COLUMN IF NOT EXISTS last_error TEXT",
             "ALTER TABLE repository_enrichment_state ADD COLUMN IF NOT EXISTS attempt_status VARCHAR(32)",
             "ALTER TABLE repository_enrichment_state ADD COLUMN IF NOT EXISTS attempt_error TEXT",
+            "ALTER TABLE repository_enrichment_state ADD COLUMN IF NOT EXISTS building_attempt_token VARCHAR(36)",
             "ALTER TABLE repository_enrichment_state ADD COLUMN IF NOT EXISTS started_at TIMESTAMPTZ",
             "ALTER TABLE repository_enrichment_state ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ"
     );
@@ -254,6 +256,7 @@ public class RepositoryEnrichmentStateStore {
                         graph_generation_id = NULL,
                         last_error = NULL,
                         attempt_status = 'IDLE',
+                        building_attempt_token = NULL,
                         attempt_error = NULL,
                         started_at = NULL,
                         updated_at = NOW()
@@ -317,6 +320,7 @@ public class RepositoryEnrichmentStateStore {
                     graph_generation_id = NULL,
                     last_error = NULL,
                     attempt_status = 'IDLE',
+                    building_attempt_token = NULL,
                     attempt_error = NULL,
                     started_at = NULL,
                     updated_at = NOW()
@@ -343,6 +347,7 @@ public class RepositoryEnrichmentStateStore {
             return false;
         }
         ensureSchema();
+        String token = UUID.randomUUID().toString();
         Integer updated = inTransaction(() -> jdbcTemplate.update(
                 """
                 UPDATE repository_enrichment_state
@@ -355,6 +360,7 @@ public class RepositoryEnrichmentStateStore {
                         ELSE NULL
                     END,
                     attempt_status = 'BUILDING',
+                    building_attempt_token = ?,
                     attempt_error = NULL,
                     started_at = NOW(),
                     updated_at = NOW()
@@ -363,10 +369,9 @@ public class RepositoryEnrichmentStateStore {
                   AND enrichment_status <> 'BUILDING'
                   AND COALESCE(attempt_status, 'IDLE') <> 'BUILDING'
                 """,
-                repo, expected
+                token, repo, expected
         ));
         if (updated != null && updated == 1) {
-            String token = UUID.randomUUID().toString();
             activeBuildingAttemptTokens.put(repo, token);
             lastAcquiredAttemptToken.set(token);
             return true;
@@ -392,6 +397,14 @@ public class RepositoryEnrichmentStateStore {
         if (repo != null && attemptToken != null) {
             activeBuildingAttemptTokens.remove(repo, attemptToken);
         }
+    }
+
+    /**
+     * Returns whether this JVM currently holds an active {@code BUILDING} attempt ownership token for {@code repositoryId}.
+     */
+    public boolean hasActiveBuildingAttemptOwnership(String repositoryId) {
+        String repo = trimToNull(repositoryId);
+        return repo != null && activeBuildingAttemptTokens.containsKey(repo);
     }
 
     /**
@@ -434,6 +447,7 @@ public class RepositoryEnrichmentStateStore {
                         ELSE ?
                     END,
                     attempt_status = 'FAILED',
+                    building_attempt_token = NULL,
                     attempt_error = ?,
                     updated_at = NOW()
                 WHERE repository_id = ?
@@ -489,6 +503,7 @@ public class RepositoryEnrichmentStateStore {
                     graph_generation_id = ?,
                     last_error = ?,
                     attempt_status = 'SUCCEEDED',
+                    building_attempt_token = NULL,
                     attempt_error = ?,
                     updated_at = NOW()
                 WHERE repository_id = ?
@@ -510,6 +525,19 @@ public class RepositoryEnrichmentStateStore {
      * {@code enrichment_status} to {@code FAILED}.
      */
     public boolean markFailed(String repositoryId, String expectedSparseGenerationId, String errorMessage) {
+        return updateFailure(repositoryId, expectedSparseGenerationId, errorMessage, null, false);
+    }
+
+    public boolean markFailed(String repositoryId, String expectedSparseGenerationId,
+                              String attemptToken, String errorMessage) {
+        if (attemptToken == null || attemptToken.isBlank()) {
+            return false;
+        }
+        return updateFailure(repositoryId, expectedSparseGenerationId, errorMessage, attemptToken, false);
+    }
+
+    private boolean updateFailure(String repositoryId, String expectedSparseGenerationId,
+                                  String errorMessage, String attemptToken, boolean preflight) {
         if (jdbcTemplate == null) {
             return false;
         }
@@ -525,8 +553,7 @@ public class RepositoryEnrichmentStateStore {
         final String safeErr = err;
 
         ensureSchema();
-        Integer updated = inTransaction(() -> jdbcTemplate.update(
-                """
+        String sql = """
                 UPDATE repository_enrichment_state
                 SET enrichment_status = CASE
                         WHEN enrichment_status IN ('READY', 'DEGRADED') THEN enrichment_status
@@ -537,15 +564,27 @@ public class RepositoryEnrichmentStateStore {
                         ELSE ?
                     END,
                     attempt_status = 'FAILED',
+                    building_attempt_token = NULL,
                     attempt_error = ?,
                     updated_at = NOW()
                 WHERE repository_id = ?
                   AND sparse_generation_id = ?
-                """,
-                safeErr, safeErr, repo, expected
-        ));
+                """;
+        final String predicate;
+        final Object[] args;
+        if (attemptToken != null) {
+            predicate = " AND attempt_status = 'BUILDING' AND building_attempt_token = ?";
+            args = new Object[]{safeErr, safeErr, repo, expected, attemptToken};
+        } else if (preflight) {
+            predicate = " AND enrichment_status <> 'BUILDING' AND COALESCE(attempt_status, 'IDLE') <> 'BUILDING'";
+            args = new Object[]{safeErr, safeErr, repo, expected};
+        } else {
+            predicate = "";
+            args = new Object[]{safeErr, safeErr, repo, expected};
+        }
+        Integer updated = inTransaction(() -> jdbcTemplate.update(sql + predicate, args));
         boolean committed = updated != null && updated == 1;
-        if (committed) {
+        if (committed && attemptToken == null && !preflight) {
             activeBuildingAttemptTokens.remove(repo);
         }
         return committed;
@@ -618,6 +657,7 @@ public class RepositoryEnrichmentStateStore {
                         ELSE last_error
                     END,
                     attempt_status = 'FAILED',
+                    building_attempt_token = NULL,
                     attempt_error = 'Aborted due to server restart while enrichment was in progress',
                     updated_at = NOW()
                 WHERE enrichment_status = 'BUILDING'
@@ -833,6 +873,7 @@ public class RepositoryEnrichmentStateStore {
                         graph_generation_id = NULL,
                         last_error = ?,
                         attempt_status = 'IDLE',
+                        building_attempt_token = NULL,
                         attempt_error = NULL,
                         started_at = NULL,
                         updated_at = NOW()
@@ -861,6 +902,7 @@ public class RepositoryEnrichmentStateStore {
                             graph_generation_id = NULL,
                             last_error = EXCLUDED.last_error,
                             attempt_status = 'IDLE',
+                            building_attempt_token = NULL,
                             attempt_error = NULL,
                             started_at = NULL,
                             updated_at = NOW()
@@ -938,6 +980,7 @@ public class RepositoryEnrichmentStateStore {
                         graph_generation_id = NULL,
                         last_error = ?,
                         attempt_status = 'IDLE',
+                        building_attempt_token = NULL,
                         attempt_error = NULL,
                         started_at = NULL,
                         updated_at = NOW()
@@ -1016,14 +1059,24 @@ public class RepositoryEnrichmentStateStore {
     }
 
     /**
-     * Best-effort {@code FAILED} transition used in failure/cleanup paths so {@code BUILDING} never leaks.
+     * Best-effort {@code FAILED} transition used in failure/cleanup paths so {@code BUILDING} never leaks,
+     * while preserving in-JVM attempt ownership until explicit post-teardown cleanup releases it.
      */
-    public void markFailedSafely(String repositoryId, String expectedSparseGenerationId, String errorMessage) {
+    public void markFailedSafely(String repositoryId, String expectedSparseGenerationId,
+                                 String attemptToken, String errorMessage) {
         try {
-            markFailed(repositoryId, expectedSparseGenerationId, errorMessage);
-        } catch (Exception e) {
-            log.warn("Best-effort FAILED transition failed for '{}' ({}): {}",
-                    repositoryId, expectedSparseGenerationId, e.getMessage());
+            markFailed(repositoryId, expectedSparseGenerationId, attemptToken, errorMessage);
+        } catch (Throwable ignored) {
+            // Best effort even when the JVM is already out of memory.
+        }
+    }
+
+    public void recordPreflightFailureSafely(String repositoryId, String expectedSparseGenerationId,
+                                              String errorMessage) {
+        try {
+            updateFailure(repositoryId, expectedSparseGenerationId, errorMessage, null, true);
+        } catch (Throwable ignored) {
+            // Preserve the original preflight failure.
         }
     }
 }

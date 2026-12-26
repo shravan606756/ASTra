@@ -72,6 +72,24 @@ class RepositoryEnrichmentStateStoreTest {
     Path tempDir;
 
     @Test
+    void failureRequiresMatchingBuildingAttemptToken() {
+        var store = new RepositoryEnrichmentStateStore(new InMemoryStateJdbc(true));
+        String repo = "repo-attempt-token";
+        String generation = "sparse-token";
+        store.recordStage1Published(repo, generation, EnrichmentSourceType.LOCAL, "/project", null, null);
+        assertTrue(store.tryMarkBuilding(repo, generation));
+        String token = store.consumeLastAcquiredAttemptToken();
+        assertNotNull(token);
+        assertFalse(store.markFailed(repo, generation, "stale-token", "must not update"));
+        assertEquals(EnrichmentAttemptStatus.BUILDING, store.findByRepositoryId(repo).orElseThrow().attemptStatus());
+        assertTrue(store.markFailed(repo, generation, token, "owner failed"));
+        assertTrue(store.hasActiveBuildingAttemptOwnership(repo));
+        assertFalse(store.markFailed(repo, generation, token, "already settled"));
+        assertEquals("owner failed", store.findByRepositoryId(repo).orElseThrow().attemptError());
+        store.releaseBuildingAttemptOwnership(repo, token);
+    }
+
+    @Test
     @DisplayName("Enrichment state lifecycle transitions, sparse generation fencing, crash recovery, and deletion behave deterministically")
     void testEnrichmentStateStoreLifecycleFencingRecoveryAndDeletion() throws Exception {
         InMemoryStateJdbc jdbc = new InMemoryStateJdbc(true);
@@ -554,6 +572,8 @@ class RepositoryEnrichmentStateStoreTest {
             return update(sql, new Object[0]);
         }
 
+        private final java.util.Map<Object, Object> buildingTokens = new java.util.HashMap<>();
+
         @Override
         public synchronized int update(String sql, Object... args) {
             if (sql.contains("DELETE FROM vector_store")) {
@@ -665,9 +685,9 @@ class RepositoryEnrichmentStateStoreTest {
                 table.put(repo, row);
                 return 1;
             }
-            if (sql.contains("attempt_status = 'BUILDING'") && sql.contains("WHERE repository_id = ?")) {
-                String repo = (String) args[0];
-                String expected = (String) args[1];
+            if (sql.contains("building_attempt_token = ?,")) {
+                String repo = (String) args[1];
+                String expected = (String) args[2];
                 MutableRow row = table.get(repo);
                 String curAttempt = row != null && row.attemptStatus != null ? row.attemptStatus : "IDLE";
                 if (row != null && expected.equals(row.sparseGenerationId)
@@ -682,6 +702,7 @@ class RepositoryEnrichmentStateStoreTest {
                     row.attemptError = null;
                     row.startedAt = Instant.now();
                     row.updatedAt = Instant.now();
+                    buildingTokens.put(args[1], args[0]);
                     return 1;
                 }
                 return 0;
@@ -739,6 +760,22 @@ class RepositoryEnrichmentStateStoreTest {
                 String expected = (String) args[3];
                 MutableRow row = table.get(repo);
                 if (row != null && expected.equals(row.sparseGenerationId)) {
+                    String normSql = sql.replaceAll("\\s+", " ").trim().toLowerCase(java.util.Locale.ROOT);
+                    String whereClause = normSql.substring(normSql.indexOf(" where "));
+                    if (args.length == 5) {
+                        assertTrue(whereClause.contains("attempt_status = 'building'")
+                                        && whereClause.contains("building_attempt_token = ?"),
+                                "Expected SQL WHERE clause to enforce attempt_status='BUILDING' and building_attempt_token=?, got: " + sql);
+                        if (!("BUILDING".equals(row.attemptStatus))
+                                || !args[4].equals(buildingTokens.get(args[2]))) {
+                            return 0;
+                        }
+                    }
+                    if (sql.contains("enrichment_status <> 'BUILDING'")
+                            && (("BUILDING".equals(row.enrichmentStatus)) || ("BUILDING".equals(row.attemptStatus)))) {
+                        return 0;
+                    }
+                    buildingTokens.remove(args[2]);
                     boolean alreadyPublished = "READY".equals(row.enrichmentStatus) || "DEGRADED".equals(row.enrichmentStatus);
                     if (!alreadyPublished) {
                         row.enrichmentStatus = "FAILED";

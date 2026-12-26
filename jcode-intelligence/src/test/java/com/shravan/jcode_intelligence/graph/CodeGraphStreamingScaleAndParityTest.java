@@ -790,6 +790,106 @@ class CodeGraphStreamingScaleAndParityTest {
     }
 
     @Test
+    @DisplayName("Step 1 Gate: Stage 2 cyclic inheritance terminates without StackOverflowError and preserves bit-for-bit graph parity")
+    void testStage2CyclicInheritanceTerminatesWithoutStackOverflowAndPreservesParity() {
+        String repo = "repo-cyclic-inherit";
+        String gen = "gen-cyclic-1";
+
+        List<GraphNodeRecord> nodes = List.of(
+                new GraphNodeRecord(repo, gen, "ca-t", "com.cyc.CycleA::CLASS", "com.cyc.CycleA::CLASS",
+                        null, "CLASS", "com.cyc", "CycleA", "CycleA", "class CycleA extends CycleB", "CycleA",
+                        "src/main/java/com/cyc/CycleA.java", 1, 10, null, List.of("com.cyc.CycleB"), List.of("public")),
+                new GraphNodeRecord(repo, gen, "ca-m", "com.cyc.CycleA::METHOD::ping()", "com.cyc.CycleA::METHOD::ping()",
+                        "com.cyc.CycleA::CLASS", "METHOD", "com.cyc", "CycleA", "ping", "public void ping()", "ping()",
+                        "src/main/java/com/cyc/CycleA.java", 3, 6, null, List.of(), List.of("public")),
+                new GraphNodeRecord(repo, gen, "cb-t", "com.cyc.CycleB::CLASS", "com.cyc.CycleB::CLASS",
+                        null, "CLASS", "com.cyc", "CycleB", "CycleB", "class CycleB extends CycleA", "CycleB",
+                        "src/main/java/com/cyc/CycleB.java", 1, 10, null, List.of("com.cyc.CycleA"), List.of("public")),
+                new GraphNodeRecord(repo, gen, "cb-m", "com.cyc.CycleB::METHOD::ping()", "com.cyc.CycleB::METHOD::ping()",
+                        "com.cyc.CycleB::CLASS", "METHOD", "com.cyc", "CycleB", "ping", "public void ping()", "ping()",
+                        "src/main/java/com/cyc/CycleB.java", 3, 6, null, List.of(), List.of("public")),
+                new GraphNodeRecord(repo, gen, "ix-t", "com.cyc.IfaceX::INTERFACE", "com.cyc.IfaceX::INTERFACE",
+                        null, "INTERFACE", "com.cyc", "IfaceX", "IfaceX", "interface IfaceX extends IfaceY", "IfaceX",
+                        "src/main/java/com/cyc/IfaceX.java", 1, 5, null, List.of("com.cyc.IfaceY"), List.of("public")),
+                new GraphNodeRecord(repo, gen, "iy-t", "com.cyc.IfaceY::INTERFACE", "com.cyc.IfaceY::INTERFACE",
+                        null, "INTERFACE", "com.cyc", "IfaceY", "IfaceY", "interface IfaceY extends IfaceX", "IfaceY",
+                        "src/main/java/com/cyc/IfaceY.java", 1, 5, null, List.of("com.cyc.IfaceX"), List.of("public"))
+        );
+
+        List<CodeGraphExtractor.FileObservations> observations = List.of(
+                new CodeGraphExtractor.FileObservations(
+                        "src/main/java/com/cyc/CycleA.java",
+                        List.of(new CodeGraphExtractor.TypeHierarchyObservation(
+                                "com.cyc.CycleA", false, "com.cyc.CycleB",
+                                List.of("com.cyc.IfaceX"),
+                                List.of("com.cyc.CycleB", "com.cyc.CycleA", "com.cyc.IfaceX", "com.cyc.IfaceY"),
+                                "src/main/java/com/cyc/CycleA.java", 1)),
+                        List.of(),
+                        List.of(),
+                        List.of()),
+                new CodeGraphExtractor.FileObservations(
+                        "src/main/java/com/cyc/CycleB.java",
+                        List.of(new CodeGraphExtractor.TypeHierarchyObservation(
+                                "com.cyc.CycleB", false, "com.cyc.CycleA",
+                                List.of(),
+                                List.of("com.cyc.CycleA", "com.cyc.CycleB"),
+                                "src/main/java/com/cyc/CycleB.java", 1)),
+                        List.of(),
+                        List.of(),
+                        List.of()),
+                new CodeGraphExtractor.FileObservations(
+                        "src/main/java/com/cyc/IfaceX.java",
+                        List.of(new CodeGraphExtractor.TypeHierarchyObservation(
+                                "com.cyc.IfaceX", true, null,
+                                List.of("com.cyc.IfaceY"),
+                                List.of("com.cyc.IfaceY", "com.cyc.IfaceX"),
+                                "src/main/java/com/cyc/IfaceX.java", 1)),
+                        List.of(),
+                        List.of(),
+                        List.of()),
+                new CodeGraphExtractor.FileObservations(
+                        "src/main/java/com/cyc/IfaceY.java",
+                        List.of(new CodeGraphExtractor.TypeHierarchyObservation(
+                                "com.cyc.IfaceY", true, null,
+                                List.of("com.cyc.IfaceX"),
+                                List.of("com.cyc.IfaceX", "com.cyc.IfaceY"),
+                                "src/main/java/com/cyc/IfaceY.java", 1)),
+                        List.of(),
+                        List.of(),
+                        List.of())
+        );
+
+        CodeGraphExtractor extractor = new CodeGraphExtractor();
+        List<GraphEdgeRecord> classicEdges = extractor.resolveEdges(repo, gen, nodes, observations);
+        assertFalse(classicEdges.isEmpty(), "Expected reciprocal EXTENDS/IMPLEMENTS/OVERRIDES edges");
+
+        InMemoryGraphJdbc jdbc = new InMemoryGraphJdbc();
+        CodeGraphStore store = new CodeGraphStore(jdbc, noopTxManager());
+        CodeGraphService service = new CodeGraphService(extractor, store);
+        CodeGraphService.Stage2GraphSession session = service.startStage2Session(repo, gen, "job-cyc", "sp-cyc", "rev-cyc");
+
+        service.ingestStage2NodesBatch(session, nodes);
+        for (CodeGraphExtractor.FileObservations fo : observations) {
+            service.recordStage2FileObservations(session, fo);
+        }
+        service.flushAndStageStage2Edges(session);
+        service.completeStage2Publication(session);
+
+        assertTrue(session.isPublished(), "Cyclic hierarchy Stage 2 session must terminate and publish coherently");
+        List<GraphNodeRecord> stage2Nodes = jdbc.getActiveNodes(repo, gen);
+        List<GraphEdgeRecord> stage2Edges = jdbc.getActiveEdges(repo, gen);
+        assertEquals(new LinkedHashSet<>(nodes), new LinkedHashSet<>(stage2Nodes));
+        assertEquals(new LinkedHashSet<>(classicEdges), new LinkedHashSet<>(stage2Edges),
+                "Stage 2 cyclic-inheritance edges must match classic resolveEdges bit-for-bit");
+        assertTrue(stage2Edges.stream().anyMatch(e -> e.edgeKind() == GraphEdgeKind.EXTENDS
+                && "ca-t".equals(e.sourceNodeId()) && "cb-t".equals(e.targetNodeId())));
+        assertTrue(stage2Edges.stream().anyMatch(e -> e.edgeKind() == GraphEdgeKind.EXTENDS
+                && "cb-t".equals(e.sourceNodeId()) && "ca-t".equals(e.targetNodeId())));
+        assertTrue(stage2Edges.stream().anyMatch(e -> e.edgeKind() == GraphEdgeKind.OVERRIDES));
+        store.shutdownSnapshotWarmer();
+    }
+
+    @Test
     @DisplayName("Uncached SQL fallback keeps best edge per eligible neighbor without parallel-edge starvation and preserves tie order")
     void testUncachedSqlFallbackCollapsesParallelEdgesAndPreservesBestPerNeighbor() {
         InMemoryGraphJdbc jdbc = new InMemoryGraphJdbc();

@@ -187,7 +187,7 @@ class EnrichmentControllerTest {
                     .andExpect(jsonPath("$.status").value("READY"))
                     .andExpect(jsonPath("$.sparseGenerationId").value(gitGen));
 
-            // 5. Remote commit_sha drifts on already-READY repo -> 422 Unprocessable Entity, preserves READY + generation IDs, records attempt_status=FAILED
+            // A newer remote tip leaves the original Stage 1 snapshot usable.
             Files.writeString(remoteGit.resolve("src/main/java/com/acme/GitSvc.java"),
                     "package com.acme; public class GitSvc { public void m1() { m3(); } private void m3() {} }",
                     StandardCharsets.UTF_8);
@@ -197,15 +197,22 @@ class EnrichmentControllerTest {
             }
 
             mvc.perform(post("/api/v1/repositories/repo-git-ok/enrich"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.status").value("READY"))
+                    .andExpect(jsonPath("$.sparseGenerationId").value(gitGen));
+            var publishedGit = stateStore.findByRepositoryId("repo-git-ok").orElseThrow();
+
+            // An unavailable origin still returns 422 and preserves the published generations.
+            Files.move(remoteGit, tempDir.resolve("offline-origin"));
+            mvc.perform(post("/api/v1/repositories/repo-git-ok/enrich"))
                     .andExpect(status().isUnprocessableEntity())
-                    .andExpect(jsonPath("$.message", containsString("SHA mismatch")));
-            assertEquals(EnrichmentStatus.READY, stateStore.getEffectiveStatus("repo-git-ok", gitGen));
+                    .andExpect(jsonPath("$.message", containsString("Failed to clone Git source")));
             var preservedGit = stateStore.findByRepositoryId("repo-git-ok").orElseThrow();
             assertEquals(EnrichmentStatus.READY, preservedGit.enrichmentStatus());
-            assertNotNull(preservedGit.callSitesGenerationId());
-            assertNotNull(preservedGit.graphGenerationId());
+            assertEquals(publishedGit.callSitesGenerationId(), preservedGit.callSitesGenerationId());
+            assertEquals(publishedGit.graphGenerationId(), preservedGit.graphGenerationId());
             assertEquals(EnrichmentAttemptStatus.FAILED, preservedGit.attemptStatus());
-            assertTrue(preservedGit.attemptError() != null && preservedGit.attemptError().contains("SHA mismatch"));
+            assertTrue(preservedGit.attemptError().contains("Failed to clone Git source"));
 
             // 6. Active lock conflict -> 409 Conflict
             concurrencyManager.acquireOrThrow("repo-local-ok");
@@ -302,6 +309,8 @@ class EnrichmentControllerTest {
         @Override public void execute(String sql) {}
         @Override public synchronized int update(String sql) { return update(sql, new Object[0]); }
 
+        private final java.util.Map<Object, Object> buildingTokens = new java.util.HashMap<>();
+
         @Override
         public synchronized int update(String sql, Object... args) {
             if (sql.contains("INSERT INTO repository_enrichment_state")) {
@@ -320,10 +329,10 @@ class EnrichmentControllerTest {
                 states.put(r.repositoryId, r);
                 return 1;
             }
-            if (sql.contains("attempt_status = 'BUILDING'") && sql.contains("WHERE repository_id = ?")) {
-                MutableStateRow r = states.get(args[0]);
+            if (sql.contains("building_attempt_token = ?,")) {
+                MutableStateRow r = states.get(args[1]);
                 String curAttempt = r != null && r.attemptStatus != null ? r.attemptStatus : "IDLE";
-                if (r != null && args[1].equals(r.sparseGenerationId)
+                if (r != null && args[2].equals(r.sparseGenerationId)
                         && !"BUILDING".equals(r.enrichmentStatus)
                         && !"BUILDING".equals(curAttempt)) {
                     boolean alreadyPublished = "READY".equals(r.enrichmentStatus) || "DEGRADED".equals(r.enrichmentStatus);
@@ -335,6 +344,7 @@ class EnrichmentControllerTest {
                     r.attemptError = null;
                     r.startedAt = Instant.now();
                     r.updatedAt = Instant.now();
+                    buildingTokens.put(args[1], args[0]);
                     return 1;
                 }
                 return 0;
@@ -356,6 +366,15 @@ class EnrichmentControllerTest {
             if (sql.contains("attempt_status = 'FAILED'") && sql.contains("WHERE repository_id = ?")) {
                 MutableStateRow r = states.get(args[2]);
                 if (r != null && args[3].equals(r.sparseGenerationId)) {
+                    if (args.length == 5 && (!("BUILDING".equals(r.attemptStatus))
+                            || !args[4].equals(buildingTokens.get(args[2])))) {
+                        return 0;
+                    }
+                    if (sql.contains("enrichment_status <> 'BUILDING'")
+                            && (("BUILDING".equals(r.enrichmentStatus)) || ("BUILDING".equals(r.attemptStatus)))) {
+                        return 0;
+                    }
+                    buildingTokens.remove(args[2]);
                     boolean alreadyPublished = "READY".equals(r.enrichmentStatus) || "DEGRADED".equals(r.enrichmentStatus);
                     if (!alreadyPublished) {
                         r.enrichmentStatus = "FAILED";

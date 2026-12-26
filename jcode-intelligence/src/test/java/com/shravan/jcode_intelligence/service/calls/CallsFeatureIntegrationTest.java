@@ -1132,6 +1132,7 @@ class CallsFeatureIntegrationTest {
         }).when(spyExtractor).extractFromCompilationUnit(any(), any(), any());
 
         java.util.Map<String, Object[]> stateRowHolder = new java.util.concurrent.ConcurrentHashMap<>();
+        var buildingTokens = new java.util.HashMap<Object, Object>();
         JdbcTemplate stateJdbc = new JdbcTemplate() {
             @Override
             public void execute(String sql) {}
@@ -1145,10 +1146,10 @@ class CallsFeatureIntegrationTest {
                             args.length > 6 ? args[6] : null});
                     return 1;
                 }
-                if (sql.contains("attempt_status = 'BUILDING'") && sql.contains("WHERE repository_id = ?")) {
-                    Object[] r = stateRowHolder.get(args[0]);
+                if (sql.contains("building_attempt_token = ?,")) {
+                    Object[] r = stateRowHolder.get(args[1]);
                     String curAttempt = r != null && r[12] != null ? (String) r[12] : "IDLE";
-                    if (r != null && args[1].equals(r[1]) && !"BUILDING".equals(r[6]) && !"BUILDING".equals(curAttempt)) {
+                    if (r != null && args[2].equals(r[1]) && !"BUILDING".equals(r[6]) && !"BUILDING".equals(curAttempt)) {
                         boolean alreadyPublished = "READY".equals(r[6]) || "DEGRADED".equals(r[6]);
                         if (!alreadyPublished) {
                             r[6] = "BUILDING";
@@ -1158,6 +1159,7 @@ class CallsFeatureIntegrationTest {
                         r[11] = java.sql.Timestamp.from(java.time.Instant.now());
                         r[12] = "BUILDING";
                         r[13] = null;
+                        buildingTokens.put(args[1], args[0]);
                         return 1;
                     }
                     return 0;
@@ -1179,6 +1181,22 @@ class CallsFeatureIntegrationTest {
                 if (sql.contains("attempt_status = 'FAILED'") && sql.contains("WHERE repository_id = ?")) {
                     Object[] r = stateRowHolder.get(args[2]);
                     if (r != null && args[3].equals(r[1])) {
+                        String normSql = sql.replaceAll("\\s+", " ").trim().toLowerCase(java.util.Locale.ROOT);
+                        String whereClause = normSql.substring(normSql.indexOf(" where "));
+                        if (args.length == 5) {
+                            assertTrue(whereClause.contains("attempt_status = 'building'")
+                                            && whereClause.contains("building_attempt_token = ?"),
+                                    "Expected SQL WHERE clause to enforce attempt_status='BUILDING' and building_attempt_token=?, got: " + sql);
+                            if (!("BUILDING".equals(r[12]))
+                                    || !args[4].equals(buildingTokens.get(args[2]))) {
+                                return 0;
+                            }
+                        }
+                        if (sql.contains("enrichment_status <> 'BUILDING'")
+                                && (("BUILDING".equals(r[6])) || ("BUILDING".equals(r[12])))) {
+                            return 0;
+                        }
+                        buildingTokens.remove(args[2]);
                         boolean alreadyPublished = "READY".equals(r[6]) || "DEGRADED".equals(r[6]);
                         if (!alreadyPublished) {
                             r[6] = "FAILED";

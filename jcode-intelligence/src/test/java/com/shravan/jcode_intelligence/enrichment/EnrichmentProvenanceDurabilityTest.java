@@ -212,11 +212,20 @@ class EnrichmentProvenanceDurabilityTest {
                     new CallSiteExtractor(), csStore2, new CodeGraphExtractor(), graphService2,
                     gitSpy, new JavaSourceDiscovery(), sharedJdbc, new EmbeddingQueueConfig());
 
+            try (Git git = Git.open(repoBDir.toFile())) {
+                Files.writeString(repoBDir.resolve("src/main/java/com/acme/BetaService.java"),
+                        "package com.acme; public class BetaService { void newerMethod() {} }");
+                git.add().addFilepattern(".").call();
+                git.commit().setMessage("Advance release after Stage 1")
+                        .setAuthor("test", "test@example.invalid")
+                        .setCommitter("test", "test@example.invalid").call();
+            }
             EnrichResponse enrichResp = enrichmentService2.enrich(repoId);
             assertEquals("READY", enrichResp.getStatus());
             assertEquals(g2, enrichResp.getSparseGenerationId());
-            verify(gitSpy).cloneRepository(repoBUrl, "release");
-            verify(gitSpy, never()).cloneRepository(eq(repoAUrl), any());
+            verify(gitSpy).cloneRepositoryAtCommit(repoBUrl, "release", shaB);
+            verify(gitSpy, never()).cloneRepository(anyString(), any());
+            verify(gitSpy, never()).cloneRepositoryAtCommit(eq(repoAUrl), any(), any());
         } finally {
             csStore2.close();
             store2.close();
@@ -226,7 +235,7 @@ class EnrichmentProvenanceDurabilityTest {
 
     @Test
     @DisplayName("Active G2 without provenance.json never inherits G1 GIT origin/branch or clears commitSha, and fails closed")
-    void testNoCrossGenerationOriginRelabelingOrUnverifiedGitClone() throws Exception {
+    void testNoCrossGenerationOriginRelabelingAndLegacyBranchFallback() throws Exception {
         RetrievalConfig rc = new RetrievalConfig();
         rc.setIndexDir(tempDir.resolve("sparse-norelabel").toString());
         rc.setSparseEnabled(true);
@@ -290,7 +299,7 @@ class EnrichmentProvenanceDurabilityTest {
                             || ex.getMessage().toLowerCase().contains("provenance"),
                     "Failure message must instruct Stage 1 re-index: " + ex.getMessage());
 
-            // Also verify direct GIT invariant: even if a corrupt DB row has GIT with null commitSha, refuse clone
+            // Legacy GIT state without a pin uses branch checkout, never a pinned fetch.
             String repoUnverifiedGit = "repo-git-null-sha";
             var sGit = luceneStore.stageGeneration(repoUnverifiedGit);
             String gGit = sGit.getGenerationName();
@@ -300,10 +309,40 @@ class EnrichmentProvenanceDurabilityTest {
             luceneStore.publishGeneration(sGit);
             jdbc.injectRawStateRow(new RepositoryEnrichmentState(
                     repoUnverifiedGit, gGit, EnrichmentSourceType.GIT, "https://example.com/repo-c.git", "main", null,
+                    "sha256:" + "a".repeat(64), EnrichmentStatus.ABSENT, null, null, null, null, Instant.now()));
+
+            when(gitMock.cloneRepository("https://example.com/repo-c.git", "main"))
+                    .thenThrow(new IOException("fixture branch unavailable"));
+            assertThrows(EnrichmentSourceException.class, () -> enrichService.enrich(repoUnverifiedGit));
+            verify(gitMock).cloneRepository("https://example.com/repo-c.git", "main");
+            verify(gitMock, never()).cloneRepositoryAtCommit(any(), any(), any());
+
+            // Unpinned GIT state with NEITHER commitSha NOR workspaceFingerprint must fail fast in preflight without cloning or leaking lock
+            String repoUnverifiedNoFp = "repo-git-no-sha-no-fp";
+            var sGitNoFp = luceneStore.stageGeneration(repoUnverifiedNoFp);
+            String gGitNoFp = sGitNoFp.getGenerationName();
+            sGitNoFp.writeDocuments(List.of(new Document("d4", "class D {}", Map.of(
+                    "repositoryId", repoUnverifiedNoFp, "generationId", gGitNoFp,
+                    "filePath", "src/D.java", "className", "D", "elementName", "D", "type", "CLASS", "chunkId", "D::CLASS"))));
+            luceneStore.publishGeneration(sGitNoFp);
+            jdbc.injectRawStateRow(new RepositoryEnrichmentState(
+                    repoUnverifiedNoFp, gGitNoFp, EnrichmentSourceType.GIT, "https://example.com/repo-d.git", "main", null,
                     null, EnrichmentStatus.ABSENT, null, null, null, null, Instant.now()));
 
-            assertThrows(EnrichmentSourceException.class, () -> enrichService.enrich(repoUnverifiedGit));
-            verifyNoInteractions(gitMock);
+            RepositoryConcurrencyManager preflightLockMgr = new RepositoryConcurrencyManager();
+            StructuralEnrichmentService lockedCheckService = new StructuralEnrichmentService(
+                    preflightLockMgr, stateStore, luceneStore, hydrator,
+                    new CallSiteExtractor(), csStore, new CodeGraphExtractor(), graphService,
+                    gitMock, new JavaSourceDiscovery(), jdbc, new EmbeddingQueueConfig());
+            clearInvocations(gitMock);
+            EnrichmentSourceException noPinEx = assertThrows(EnrichmentSourceException.class,
+                    () -> lockedCheckService.enrich(repoUnverifiedNoFp));
+            assertTrue(noPinEx.getMessage().contains("commitSha") && noPinEx.getMessage().contains("workspaceFingerprint"),
+                    noPinEx.getMessage());
+            verify(gitMock, never()).cloneRepository(anyString(), any());
+            verify(gitMock, never()).cloneRepositoryAtCommit(any(), any(), any());
+            assertFalse(preflightLockMgr.isLocked(repoUnverifiedNoFp),
+                    "Preflight rejection must release repository lock cleanly");
         } finally {
             csStore.close();
             luceneStore.close();
@@ -809,6 +848,8 @@ class EnrichmentProvenanceDurabilityTest {
             return update(sql, new Object[0]);
         }
 
+        private final java.util.Map<Object, Object> buildingTokens = new java.util.HashMap<>();
+
         @Override
         public synchronized int update(String sql, Object... args) {
             if (sql.contains("DELETE FROM vector_store")) {
@@ -893,12 +934,12 @@ class EnrichmentProvenanceDurabilityTest {
                         null, null, null, null, Instant.now()));
                 return 1;
             }
-            if (sql.contains("attempt_status = 'BUILDING'") && sql.contains("WHERE repository_id = ?")) {
-                RepositoryEnrichmentState cur = states.get((String) args[0]);
+            if (sql.contains("building_attempt_token = ?,")) {
+                RepositoryEnrichmentState cur = states.get((String) args[1]);
                 EnrichmentAttemptStatus curAttempt = cur != null && cur.attemptStatus() != null
                         ? cur.attemptStatus()
                         : EnrichmentAttemptStatus.IDLE;
-                if (cur != null && args[1].equals(cur.sparseGenerationId())
+                if (cur != null && args[2].equals(cur.sparseGenerationId())
                         && cur.enrichmentStatus() != EnrichmentStatus.BUILDING
                         && curAttempt != EnrichmentAttemptStatus.BUILDING) {
                     boolean alreadyPublished = cur.enrichmentStatus() == EnrichmentStatus.READY
@@ -911,6 +952,7 @@ class EnrichmentProvenanceDurabilityTest {
                             alreadyPublished ? cur.lastError() : null,
                             Instant.now(), Instant.now(),
                             EnrichmentAttemptStatus.BUILDING, null));
+                    buildingTokens.put(args[1], args[0]);
                     return 1;
                 }
                 return 0;
@@ -932,6 +974,22 @@ class EnrichmentProvenanceDurabilityTest {
             if (sql.contains("attempt_status = 'FAILED'") && sql.contains("WHERE repository_id = ?")) {
                 RepositoryEnrichmentState cur = states.get((String) args[2]);
                 if (cur != null && args[3].equals(cur.sparseGenerationId())) {
+                    String normSql = sql.replaceAll("\\s+", " ").trim().toLowerCase(java.util.Locale.ROOT);
+                    String whereClause = normSql.substring(normSql.indexOf(" where "));
+                    if (args.length == 5) {
+                        assertTrue(whereClause.contains("attempt_status = 'building'")
+                                        && whereClause.contains("building_attempt_token = ?"),
+                                "Expected SQL WHERE clause to enforce attempt_status='BUILDING' and building_attempt_token=?, got: " + sql);
+                        if (!(cur.attemptStatus() == EnrichmentAttemptStatus.BUILDING)
+                                || !args[4].equals(buildingTokens.get(args[2]))) {
+                            return 0;
+                        }
+                    }
+                    if (sql.contains("enrichment_status <> 'BUILDING'")
+                            && ((cur.enrichmentStatus() == EnrichmentStatus.BUILDING) || (cur.attemptStatus() == EnrichmentAttemptStatus.BUILDING))) {
+                        return 0;
+                    }
+                    buildingTokens.remove(args[2]);
                     boolean alreadyPublished = cur.enrichmentStatus() == EnrichmentStatus.READY
                             || cur.enrichmentStatus() == EnrichmentStatus.DEGRADED;
                     states.put(cur.repositoryId(), new RepositoryEnrichmentState(

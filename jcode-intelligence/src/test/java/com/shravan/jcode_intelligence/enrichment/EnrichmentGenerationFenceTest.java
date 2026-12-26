@@ -17,6 +17,7 @@ import com.shravan.jcode_intelligence.model.CodeChunk;
 import com.shravan.jcode_intelligence.model.enrichment.EnrichmentAttemptStatus;
 import com.shravan.jcode_intelligence.model.enrichment.EnrichmentSourceType;
 import com.shravan.jcode_intelligence.model.enrichment.EnrichmentStatus;
+import com.shravan.jcode_intelligence.model.enrichment.RepositoryEnrichmentState;
 import com.shravan.jcode_intelligence.parser.AstVisitor;
 import com.shravan.jcode_intelligence.parser.CallSiteExtractor;
 import com.shravan.jcode_intelligence.parser.CharBasedBudgetEstimator;
@@ -260,8 +261,8 @@ class EnrichmentGenerationFenceTest {
     }
 
     @Test
-    @DisplayName("StackOverflowError settles BUILDING claim as FAILED before rethrow while other VirtualMachineErrors preserve claim")
-    void testStackOverflowErrorSettlesBuildingClaimAsFailedWhileOtherVmErrorsDoNot() throws Exception {
+    @DisplayName("VirtualMachineErrors (StackOverflowError and OutOfMemoryError) settle BUILDING claim as FAILED safely while preserving stale-generation and prior-published guarantees")
+    void testVirtualMachineErrorsSettleBuildingClaimAsFailedWhilePreservingFences() throws Exception {
         Path proj = tempDir.resolve("soe-repo");
         Path src = proj.resolve("src/main/java/com/acme");
         Files.createDirectories(src);
@@ -285,9 +286,15 @@ class EnrichmentGenerationFenceTest {
         String repoId = "repo-soe";
         String sparseGen = publishSparseGen(repoId, proj, "sha-1", luceneStore, stateStore);
 
-        AtomicReference<VirtualMachineError> errorToThrow = new AtomicReference<>(new StackOverflowError("deep AST recursion"));
+        StackOverflowError expectedSoe = new StackOverflowError("deep AST recursion");
+        OutOfMemoryError expectedOom = new OutOfMemoryError("simulated OOM");
+        AtomicReference<VirtualMachineError> errorToThrow = new AtomicReference<>(expectedSoe);
+        AtomicBoolean triggerThrow = new AtomicBoolean(true);
         doAnswer(inv -> {
-            throw errorToThrow.get();
+            if (triggerThrow.get()) {
+                throw errorToThrow.get();
+            }
+            return inv.callRealMethod();
         }).when(hydratorSpy).streamStage1Chunks(any(), any(), any());
 
         StructuralEnrichmentService service = new StructuralEnrichmentService(
@@ -303,15 +310,50 @@ class EnrichmentGenerationFenceTest {
                 new JavaSourceDiscovery());
 
         try {
-            assertThrows(StackOverflowError.class, () -> service.enrich(repoId));
+            StackOverflowError thrownSoe = assertThrows(StackOverflowError.class, () -> service.enrich(repoId));
+            assertSame(expectedSoe, thrownSoe);
             assertEquals(EnrichmentStatus.FAILED, stateStore.getEffectiveStatus(repoId, sparseGen),
                     "StackOverflowError must settle generation-scoped BUILDING claim to FAILED");
+            assertFalse(stateStore.hasActiveBuildingAttemptOwnership(repoId));
 
-            // Non-StackOverflowError VirtualMachineError must still clean staging and rethrow without changing claim handling
-            errorToThrow.set(new OutOfMemoryError("simulated OOM"));
-            assertThrows(OutOfMemoryError.class, () -> service.enrich(repoId));
-            assertEquals(EnrichmentStatus.BUILDING, stateStore.getEffectiveStatus(repoId, sparseGen));
+            // OutOfMemoryError must also settle the fenced BUILDING claim to FAILED, clean staging, and rethrow verbatim
+            errorToThrow.set(expectedOom);
+            OutOfMemoryError thrownOom = assertThrows(OutOfMemoryError.class, () -> service.enrich(repoId));
+            assertSame(expectedOom, thrownOom);
+            assertEquals(EnrichmentStatus.FAILED, stateStore.getEffectiveStatus(repoId, sparseGen),
+                    "OutOfMemoryError must settle fenced BUILDING claim to FAILED rather than leaving BUILDING");
+            assertFalse(stateStore.hasActiveBuildingAttemptOwnership(repoId));
             assertTrue(jdbc.getGraphGenerations(repoId).stream().noneMatch(g -> "STAGING".equals(g.status)));
+
+            // Prior-published READY + ACTIVE graph guarantee stays intact when retry hits OutOfMemoryError
+            triggerThrow.set(false);
+            EnrichResponse readyResp = service.enrich(repoId);
+            assertEquals("READY", readyResp.getStatus());
+            String activeGraphGen = readyResp.getGraphGenerationId();
+            assertNotNull(activeGraphGen);
+
+            triggerThrow.set(true);
+            OutOfMemoryError retryOom = assertThrows(OutOfMemoryError.class, () -> service.enrich(repoId));
+            assertSame(expectedOom, retryOom);
+            RepositoryEnrichmentState afterRetryOom = stateStore.findByRepositoryId(repoId).orElseThrow();
+            assertEquals(EnrichmentStatus.READY, afterRetryOom.enrichmentStatus(),
+                    "Retry OOM must preserve already-published READY status");
+            assertEquals(EnrichmentAttemptStatus.FAILED, afterRetryOom.attemptStatus(),
+                    "Retry OOM must record attempt failure");
+            assertEquals(activeGraphGen, graphStore.assessCoherence(repoId, sparseGen).activeGenerationId(),
+                    "Retry OOM must preserve prior coherent ACTIVE graph generation");
+
+            // Stale-generation fencing: if Stage 1 advances mid-attempt before OOM, newer ABSENT row is never overwritten
+            String repoStale = "repo-oom-stale";
+            String s1 = publishSparseGen(repoStale, proj, "sha-1", luceneStore, stateStore);
+            AtomicReference<String> s2Ref = new AtomicReference<>();
+            doAnswer(inv -> {
+                s2Ref.set(publishSparseGen(repoStale, proj, "sha-2", luceneStore, stateStore));
+                throw expectedOom;
+            }).when(hydratorSpy).streamStage1Chunks(eq(repoStale), eq(s1), any());
+            assertSame(expectedOom, assertThrows(OutOfMemoryError.class, () -> service.enrich(repoStale)));
+            assertEquals(EnrichmentStatus.ABSENT, stateStore.getEffectiveStatus(repoStale, s2Ref.get()),
+                    "Fenced OOM failure must never overwrite newer sparseGen2 ABSENT status");
         } finally {
             callSiteStore.close();
             luceneStore.close();
@@ -377,6 +419,8 @@ class EnrichmentGenerationFenceTest {
         @Override public void execute(String sql) {}
         @Override public synchronized int update(String sql) { return update(sql, new Object[0]); }
 
+        private final java.util.Map<Object, Object> buildingTokens = new java.util.HashMap<>();
+
         @Override
         public synchronized int update(String sql, Object... args) {
             if (sql.contains("INSERT INTO repository_enrichment_state")) {
@@ -395,10 +439,10 @@ class EnrichmentGenerationFenceTest {
                 states.put(r.repositoryId, r);
                 return 1;
             }
-            if (sql.contains("attempt_status = 'BUILDING'") && sql.contains("WHERE repository_id = ?")) {
-                MutableStateRow r = states.get(args[0]);
+            if (sql.contains("building_attempt_token = ?,")) {
+                MutableStateRow r = states.get(args[1]);
                 String curAttempt = r != null && r.attemptStatus != null ? r.attemptStatus : "IDLE";
-                if (r != null && args[1].equals(r.sparseGenerationId)
+                if (r != null && args[2].equals(r.sparseGenerationId)
                         && !"BUILDING".equals(r.enrichmentStatus)
                         && !"BUILDING".equals(curAttempt)) {
                     boolean alreadyPublished = "READY".equals(r.enrichmentStatus) || "DEGRADED".equals(r.enrichmentStatus);
@@ -410,6 +454,7 @@ class EnrichmentGenerationFenceTest {
                     r.attemptError = null;
                     r.startedAt = Instant.now();
                     r.updatedAt = Instant.now();
+                    buildingTokens.put(args[1], args[0]);
                     return 1;
                 }
                 return 0;
@@ -431,6 +476,22 @@ class EnrichmentGenerationFenceTest {
             if (sql.contains("attempt_status = 'FAILED'") && sql.contains("WHERE repository_id = ?")) {
                 MutableStateRow r = states.get(args[2]);
                 if (r != null && args[3].equals(r.sparseGenerationId)) {
+                    String normSql = sql.replaceAll("\\s+", " ").trim().toLowerCase(java.util.Locale.ROOT);
+                    String whereClause = normSql.substring(normSql.indexOf(" where "));
+                    if (args.length == 5) {
+                        assertTrue(whereClause.contains("attempt_status = 'building'")
+                                        && whereClause.contains("building_attempt_token = ?"),
+                                "Expected SQL WHERE clause to enforce attempt_status='BUILDING' and building_attempt_token=?, got: " + sql);
+                        if (!("BUILDING".equals(r.attemptStatus))
+                                || !args[4].equals(buildingTokens.get(args[2]))) {
+                            return 0;
+                        }
+                    }
+                    if (sql.contains("enrichment_status <> 'BUILDING'")
+                            && (("BUILDING".equals(r.enrichmentStatus)) || ("BUILDING".equals(r.attemptStatus)))) {
+                        return 0;
+                    }
+                    buildingTokens.remove(args[2]);
                     boolean alreadyPublished = "READY".equals(r.enrichmentStatus) || "DEGRADED".equals(r.enrichmentStatus);
                     if (!alreadyPublished) {
                         r.enrichmentStatus = "FAILED";

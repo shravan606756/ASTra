@@ -34,7 +34,7 @@
 		<java.version>21</java.version>
 		<maven.compiler.release>21</maven.compiler.release>
 		<argLine></argLine>
-		<spring-ai.version>2.1.0</spring-ai.version>
+		<spring-ai.version>2.1.1</spring-ai.version>
 		<lucene.version>10.6.0</lucene.version>
 		<onnxruntime.version>1.32.0</onnxruntime.version>
 		<djl.version>0.40.0</djl.version>

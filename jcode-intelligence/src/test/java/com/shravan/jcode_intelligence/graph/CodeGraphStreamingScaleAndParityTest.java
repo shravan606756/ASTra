@@ -831,6 +831,81 @@ class CodeGraphStreamingScaleAndParityTest {
         store.shutdownSnapshotWarmer();
     }
 
+    @Test
+    @DisplayName("Pass 2: SQL vs cached parity under weighted frontier, cycles, relation policies, and preferential fanout caps")
+    void testPass2SqlVsCacheParityWithWeightedFrontierCyclesAndRelationPolicies() {
+        InMemoryGraphJdbc jdbc = new InMemoryGraphJdbc();
+        CodeGraphStore store = new CodeGraphStore(jdbc, noopTxManager());
+        String repo = "p2-parity";
+        String gen = "p2-gen";
+        GraphStagingSession st = store.beginStaging(repo, gen, "job-p2", gen, "rev-p2");
+
+        List<GraphNodeRecord> nodes = new ArrayList<>();
+        nodes.add(new GraphNodeRecord(repo, gen, "S_STRONG", "S1", "L1", null, "CLASS", "p", "S1", "S1", "S1", "S1", "S1.java", 1, 10, null, List.of(), List.of()));
+        nodes.add(new GraphNodeRecord(repo, gen, "S_WEAK", "S2", "L2", null, "CLASS", "p", "S2", "S2", "S2", "S2", "S2.java", 1, 10, null, List.of(), List.of()));
+        nodes.add(new GraphNodeRecord(repo, gen, "I_IMPL", "I1", "LI1", null, "CLASS", "p", "I1", "I1", "I1", "I1", "I1.java", 1, 10, null, List.of(), List.of()));
+        nodes.add(new GraphNodeRecord(repo, gen, "I_SUB", "I2", "LI2", null, "CLASS", "p", "I2", "I2", "I2", "I2", "I2.java", 1, 10, null, List.of(), List.of()));
+        nodes.add(new GraphNodeRecord(repo, gen, "C1", "C1", "LC1", null, "METHOD", "p", "C1", "c1", "c1()", "c1()", "C1.java", 1, 10, null, List.of(), List.of()));
+        for (int i = 0; i < 6; i++) {
+            String wid = "W_" + i;
+            nodes.add(new GraphNodeRecord(repo, gen, wid, wid, "LW" + i, null, "METHOD", "p", wid, "w" + i, "w" + i + "()", "w" + i + "()", wid + ".java", 1, 10, null, List.of(), List.of()));
+        }
+
+        List<GraphEdgeRecord> edges = new ArrayList<>();
+        // Implementors hierarchy cycle + 2-hop subtype chain into S_STRONG
+        edges.add(new GraphEdgeRecord(repo, gen, "e-impl", "I_IMPL", "S_STRONG", GraphEdgeKind.IMPLEMENTS, "EXACT", "I1", "S1", "I1.java", 1, 1, "S1", "S1", "", 1, 0.95));
+        edges.add(new GraphEdgeRecord(repo, gen, "e-sub", "I_SUB", "I_IMPL", GraphEdgeKind.EXTENDS, "EXACT", "I2", "I1", "I2.java", 1, 1, "I1", "I1", "", 1, 0.95));
+        edges.add(new GraphEdgeRecord(repo, gen, "e-cyc", "S_STRONG", "I_SUB", GraphEdgeKind.EXTENDS, "EXACT", "S1", "I2", "S1.java", 1, 1, "I2", "I2", "", 1, 0.95));
+        // Strong outgoing CALLS + corroboration into S_WEAK
+        edges.add(new GraphEdgeRecord(repo, gen, "e-call", "S_STRONG", "C1", GraphEdgeKind.CALLS, "DIRECT", "S1", "C1", "S1.java", 5, 1, "C1", "c1()", "", 1, 0.95));
+        edges.add(new GraphEdgeRecord(repo, gen, "e-cor", "C1", "S_WEAK", GraphEdgeKind.CALLS, "DIRECT", "C1", "S2", "C1.java", 8, 1, "S2", "S2", "", 1, 0.90));
+        // Parallel seed-to-seed edges compete under the same retention policy in SQL and snapshots.
+        edges.add(new GraphEdgeRecord(repo, gen, "e-seed-direct", "S_STRONG", "S_WEAK", GraphEdgeKind.CALLS, "DIRECT", "S1", "S2", "S1.java", 5, 1, "S2", "S2", "", 1, 0.95));
+        edges.add(new GraphEdgeRecord(repo, gen, "e-seed-parallel", "S_STRONG", "S_WEAK", GraphEdgeKind.INTERFACE_DISPATCH, "DIRECT", "S1", "S2", "S1.java", 5, 1, "S2", "S2", "", 2, 0.55));
+        // Weak seed fanout candidates (S_WEAK weight 0.50 gets preferential fanout < maxFanoutPerNode=6)
+        for (int i = 0; i < 6; i++) {
+            edges.add(new GraphEdgeRecord(repo, gen, "e-w-" + i, "S_WEAK", "W_" + i, GraphEdgeKind.CALLS, "DIRECT", "S2", "W_" + i, "S2.java", 10 + i, 1, "W_" + i, "w" + i + "()", "", 1, 0.90 - i * 0.05));
+        }
+
+        store.upsertStagedNodes(st, nodes);
+        store.upsertStagedEdges(st, edges);
+        store.publishGeneration(st);
+
+        List<WeightedGraphSeed> seeds = List.of(
+                new WeightedGraphSeed("S_STRONG", "S_STRONG", "S1", "S1", "S1",
+                        WeightedGraphSeed.SeedOrigin.EXACT_QUALIFIED_DECLARATION, 1.0, true),
+                new WeightedGraphSeed("S_WEAK", "S_WEAK", "S2", "S2", "S2",
+                        WeightedGraphSeed.SeedOrigin.SINGLE_BRANCH_TEXT_MATCH, 0.50, false)
+        );
+
+        GraphTraversalOptions implOpts = new GraphTraversalOptions(
+                2, 0.85, 0.15, 2, 6, 50, 20,
+                EdgeTraversalProfile.HIERARCHY,
+                EdgeTraversalProfile.TraversalRelationPolicy.IMPLEMENTATIONS_INCOMING,
+                seeds, Set.of("S_STRONG"));
+        GraphTraversalOptions wfOpts = implOpts
+                .withProfile(EdgeTraversalProfile.WORKFLOW_FLOW)
+                .withRelationPolicy(EdgeTraversalProfile.TraversalRelationPolicy.WORKFLOW_MIXED);
+
+        store.clearCache();
+        List<GraphTraversalHit> implSql = store.traverseGeneration(repo, gen, Set.of("S_STRONG", "S_WEAK"), List.of(), implOpts, false);
+        assertNotNull(store.getOrLoadSnapshot(repo, gen));
+        List<GraphTraversalHit> implCached = store.traverseGeneration(repo, gen, Set.of("S_STRONG", "S_WEAK"), List.of(), implOpts, true);
+        assertEquals(implSql, implCached, "SQL and snapshot cache must match bit-for-bit on IMPLEMENTATIONS_INCOMING with cycles");
+        assertTrue(implCached.stream().anyMatch(h -> "I_IMPL".equals(h.nodeId()) && h.hops() == 1));
+        assertTrue(implCached.stream().anyMatch(h -> "I_SUB".equals(h.nodeId()) && h.hops() == 2));
+        assertFalse(implCached.stream().anyMatch(h -> "C1".equals(h.nodeId())),
+                "IMPLEMENTATIONS_INCOMING must exclude CALLS edges");
+
+        List<GraphTraversalHit> wfCached = store.traverseGeneration(repo, gen, Set.of("S_STRONG", "S_WEAK"), List.of(), wfOpts, true);
+        List<GraphTraversalHit> wfSql = store.traverseGeneration(repo, gen, Set.of("S_STRONG", "S_WEAK"), List.of(), wfOpts, false);
+        assertEquals(wfSql, wfCached, "SQL and snapshot cache must match bit-for-bit on WORKFLOW_MIXED");
+        long weakFanoutHits = wfCached.stream().filter(h -> h.nodeId().startsWith("W_")).count();
+        assertTrue(weakFanoutHits <= 3, "Weak 0.50 seed fanout must be preferentially scaled below maxFanout=6: got " + weakFanoutHits);
+
+        store.shutdownSnapshotWarmer();
+    }
+
     private static String buildOversizedBody(int lines) {
         StringBuilder sb = new StringBuilder();
         for (int i = 0; i < lines; i++) {

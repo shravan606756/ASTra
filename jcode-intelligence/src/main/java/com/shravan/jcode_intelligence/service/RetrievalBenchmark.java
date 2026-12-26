@@ -3,6 +3,7 @@ package com.shravan.jcode_intelligence.service;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import com.shravan.jcode_intelligence.config.RetrievalConfig;
+import com.shravan.jcode_intelligence.config.RetrievalConfig.HeuristicRankingMode;
 import com.shravan.jcode_intelligence.dto.request.BenchmarkRequest;
 import com.shravan.jcode_intelligence.dto.request.ChatMode;
 import com.shravan.jcode_intelligence.dto.response.BenchmarkGenerationSummaryDTO;
@@ -249,6 +250,7 @@ public class RetrievalBenchmark {
         ResolvedConfiguration resolved = resolveConfiguration(request.getRetrievalConfiguration());
         ChatMode chatMode = resolved.chatMode();
         RetrievalStrategy strategyOverride = resolved.strategyOverride();
+        HeuristicRankingMode requestedRankingMode = resolveRequestedRankingMode(request.getHeuristicRankingMode());
         String requestedRepo = request.getResolvedRepositoryName();
         String resolvedRepo = resolveAndValidateRepository(requestedRepo);
 
@@ -262,6 +264,8 @@ public class RetrievalBenchmark {
         long startTime = System.currentTimeMillis();
         Boolean previousGraphOverride = (retrievalConfig != null) ? retrievalConfig.getGraphEnabledOverride() : null;
         Boolean previousCallSitesOverride = (retrievalConfig != null) ? retrievalConfig.getCallSitesEnabledOverride() : null;
+        HeuristicRankingMode previousRankingModeOverride =
+                (retrievalConfig != null) ? retrievalConfig.getHeuristicRankingModeOverride() : null;
         boolean forceNoGraphForSingleBranch =
                 (strategyOverride == RetrievalStrategy.DENSE || strategyOverride == RetrievalStrategy.SPARSE);
         if (retrievalConfig != null) {
@@ -270,6 +274,9 @@ public class RetrievalBenchmark {
                 retrievalConfig.setCallSitesEnabledOverride(Boolean.FALSE);
             } else if (request.getGraphEnabled() != null) {
                 retrievalConfig.setGraphEnabledOverride(request.getGraphEnabled());
+            }
+            if (requestedRankingMode != null) {
+                retrievalConfig.setHeuristicRankingModeOverride(requestedRankingMode);
             }
         }
         try {
@@ -336,6 +343,8 @@ public class RetrievalBenchmark {
 
             long totalDurationMs = System.currentTimeMillis() - startTime;
             BenchmarkSummaryDTO summary = evaluator.aggregateSummary(results, totalDurationMs, timeoutCount);
+            summary.setHeuristicRankingMode((retrievalConfig != null ? retrievalConfig.resolveHeuristicRankingMode()
+                    : HeuristicRankingMode.LEGACY).name());
 
             if (evaluateGen && !retainedQueries.isEmpty()) {
                 String suiteSourceRevision = (!isCustom && suite != null) ? suite.getSourceRevision() : null;
@@ -389,8 +398,21 @@ public class RetrievalBenchmark {
             if (retrievalConfig != null) {
                 retrievalConfig.setGraphEnabledOverride(previousGraphOverride);
                 retrievalConfig.setCallSitesEnabledOverride(previousCallSitesOverride);
+                retrievalConfig.setHeuristicRankingModeOverride(previousRankingModeOverride);
             }
             isRunning.set(false);
+        }
+    }
+
+    private static HeuristicRankingMode resolveRequestedRankingMode(String rawMode) {
+        if (rawMode == null || rawMode.isBlank()) {
+            return null;
+        }
+        try {
+            return HeuristicRankingMode.valueOf(rawMode.trim().toUpperCase(Locale.ROOT));
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException(
+                    "Invalid heuristicRankingMode '" + rawMode + "'. Supported values: LEGACY, STRUCTURED");
         }
     }
 

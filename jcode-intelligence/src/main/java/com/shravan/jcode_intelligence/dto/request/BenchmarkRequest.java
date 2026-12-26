@@ -76,6 +76,13 @@ public class BenchmarkRequest {
      */
     private Boolean graphEnabled;
 
+    /**
+     * Optional per-request heuristic ranking mode override ({@code LEGACY} or {@code STRUCTURED}).
+     * When {@code null}, uses {@code astra.retrieval.heuristic-ranking-mode}.
+     */
+    @JsonAlias({"rankingMode", "ranking_mode"})
+    private String heuristicRankingMode;
+
     public BenchmarkRequest() {
     }
 
@@ -237,5 +244,15 @@ public class BenchmarkRequest {
 
     public void setGraphEnabled(Boolean graphEnabled) {
         this.graphEnabled = graphEnabled;
+    }
+
+    public String getHeuristicRankingMode() {
+        return heuristicRankingMode;
+    }
+
+    public void setHeuristicRankingMode(String heuristicRankingMode) {
+        this.heuristicRankingMode = (heuristicRankingMode != null && !heuristicRankingMode.isBlank())
+                ? heuristicRankingMode.trim().toUpperCase(java.util.Locale.ROOT)
+                : null;
     }
 }

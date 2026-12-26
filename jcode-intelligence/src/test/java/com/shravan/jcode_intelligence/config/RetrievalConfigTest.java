@@ -256,4 +256,120 @@ class RetrievalConfigTest {
         assertEquals(0.0, fresh.getGraphWeight(com.shravan.jcode_intelligence.model.QueryIntent.METHOD), 1e-9);
         assertEquals(0.30, fresh.getGraphWeight(com.shravan.jcode_intelligence.model.QueryIntent.WORKFLOW), 1e-9);
     }
+
+    @Test
+    @DisplayName("Resolves OFF / SELECTIVE / ON graph activation with strict explicit vs implicit zero precedence")
+    void testResolveGraphActivationPrecedence() {
+        var callerMethodPlan = com.shravan.jcode_intelligence.service.StructuralQueryPlanner.plan(
+                "Who calls Foo.bar()?", com.shravan.jcode_intelligence.model.QueryIntent.METHOD);
+        var localizationClassPlan = com.shravan.jcode_intelligence.service.StructuralQueryPlanner.plan(
+                "Where is Foo located?", com.shravan.jcode_intelligence.model.QueryIntent.CLASS);
+        var callerSearchPlan = com.shravan.jcode_intelligence.service.StructuralQueryPlanner.plan(
+                "find references to Foo", com.shravan.jcode_intelligence.model.QueryIntent.SEARCH);
+        var workflowPlan = com.shravan.jcode_intelligence.service.StructuralQueryPlanner.plan(
+                "Trace workflow of Foo", com.shravan.jcode_intelligence.model.QueryIntent.WORKFLOW);
+
+        // 1. Implicit zero (CLASS/METHOD default 0.0) + confident relationship -> SELECTIVE
+        RetrievalConfig cfg = new RetrievalConfig();
+        var selective = cfg.resolveGraphActivation(callerMethodPlan, RetrievalStrategy.HYBRID);
+        assertEquals(RetrievalConfig.GraphActivation.SELECTIVE, selective.activation());
+        assertEquals(RetrievalConfig.SELECTIVE_CLASS_METHOD_GRAPH_WEIGHT, selective.weight(), 1e-9);
+
+        // 2. Implicit zero + LOCALIZATION or SEARCH -> OFF
+        assertEquals(RetrievalConfig.GraphActivation.OFF,
+                cfg.resolveGraphActivation(localizationClassPlan, RetrievalStrategy.HYBRID).activation());
+        assertEquals(RetrievalConfig.GraphActivation.OFF,
+                cfg.resolveGraphActivation(callerSearchPlan, RetrievalStrategy.HYBRID).activation());
+
+        // 3. Positive effective weight -> ON
+        var on = cfg.resolveGraphActivation(workflowPlan, RetrievalStrategy.HYBRID);
+        assertEquals(RetrievalConfig.GraphActivation.ON, on.activation());
+        assertEquals(0.30, on.weight(), 1e-9);
+
+        // 4. Explicit per-intent zero NEVER triggers SELECTIVE
+        cfg.setMethodGraphWeight(0.0);
+        assertEquals(RetrievalConfig.GraphActivation.OFF,
+                cfg.resolveGraphActivation(callerMethodPlan, RetrievalStrategy.HYBRID).activation());
+
+        // 5. Explicit global zero suppresses default intents AND selective expansion, but explicit intent > 0 wins
+        RetrievalConfig globalZero = new RetrievalConfig();
+        globalZero.setDefaultGraphWeight(0.0);
+        assertEquals(RetrievalConfig.GraphActivation.OFF,
+                globalZero.resolveGraphActivation(callerMethodPlan, RetrievalStrategy.HYBRID).activation());
+        assertEquals(RetrievalConfig.GraphActivation.OFF,
+                globalZero.resolveGraphActivation(workflowPlan, RetrievalStrategy.HYBRID).activation());
+        globalZero.setMethodGraphWeight(0.25);
+        var intentWins = globalZero.resolveGraphActivation(callerMethodPlan, RetrievalStrategy.HYBRID);
+        assertEquals(RetrievalConfig.GraphActivation.ON, intentWins.activation());
+        assertEquals(0.25, intentWins.weight(), 1e-9);
+
+        // 6. Strategy ineligible or graph disabled -> OFF even with positive weight
+        assertEquals(RetrievalConfig.GraphActivation.OFF,
+                cfg.resolveGraphActivation(workflowPlan, RetrievalStrategy.DENSE).activation());
+        assertEquals(RetrievalConfig.GraphActivation.OFF,
+                cfg.resolveGraphActivation(workflowPlan, RetrievalStrategy.SPARSE).activation());
+        cfg.setGraphEnabled(false);
+        assertEquals(RetrievalConfig.GraphActivation.OFF,
+                cfg.resolveGraphActivation(workflowPlan, RetrievalStrategy.HYBRID).activation());
+
+        // 7. Exhaustive check across every QueryIntent value for implicit default vs explicit 0.0
+        RetrievalConfig defaults = new RetrievalConfig();
+        for (com.shravan.jcode_intelligence.model.QueryIntent qIntent :
+                com.shravan.jcode_intelligence.model.QueryIntent.values()) {
+            var callersPlan = com.shravan.jcode_intelligence.service.StructuralQueryPlanner.plan(
+                    "Who calls Foo.bar()?", qIntent);
+            var decision = defaults.resolveGraphActivation(callersPlan, RetrievalStrategy.HYBRID);
+            switch (qIntent) {
+                case CLASS, METHOD -> {
+                    assertEquals(RetrievalConfig.GraphActivation.SELECTIVE, decision.activation(),
+                            "Implicit 0.0 on " + qIntent + " with confident structural clause should be SELECTIVE");
+                    assertEquals(RetrievalConfig.SELECTIVE_CLASS_METHOD_GRAPH_WEIGHT, decision.weight(), 1e-9);
+                }
+                case SEARCH -> assertEquals(RetrievalConfig.GraphActivation.OFF, decision.activation(),
+                        "SEARCH remains OFF by default");
+                default -> {
+                    assertEquals(RetrievalConfig.GraphActivation.ON, decision.activation(),
+                            qIntent + " should default to ON with positive baseline weight");
+                    assertTrue(decision.weight() > 0.0);
+                }
+            }
+        }
+        // Explicit per-intent 0.0 disables CLASS, METHOD, SEARCH, and normally-ON intents alike
+        defaults.setClassGraphWeight(0.0);
+        defaults.setMethodGraphWeight(0.0);
+        defaults.setSearchGraphWeight(0.0);
+        defaults.setPackageGraphWeight(0.0);
+        defaults.setArchitectureGraphWeight(0.0);
+        defaults.setDesignGraphWeight(0.0);
+        defaults.setWorkflowGraphWeight(0.0);
+        defaults.setRelationshipGraphWeight(0.0);
+        defaults.setUnknownGraphWeight(0.0);
+        for (com.shravan.jcode_intelligence.model.QueryIntent qIntent :
+                com.shravan.jcode_intelligence.model.QueryIntent.values()) {
+            var callersPlan = com.shravan.jcode_intelligence.service.StructuralQueryPlanner.plan(
+                    "Who calls Foo.bar()?", qIntent);
+            assertEquals(RetrievalConfig.GraphActivation.OFF,
+                    defaults.resolveGraphActivation(callersPlan, RetrievalStrategy.HYBRID).activation(),
+                    "Explicit 0.0 on " + qIntent + " must force OFF");
+        }
+    }
+
+    @Test
+    @DisplayName("Defaults heuristicRankingMode to LEGACY, scopes ThreadLocal override, and validates structured bounds")
+    void testHeuristicRankingModeAndStructuredValidation() {
+        RetrievalConfig cfg = new RetrievalConfig();
+        assertEquals(RetrievalConfig.HeuristicRankingMode.LEGACY, cfg.resolveHeuristicRankingMode());
+
+        cfg.setHeuristicRankingModeOverride(RetrievalConfig.HeuristicRankingMode.STRUCTURED);
+        assertEquals(RetrievalConfig.HeuristicRankingMode.STRUCTURED, cfg.resolveHeuristicRankingMode());
+        cfg.clearHeuristicRankingModeOverride();
+        assertEquals(RetrievalConfig.HeuristicRankingMode.LEGACY, cfg.resolveHeuristicRankingMode());
+
+        cfg.validate();
+
+        IntentRetrievalConfig intentCfg = new IntentRetrievalConfig();
+        intentCfg.validateStructuralWeights();
+        intentCfg.setWStructuralRelation(-0.5); // setter ignores invalid negative input
+        assertEquals(IntentRetrievalConfig.BASELINE_W_STRUCTURAL_RELATION, intentCfg.getWStructuralRelation(), 1e-9);
+    }
 }

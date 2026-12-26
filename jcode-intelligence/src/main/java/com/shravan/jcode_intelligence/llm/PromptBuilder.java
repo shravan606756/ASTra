@@ -688,6 +688,10 @@ public class PromptBuilder {
         if (parent != null) {
             sb.append(String.format("Parent Chunk: %s\n", parent));
         }
+        Object ownerContext = meta.get(RetrievalConstants.METADATA_OWNER_CONTEXT);
+        if (ownerContext != null && !ownerContext.toString().isBlank()) {
+            sb.append(String.format("Owner Context: %s\n", ownerContext.toString().trim()));
+        }
         Object superClass = meta.get("superClass");
         if (superClass != null) {
             sb.append(String.format("SuperClass: %s\n", superClass));
@@ -812,6 +816,10 @@ public class PromptBuilder {
         Object parent = meta.get("parentChunkId");
         if (parent != null) {
             sb.append(String.format("Parent Chunk: %s\n", parent));
+        }
+        Object ownerContext = meta.get(RetrievalConstants.METADATA_OWNER_CONTEXT);
+        if (ownerContext != null && !ownerContext.toString().isBlank()) {
+            sb.append(String.format("Owner Context: %s\n", ownerContext.toString().trim()));
         }
         Object superClass = meta.get("superClass");
         if (superClass != null) {

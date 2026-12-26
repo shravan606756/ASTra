@@ -61,6 +61,8 @@ public final class RetrievalConstants {
     /**
      * Metadata key recording code-graph coherence status.
      */
+    public static final String METADATA_GRAPH_NODE_IDS = "graphNodeIds";
+    public static final String METADATA_GRAPH_GENERATION_ID = "graphGenerationId";
     public static final String METADATA_GRAPH_STATUS = "graphStatus";
 
     /**
@@ -120,6 +122,93 @@ public final class RetrievalConstants {
      * Metadata key carrying human-readable complete graph triplet lines for prompt context.
      */
     public static final String METADATA_GRAPH_TRIPLETS = "graphTriplets";
+
+    /**
+     * Request-local metadata key carrying the selected best path tier ({@code max(edge.tier)}).
+     * Never persisted to indexed vector metadata and absent when tier is unknown.
+     */
+    public static final String METADATA_EDGE_TIER = "edge_tier";
+
+    /**
+     * Request-local metadata key carrying separate path reliability confidence in {@code [0, 1]}.
+     */
+    public static final String METADATA_GRAPH_PATH_CONFIDENCE = "graphPathConfidence";
+
+    /**
+     * Request-local metadata key carrying bounded immutable {@code GraphPath} provenance records.
+     */
+    public static final String METADATA_GRAPH_PATHS = "graphPaths";
+
+    /**
+     * Request-local marker indicating structured path provenance was evaluated for this candidate.
+     */
+    public static final String METADATA_GRAPH_STRUCTURED_EVIDENCE = "graphStructuredEvidence";
+
+    /**
+     * Request-local metadata key carrying categorized {@code CallSiteEvidence} occurrences.
+     */
+    public static final String METADATA_CALL_SITE_EVIDENCE = "callSiteEvidence";
+
+    /**
+     * Request-local metadata key carrying preserved distinct {@code CallSiteCategory} names.
+     */
+    public static final String METADATA_CALL_SITE_CATEGORIES = "callSiteCategories";
+
+    /**
+     * Request-local metadata key marking direct call-site answers vs weaker supporting evidence.
+     */
+    public static final String METADATA_CALL_SITE_DIRECT_ANSWER = "callSiteDirectAnswer";
+
+    /**
+     * Request-local metadata key marking candidates supported solely by unresolved call sites.
+     */
+    public static final String METADATA_CALL_SITE_UNRESOLVED_ONLY = "callSiteUnresolvedOnly";
+
+    /**
+     * Request-local metadata key storing the raw text RRF score frozen prior to graph/call-site merging.
+     */
+    public static final String METADATA_FROZEN_TEXT_SCORE = "frozenTextScore";
+
+    /**
+     * Request-local metadata key storing the normalized frozen text relevance in {@code [0, 1]}
+     * computed strictly from the ordinary dense+sparse hybrid reference pool.
+     */
+    public static final String METADATA_FROZEN_TEXT_NORM = "frozenTextNorm";
+
+    /**
+     * Request-local metadata key storing the 1-based position within the ordinary graph-independent
+     * hybrid heuristic reference ordering.
+     */
+    public static final String METADATA_FROZEN_REF_RANK = "frozenRefRank";
+
+    /**
+     * Unscaled graph-independent heuristic score calculated before structural admission.
+     */
+    public static final String METADATA_FROZEN_HEURISTIC_SCORE = "frozenHeuristicScore";
+
+    /** Reference-only normalized quality and percentile blended on the [0, 1] scale. */
+    public static final String METADATA_FROZEN_HYBRID_ORDER = "frozenHybridOrder";
+
+    /**
+     * Request-local metadata key attaching compact owning type/signature context directly onto a
+     * graph-only method candidate instead of consuming a separate parent document slot.
+     */
+    public static final String METADATA_OWNER_CONTEXT = "ownerContext";
+
+    /**
+     * Request-local metadata key recording the explicit candidate origin in {@code STRUCTURED}
+     * pool assembly (distinct from fusion routes).
+     */
+    public static final String METADATA_CANDIDATE_ORIGIN = "candidateOrigin";
+
+    public static final String ORIGIN_QUALIFIED_DECLARATION = "QUALIFIED_DECLARATION";
+    public static final String ORIGIN_BASELINE_SQL_METADATA = "BASELINE_SQL_METADATA";
+    public static final String ORIGIN_BASELINE_TEXT = "BASELINE_TEXT";
+    public static final String ORIGIN_PARENT_CONTEXT = "PARENT_CONTEXT";
+    public static final String ORIGIN_UNIQUE_GRAPH_DISCOVERY = "UNIQUE_GRAPH_DISCOVERY";
+    public static final String ORIGIN_DIRECT_CALL_SITE_DISCOVERY = "DIRECT_CALL_SITE_DISCOVERY";
+    public static final String ORIGIN_SUPPORTING_CALL_SITE_DISCOVERY = "SUPPORTING_CALL_SITE_DISCOVERY";
+    public static final String ORIGIN_UNRESOLVED_CALL_SITE = "UNRESOLVED_CALL_SITE";
 
     /**
      * Metadata key for retrieval snapshot coherence and degradation status.

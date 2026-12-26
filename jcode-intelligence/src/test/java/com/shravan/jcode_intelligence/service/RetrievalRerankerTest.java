@@ -1,7 +1,9 @@
 package com.shravan.jcode_intelligence.service;
 
 import com.shravan.jcode_intelligence.config.IntentRetrievalConfig;
+import com.shravan.jcode_intelligence.config.RetrievalConfig;
 import com.shravan.jcode_intelligence.model.QueryIntent;
+import com.shravan.jcode_intelligence.model.StructuralQueryPlan;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -1359,5 +1361,462 @@ class RetrievalRerankerTest {
                 "applyClassHelperCap must operate symmetrically in no-graph mode too (deferring 7th helper after primary non-helper): " + noGraphSymIds);
 
         config.setDiversityEnabled(false);
+    }
+
+    @Test
+    @DisplayName("Symmetric owner-conflict exclusion, overload priority, generic member attenuation, and unrelated vs explicit test handling")
+    void testQualifiedOwnerConflictOverloadsGenericScalingAndTestFieldPreservation() {
+        // 1. Conflicting owner (Other.setup) must NOT get exact-match bonus across graph-OFF (DENSE) and graph-ON (RRF+GRAPH)
+        for (boolean graphOn : List.of(false, true)) {
+            Document otherSetup = new Document("other-setup", "void setup() {}", Map.of(
+                    "type", "METHOD", "className", "OtherPrinter", "elementName", "setup", "methodName", "setup",
+                    RetrievalConstants.METADATA_DENSE_SCORE, graphOn ? 0.90 : 0.95,
+                    RetrievalConstants.METADATA_RRF_SCORE, graphOn ? 0.030 : 0.030,
+                    RetrievalConstants.METADATA_RETRIEVAL_ROUTES, graphOn
+                            ? Set.of(RetrievalConstants.ROUTE_VECTOR, RetrievalConstants.ROUTE_GRAPH)
+                            : Set.of(RetrievalConstants.ROUTE_VECTOR)));
+            Document lppSetup = new Document("lpp-setup", "void setup(Node n) {}", Map.of(
+                    "type", "METHOD", "className", "LexicalPreservingPrinter", "elementName", "setup", "methodName", "setup",
+                    "identityKey", "setup(com.github.javaparser.ast.Node)",
+                    RetrievalConstants.METADATA_DENSE_SCORE, 0.70,
+                    RetrievalConstants.METADATA_RRF_SCORE, 0.020,
+                    RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_VECTOR)));
+            Document lppPrint = new Document("lpp-print", "String print(Node n) {}", Map.of(
+                    "type", "METHOD", "className", "LexicalPreservingPrinter", "elementName", "print", "methodName", "print",
+                    "identityKey", "print(com.github.javaparser.ast.Node)",
+                    RetrievalConstants.METADATA_DENSE_SCORE, 0.68,
+                    RetrievalConstants.METADATA_RRF_SCORE, 0.019,
+                    RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_VECTOR)));
+
+            var qualifiedPlan = new com.shravan.jcode_intelligence.model.StructuralQueryPlan(
+                    "How do LexicalPreservingPrinter setup and print work?",
+                    QueryIntent.RELATIONSHIP,
+                    List.of(
+                            new com.shravan.jcode_intelligence.model.QualifiedTarget(
+                                    "LexicalPreservingPrinter", "setup",
+                                    com.shravan.jcode_intelligence.model.QualifiedTarget.EntityKind.METHOD, null),
+                            new com.shravan.jcode_intelligence.model.QualifiedTarget(
+                                    "LexicalPreservingPrinter", "print",
+                                    com.shravan.jcode_intelligence.model.QualifiedTarget.EntityKind.METHOD, null)),
+                    List.of(), Map.of());
+            List<Document> ranked = reranker.rerank(List.of(otherSetup, lppPrint, lppSetup), qualifiedPlan, 3);
+            assertEquals("other-setup", ranked.get(2).getId(),
+                    "Owner-conflicting OtherPrinter.setup must rank behind both bound LexicalPreservingPrinter targets (graphOn=" + graphOn + ")");
+        }
+
+        // 2. Exact owner + supplied signature outranks wrong overload while preserving overload as alternative
+        Document exactOverload = new Document("parse-str", "ParseResult parse(String s) {}", Map.of(
+                "type", "METHOD", "className", "JavaParser", "elementName", "parse",
+                "identityKey", "parse(java.lang.String)",
+                RetrievalConstants.METADATA_DENSE_SCORE, 0.70));
+        Document otherOverload = new Document("parse-file", "ParseResult parse(Path p) {}", Map.of(
+                "type", "METHOD", "className", "JavaParser", "elementName", "parse",
+                "identityKey", "parse(java.nio.file.Path)",
+                RetrievalConstants.METADATA_DENSE_SCORE, 0.95));
+        Document unrelatedParse = new Document("other-parse", "void parse(String s) {}", Map.of(
+                "type", "METHOD", "className", "XmlParser", "elementName", "parse",
+                "identityKey", "parse(java.lang.String)",
+                RetrievalConstants.METADATA_DENSE_SCORE, 0.99));
+        var sigPlan = StructuralQueryPlanner.plan("Explain JavaParser.parse(String)", QueryIntent.METHOD);
+        List<Document> sigRanked = reranker.rerank(List.of(unrelatedParse, otherOverload, exactOverload), sigPlan, 3);
+        assertEquals(List.of("parse-str", "parse-file", "other-parse"), sigRanked.stream().map(Document::getId).toList());
+
+        // 3. Unqualified generic member attenuation via distinct declaration count reverses order between count=1 and count=64
+        Document noisyGet = new Document("noisy-get", "Object get() {}", Map.of(
+                "type", "METHOD", "className", "SomeUtil", "elementName", "get",
+                RetrievalConstants.METADATA_DENSE_SCORE, 0.40));
+        Document higherDenseLookup = new Document("rel-lookup", "class CacheStore { void lookup() {} }", Map.of(
+                "type", "METHOD", "className", "CacheStore", "elementName", "lookup",
+                RetrievalConstants.METADATA_DENSE_SCORE, 0.95));
+        List<com.shravan.jcode_intelligence.model.QualifiedTarget> getOnlyTarget = List.of(
+                new com.shravan.jcode_intelligence.model.QualifiedTarget(
+                        null, "get", com.shravan.jcode_intelligence.model.QualifiedTarget.EntityKind.METHOD, null));
+        var rareGetPlan = new com.shravan.jcode_intelligence.model.StructuralQueryPlan(
+                "How does get() work?", QueryIntent.METHOD, getOnlyTarget, List.of(), Map.of("get", 1));
+        var freqGetPlan = new com.shravan.jcode_intelligence.model.StructuralQueryPlan(
+                "How does get() work?", QueryIntent.METHOD, getOnlyTarget, List.of(), Map.of("get", 64));
+        assertEquals("noisy-get", reranker.rerank(List.of(noisyGet, higherDenseLookup), rareGetPlan, 2).get(0).getId(),
+                "Rare unqualified 'get' (count=1) receives full exact symbol bonus and beats dense-only mismatch");
+        assertEquals("rel-lookup", reranker.rerank(List.of(noisyGet, higherDenseLookup), freqGetPlan, 2).get(0).getId(),
+                "Generic unqualified 'get' (count=64) must be attenuated below higher-retrieval candidate");
+
+        // 4. Configured LEGACY test demotion applies identically across LEGACY & graph-OFF STRUCTURED,
+        //    while STRUCTURED (graph-ON) strongly demotes unrelated symbol-matching tests below production hits
+        Document prodCaller = new Document("prod-caller", "void caller() {}", Map.of(
+                "type", "METHOD", "className", "ProdCaller", "elementName", "caller",
+                "filePath", "src/main/java/com/acme/ProdCaller.java",
+                RetrievalConstants.METADATA_DENSE_SCORE, 0.60));
+        Document unrelatedTest = new Document("unrelated-test", "void execute() {}", Map.of(
+                "type", "METHOD", "className", "ExecuteIntegrationTest", "elementName", "execute",
+                "filePath", "src/test/java/com/acme/ExecuteIntegrationTest.java",
+                RetrievalConstants.METADATA_DENSE_SCORE, 0.95));
+        Document prodSameName = new Document("prod-exec", "void execute() {}", Map.of(
+                "type", "METHOD", "className", "ProdExecutor", "elementName", "execute",
+                "filePath", "src/main/java/com/acme/ProdExecutor.java",
+                RetrievalConstants.METADATA_DENSE_SCORE, 0.75));
+        var prodPlan = StructuralQueryPlanner.plan("Who calls execute()?", QueryIntent.RELATIONSHIP);
+
+        RetrievalConfig legacyOff = new RetrievalConfig();
+        legacyOff.setGraphEnabled(false);
+        legacyOff.setHeuristicRankingMode(RetrievalConfig.HeuristicRankingMode.LEGACY);
+        RetrievalConfig structuredOff = new RetrievalConfig();
+        structuredOff.setGraphEnabled(false);
+        structuredOff.setHeuristicRankingMode(RetrievalConfig.HeuristicRankingMode.STRUCTURED);
+        assertEquals(
+                new RetrievalReranker(config, legacyOff).rerank(List.of(unrelatedTest, prodSameName), prodPlan, 2)
+                        .stream().map(Document::getId).toList(),
+                new RetrievalReranker(config, structuredOff).rerank(List.of(unrelatedTest, prodSameName), prodPlan, 2)
+                        .stream().map(Document::getId).toList(),
+                "LEGACY and graph-OFF STRUCTURED must apply exact configured testDemotion identically");
+        assertEquals("prod-exec",
+                new RetrievalReranker(config, legacyOff).rerank(List.of(unrelatedTest, prodSameName), prodPlan, 2)
+                        .get(0).getId());
+
+        RetrievalConfig structuredOn = new RetrievalConfig();
+        structuredOn.setGraphEnabled(true);
+        structuredOn.setHeuristicRankingMode(RetrievalConfig.HeuristicRankingMode.STRUCTURED);
+        RetrievalReranker structuredReranker = new RetrievalReranker(config, structuredOn);
+        Document structuredProd = new Document("prod-caller", "void caller() {}", Map.of(
+                "type", "METHOD", "className", "ProdCaller", "elementName", "caller",
+                "filePath", "src/main/java/com/acme/ProdCaller.java",
+                RetrievalConstants.METADATA_DENSE_SCORE, 0.60,
+                RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_VECTOR, RetrievalConstants.ROUTE_GRAPH)));
+        List<Document> testDemoted = structuredReranker.rerank(List.of(unrelatedTest, structuredProd), prodPlan, 2);
+        assertEquals(List.of("prod-caller", "unrelated-test"), testDemoted.stream().map(Document::getId).toList());
+
+        var explicitTestPlan = StructuralQueryPlanner.plan("Show ExecuteIntegrationTest test cases", QueryIntent.CLASS);
+        List<Document> explicitTestPreserved = reranker.rerank(List.of(unrelatedTest, prodCaller), explicitTestPlan, 2);
+        assertEquals("unrelated-test", explicitTestPreserved.get(0).getId(),
+                "Explicitly requested test class must not be penalized by unrelated test demotion");
+
+        Document explicitField = new Document("cfg-field", "int MAX_DEPTH = 10;", Map.of(
+                "type", "FIELD", "className", "Config", "elementName", "MAX_DEPTH"));
+        Document unrelatedClass = new Document("cfg-cls", "class Config {}", Map.of(
+                "type", "CLASS", "className", "Config", "elementName", "Config"));
+        var fieldPlan = new com.shravan.jcode_intelligence.model.StructuralQueryPlan(
+                "What is configuration field Config.MAX_DEPTH?",
+                QueryIntent.ARCHITECTURE,
+                List.of(new com.shravan.jcode_intelligence.model.QualifiedTarget(
+                        "Config", "MAX_DEPTH", com.shravan.jcode_intelligence.model.QualifiedTarget.EntityKind.FIELD, null)),
+                List.of(), Map.of());
+        List<Document> fieldRanked = reranker.rerank(List.of(unrelatedClass, explicitField), fieldPlan, 2);
+        assertEquals("cfg-field", fieldRanked.get(0).getId(),
+                "Explicitly requested FIELD target must be preserved and ranked first even under ARCHITECTURE intent");
+    }
+
+    @Test
+    @DisplayName("Pass 2: Rejects tier-2 and missing-tier structured graph promotion, and orders categorized call-site answers above weak evidence")
+    void testPass2TierPromotionGatingAndCategorizedCallSiteOrdering() {
+        config.setDiversityEnabled(true);
+        config.setMaxSiblingChunks(2);
+        config.setMaxClassHelperChunks(3);
+        config.setMaxGraphEvidenceSlots(2);
+
+        List<Document> pool = new ArrayList<>();
+        for (int i = 1; i <= 5; i++) {
+            pool.add(new Document("primary-" + i, "void p" + i + "() {}", Map.of(
+                    "type", "METHOD", "packageName", "com.acme.p" + i, "className", "P" + i, "elementName", "p" + i,
+                    RetrievalConstants.METADATA_RRF_SCORE, 0.030 - (i * 0.001),
+                    RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_DENSE_AND_SPARSE,
+                    RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_VECTOR, RetrievalConstants.ROUTE_SPARSE))));
+        }
+        // Tier-2 and missing-tier candidates with high graphScore + low graphRank must NOT be promoted over consensus/verified tier-1
+        pool.add(new Document("g-tier2", "void t2() {}", Map.ofEntries(
+                Map.entry("type", "METHOD"),
+                Map.entry("packageName", "com.acme.g2"),
+                Map.entry("className", "G2"),
+                Map.entry("elementName", "t2"),
+                Map.entry(RetrievalConstants.METADATA_EDGE_TIER, 2),
+                Map.entry(RetrievalConstants.METADATA_GRAPH_STRUCTURED_EVIDENCE, Boolean.TRUE),
+                Map.entry(RetrievalConstants.METADATA_GRAPH_SCORE, 0.92),
+                Map.entry(RetrievalConstants.METADATA_GRAPH_HOP, 1),
+                Map.entry(RetrievalConstants.METADATA_GRAPH_RANK, 1),
+                Map.entry(RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_GRAPH_ONLY),
+                Map.entry(RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_GRAPH)))));
+        pool.add(new Document("g-missing-tier", "void tMiss() {}", Map.of(
+                "type", "METHOD", "packageName", "com.acme.gm", "className", "GM", "elementName", "tMiss",
+                RetrievalConstants.METADATA_GRAPH_STRUCTURED_EVIDENCE, Boolean.TRUE,
+                RetrievalConstants.METADATA_GRAPH_SCORE, 0.95,
+                RetrievalConstants.METADATA_GRAPH_HOP, 1,
+                RetrievalConstants.METADATA_GRAPH_RANK, 1,
+                RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_GRAPH_ONLY,
+                RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_GRAPH))));
+        pool.add(new Document("g-tier1", "void t1() {}", Map.ofEntries(
+                Map.entry("type", "METHOD"),
+                Map.entry("packageName", "com.acme.g1"),
+                Map.entry("className", "G1"),
+                Map.entry("elementName", "t1"),
+                Map.entry(RetrievalConstants.METADATA_EDGE_TIER, 1),
+                Map.entry(RetrievalConstants.METADATA_GRAPH_STRUCTURED_EVIDENCE, Boolean.TRUE),
+                Map.entry(RetrievalConstants.METADATA_GRAPH_SCORE, 0.75),
+                Map.entry(RetrievalConstants.METADATA_GRAPH_HOP, 1),
+                Map.entry(RetrievalConstants.METADATA_GRAPH_RANK, 3),
+                Map.entry(RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_GRAPH_ONLY),
+                Map.entry(RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_GRAPH)))));
+
+        List<Document> top6 = reranker.rerankWithSymbols(pool, QueryIntent.WORKFLOW, null, List.of(), 6);
+        List<String> top6Ids = top6.stream().map(Document::getId).toList();
+        assertTrue(top6Ids.contains("g-tier1"), "Tier-1 verified graph candidate must promote into reserved slot: " + top6Ids);
+        assertFalse(top6Ids.contains("g-tier2"), "Tier-2 must not be verified-promoted despite graphRank=1: " + top6Ids);
+        assertFalse(top6Ids.contains("g-missing-tier"), "Missing-tier must not be verified-promoted despite graphScore=0.95: " + top6Ids);
+
+        // Categorized call-site ranking: CONFIRMED_CALL & verified INTERFACE_DISPATCH > METHOD_REFERENCE / SPRING_USAGE > UNRESOLVED_CANDIDATE
+        Document unresolved = docWithCallSite("cs-unresolved",
+                com.shravan.jcode_intelligence.model.calls.CallSiteEvidence.CallSiteCategory.UNRESOLVED_CANDIDATE,
+                com.shravan.jcode_intelligence.model.calls.CallSiteEvidence.AnswerClassification.SUPPORTING_EVIDENCE,
+                false);
+        Document spring = docWithCallSite("cs-spring",
+                com.shravan.jcode_intelligence.model.calls.CallSiteEvidence.CallSiteCategory.SPRING_USAGE,
+                com.shravan.jcode_intelligence.model.calls.CallSiteEvidence.AnswerClassification.SUPPORTING_EVIDENCE,
+                true);
+        Document verifiedDispatch = docWithCallSite("cs-dispatch-verified",
+                com.shravan.jcode_intelligence.model.calls.CallSiteEvidence.CallSiteCategory.INTERFACE_DISPATCH,
+                com.shravan.jcode_intelligence.model.calls.CallSiteEvidence.AnswerClassification.DIRECT_ANSWER,
+                true);
+        Document confirmed = docWithCallSite("cs-confirmed",
+                com.shravan.jcode_intelligence.model.calls.CallSiteEvidence.CallSiteCategory.CONFIRMED_CALL,
+                com.shravan.jcode_intelligence.model.calls.CallSiteEvidence.AnswerClassification.DIRECT_ANSWER,
+                true);
+
+        List<Document> rankedCallers = reranker.rerankWithSymbols(
+                List.of(unresolved, spring, verifiedDispatch, confirmed),
+                QueryIntent.RELATIONSHIP, "Foo", List.of("Foo"), 4);
+        List<String> callerIds = rankedCallers.stream().map(Document::getId).toList();
+        assertTrue(callerIds.indexOf("cs-confirmed") < callerIds.indexOf("cs-spring"));
+        assertTrue(callerIds.indexOf("cs-dispatch-verified") < callerIds.indexOf("cs-spring"));
+        assertTrue(callerIds.indexOf("cs-spring") < callerIds.indexOf("cs-unresolved"),
+                "Expected confirmed/verified-dispatch > spring/supporting > unresolved: " + callerIds);
+
+        config.setDiversityEnabled(false);
+    }
+
+    @Test
+    @DisplayName("STRUCTURED mode competes by score, preserves declarations and blocks unbound evidence")
+    void testStructuredTop5PromotionAndGuardrails() {
+        config.setDiversityEnabled(true);
+        config.setPrimaryAnchorFloor(5);
+        RetrievalConfig rc = new RetrievalConfig();
+        rc.setHeuristicRankingMode(RetrievalConfig.HeuristicRankingMode.STRUCTURED);
+        RetrievalReranker structuredReranker = new RetrievalReranker(config, rc);
+
+        StructuralQueryPlan callersPlan = StructuralQueryPlanner.plan(
+                "Who calls Service.execute()?", QueryIntent.RELATIONSHIP);
+
+        // 5 baseline text hits including Service.execute anchor and noisy siblings
+        List<Document> pool = new ArrayList<>();
+        pool.add(new Document("anchor-exec", "void execute() {}", Map.of(
+                "type", "METHOD", "packageName", "com.acme", "className", "Service", "elementName", "execute",
+                RetrievalConstants.METADATA_FROZEN_TEXT_NORM, 0.98,
+                RetrievalConstants.METADATA_FROZEN_REF_RANK, 1,
+                RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_VECTOR, RetrievalConstants.ROUTE_SPARSE))));
+        for (int i = 2; i <= 5; i++) {
+            pool.add(new Document("noise-" + i, "void helper" + i + "() {}", Map.of(
+                    "type", "METHOD", "packageName", "com.acme", "className", "Noise" + i, "elementName", "helper" + i,
+                    RetrievalConstants.METADATA_FROZEN_TEXT_NORM, 0.90 - i * 0.05,
+                    RetrievalConstants.METADATA_FROZEN_REF_RANK, i,
+                    RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_VECTOR))));
+        }
+
+        // Verified graph-only tier-1 caller with compatible INCOMING CALLS path
+        com.shravan.jcode_intelligence.graph.GraphPath callerPath = com.shravan.jcode_intelligence.graph.GraphPath.of(
+                "anchor-exec", "EXPLICIT", 1.0, "gen-1",
+                List.of(new com.shravan.jcode_intelligence.graph.GraphPathStep(
+                        "e-call-1", com.shravan.jcode_intelligence.graph.GraphEdgeKind.CALLS, "INCOMING", "SYMBOL",
+                        1, 0.95, "graph-caller-1", "anchor-exec", "CallerA.run", "Service.execute")),
+                0.85, 0.85);
+        Map<String, Object> graphCallerMeta = new LinkedHashMap<>();
+        graphCallerMeta.put("type", "METHOD");
+        graphCallerMeta.put("packageName", "com.acme");
+        graphCallerMeta.put("className", "CallerA");
+        graphCallerMeta.put("elementName", "run");
+        graphCallerMeta.put(RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_GRAPH));
+        graphCallerMeta.put(RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_GRAPH_ONLY);
+        GraphEvidenceMerger.applyTraversalHit(graphCallerMeta, new com.shravan.jcode_intelligence.graph.GraphTraversalHit(
+                "graph-caller-1", 0.85, 1, null, null, List.of(callerPath), callerPath.pathConfidence(), 1, "gen-1"));
+        pool.add(new Document("graph-caller-1", "void run() { service.execute(); }", graphCallerMeta));
+
+        // Direct verified call-site caller
+        Document directCallCaller = docWithCallSite("cs-caller-1",
+                com.shravan.jcode_intelligence.model.calls.CallSiteEvidence.CallSiteCategory.CONFIRMED_CALL,
+                com.shravan.jcode_intelligence.model.calls.CallSiteEvidence.AnswerClassification.DIRECT_ANSWER,
+                true);
+        pool.add(directCallCaller);
+
+        // Missing-tier graph-only candidate (must NEVER promote into top-5)
+        com.shravan.jcode_intelligence.graph.GraphPath missingTierPath = com.shravan.jcode_intelligence.graph.GraphPath.of(
+                "anchor-exec", "EXPLICIT", 1.0, "gen-1",
+                List.of(new com.shravan.jcode_intelligence.graph.GraphPathStep(
+                        "e-miss", com.shravan.jcode_intelligence.graph.GraphEdgeKind.CALLS, "INCOMING", "HEURISTIC",
+                        null, 0.99, "missing-tier", "anchor-exec", "Unknown.bad", "Service.execute")),
+                0.95, 0.85);
+        Map<String, Object> missMeta = new LinkedHashMap<>();
+        missMeta.put("type", "METHOD");
+        missMeta.put("packageName", "com.acme");
+        missMeta.put("className", "Unknown");
+        missMeta.put("elementName", "bad");
+        missMeta.put(RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_GRAPH));
+        missMeta.put(RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_GRAPH_ONLY);
+        GraphEvidenceMerger.applyTraversalHit(missMeta, new com.shravan.jcode_intelligence.graph.GraphTraversalHit(
+                "missing-tier", 0.95, 1, null, null, List.of(missingTierPath), missingTierPath.pathConfidence(), null, "gen-1"));
+        pool.add(new Document("missing-tier", "void bad() {}", missMeta));
+
+        // Unresolved call-site candidate (must NEVER promote into top-5)
+        Document unresolvedCaller = docWithCallSite("cs-unresolved-1",
+                com.shravan.jcode_intelligence.model.calls.CallSiteEvidence.CallSiteCategory.UNRESOLVED_CANDIDATE,
+                com.shravan.jcode_intelligence.model.calls.CallSiteEvidence.AnswerClassification.SUPPORTING_EVIDENCE,
+                false);
+        pool.add(unresolvedCaller);
+
+        List<Document> top5Structured = structuredReranker.rerankWithPlan(
+                pool, callersPlan, "execute", List.of("Service", "execute"), 5);
+        List<String> top5Ids = top5Structured.stream().map(Document::getId).toList();
+        assertTrue(top5Ids.contains("graph-caller-1"),
+                "Verified tier-1 caller must promote into top-5 even with 5 baseline hits: " + top5Ids);
+        assertFalse(top5Ids.contains("cs-caller-1"),
+                "A direct call to an unrelated target must not promote: " + top5Ids);
+        assertFalse(top5Ids.contains("missing-tier"),
+                "Missing edge_tier graph hit must not promote into top-5: " + top5Ids);
+        assertFalse(top5Ids.contains("cs-unresolved-1"),
+                "UNRESOLVED_CANDIDATE must not promote into top-5: " + top5Ids);
+        assertEquals("anchor-exec", top5Ids.get(0),
+                "The strong requested declaration must remain ahead of weaker discoveries: " + top5Ids);
+
+        // Switching override back to LEGACY leaves 5-primary floor intact
+        rc.setHeuristicRankingModeOverride(RetrievalConfig.HeuristicRankingMode.LEGACY);
+        List<Document> top5Legacy = structuredReranker.rerankWithPlan(
+                pool, callersPlan, "execute", List.of("Service", "execute"), 5);
+        List<String> top5LegacyIds = top5Legacy.stream().map(Document::getId).toList();
+        assertFalse(top5LegacyIds.contains("graph-caller-1"),
+                "LEGACY mode must preserve 5-primary floor at topK=5: " + top5LegacyIds);
+        rc.clearHeuristicRankingModeOverride();
+        config.setDiversityEnabled(false);
+    }
+
+    @Test
+    @DisplayName("STRUCTURED mode protects confident LOCALIZATION leading text order and falls back on UNCERTAIN plans")
+    void testStructuredLocalizationProtectionAndUncertainFallback() {
+        RetrievalConfig rc = new RetrievalConfig();
+        rc.setHeuristicRankingMode(RetrievalConfig.HeuristicRankingMode.STRUCTURED);
+        RetrievalReranker reranker = new RetrievalReranker(config, rc);
+
+        Document ref1 = new Document("ref-1", "void parse() {}", Map.of(
+                "type", "METHOD", "packageName", "com.acme", "className", "JavaParser", "elementName", "parse",
+                RetrievalConstants.METADATA_FROZEN_TEXT_NORM, 0.96,
+                RetrievalConstants.METADATA_FROZEN_REF_RANK, 1,
+                RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_VECTOR, RetrievalConstants.ROUTE_SPARSE)));
+        Document ref2 = new Document("ref-2", "class JavaParser {}", Map.of(
+                "type", "CLASS", "packageName", "com.acme", "className", "JavaParser", "elementName", "JavaParser",
+                RetrievalConstants.METADATA_FROZEN_TEXT_NORM, 0.88,
+                RetrievalConstants.METADATA_FROZEN_REF_RANK, 2,
+                RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_VECTOR)));
+        Document ref3 = new Document("ref-3", "void other() {}", Map.of(
+                "type", "METHOD", "packageName", "com.acme", "className", "Other", "elementName", "other",
+                RetrievalConstants.METADATA_FROZEN_TEXT_NORM, 0.72,
+                RetrievalConstants.METADATA_FROZEN_REF_RANK, 3,
+                RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_SPARSE)));
+        Document graphOnlyDistractor = new Document("graph-distractor", "void unrelated() {}", Map.ofEntries(
+                Map.entry("type", "METHOD"),
+                Map.entry("packageName", "com.acme"),
+                Map.entry("className", "Distractor"),
+                Map.entry("elementName", "unrelated"),
+                Map.entry(RetrievalConstants.METADATA_EDGE_TIER, 1),
+                Map.entry(RetrievalConstants.METADATA_GRAPH_SCORE, 0.99),
+                Map.entry(RetrievalConstants.METADATA_GRAPH_PATH_CONFIDENCE, 0.99),
+                Map.entry(RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_GRAPH_ONLY),
+                Map.entry(RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_GRAPH))));
+
+        // Confident LOCALIZATION pins compatible leading text hits when graph activation is active (e.g. explicit graph weight)
+        rc.setMethodGraphWeight(0.30);
+        StructuralQueryPlan locPlan = StructuralQueryPlanner.plan(
+                "Where is JavaParser.parse defined?", QueryIntent.METHOD);
+        List<Document> locOut = reranker.rerankWithPlan(
+                List.of(ref3, graphOnlyDistractor, ref2, ref1), locPlan, "parse", List.of("JavaParser", "parse"), 3);
+        assertEquals(List.of("ref-1", "ref-2", "ref-3"), locOut.stream().map(Document::getId).toList());
+
+        // UNCERTAIN plan ignores graph-only distractions and restores exact frozen reference order
+        StructuralQueryPlan uncertainPlan = new StructuralQueryPlan(
+                "tell me about stuff", QueryIntent.UNKNOWN, List.of(), List.of());
+        List<Document> uncertainOut = reranker.rerankWithPlan(
+                List.of(graphOnlyDistractor, ref3, ref2, ref1), uncertainPlan, null, List.of(), 4);
+        assertEquals(List.of("ref-1", "ref-2", "ref-3"), uncertainOut.stream().map(Document::getId).toList());
+
+        // Graph-disabled parity: LEGACY vs STRUCTURED with graphEnabled=false must produce identical ordered IDs
+        RetrievalConfig legacyOff = new RetrievalConfig();
+        legacyOff.setGraphEnabled(false);
+        legacyOff.setHeuristicRankingMode(RetrievalConfig.HeuristicRankingMode.LEGACY);
+
+        RetrievalConfig structuredOff = new RetrievalConfig();
+        structuredOff.setGraphEnabled(false);
+        structuredOff.setHeuristicRankingMode(RetrievalConfig.HeuristicRankingMode.STRUCTURED);
+
+        List<Document> baseCandidates = List.of(
+                new Document("b3", "void helper() {}", Map.of("type", "METHOD", "className", "B", "elementName", "helper",
+                        RetrievalConstants.METADATA_RRF_SCORE, 0.015)),
+                new Document("b1", "void parse() {}", Map.of("type", "METHOD", "className", "JavaParser", "elementName", "parse",
+                        RetrievalConstants.METADATA_RRF_SCORE, 0.032)),
+                new Document("b2", "class JavaParser {}", Map.of("type", "CLASS", "className", "JavaParser", "elementName", "JavaParser",
+                        RetrievalConstants.METADATA_RRF_SCORE, 0.028)));
+        StructuralQueryPlan relPlan = StructuralQueryPlanner.plan("Who calls JavaParser.parse()?", QueryIntent.RELATIONSHIP);
+        assertEquals(
+                new RetrievalReranker(config, legacyOff).rerankWithPlan(
+                        baseCandidates, relPlan, "parse", List.of("JavaParser", "parse"), 3)
+                        .stream().map(Document::getId).toList(),
+                new RetrievalReranker(config, structuredOff).rerankWithPlan(
+                        baseCandidates, relPlan, "parse", List.of("JavaParser", "parse"), 3)
+                        .stream().map(Document::getId).toList(),
+                "Graph-disabled STRUCTURED reranking must match LEGACY bit-for-bit");
+    }
+
+    @Test
+    @DisplayName("freezeHeuristicReference strips graph-consensus provenance and graph_rank aliases so S_hybrid stays graph-independent")
+    void testFreezeHeuristicReferenceStripsGraphConsensusProvenance() {
+        RetrievalConfig rc = new RetrievalConfig();
+        rc.setHeuristicRankingMode(RetrievalConfig.HeuristicRankingMode.STRUCTURED);
+        RetrievalReranker structured = new RetrievalReranker(config, rc);
+
+        Document tailWithGraphBonus = new Document("tail-graph", "void helper() {}", Map.ofEntries(
+                Map.entry("type", "METHOD"),
+                Map.entry("className", "TailHelper"),
+                Map.entry("elementName", "helper"),
+                Map.entry(RetrievalConstants.METADATA_RRF_SCORE, 0.030),
+                Map.entry(RetrievalConstants.METADATA_TEXT_RRF_SCORE, 0.015),
+                Map.entry("dense_rank", 1),
+                Map.entry("graph_rank", 1),
+                Map.entry(RetrievalConstants.METADATA_GRAPH_SCORE, 0.99),
+                Map.entry(RetrievalConstants.METADATA_EDGE_TIER, 1),
+                Map.entry(RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_DENSE_AND_GRAPH),
+                Map.entry(RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_VECTOR, RetrievalConstants.ROUTE_GRAPH))));
+        Document pureTextTop = new Document("pure-text", "void clean() {}", Map.ofEntries(
+                Map.entry("type", "METHOD"),
+                Map.entry("className", "Clean"),
+                Map.entry("elementName", "clean"),
+                Map.entry(RetrievalConstants.METADATA_RRF_SCORE, 0.025),
+                Map.entry(RetrievalConstants.METADATA_TEXT_RRF_SCORE, 0.025),
+                Map.entry("dense_rank", 1),
+                Map.entry(RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_DENSE_ONLY),
+                Map.entry(RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_VECTOR))));
+
+        StructuralQueryPlan plan = StructuralQueryPlanner.plan("Who calls Foo.bar()?", QueryIntent.RELATIONSHIP);
+        List<Document> ranked = structured.rerankWithPlan(
+                List.of(tailWithGraphBonus, pureTextTop), plan, "bar", List.of("Foo", "bar"), 2);
+        assertEquals(List.of("pure-text", "tail-graph"), ranked.stream().map(Document::getId).toList(),
+                "Rebuilding S_hybrid must strip DENSE_AND_GRAPH provenance so partial-graph consensus never inflates text reference order");
+    }
+
+    private static Document docWithCallSite(
+            String id,
+            com.shravan.jcode_intelligence.model.calls.CallSiteEvidence.CallSiteCategory cat,
+            com.shravan.jcode_intelligence.model.calls.CallSiteEvidence.AnswerClassification ans,
+            boolean verified) {
+        Map<String, Object> meta = new LinkedHashMap<>();
+        meta.put("type", "METHOD");
+        meta.put("packageName", "com.acme." + id);
+        meta.put("className", "Cls_" + id);
+        meta.put("elementName", "call_" + id);
+        meta.put(RetrievalConstants.METADATA_DENSE_SCORE, 0.70);
+        var ev = new com.shravan.jcode_intelligence.model.calls.CallSiteEvidence(
+                cat, ans, "Foo.bar()", "Foo", "bar", "chunk-" + id, "Cls_" + id, "call_" + id, "A.java", 10, true, verified, "");
+        GraphEvidenceMerger.applyCallSiteEvidence(meta, List.of(ev));
+        return new Document(id, "void call() {}", meta);
     }
 }

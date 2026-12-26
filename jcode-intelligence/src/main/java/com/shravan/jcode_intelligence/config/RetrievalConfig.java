@@ -41,6 +41,15 @@ public class RetrievalConfig {
     public static final int BASELINE_GRAPH_MAX_FANOUT_PER_NODE = 16;
     public static final int BASELINE_GRAPH_MAX_VISITED_NODES = 200;
     public static final int BASELINE_GRAPH_MAX_CANDIDATES = 20;
+    public static final double BASELINE_STRUCTURED_RESERVED_GRAPH_SHARE = 0.25;
+    public static final double BASELINE_STRUCTURED_PROTECTED_BASELINE_SHARE = 0.50;
+    public static final int BASELINE_STRUCTURED_MAX_GRAPH_ONLY_SLOTS = 8;
+    public static final int BASELINE_STRUCTURED_VERIFIED_TIER_CEILING = 2;
+
+    public enum HeuristicRankingMode {
+        LEGACY,
+        STRUCTURED
+    }
 
     @Value("${astra.retrieval.strategy:HYBRID}")
     private RetrievalStrategy strategy = RetrievalStrategy.HYBRID;
@@ -103,6 +112,25 @@ public class RetrievalConfig {
     private boolean callSitesEnabled = true;
 
     private final ThreadLocal<Boolean> callSitesEnabledThreadOverride = new ThreadLocal<>();
+
+    @Value("${astra.retrieval.heuristic-ranking-mode:LEGACY}")
+    private HeuristicRankingMode heuristicRankingMode = HeuristicRankingMode.LEGACY;
+
+    private final ThreadLocal<HeuristicRankingMode> heuristicRankingModeThreadOverride = new ThreadLocal<>();
+
+    private final ThreadLocal<RetrievalStrategy> effectiveStrategyThreadOverride = new ThreadLocal<>();
+
+    @Value("${astra.retrieval.structured.reserved-graph-share:0.25}")
+    private double structuredReservedGraphShare = BASELINE_STRUCTURED_RESERVED_GRAPH_SHARE;
+
+    @Value("${astra.retrieval.structured.protected-baseline-share:0.50}")
+    private double structuredProtectedBaselineShare = BASELINE_STRUCTURED_PROTECTED_BASELINE_SHARE;
+
+    @Value("${astra.retrieval.structured.max-graph-only-slots:8}")
+    private int structuredMaxGraphOnlySlots = BASELINE_STRUCTURED_MAX_GRAPH_ONLY_SLOTS;
+
+    @Value("${astra.retrieval.structured.verified-tier-ceiling:2}")
+    private int structuredVerifiedTierCeiling = BASELINE_STRUCTURED_VERIFIED_TIER_CEILING;
 
     @Value("${astra.retrieval.graph.max-hops:2}")
     private int graphMaxHops = BASELINE_GRAPH_MAX_HOPS;
@@ -349,6 +377,31 @@ public class RetrievalConfig {
         if (executorCorePoolSize < 1) {
             throw new IllegalArgumentException("astra.retrieval.executor.core-pool-size must be >= 1, got: " + executorCorePoolSize);
         }
+        if (heuristicRankingMode == null) {
+            throw new IllegalArgumentException("astra.retrieval.heuristic-ranking-mode must not be null");
+        }
+        if (!Double.isFinite(structuredReservedGraphShare)
+                || structuredReservedGraphShare < 0.0 || structuredReservedGraphShare > 1.0) {
+            throw new IllegalArgumentException(
+                    "astra.retrieval.structured.reserved-graph-share must be in [0.0, 1.0], got: "
+                            + structuredReservedGraphShare);
+        }
+        if (!Double.isFinite(structuredProtectedBaselineShare)
+                || structuredProtectedBaselineShare < 0.0 || structuredProtectedBaselineShare > 1.0) {
+            throw new IllegalArgumentException(
+                    "astra.retrieval.structured.protected-baseline-share must be in [0.0, 1.0], got: "
+                            + structuredProtectedBaselineShare);
+        }
+        if (structuredMaxGraphOnlySlots < 0) {
+            throw new IllegalArgumentException(
+                    "astra.retrieval.structured.max-graph-only-slots must be >= 0, got: "
+                            + structuredMaxGraphOnlySlots);
+        }
+        if (structuredVerifiedTierCeiling < 1) {
+            throw new IllegalArgumentException(
+                    "astra.retrieval.structured.verified-tier-ceiling must be >= 1, got: "
+                            + structuredVerifiedTierCeiling);
+        }
     }
 
     public RetrievalStrategy getStrategy() {
@@ -584,6 +637,29 @@ public class RetrievalConfig {
         return defaultGraphWeightExplicit;
     }
 
+    public enum GraphActivation { OFF, SELECTIVE, ON }
+
+    public record GraphActivationDecision(GraphActivation activation, double weight) {}
+
+    public GraphActivationDecision resolveGraphActivation(
+            com.shravan.jcode_intelligence.model.StructuralQueryPlan plan, RetrievalStrategy strategy) {
+        if (plan == null || !isGraphEnabled() || strategy != RetrievalStrategy.HYBRID) {
+            return new GraphActivationDecision(GraphActivation.OFF, 0.0);
+        }
+        double weight = getGraphWeight(plan.intent());
+        if (weight > 0.0) {
+            return new GraphActivationDecision(GraphActivation.ON, weight);
+        }
+        if (weight == 0.0
+                && (plan.intent() == QueryIntent.CLASS || plan.intent() == QueryIntent.METHOD)
+                && !isDefaultGraphWeightExplicit()
+                && !explicitGraphIntentWeights.contains(plan.intent())
+                && plan.supportsSelectiveExpansion()) {
+            return new GraphActivationDecision(GraphActivation.SELECTIVE, SELECTIVE_CLASS_METHOD_GRAPH_WEIGHT);
+        }
+        return new GraphActivationDecision(GraphActivation.OFF, 0.0);
+    }
+
     public double getGraphWeight(QueryIntent intent) {
         if (intent != null && explicitGraphIntentWeights.contains(intent) && graphIntentWeights.containsKey(intent)) {
             return graphIntentWeights.get(intent);
@@ -702,5 +778,169 @@ public class RetrievalConfig {
 
     public void setGraphMaxCandidates(int graphMaxCandidates) {
         this.graphMaxCandidates = graphMaxCandidates;
+    }
+
+    public HeuristicRankingMode getHeuristicRankingMode() {
+        return resolveHeuristicRankingMode();
+    }
+
+    public HeuristicRankingMode resolveHeuristicRankingMode() {
+        HeuristicRankingMode override = heuristicRankingModeThreadOverride.get();
+        if (override != null) {
+            return override;
+        }
+        return heuristicRankingMode != null ? heuristicRankingMode : HeuristicRankingMode.LEGACY;
+    }
+
+    public void setHeuristicRankingMode(HeuristicRankingMode heuristicRankingMode) {
+        this.heuristicRankingMode = heuristicRankingMode != null
+                ? heuristicRankingMode
+                : HeuristicRankingMode.LEGACY;
+    }
+
+    public HeuristicRankingMode getHeuristicRankingModeOverride() {
+        return heuristicRankingModeThreadOverride.get();
+    }
+
+    public void setHeuristicRankingModeOverride(HeuristicRankingMode override) {
+        if (override == null) {
+            heuristicRankingModeThreadOverride.remove();
+        } else {
+            heuristicRankingModeThreadOverride.set(override);
+        }
+    }
+
+    public void clearHeuristicRankingModeOverride() {
+        heuristicRankingModeThreadOverride.remove();
+    }
+
+    public double getStructuredReservedGraphShare() {
+        return structuredReservedGraphShare;
+    }
+
+    public void setStructuredReservedGraphShare(double structuredReservedGraphShare) {
+        if (Double.isFinite(structuredReservedGraphShare)
+                && structuredReservedGraphShare >= 0.0 && structuredReservedGraphShare <= 1.0) {
+            this.structuredReservedGraphShare = structuredReservedGraphShare;
+        }
+    }
+
+    public double getStructuredProtectedBaselineShare() {
+        return structuredProtectedBaselineShare;
+    }
+
+    public void setStructuredProtectedBaselineShare(double structuredProtectedBaselineShare) {
+        if (Double.isFinite(structuredProtectedBaselineShare)
+                && structuredProtectedBaselineShare >= 0.0 && structuredProtectedBaselineShare <= 1.0) {
+            this.structuredProtectedBaselineShare = structuredProtectedBaselineShare;
+        }
+    }
+
+    public int getStructuredMaxGraphOnlySlots() {
+        return structuredMaxGraphOnlySlots;
+    }
+
+    public void setStructuredMaxGraphOnlySlots(int structuredMaxGraphOnlySlots) {
+        this.structuredMaxGraphOnlySlots = Math.max(0, structuredMaxGraphOnlySlots);
+    }
+
+    public int getStructuredVerifiedTierCeiling() {
+        return structuredVerifiedTierCeiling;
+    }
+
+    public void setStructuredVerifiedTierCeiling(int structuredVerifiedTierCeiling) {
+        this.structuredVerifiedTierCeiling = Math.max(1, structuredVerifiedTierCeiling);
+    }
+
+    /**
+     * Request-scoped immutable snapshot of the effective retrieval & ranking policy.
+     */
+    public record EffectiveRetrievalPolicy(
+            RetrievalStrategy strategy,
+            HeuristicRankingMode heuristicRankingMode,
+            GraphActivation graphActivation,
+            double effectiveGraphWeight,
+            boolean graphTraversalPermitted,
+            boolean callSitesPermitted,
+            boolean structuredAdjustmentsApplicable,
+            int candidateInputCapacity,
+            int requestedOutputDepth
+    ) {
+        public boolean usesStructuredCandidatePool() {
+            return structuredAdjustmentsApplicable;
+        }
+    }
+
+    public RetrievalStrategy resolveEffectiveStrategy(RetrievalStrategy explicit) {
+        if (explicit != null) {
+            return explicit;
+        }
+        RetrievalStrategy threadStrategy = effectiveStrategyThreadOverride.get();
+        if (threadStrategy != null) {
+            return threadStrategy;
+        }
+        return this.strategy != null ? this.strategy : RetrievalStrategy.HYBRID;
+    }
+
+    public RetrievalStrategy getEffectiveStrategyOverride() {
+        return effectiveStrategyThreadOverride.get();
+    }
+
+    public void setEffectiveStrategyOverride(RetrievalStrategy override) {
+        if (override == null) {
+            effectiveStrategyThreadOverride.remove();
+        } else {
+            effectiveStrategyThreadOverride.set(override);
+        }
+    }
+
+    public EffectiveRetrievalPolicy resolveEffectivePolicy(
+            com.shravan.jcode_intelligence.model.StructuralQueryPlan plan,
+            RetrievalStrategy strategyOverride,
+            int candidateInputCapacity,
+            int requestedOutputDepth) {
+        RetrievalStrategy effectiveStrategy = resolveEffectiveStrategy(strategyOverride);
+        HeuristicRankingMode effectiveMode = resolveHeuristicRankingMode();
+        GraphActivationDecision graphDecision = resolveGraphActivation(plan, effectiveStrategy);
+        boolean graphTraversalPermitted = graphDecision.activation() != GraphActivation.OFF
+                && graphDecision.weight() > 0.0;
+        boolean explicitCallSitesOverride = Boolean.TRUE.equals(callSitesEnabledThreadOverride.get());
+        boolean callSitesPermitted = isCallSitesEnabled() && (isGraphEnabled() || explicitCallSitesOverride);
+        boolean independentCallSiteOnlyOverride = !isGraphEnabled() && explicitCallSitesOverride && isCallSitesEnabled();
+        boolean structuredAdjustmentsApplicable = effectiveMode == HeuristicRankingMode.STRUCTURED
+                && ((effectiveStrategy == RetrievalStrategy.HYBRID && graphTraversalPermitted)
+                        || independentCallSiteOnlyOverride);
+        int effectiveInputCap = candidateInputCapacity > 0
+                ? candidateInputCapacity
+                : (requestedOutputDepth > 0 ? requestedOutputDepth : maxCandidateDepth);
+        int effectiveOutputDepth = requestedOutputDepth > 0 ? requestedOutputDepth : effectiveInputCap;
+        return new EffectiveRetrievalPolicy(
+                effectiveStrategy,
+                effectiveMode,
+                graphDecision.activation(),
+                graphDecision.weight(),
+                graphTraversalPermitted,
+                callSitesPermitted,
+                structuredAdjustmentsApplicable,
+                effectiveInputCap,
+                effectiveOutputDepth
+        );
+    }
+
+    public static EffectiveRetrievalPolicy resolveEffectivePolicy(
+            RetrievalConfig config,
+            com.shravan.jcode_intelligence.model.StructuralQueryPlan plan,
+            RetrievalStrategy strategyOverride,
+            int candidateInputCapacity,
+            int requestedOutputDepth) {
+        if (config != null) {
+            return config.resolveEffectivePolicy(plan, strategyOverride, candidateInputCapacity, requestedOutputDepth);
+        }
+        RetrievalStrategy effStrat = strategyOverride != null ? strategyOverride : RetrievalStrategy.HYBRID;
+        int effCap = candidateInputCapacity > 0 ? candidateInputCapacity : Math.max(1, requestedOutputDepth);
+        int effOut = requestedOutputDepth > 0 ? requestedOutputDepth : effCap;
+        return new EffectiveRetrievalPolicy(
+                effStrat, HeuristicRankingMode.LEGACY, GraphActivation.OFF, 0.0,
+                false, false, false, effCap, effOut);
     }
 }

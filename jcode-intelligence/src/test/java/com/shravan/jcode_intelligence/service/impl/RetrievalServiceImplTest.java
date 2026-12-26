@@ -5,6 +5,7 @@ import com.shravan.jcode_intelligence.config.RetrievalConfig;
 import com.shravan.jcode_intelligence.dto.request.ChatMode;
 import com.shravan.jcode_intelligence.model.QueryIntent;
 import com.shravan.jcode_intelligence.model.RetrievalStrategy;
+import com.shravan.jcode_intelligence.model.StructuralQueryPlan;
 import com.shravan.jcode_intelligence.service.*;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -39,6 +40,9 @@ class RetrievalServiceImplTest {
                 .thenAnswer(inv -> reranker.rerank(inv.getArgument(0), inv.getArgument(1), (String) inv.getArgument(2), inv.getArgument(4)));
         when(reranker.rerank(anyList(), anyString(), any(), any(), any(), anyInt()))
                 .thenAnswer(inv -> reranker.rerank(inv.getArgument(0), inv.getArgument(2), (String) inv.getArgument(3), inv.getArgument(5)));
+        when(reranker.rerank(anyList(), any(StructuralQueryPlan.class), any(), anyList(), anyInt()))
+                .thenAnswer(inv -> reranker.rerank(inv.getArgument(0),
+                        inv.<StructuralQueryPlan>getArgument(1).intent(), (String) inv.getArgument(2), inv.getArgument(4)));
         symbolExtractor = new SymbolExtractor();
         intentConfig = new IntentRetrievalConfig() {
             @Override public int getFinalTopK(QueryIntent intent) { return 5; }
@@ -324,5 +328,84 @@ class RetrievalServiceImplTest {
         assertEquals("unlink", capturedPrimary.get(), "Primary target symbol must be 'unlink'");
         assertTrue(capturedSymbols.containsAll(List.of("Node", "remove", "unlink")),
                 "All extracted symbols must be forwarded to custom strategy");
+    }
+
+    @Test
+    @DisplayName("Builds StructuralQueryPlan once at request entry and threads it to selector and heuristic reranker")
+    void testThreadsSinglePreparedPlanToSelectorAndReranker() {
+        StructuralQueryPlan prepared = StructuralQueryPlanner.plan(
+                "How do LexicalPreservingPrinter.setup and LexicalPreservingPrinter.print work?",
+                QueryIntent.WORKFLOW);
+        Document doc = new Document("d1", "void setup() {}", Map.of("type", "METHOD", "className", "LexicalPreservingPrinter", "elementName", "setup"));
+
+        when(strategySelector.preparePlan(anyString(), eq(QueryIntent.WORKFLOW), eq("repo-plan")))
+                .thenReturn(prepared);
+        when(strategySelector.retrieveWithOutcome(same(prepared), eq("repo-plan"), eq(RetrievalStrategy.HYBRID), anyInt()))
+                .thenReturn(new RetrievalStrategySelector.RetrievalOutcome(List.of(doc), null));
+
+        RetrievalService.RetrievalDiagnostics diag = retrievalService.retrieveWithDiagnostics(
+                "How do LexicalPreservingPrinter.setup and LexicalPreservingPrinter.print work?",
+                10, 5, "repo-plan", ChatMode.WORKFLOW, RetrievalStrategy.HYBRID, "heuristic");
+
+        assertNotNull(diag);
+        verify(strategySelector, times(1)).preparePlan(anyString(), eq(QueryIntent.WORKFLOW), eq("repo-plan"));
+        verify(strategySelector, times(1)).retrieveWithOutcome(same(prepared), eq("repo-plan"), eq(RetrievalStrategy.HYBRID), eq(10));
+        verify(reranker, times(1)).rerank(anyList(), same(prepared), any(), anyList(), eq(5));
+    }
+
+    @Test
+    @DisplayName("STRUCTURED mode preserves CrossEncoderReranker isolation while routing heuristic reranker cleanly")
+    void testStructuredModePreservesCrossEncoderIsolation() {
+        com.shravan.jcode_intelligence.service.reranking.CrossEncoderReranker ce =
+                mock(com.shravan.jcode_intelligence.service.reranking.CrossEncoderReranker.class);
+        when(ce.name()).thenReturn("cross-encoder");
+
+        retrievalConfig.setHeuristicRankingMode(RetrievalConfig.HeuristicRankingMode.STRUCTURED);
+        RetrievalServiceImpl serviceWithCe = new RetrievalServiceImpl(
+                intentClassifier, strategySelector, reranker, symbolExtractor, intentConfig, retrievalConfig, List.of(ce));
+
+        Document doc = new Document("d1", "void run() {}", Map.of("type", "METHOD", "className", "Runner", "elementName", "run"));
+        when(strategySelector.preparePlan(anyString(), any(), eq("repo-p3")))
+                .thenReturn(StructuralQueryPlanner.plan("Who calls Runner.run()?", QueryIntent.RELATIONSHIP));
+        when(strategySelector.retrieveWithOutcome(any(StructuralQueryPlan.class), eq("repo-p3"), eq(RetrievalStrategy.HYBRID), anyInt()))
+                .thenReturn(new RetrievalStrategySelector.RetrievalOutcome(List.of(doc), null));
+        when(ce.rerankWithReport(anyList(), anyString(), nullable(QueryIntent.class), any(), anyList(), anyInt()))
+                .thenReturn(new com.shravan.jcode_intelligence.service.reranking.CrossEncoderReranker.RerankOutcome(List.of(doc), null));
+
+        RetrievalService.RetrievalDiagnostics ceDiag = serviceWithCe.retrieveWithDiagnostics(
+                "Who calls Runner.run()?", 5, "repo-p3", ChatMode.AUTO, RetrievalStrategy.HYBRID, "cross-encoder");
+        assertNotNull(ceDiag);
+        verify(ce, times(1)).rerankWithReport(anyList(), anyString(), nullable(QueryIntent.class), any(), anyList(), eq(5));
+        verify(reranker, never()).rerank(anyList(), any(StructuralQueryPlan.class), any(), anyList(), anyInt());
+    }
+
+    @Test
+    @DisplayName("RetrievalServiceImpl propagates strategy override safely so DENSE/SPARSE STRUCTURED matches LEGACY without mutating shared config")
+    void testDenseAndSparseStructuredFallbackPreservesStrategyIsolation() {
+        IntentRetrievalConfig realIntentCfg = new IntentRetrievalConfig();
+        RetrievalConfig cfg = new RetrievalConfig();
+        cfg.setGraphEnabled(true);
+        cfg.setHeuristicRankingMode(RetrievalConfig.HeuristicRankingMode.STRUCTURED);
+
+        RetrievalReranker realReranker = new RetrievalReranker(realIntentCfg, cfg);
+        RetrievalServiceImpl realSvc = new RetrievalServiceImpl(
+                intentClassifier, strategySelector, realReranker, symbolExtractor, realIntentCfg, cfg, List.of(realReranker));
+
+        List<Document> raw = List.of(
+                new Document("d1", "void a() {}", Map.of("type", "METHOD", "className", "Svc", "elementName", "a",
+                        RetrievalConstants.METADATA_DENSE_SCORE, 0.90)),
+                new Document("d2", "void b() {}", Map.of("type", "METHOD", "className", "Other", "elementName", "b",
+                        RetrievalConstants.METADATA_DENSE_SCORE, 0.85)));
+        StructuralQueryPlan plan = StructuralQueryPlanner.plan("Who calls Svc.a()?", QueryIntent.RELATIONSHIP);
+        when(intentClassifier.classify("Who calls Svc.a()?")).thenReturn(QueryIntent.RELATIONSHIP);
+        when(strategySelector.preparePlan(anyString(), eq(QueryIntent.RELATIONSHIP), eq("repo-strat")))
+                .thenReturn(plan);
+        when(strategySelector.retrieveWithOutcome(same(plan), eq("repo-strat"), eq(RetrievalStrategy.DENSE), eq(10)))
+                .thenReturn(new RetrievalStrategySelector.RetrievalOutcome(raw, null));
+
+        RetrievalService.RetrievalDiagnostics denseDiag = realSvc.retrieveWithDiagnostics(
+                "Who calls Svc.a()?", 10, 5, "repo-strat", ChatMode.AUTO, RetrievalStrategy.DENSE, "heuristic");
+        assertEquals(List.of("d1", "d2"), denseDiag.documents().stream().map(Document::getId).toList());
+        assertNull(cfg.getEffectiveStrategyOverride(), "Strategy override ThreadLocal must clear after retrieveWithDiagnostics");
     }
 }

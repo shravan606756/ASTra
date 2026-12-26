@@ -153,13 +153,15 @@ public class ReciprocalRankFusion {
                 Document doc = denseDocs.get(i);
                 int rank = i + 1;
                 String id = getDocumentKey(doc);
-                FusionCandidate cand = candidateMap.computeIfAbsent(id, kId -> new FusionCandidate(id));
+                FusionCandidate cand = findCandidate(candidateMap, id, doc);
                 if (cand.denseRank == 0) {
                     double contribution = denseWeight * (1.0 / (k + rank));
                     cand.score += contribution;
                     cand.textScore += contribution;
                     cand.denseDocument = doc;
                     cand.denseRank = rank;
+                } else {
+                    cand.denseDocument = mergeAliasEvidence(cand.denseDocument, doc);
                 }
             }
         }
@@ -169,13 +171,15 @@ public class ReciprocalRankFusion {
                 Document doc = sparseDocs.get(i);
                 int rank = i + 1;
                 String id = getDocumentKey(doc);
-                FusionCandidate cand = candidateMap.computeIfAbsent(id, kId -> new FusionCandidate(id));
+                FusionCandidate cand = findCandidate(candidateMap, id, doc);
                 if (cand.sparseRank == 0) {
                     double contribution = sparseWeight * (1.0 / (k + rank));
                     cand.score += contribution;
                     cand.textScore += contribution;
                     cand.sparseDocument = doc;
                     cand.sparseRank = rank;
+                } else {
+                    cand.sparseDocument = mergeAliasEvidence(cand.sparseDocument, doc);
                 }
             }
         }
@@ -184,11 +188,13 @@ public class ReciprocalRankFusion {
             Document doc = graphDocs.get(i);
             int rank = i + 1;
             String id = getDocumentKey(doc);
-            FusionCandidate cand = candidateMap.computeIfAbsent(id, kId -> new FusionCandidate(id));
+            FusionCandidate cand = findCandidate(candidateMap, id, doc);
             if (cand.graphRank == 0) {
                 cand.score += graphWeight * (1.0 / (k + rank));
                 cand.graphDocument = doc;
                 cand.graphRank = rank;
+            } else {
+                cand.graphDocument = mergeAliasEvidence(cand.graphDocument, doc);
             }
         }
 
@@ -256,20 +262,21 @@ public class ReciprocalRankFusion {
                     metadata.put("sparse_score", ss);
                 }
             }
+            if (cand.denseDocument != null && cand.denseDocument != canonical) {
+                com.shravan.jcode_intelligence.service.GraphEvidenceMerger.mergeEvidence(
+                        metadata, cand.denseDocument.getMetadata());
+            }
+            if (cand.sparseDocument != null && cand.sparseDocument != canonical) {
+                com.shravan.jcode_intelligence.service.GraphEvidenceMerger.mergeEvidence(
+                        metadata, cand.sparseDocument.getMetadata());
+            }
             if (cand.graphDocument != null) {
+                com.shravan.jcode_intelligence.service.GraphEvidenceMerger.mergeEvidence(
+                        metadata, cand.graphDocument.getMetadata());
                 Double gs = extractCandidateGraphScore(cand.graphDocument);
                 if (gs != null) {
-                    metadata.put(RetrievalConstants.METADATA_GRAPH_SCORE, gs);
-                    metadata.put("graph_score", gs);
-                }
-                Map<String, Object> gMeta = cand.graphDocument.getMetadata();
-                if (gMeta != null) {
-                    if (gMeta.containsKey(RetrievalConstants.METADATA_GRAPH_HOP)) {
-                        metadata.putIfAbsent(RetrievalConstants.METADATA_GRAPH_HOP, gMeta.get(RetrievalConstants.METADATA_GRAPH_HOP));
-                    }
-                    if (gMeta.containsKey(RetrievalConstants.METADATA_GRAPH_TRIPLETS)) {
-                        metadata.putIfAbsent(RetrievalConstants.METADATA_GRAPH_TRIPLETS, gMeta.get(RetrievalConstants.METADATA_GRAPH_TRIPLETS));
-                    }
+                    metadata.putIfAbsent(RetrievalConstants.METADATA_GRAPH_SCORE, gs);
+                    metadata.putIfAbsent("graph_score", gs);
                 }
             }
 
@@ -336,10 +343,12 @@ public class ReciprocalRankFusion {
                 String id = getDocumentKey(doc);
                 double contribution = denseWeight * (1.0 / (k + rank));
 
-                FusionCandidate cand = candidateMap.computeIfAbsent(id, kId -> new FusionCandidate(id));
-                cand.score += contribution;
-                cand.denseDocument = doc; // Canonical dense representation
-                cand.denseRank = rank;
+                FusionCandidate cand = findCandidate(candidateMap, id, doc);
+                if (cand.denseRank == 0 || cand.denseDocument.getId().equals(doc.getId())) {
+                    cand.score += contribution;
+                    cand.denseRank = rank;
+                }
+                cand.denseDocument = cand.denseDocument == null ? doc : mergeAliasEvidence(cand.denseDocument, doc);
             }
         }
 
@@ -351,12 +360,12 @@ public class ReciprocalRankFusion {
                 String id = getDocumentKey(doc);
                 double contribution = sparseWeight * (1.0 / (k + rank));
 
-                FusionCandidate cand = candidateMap.computeIfAbsent(id, kId -> new FusionCandidate(id));
-                cand.score += contribution;
-                cand.sparseRank = rank;
-                if (cand.sparseDocument == null) {
-                    cand.sparseDocument = doc;
+                FusionCandidate cand = findCandidate(candidateMap, id, doc);
+                if (cand.sparseRank == 0 || cand.sparseDocument.getId().equals(doc.getId())) {
+                    cand.score += contribution;
+                    cand.sparseRank = rank;
                 }
+                cand.sparseDocument = cand.sparseDocument == null ? doc : mergeAliasEvidence(cand.sparseDocument, doc);
             }
         }
 
@@ -427,6 +436,10 @@ public class ReciprocalRankFusion {
                 }
             }
 
+            if (cand.sparseDocument != null && cand.sparseDocument != canonical
+                    && com.shravan.jcode_intelligence.service.GraphEvidenceMerger.sameLogicalEntity(canonical, cand.sparseDocument)) {
+                com.shravan.jcode_intelligence.service.GraphEvidenceMerger.mergeEvidence(metadata, cand.sparseDocument.getMetadata());
+            }
             Set<String> routes = new LinkedHashSet<>();
             Object existingRoutes = metadata.get(RetrievalConstants.METADATA_RETRIEVAL_ROUTES);
             if (existingRoutes instanceof Collection<?> coll) {
@@ -544,9 +557,37 @@ public class ReciprocalRankFusion {
      * Extracts a stable document key for fusion grouping.
      * Uses explicit document ID if present, falls back to chunkId or content-based key.
      */
+    private static FusionCandidate findCandidate(Map<String, FusionCandidate> candidates, String key, Document doc) {
+        String candidateKey = key;
+        int suffix = 0;
+        while (candidates.containsKey(candidateKey)) {
+            FusionCandidate existing = candidates.get(candidateKey);
+            boolean compatible = java.util.stream.Stream.of(existing.denseDocument, existing.sparseDocument, existing.graphDocument)
+                    .filter(Objects::nonNull)
+                    .allMatch(member -> com.shravan.jcode_intelligence.service.GraphEvidenceMerger.sameLogicalEntity(member, doc));
+            if (compatible) return existing;
+            candidateKey = key + "|" + (++suffix);
+        }
+        FusionCandidate created = new FusionCandidate(candidateKey);
+        candidates.put(candidateKey, created);
+        return created;
+    }
+
+    private static Document mergeAliasEvidence(Document first, Document second) {
+        Map<String, Object> meta = new LinkedHashMap<>(first.getMetadata());
+        com.shravan.jcode_intelligence.service.GraphEvidenceMerger.mergeEvidence(meta, second.getMetadata());
+        for (String field : List.of("repositoryId", "generationId", "chunkId", "filePath", "startLine",
+                "endLine", "type", "identityKey", "signature", "className", "elementName", "fragmentIndex")) {
+            if (Objects.toString(meta.get(field), "").isBlank() && second.getMetadata().containsKey(field)) {
+                meta.put(field, second.getMetadata().get(field));
+            }
+        }
+        return first.mutate().metadata(meta).build();
+    }
+
     private String getDocumentKey(Document doc) {
         if (doc.getId() != null && !doc.getId().isBlank()) {
-            return doc.getId().trim();
+            return com.shravan.jcode_intelligence.service.GraphEvidenceMerger.fusionIdentity(doc);
         }
         Map<String, Object> meta = doc.getMetadata();
         if (meta != null) {

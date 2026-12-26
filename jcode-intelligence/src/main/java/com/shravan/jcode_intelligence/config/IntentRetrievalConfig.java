@@ -40,6 +40,34 @@ public class IntentRetrievalConfig {
     @Value("${astra.retrieval.rerank.neutral-retrieval-score:0.5}")
     private double neutralRetrievalScore = 0.5;
 
+    public static final double BASELINE_W_STRUCTURAL_RELATION = 0.14;
+    public static final double BASELINE_W_STRUCTURAL_PATH = 0.12;
+    public static final double BASELINE_W_STRUCTURAL_SEED_SUPPORT = 0.08;
+    public static final double BASELINE_W_STRUCTURAL_ROLE = 0.08;
+    public static final double BASELINE_W_STRUCTURAL_CALL_SITE = 0.10;
+    public static final double BASELINE_W_STRUCTURAL_REDUNDANCY = 0.08;
+
+    @Value("${astra.retrieval.rerank.w-structural-relation:0.14}")
+    private double wStructuralRelation = BASELINE_W_STRUCTURAL_RELATION;
+
+    @Value("${astra.retrieval.rerank.w-structural-path:0.12}")
+    private double wStructuralPath = BASELINE_W_STRUCTURAL_PATH;
+
+    @Value("${astra.retrieval.rerank.w-structural-seed-support:0.08}")
+    private double wStructuralSeedSupport = BASELINE_W_STRUCTURAL_SEED_SUPPORT;
+
+    @Value("${astra.retrieval.rerank.w-structural-role:0.08}")
+    private double wStructuralRole = BASELINE_W_STRUCTURAL_ROLE;
+
+    /** Compatibility property retained for existing deployments. Structured scoring now
+     * uses call sites as alternative witnesses in relation/confidence/role. */
+    @Deprecated
+    @Value("${astra.retrieval.rerank.w-structural-call-site:0.10}")
+    private double wStructuralCallSite = BASELINE_W_STRUCTURAL_CALL_SITE;
+
+    @Value("${astra.retrieval.rerank.w-structural-redundancy:0.08}")
+    private double wStructuralRedundancy = BASELINE_W_STRUCTURAL_REDUNDANCY;
+
     // ── Adaptive Top-K per Intent ─────────────────────────────
 
     @Value("${astra.retrieval.topk.method:5}")
@@ -459,6 +487,84 @@ public class IntentRetrievalConfig {
     public void setStrongGraphMinScore(double strongGraphMinScore) {
         if (Double.isFinite(strongGraphMinScore) && strongGraphMinScore >= 0.0) {
             this.strongGraphMinScore = strongGraphMinScore;
+        }
+    }
+
+    @jakarta.annotation.PostConstruct
+    public void validateStructuralWeights() {
+        validateNonNegativeFinite("astra.retrieval.rerank.w-structural-relation", wStructuralRelation);
+        validateNonNegativeFinite("astra.retrieval.rerank.w-structural-path", wStructuralPath);
+        validateNonNegativeFinite("astra.retrieval.rerank.w-structural-seed-support", wStructuralSeedSupport);
+        validateNonNegativeFinite("astra.retrieval.rerank.w-structural-role", wStructuralRole);
+        validateNonNegativeFinite("astra.retrieval.rerank.w-structural-call-site", wStructuralCallSite);
+        validateNonNegativeFinite("astra.retrieval.rerank.w-structural-redundancy", wStructuralRedundancy);
+    }
+
+    private static void validateNonNegativeFinite(String property, double value) {
+        if (!Double.isFinite(value) || value < 0.0) {
+            throw new IllegalArgumentException(property + " must be finite and non-negative, got: " + value);
+        }
+    }
+
+    public double getWStructuralRelation() {
+        return wStructuralRelation;
+    }
+
+    public void setWStructuralRelation(double wStructuralRelation) {
+        if (Double.isFinite(wStructuralRelation) && wStructuralRelation >= 0.0) {
+            this.wStructuralRelation = wStructuralRelation;
+        }
+    }
+
+    public double getWStructuralPath() {
+        return wStructuralPath;
+    }
+
+    public void setWStructuralPath(double wStructuralPath) {
+        if (Double.isFinite(wStructuralPath) && wStructuralPath >= 0.0) {
+            this.wStructuralPath = wStructuralPath;
+        }
+    }
+
+    public double getWStructuralSeedSupport() {
+        return wStructuralSeedSupport;
+    }
+
+    public void setWStructuralSeedSupport(double wStructuralSeedSupport) {
+        if (Double.isFinite(wStructuralSeedSupport) && wStructuralSeedSupport >= 0.0) {
+            this.wStructuralSeedSupport = wStructuralSeedSupport;
+        }
+    }
+
+    public double getWStructuralRole() {
+        return wStructuralRole;
+    }
+
+    public void setWStructuralRole(double wStructuralRole) {
+        if (Double.isFinite(wStructuralRole) && wStructuralRole >= 0.0) {
+            this.wStructuralRole = wStructuralRole;
+        }
+    }
+
+    @Deprecated
+    public double getWStructuralCallSite() {
+        return wStructuralCallSite;
+    }
+
+    @Deprecated
+    public void setWStructuralCallSite(double wStructuralCallSite) {
+        if (Double.isFinite(wStructuralCallSite) && wStructuralCallSite >= 0.0) {
+            this.wStructuralCallSite = wStructuralCallSite;
+        }
+    }
+
+    public double getWStructuralRedundancy() {
+        return wStructuralRedundancy;
+    }
+
+    public void setWStructuralRedundancy(double wStructuralRedundancy) {
+        if (Double.isFinite(wStructuralRedundancy) && wStructuralRedundancy >= 0.0) {
+            this.wStructuralRedundancy = wStructuralRedundancy;
         }
     }
 

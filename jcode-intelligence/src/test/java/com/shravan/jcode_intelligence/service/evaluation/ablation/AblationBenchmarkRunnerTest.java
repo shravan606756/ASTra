@@ -933,6 +933,31 @@ class AblationBenchmarkRunnerTest {
                 AblationArm.A9.computePolicyChecksum(rc2, ic, retOnlyCfg),
                 "Policy checksum must include per-intent weights");
 
+        // 2b. Policy checksum must distinguish LEGACY vs STRUCTURED and active STRUCTURED pool/rerank parameters
+        RetrievalConfig legacyModeCfg = new RetrievalConfig();
+        legacyModeCfg.setHeuristicRankingMode(RetrievalConfig.HeuristicRankingMode.LEGACY);
+        RetrievalConfig structuredModeCfg = new RetrievalConfig();
+        structuredModeCfg.setHeuristicRankingMode(RetrievalConfig.HeuristicRankingMode.STRUCTURED);
+        assertNotEquals(
+                AblationArm.A9.computePolicyChecksum(legacyModeCfg, ic, retOnlyCfg),
+                AblationArm.A9.computePolicyChecksum(structuredModeCfg, ic, retOnlyCfg),
+                "Policy checksum must include heuristicRankingMode");
+
+        RetrievalConfig structuredSlotModified = new RetrievalConfig();
+        structuredSlotModified.setHeuristicRankingMode(RetrievalConfig.HeuristicRankingMode.STRUCTURED);
+        structuredSlotModified.setStructuredMaxGraphOnlySlots(3);
+        assertNotEquals(
+                AblationArm.A9.computePolicyChecksum(structuredModeCfg, ic, retOnlyCfg),
+                AblationArm.A9.computePolicyChecksum(structuredSlotModified, ic, retOnlyCfg),
+                "Policy checksum must include active STRUCTURED pool settings");
+
+        IntentRetrievalConfig icStructModified = new IntentRetrievalConfig();
+        icStructModified.setWStructuralRelation(99.0);
+        assertNotEquals(
+                AblationArm.A9.computePolicyChecksum(structuredModeCfg, ic, retOnlyCfg),
+                AblationArm.A9.computePolicyChecksum(structuredModeCfg, icStructModified, retOnlyCfg),
+                "Policy checksum must include active STRUCTURED rerank weights");
+
         // 3. Alternating/rotated execution order across samples preserves A2..A10 report order + unavailable Tier 3 status when 0 Tier 3 edges
         com.shravan.jcode_intelligence.graph.CodeGraphStore mockStore =
                 org.mockito.Mockito.mock(com.shravan.jcode_intelligence.graph.CodeGraphStore.class);

@@ -1677,6 +1677,45 @@ class CodeGraphResolutionAndFallbackTest {
         verify(stagingJdbc).update(contains("DELETE FROM code_graph_generations"));
     }
 
+    @Test
+    @DisplayName("Pass 2: expandConnectedNodesWithFrontier enforces pre/post sparse coherence and discards hits on mid-retrieval swap")
+    void testFrontierCoherenceInvalidationMidRetrievalDiscardsHits() {
+        String repo = "frontier-coherence-repo";
+        LuceneGenerationStore lucene = mock(LuceneGenerationStore.class);
+        when(lucene.hasCurrentPointerFile(repo)).thenReturn(true);
+        when(lucene.isGenerationReady(repo)).thenReturn(true);
+        // Sparse flips from g1 before traversal to g2 after traversal
+        when(lucene.getCurrentGeneration(repo))
+                .thenReturn(Optional.of("g1"))
+                .thenReturn(Optional.of("g2"));
+
+        CodeGraphStore store = mock(CodeGraphStore.class);
+        when(store.assessCoherence(repo, "g1"))
+                .thenReturn(GraphCoherenceResult.coherent("graph-g1", "g1"));
+        when(store.traverseGeneration(eq(repo), eq("graph-g1"), anyCollection(), anyCollection(), any(), eq(true)))
+                .thenReturn(List.of(new GraphTraversalHit("h1", 0.9, 1, null, List.of("A -[CALLS]-> B"),
+                        List.of(), 0.9, 1, "graph-g1")));
+
+        CodeGraphService svc = new CodeGraphService(new CodeGraphExtractor(), store, lucene);
+        var plan = com.shravan.jcode_intelligence.service.StructuralQueryPlanner.plan(
+                "Who calls Svc.run()?", com.shravan.jcode_intelligence.model.QueryIntent.RELATIONSHIP);
+        List<WeightedGraphSeed> seeds = List.of(new WeightedGraphSeed("s1", 0.95));
+
+        CodeGraphService.GraphRetrievalOutcome outcome = svc.expandConnectedNodesWithFrontier(
+                repo, plan, seeds, new GraphTraversalOptions(3, 0.85, 0.25, 2, 16, 50, 10));
+        assertFalse(outcome.isUsable(), "Sparse generation swap mid-traversal must fail coherence");
+        assertEquals("GENERATION_MISMATCH", outcome.coherence().status());
+        assertTrue(outcome.hits().isEmpty(), "Failed coherence must discard all traversal hits");
+        assertTrue(outcome.neighborNodeIds().isEmpty());
+
+        // Verify 2-hop cap is enforced on plan-driven traversal options even when caller passed maxHops=3
+        org.mockito.ArgumentCaptor<GraphTraversalOptions> optsCaptor =
+                org.mockito.ArgumentCaptor.forClass(GraphTraversalOptions.class);
+        verify(store).traverseGeneration(eq(repo), eq("graph-g1"), anyCollection(), anyCollection(), optsCaptor.capture(), eq(true));
+        assertEquals(2, optsCaptor.getValue().maxHops(), "Plan-driven traversal must cap depth at 2 hops");
+        assertEquals(EdgeTraversalProfile.TraversalRelationPolicy.CALLERS_INCOMING, optsCaptor.getValue().relationPolicy());
+    }
+
     private static java.sql.ResultSet mockGenerationResultSet(GraphGenerationRecord rec) throws java.sql.SQLException {
         java.sql.ResultSet rs = mock(java.sql.ResultSet.class);
         when(rs.getString("repository_id")).thenReturn(rec.repositoryId());

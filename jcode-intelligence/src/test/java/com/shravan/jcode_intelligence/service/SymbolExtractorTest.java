@@ -287,4 +287,31 @@ class SymbolExtractorTest {
         assertTrue(methodRef.methodSymbols().contains("execute"));
         assertEquals(Optional.of("execute"), methodRef.primarySymbol());
     }
+
+    @Test
+    @DisplayName("extractTargets couples multi-owner members, signatures, constructors, and same-name targets")
+    void testExtractTargetsPreservesOwnerCouplingAndSignatures() {
+        var multi = extractor.extractTargets(
+                "Compare OwnerA.parse(String) with OwnerB.parse(int) and BackupStrategy::new");
+        assertTrue(multi.stream().anyMatch(t -> "OwnerA".equals(t.owner())
+                && "parse".equals(t.member()) && List.of("String").equals(t.erasedSignature())));
+        assertTrue(multi.stream().anyMatch(t -> "OwnerB".equals(t.owner())
+                && "parse".equals(t.member()) && List.of("int").equals(t.erasedSignature())));
+        assertTrue(multi.stream().anyMatch(t -> "BackupStrategy".equals(t.owner())
+                && "<init>".equals(t.member())
+                && t.kind() == com.shravan.jcode_intelligence.model.QualifiedTarget.EntityKind.CONSTRUCTOR));
+
+        var standaloneSig = extractor.extractTargets("Who calls parse(String)?");
+        assertEquals(1, standaloneSig.size());
+        assertNull(standaloneSig.get(0).owner());
+        assertEquals("parse", standaloneSig.get(0).member());
+        assertEquals(List.of("String"), standaloneSig.get(0).erasedSignature());
+
+        var mixedOverloads = extractor.extractTargets("Compare OwnerA.parse(String) with parse(int)");
+        assertTrue(mixedOverloads.stream().anyMatch(t -> "OwnerA".equals(t.owner())
+                && "parse".equals(t.member()) && List.of("String").equals(t.erasedSignature())));
+        assertTrue(mixedOverloads.stream().anyMatch(t -> t.owner() == null
+                && "parse".equals(t.member()) && List.of("int").equals(t.erasedSignature())),
+                "Distinct unqualified overload parse(int) must be preserved alongside OwnerA.parse(String): " + mixedOverloads);
+    }
 }

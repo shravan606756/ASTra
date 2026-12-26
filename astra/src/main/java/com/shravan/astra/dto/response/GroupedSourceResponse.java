@@ -12,6 +12,10 @@ public class GroupedSourceResponse {
     private String filePath;
     private String repositoryId;
     private String className;
+    private String sourceType;
+    private String packageName;
+    private List<String> symbols = new ArrayList<>();
+    private Integer citationIndex;
     private List<String> lineRanges = new ArrayList<>();
     private List<ChunkResponse> chunks = new ArrayList<>();
 
@@ -122,6 +126,51 @@ public class GroupedSourceResponse {
      */
     public void setLineRanges(List<String> lineRanges) {
         this.lineRanges = lineRanges;
+    }
+
+    /**
+     * Returns the source classification ({@code "FILE"} or {@code "PACKAGE"}).
+     */
+    public String getSourceType() {
+        return sourceType;
+    }
+
+    public void setSourceType(String sourceType) {
+        this.sourceType = sourceType;
+    }
+
+    /**
+     * Returns the Java package name associated with this source entry, if available.
+     */
+    public String getPackageName() {
+        return packageName;
+    }
+
+    public void setPackageName(String packageName) {
+        this.packageName = packageName;
+    }
+
+    /**
+     * Returns distinct symbol names (class or member names) contributed by grouped chunks.
+     */
+    public List<String> getSymbols() {
+        return symbols;
+    }
+
+    public void setSymbols(List<String> symbols) {
+        this.symbols = (symbols != null) ? symbols : new ArrayList<>();
+    }
+
+    /**
+     * Returns the 1-based inline citation index when verified as cited in the live answer,
+     * or {@code null} if this supplied source was not cited.
+     */
+    public Integer getCitationIndex() {
+        return citationIndex;
+    }
+
+    public void setCitationIndex(Integer citationIndex) {
+        this.citationIndex = citationIndex;
     }
 
     /**

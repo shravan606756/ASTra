@@ -168,18 +168,64 @@ class ResponseFormatterTest {
 
         // OrderService group
         GroupedSourceResponse orderGroup = grouped.get(0);
+        assertEquals("FILE", orderGroup.getSourceType());
         assertEquals("src/OrderService.java", orderGroup.getFilePath());
         assertEquals("OrderService", orderGroup.getClassName());
+        assertEquals("com.example", orderGroup.getPackageName());
         assertEquals("repo-1", orderGroup.getRepositoryId());
         assertEquals(2, orderGroup.getChunks().size());
         assertEquals(List.of("10-25", "30-45"), orderGroup.getLineRanges());
+        assertEquals(List.of("createOrder", "cancelOrder"), orderGroup.getSymbols());
+        assertNull(orderGroup.getCitationIndex());
 
         // PaymentService group
         GroupedSourceResponse paymentGroup = grouped.get(1);
+        assertEquals("FILE", paymentGroup.getSourceType());
         assertEquals("src/PaymentService.java", paymentGroup.getFilePath());
         assertEquals("PaymentService", paymentGroup.getClassName());
         assertEquals(1, paymentGroup.getChunks().size());
         assertEquals(List.of("1-50"), paymentGroup.getLineRanges());
+        assertEquals(List.of("PaymentService"), paymentGroup.getSymbols());
+    }
+
+    @Test
+    @DisplayName("groupSourcesByFile keeps distinct PACKAGE chunks separate by packageName with empty lineRanges")
+    void testGroupSourcesByFile_keepsDistinctPackagesSeparate() {
+        ChunkResponse p1 = new ChunkResponse("PACKAGE", "repo-1", "com.example.api", "",
+                "com.example.api", "", "", 1, 1, "pkg1");
+        ChunkResponse p2 = new ChunkResponse("PACKAGE", "repo-1", "com.example.service", "",
+                "com.example.service", "", "", 1, 1, "pkg2");
+        ChunkResponse p3 = new ChunkResponse("PACKAGE", "repo-1", "com.example.storage", "",
+                "com.example.storage", "", "", 1, 1, "pkg3");
+
+        List<GroupedSourceResponse> grouped = formatter.groupSourcesByFile(List.of(p1, p2, p3));
+
+        assertEquals(3, grouped.size(), "Each distinct package must stay a separate entry");
+        assertEquals("PACKAGE", grouped.get(0).getSourceType());
+        assertEquals("com.example.api", grouped.get(0).getPackageName());
+        assertTrue(grouped.get(0).getLineRanges().isEmpty(), "Synthetic PACKAGE summaries must not emit lineRanges 1-1");
+        assertTrue(grouped.get(0).getSymbols().isEmpty());
+
+        assertEquals("com.example.service", grouped.get(1).getPackageName());
+        assertTrue(grouped.get(1).getLineRanges().isEmpty());
+
+        assertEquals("com.example.storage", grouped.get(2).getPackageName());
+        assertTrue(grouped.get(2).getLineRanges().isEmpty());
+    }
+
+    @Test
+    @DisplayName("groupSourcesByFile deduplicates symbols across multiple chunks in the same file")
+    void testGroupSourcesByFile_deduplicatesSymbols() {
+        ChunkResponse c1 = new ChunkResponse("METHOD", "repo-1", "com.example", "OrderService",
+                "createOrder", "createOrder()", "src/OrderService.java", 10, 25, "part1");
+        ChunkResponse c2 = new ChunkResponse("METHOD", "repo-1", "com.example", "OrderService",
+                "createOrder", "createOrder()", "src/OrderService.java", 26, 40, "part2");
+
+        List<GroupedSourceResponse> grouped = formatter.groupSourcesByFile(List.of(c1, c2));
+
+        assertEquals(1, grouped.size());
+        assertEquals(List.of("createOrder"), grouped.get(0).getSymbols());
+        assertEquals(List.of("10-25", "26-40"), grouped.get(0).getLineRanges());
     }
 
     @Test

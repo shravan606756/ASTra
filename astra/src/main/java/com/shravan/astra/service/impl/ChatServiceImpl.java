@@ -7,6 +7,7 @@ import com.shravan.astra.dto.response.ChatResponse;
 import com.shravan.astra.dto.response.ChunkResponse;
 import com.shravan.astra.dto.response.GroupedSourceResponse;
 import com.shravan.astra.llm.LLMClient;
+import com.shravan.astra.llm.LiveCitationResolver;
 import com.shravan.astra.llm.PromptBuilder;
 import com.shravan.astra.llm.PromptContextResult;
 import com.shravan.astra.llm.ResponseFormatter;
@@ -17,6 +18,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.ai.document.Document;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 import java.util.List;
@@ -37,13 +39,26 @@ public class ChatServiceImpl implements ChatService {
     private final ResponseFormatter responseFormatter;
     private final IntentRetrievalConfig config;
     private final CallsService callsService;
+    private final LiveCitationResolver liveCitationResolver;
+
+    @Value("${astra.chat.citations.enabled:true}")
+    private boolean citationsEnabled = true;
 
     public ChatServiceImpl(RetrievalServiceImpl retrievalService,
                            PromptBuilder promptBuilder,
                            LLMClient llmClient,
                            ResponseFormatter responseFormatter,
                            IntentRetrievalConfig config) {
-        this(retrievalService, promptBuilder, llmClient, responseFormatter, config, null);
+        this(retrievalService, promptBuilder, llmClient, responseFormatter, config, null, new LiveCitationResolver());
+    }
+
+    public ChatServiceImpl(RetrievalServiceImpl retrievalService,
+                           PromptBuilder promptBuilder,
+                           LLMClient llmClient,
+                           ResponseFormatter responseFormatter,
+                           IntentRetrievalConfig config,
+                           CallsService callsService) {
+        this(retrievalService, promptBuilder, llmClient, responseFormatter, config, callsService, new LiveCitationResolver());
     }
 
     @Autowired
@@ -52,13 +67,23 @@ public class ChatServiceImpl implements ChatService {
                            LLMClient llmClient,
                            ResponseFormatter responseFormatter,
                            IntentRetrievalConfig config,
-                           @Autowired(required = false) CallsService callsService) {
+                           @Autowired(required = false) CallsService callsService,
+                           @Autowired(required = false) LiveCitationResolver liveCitationResolver) {
         this.retrievalService = retrievalService;
         this.promptBuilder = promptBuilder;
         this.llmClient = llmClient;
         this.responseFormatter = responseFormatter;
         this.config = config;
         this.callsService = callsService;
+        this.liveCitationResolver = liveCitationResolver != null ? liveCitationResolver : new LiveCitationResolver();
+    }
+
+    public boolean isCitationsEnabled() {
+        return citationsEnabled;
+    }
+
+    public void setCitationsEnabled(boolean citationsEnabled) {
+        this.citationsEnabled = citationsEnabled;
     }
 
     /**
@@ -99,7 +124,7 @@ public class ChatServiceImpl implements ChatService {
 
         // Step 3: Build intent-aware prompt with budgeted context tracking
         PromptContextResult promptResult = promptBuilder.buildPromptContext(
-                request.getQuery(), documents, request.getRepositoryId(), intent);
+                request.getQuery(), documents, request.getRepositoryId(), intent, request.getMode(), citationsEnabled);
 
         // Step 4: Generate LLM answer
         String answer = llmClient.generateAnswer(promptResult.promptText());
@@ -107,6 +132,13 @@ public class ChatServiceImpl implements ChatService {
         // Step 5: Format sources using ONLY documents actually supplied within budget
         List<ChunkResponse> sources = responseFormatter.formatChunks(promptResult.suppliedDocuments());
         List<GroupedSourceResponse> groupedSources = responseFormatter.groupSourcesByFile(sources);
+
+        // Step 5b: Verify and rewrite inline citations against supplied context (zero disk/JGit I/O)
+        if (citationsEnabled) {
+            LiveCitationResolver.ResolvedAnswer resolved = liveCitationResolver.resolve(answer, groupedSources);
+            answer = resolved.answer();
+            groupedSources = resolved.groupedSources();
+        }
 
         // Step 6: Assemble response with debug info
         ChatResponse response = new ChatResponse(request.getQuery(), answer, sources);

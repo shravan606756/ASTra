@@ -157,6 +157,69 @@ class PromptBuilderTest {
         assertNotNull(result.promptText());
         assertTrue(result.promptText().contains("[cite: path/File.java:start-end#Symbol]"),
                 "Citation template must request [cite: path/File.java:start-end#Symbol]");
+        assertFalse(result.promptText().contains("package:<packageName>"),
+                "Benchmark citation.st must stay strictly file-path/line-range compatible");
+    }
+
+    @Test
+    @DisplayName("Live 6-arg prompt includes package citation rule only when PACKAGE chunks are present")
+    void testLivePromptPackageCitationInstructionConditional() {
+        Document classDoc = new Document("class Foo {}", Map.of(
+                "type", "CLASS",
+                "className", "Foo",
+                "filePath", "src/Foo.java",
+                "startLine", 1,
+                "endLine", 10
+        ));
+        Document pkgDoc = new Document("Package: com.example", Map.of(
+                "type", "PACKAGE",
+                "packageName", "com.example",
+                "elementName", "com.example",
+                "startLine", 1,
+                "endLine", 1
+        ));
+
+        PromptContextResult fileOnly = promptBuilder.buildPromptContext(
+                "Explain Foo", List.of(classDoc), "repo-1", QueryIntent.CLASS, ChatMode.EXPLAIN_CLASS, true);
+        assertTrue(fileOnly.promptText().contains("[cite: path/File.java:start-end#Symbol]"));
+        assertFalse(fileOnly.promptText().contains("[cite: package:<packageName>]"));
+
+        PromptContextResult withPkg = promptBuilder.buildPromptContext(
+                "Explain architecture", List.of(pkgDoc, classDoc), "repo-1",
+                QueryIntent.ARCHITECTURE, ChatMode.ARCHITECTURE, true);
+        assertTrue(withPkg.promptText().contains("[cite: path/File.java:start-end#Symbol]"));
+        assertTrue(withPkg.promptText().contains("[cite: package:<packageName>]"));
+    }
+
+    @Test
+    @DisplayName("ArchitectureAnalyzer omits Lines when endLine is missing or less than startLine")
+    void testArchitectureAnalyzerOmitsInvalidStartOnlyLineRanges() {
+        Document missingEnd = new Document("class MissingEnd {}", Map.of(
+                "type", "CLASS",
+                "packageName", "com.example",
+                "className", "MissingEnd",
+                "elementName", "MissingEnd",
+                "filePath", "src/MissingEnd.java",
+                "startLine", 15
+        ));
+        Document invertedRange = new Document("class InvertedRange {}", Map.of(
+                "type", "CLASS",
+                "packageName", "com.example",
+                "className", "InvertedRange",
+                "elementName", "InvertedRange",
+                "filePath", "src/InvertedRange.java",
+                "startLine", 40,
+                "endLine", 20
+        ));
+
+        PromptContextResult result = promptBuilder.buildPromptContext(
+                "Explain architecture", List.of(missingEnd, invertedRange), "repo-1", QueryIntent.ARCHITECTURE);
+        String prompt = result.promptText();
+
+        assertTrue(prompt.contains("File: src/MissingEnd.java\n"));
+        assertFalse(prompt.contains("File: src/MissingEnd.java | Lines:"));
+        assertTrue(prompt.contains("File: src/InvertedRange.java\n"));
+        assertFalse(prompt.contains("File: src/InvertedRange.java | Lines:"));
     }
 
     @Test

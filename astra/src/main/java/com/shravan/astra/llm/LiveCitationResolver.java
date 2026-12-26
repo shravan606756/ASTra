@@ -10,9 +10,11 @@ import org.springframework.stereotype.Component;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -21,11 +23,14 @@ import java.util.regex.Pattern;
  * Reuses {@link CitationParser} for file citations and additionally handles synthetic package
  * citations ({@code [cite: package:<packageName>]}), matching exclusively against supplied
  * context chunks with zero disk or JGit overhead.
+ *
+ * <p>Fenced code blocks ({@code ```} / {@code ~~~}), inline backtick code spans, and
+ * unterminated {@code [cite:} fragments are preserved verbatim.</p>
  */
 @Component
 public class LiveCitationResolver {
 
-    private static final Pattern CITE_BLOCK_PATTERN = Pattern.compile("\\[cite:\\s*([^\\]]*)\\]");
+    private static final String CITE_PREFIX = "[cite:";
     private static final Pattern PACKAGE_CITE_PATTERN = Pattern.compile("(?i)^package:([^\\s#\\]]+)$");
 
     private final CitationParser citationParser;
@@ -51,7 +56,7 @@ public class LiveCitationResolver {
 
     public ResolvedAnswer resolve(String rawAnswer, List<GroupedSourceResponse> groupedSources) {
         List<GroupedSourceResponse> groups = groupedSources != null ? groupedSources : List.of();
-        if (rawAnswer == null || rawAnswer.isEmpty() || !rawAnswer.contains("[cite:")) {
+        if (rawAnswer == null || rawAnswer.isEmpty() || !rawAnswer.contains(CITE_PREFIX)) {
             return new ResolvedAnswer(rawAnswer, groups, 0);
         }
 
@@ -59,41 +64,80 @@ public class LiveCitationResolver {
         int nextIndex = 1;
 
         StringBuilder out = new StringBuilder(rawAnswer.length());
-        Matcher matcher = CITE_BLOCK_PATTERN.matcher(rawAnswer);
-        int cursor = 0;
+        int len = rawAnswer.length();
+        int i = 0;
+        boolean atLineStart = true;
+        int protectedEnd = 0;
 
-        while (matcher.find()) {
-            int matchStart = matcher.start();
-            int matchEnd = matcher.end();
-            String fullMatch = matcher.group(0);
-            String inner = matcher.group(1) != null ? matcher.group(1).trim() : "";
-
-            GroupedSourceResponse matched = matchCitation(fullMatch, inner, groups);
-            if (matched != null) {
-                Integer idx = assignedIndices.get(matched);
-                if (idx == null) {
-                    idx = nextIndex++;
-                    assignedIndices.put(matched, idx);
-                    matched.setCitationIndex(idx);
+        while (i < len) {
+            if (atLineStart) {
+                int fenceEnd = findFencedCodeBlockEnd(rawAnswer, i);
+                if (fenceEnd > i) {
+                    out.append(rawAnswer, i, fenceEnd);
+                    protectedEnd = out.length();
+                    i = fenceEnd;
+                    atLineStart = (rawAnswer.charAt(i - 1) == '\n' || rawAnswer.charAt(i - 1) == '\r');
+                    continue;
                 }
-                out.append(rawAnswer, cursor, matchStart);
-                out.append('[').append(idx).append(']');
-            } else {
-                // Strip unverified/malformed tag without leaving stray space before punctuation or double spaces
-                int trimStart = matchStart;
-                char nextChar = matchEnd < rawAnswer.length() ? rawAnswer.charAt(matchEnd) : '\n';
-                boolean collapseLeadingSpace = isPunctuationOrLineEnd(nextChar) || nextChar == ' ' || nextChar == '\t';
-                if (collapseLeadingSpace) {
-                    while (trimStart > cursor
-                            && (rawAnswer.charAt(trimStart - 1) == ' ' || rawAnswer.charAt(trimStart - 1) == '\t')) {
-                        trimStart--;
+            }
+
+            char c = rawAnswer.charAt(i);
+            if (c == '`') {
+                int tickLen = countRun(rawAnswer, i, '`');
+                int closeStart = findMatchingBacktickRun(rawAnswer, i + tickLen, tickLen);
+                if (closeStart >= 0) {
+                    int spanEnd = closeStart + tickLen;
+                    out.append(rawAnswer, i, spanEnd);
+                    protectedEnd = out.length();
+                    i = spanEnd;
+                    atLineStart = false;
+                } else {
+                    out.append(rawAnswer, i, i + tickLen);
+                    i += tickLen;
+                    atLineStart = false;
+                }
+                continue;
+            }
+
+            if (rawAnswer.startsWith(CITE_PREFIX, i)) {
+                int scan = scanCitationEnd(rawAnswer, i + CITE_PREFIX.length());
+                if (scan < 0) {
+                    // Unterminated before newline, another [cite:, or EOF — preserve verbatim and continue scanning
+                    int verbatimEnd = -scan - 1;
+                    out.append(rawAnswer, i, verbatimEnd);
+                    i = verbatimEnd;
+                    atLineStart = (i > 0 && (rawAnswer.charAt(i - 1) == '\n' || rawAnswer.charAt(i - 1) == '\r'));
+                    continue;
+                }
+
+                int matchEnd = scan + 1;
+                String fullMatch = rawAnswer.substring(i, matchEnd);
+                String inner = rawAnswer.substring(i + CITE_PREFIX.length(), scan).trim();
+
+                GroupedSourceResponse matched = matchCitation(fullMatch, inner, groups);
+                if (matched != null) {
+                    Integer idx = assignedIndices.get(matched);
+                    if (idx == null) {
+                        idx = nextIndex++;
+                        assignedIndices.put(matched, idx);
+                        matched.setCitationIndex(idx);
+                    }
+                    out.append('[').append(idx).append(']');
+                } else {
+                    char nextChar = matchEnd < len ? rawAnswer.charAt(matchEnd) : '\n';
+                    if (isPunctuationOrLineEnd(nextChar) || nextChar == ' ' || nextChar == '\t') {
+                        trimTrailingHorizontalWhitespace(out, protectedEnd);
                     }
                 }
-                out.append(rawAnswer, cursor, trimStart);
+                i = matchEnd;
+                atLineStart = false;
+                continue;
             }
-            cursor = matchEnd;
+
+            out.append(c);
+            atLineStart = (c == '\n' || c == '\r');
+            i++;
         }
-        out.append(rawAnswer, cursor, rawAnswer.length());
 
         if (assignedIndices.isEmpty()) {
             return new ResolvedAnswer(out.toString(), groups, 0);
@@ -115,6 +159,157 @@ public class LiveCitationResolver {
         ordered.addAll(uncited);
 
         return new ResolvedAnswer(out.toString(), ordered, cited.size());
+    }
+
+    /**
+     * Scans for the closing {@code ]} of a {@code [cite:} marker on the same line without
+     * swallowing a subsequent {@code [cite:} opener.
+     *
+     * @return non-negative index of {@code ]} if terminated, or {@code -(stopIndex + 1)} if unterminated
+     */
+    private static int scanCitationEnd(String text, int start) {
+        int len = text.length();
+        for (int j = start; j < len; j++) {
+            char ch = text.charAt(j);
+            if (ch == ']') {
+                return j;
+            }
+            if (ch == '\n' || ch == '\r') {
+                return -(j + 1);
+            }
+            if (text.startsWith(CITE_PREFIX, j)) {
+                return -(j + 1);
+            }
+        }
+        return -(len + 1);
+    }
+
+    /**
+     * Detects a CommonMark fenced code block opener (0-3 leading spaces followed by >= 3
+     * backticks or tildes) at {@code lineStart} and returns the exclusive end offset of the
+     * block (including its closing fence line if present, or EOF if unclosed).
+     * Returns {@code -1} if {@code lineStart} does not start a fenced code block.
+     */
+    private static int findFencedCodeBlockEnd(String text, int lineStart) {
+        int len = text.length();
+        int p = lineStart;
+        int indent = 0;
+        while (p < len && indent < 3 && text.charAt(p) == ' ') {
+            p++;
+            indent++;
+        }
+        if (p >= len) {
+            return -1;
+        }
+        char fenceChar = text.charAt(p);
+        if (fenceChar != '`' && fenceChar != '~') {
+            return -1;
+        }
+        int fenceLen = countRun(text, p, fenceChar);
+        if (fenceLen < 3) {
+            return -1;
+        }
+        // Per CommonMark, backtick fence info strings may not contain backticks
+        int lineEnd = findLineEnd(text, p + fenceLen);
+        if (fenceChar == '`') {
+            for (int k = p + fenceLen; k < lineEnd; k++) {
+                char ch = text.charAt(k);
+                if (ch == '`') {
+                    return -1;
+                }
+                if (ch == '\n' || ch == '\r') {
+                    break;
+                }
+            }
+        }
+
+        int pos = lineEnd;
+        while (pos < len) {
+            int nextLineEnd = findLineEnd(text, pos);
+            if (isClosingFence(text, pos, nextLineEnd, fenceChar, fenceLen)) {
+                return nextLineEnd;
+            }
+            pos = nextLineEnd;
+        }
+        return len;
+    }
+
+    private static boolean isClosingFence(String text, int lineStart, int lineEnd, char fenceChar, int minFenceLen) {
+        int p = lineStart;
+        int indent = 0;
+        while (p < lineEnd && indent < 3 && text.charAt(p) == ' ') {
+            p++;
+            indent++;
+        }
+        if (p >= lineEnd || text.charAt(p) != fenceChar) {
+            return false;
+        }
+        int run = countRun(text, p, fenceChar);
+        if (run < minFenceLen) {
+            return false;
+        }
+        for (int k = p + run; k < lineEnd; k++) {
+            char ch = text.charAt(k);
+            if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n') {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static int findLineEnd(String text, int start) {
+        int len = text.length();
+        int p = start;
+        while (p < len) {
+            char ch = text.charAt(p);
+            if (ch == '\n') {
+                return p + 1;
+            }
+            if (ch == '\r') {
+                return (p + 1 < len && text.charAt(p + 1) == '\n') ? p + 2 : p + 1;
+            }
+            p++;
+        }
+        return len;
+    }
+
+    private static int countRun(String text, int start, char ch) {
+        int len = text.length();
+        int p = start;
+        while (p < len && text.charAt(p) == ch) {
+            p++;
+        }
+        return p - start;
+    }
+
+    private static int findMatchingBacktickRun(String text, int start, int targetLen) {
+        int len = text.length();
+        int p = start;
+        while (p < len) {
+            if (text.charAt(p) == '`') {
+                int run = countRun(text, p, '`');
+                if (run == targetLen) {
+                    return p;
+                }
+                p += run;
+            } else {
+                p++;
+            }
+        }
+        return -1;
+    }
+
+    private static void trimTrailingHorizontalWhitespace(StringBuilder out, int minLen) {
+        int end = out.length();
+        while (end > minLen) {
+            char ch = out.charAt(end - 1);
+            if (ch == ' ' || ch == '\t') {
+                end--;
+            } else {
+                break;
+            }
+        }
+        out.setLength(end);
     }
 
     private GroupedSourceResponse matchCitation(String fullMatch, String inner, List<GroupedSourceResponse> groups) {
@@ -165,23 +360,48 @@ public class LiveCitationResolver {
         return null;
     }
 
+    /**
+     * Prefers an exact normalized path match; falls back to segment-boundary suffix matching
+     * ({@code "/" + citedPath}) only when exactly one distinct supplied file path matches.
+     */
     private GroupedSourceResponse findMatchingFileGroup(Citation cite, String citedPath, List<GroupedSourceResponse> groups) {
+        List<GroupedSourceResponse> exactGroups = new ArrayList<>();
+        List<GroupedSourceResponse> suffixGroups = new ArrayList<>();
+        Set<String> suffixMatchedPaths = new LinkedHashSet<>();
+
         for (GroupedSourceResponse group : groups) {
             if (isPackageGroup(group)) {
                 continue;
             }
-            if (!pathsMatch(citedPath, group.getFilePath())) {
+            String groupPath = normalizePath(group.getFilePath());
+            if (groupPath.isEmpty()) {
                 continue;
             }
+            if (groupPath.equals(citedPath)) {
+                exactGroups.add(group);
+            } else if (groupPath.endsWith("/" + citedPath)) {
+                suffixGroups.add(group);
+                suffixMatchedPaths.add(groupPath);
+            }
+        }
+
+        List<GroupedSourceResponse> candidates;
+        if (!exactGroups.isEmpty()) {
+            candidates = exactGroups;
+        } else if (suffixMatchedPaths.size() == 1) {
+            candidates = suffixGroups;
+        } else {
+            // No match, or ambiguous suffix across multiple distinct supplied files
+            return null;
+        }
+
+        for (GroupedSourceResponse group : candidates) {
             List<ChunkResponse> chunks = group.getChunks();
             if (chunks == null || chunks.isEmpty()) {
                 continue;
             }
             for (ChunkResponse chunk : chunks) {
                 if ("PACKAGE".equalsIgnoreCase(chunk.getType())) {
-                    continue;
-                }
-                if (!pathsMatch(citedPath, chunk.getFilePath())) {
                     continue;
                 }
                 if (linesOverlap(cite, chunk) || symbolMatches(cite, chunk)) {
@@ -194,20 +414,6 @@ public class LiveCitationResolver {
 
     private static boolean isPackageGroup(GroupedSourceResponse group) {
         return group != null && "PACKAGE".equalsIgnoreCase(group.getSourceType());
-    }
-
-    private static boolean pathsMatch(String citedNorm, String rawChunkPath) {
-        String chunkNorm = normalizePath(rawChunkPath);
-        if (citedNorm.isEmpty() || chunkNorm.isEmpty()) {
-            return false;
-        }
-        if (citedNorm.equals(chunkNorm)) {
-            return true;
-        }
-        if (chunkNorm.endsWith("/" + citedNorm)) {
-            return true;
-        }
-        return chunkNorm.contains("/") && citedNorm.endsWith("/" + chunkNorm);
     }
 
     private static String normalizePath(String rawPath) {

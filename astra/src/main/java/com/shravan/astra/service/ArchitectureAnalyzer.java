@@ -200,8 +200,6 @@ public class ArchitectureAnalyzer {
         Integer endLine = positiveLine(meta.get("endLine"));
         if (startLine != null && endLine != null && endLine >= startLine) {
             sb.append(String.format(" | Lines: %d-%d", startLine, endLine));
-        } else if (startLine != null) {
-            sb.append(String.format(" | Lines: %d-%d", startLine, startLine));
         }
         sb.append('\n');
     }

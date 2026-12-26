@@ -42,11 +42,12 @@ public class PromptBuilder {
     public static final int GRAPH_MAX_CONTEXT_DOCUMENTS = 20;
     public static final int GRAPH_MAX_RENDERED_CONTEXT_CHARS = 16_000;
     private static final String EMPTY_CONTEXT_MESSAGE = "No relevant code chunks were found in the indexed repository.";
-    private static final String LIVE_CITATION_INSTRUCTIONS =
+    private static final String LIVE_FILE_CITATION_INSTRUCTION =
             "- Cite supporting evidence immediately after claims using format: "
                     + "[cite: path/File.java:start-end#Symbol] "
-                    + "(or [cite: path/File.java:start-end] if not tied to a specific symbol).\n"
-                    + "- When citing a PACKAGE summary chunk that has no file path, cite "
+                    + "(or [cite: path/File.java:start-end] if not tied to a specific symbol).\n";
+    private static final String LIVE_PACKAGE_CITATION_INSTRUCTION =
+            "- When citing a PACKAGE summary chunk that has no file path, cite "
                     + "[cite: package:<packageName>] and never fabricate file paths or 1-1 line numbers.\n";
 
     private final ThreadLocal<Boolean> benchmarkUniformBudgetOverride = new ThreadLocal<>();
@@ -136,7 +137,8 @@ public class PromptBuilder {
         String templateName = router.route(intent, mode);
         String rawTemplate = templateLoader.getTemplate(templateName);
         if (includeCitations && !rawTemplate.contains("[cite:")) {
-            rawTemplate = injectCitationInstructions(rawTemplate);
+            boolean includePackageCitationRule = hasPackageChunks(contextDocuments);
+            rawTemplate = injectCitationInstructions(rawTemplate, includePackageCitationRule);
         }
 
         boolean architectureMode = (intent == QueryIntent.ARCHITECTURE
@@ -909,26 +911,41 @@ public class PromptBuilder {
      * @param mode chat mode
      * @return template filename
      */
-    private static String injectCitationInstructions(String rawTemplate) {
+    private static String injectCitationInstructions(String rawTemplate, boolean includePackageRule) {
+        String instructions = includePackageRule
+                ? LIVE_FILE_CITATION_INSTRUCTION + LIVE_PACKAGE_CITATION_INSTRUCTION
+                : LIVE_FILE_CITATION_INSTRUCTION;
         if (rawTemplate == null || rawTemplate.isBlank()) {
-            return LIVE_CITATION_INSTRUCTIONS;
+            return instructions;
         }
         String marker = "CRITICAL INSTRUCTIONS:\n";
         int idx = rawTemplate.indexOf(marker);
         if (idx >= 0) {
             int insertPos = idx + marker.length();
             return rawTemplate.substring(0, insertPos)
-                    + LIVE_CITATION_INSTRUCTIONS
+                    + instructions
                     + rawTemplate.substring(insertPos);
         }
         String contextMarker = "--- RETRIEVED JAVA CODE CONTEXT ---";
         int ctxIdx = rawTemplate.indexOf(contextMarker);
         if (ctxIdx >= 0) {
             return rawTemplate.substring(0, ctxIdx)
-                    + LIVE_CITATION_INSTRUCTIONS + "\n"
+                    + instructions + "\n"
                     + rawTemplate.substring(ctxIdx);
         }
-        return LIVE_CITATION_INSTRUCTIONS + "\n" + rawTemplate;
+        return instructions + "\n" + rawTemplate;
+    }
+
+    private static boolean hasPackageChunks(List<Document> documents) {
+        if (documents == null || documents.isEmpty()) {
+            return false;
+        }
+        for (Document doc : documents) {
+            if (doc != null && isPackageSource(doc.getMetadata())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static boolean isPackageSource(Map<String, Object> meta) {

@@ -122,3 +122,15 @@ install.bat
 ```
 *Adds `astra` to your User `PATH` (restart your terminal afterward). Run `uninstall.bat` to remove it.*
 
+
+### OpenAPI
+
+The MVC test checks [the published specification](docs/openapi.yaml) in CI.
+A local server exposes [Swagger UI](http://localhost:8080/swagger-ui.html),
+[JSON](http://localhost:8080/v3/api-docs) and [YAML](http://localhost:8080/v3/api-docs.yaml).
+
+After changing endpoints or DTOs, regenerate the specification from the repository root.
+
+```sh
+./astra/mvnw -f astra/pom.xml test -Dtest=OpenApiSpecSyncTest -DupdateOpenApi=true
+```

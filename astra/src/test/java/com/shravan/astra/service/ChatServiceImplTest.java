@@ -171,6 +171,112 @@ class ChatServiceImplTest {
         org.mockito.Mockito.verify(stubCallsService).lookup(callsReq);
     }
 
+    @Test
+    @DisplayName("Live chat enables citations, rewrites verified file/package tags to [1]/[2], reuses indices, and strips hallucinations")
+    void testLiveCitationsVerifyRewriteAndStrip() {
+        Document fileDoc = new Document("void createBackup() {}", Map.of(
+                "chunkId", "M1",
+                "type", "METHOD",
+                "repositoryId", "repo-1",
+                "packageName", "com.example.backup",
+                "className", "BackupServiceImpl",
+                "elementName", "createBackup",
+                "filePath", "src/main/java/com/example/backup/BackupServiceImpl.java",
+                "startLine", 42,
+                "endLine", 78
+        ));
+        Document fileDoc2 = new Document("void restore() {}", Map.of(
+                "chunkId", "M2",
+                "type", "METHOD",
+                "repositoryId", "repo-1",
+                "packageName", "com.example.backup",
+                "className", "BackupServiceImpl",
+                "elementName", "restore",
+                "filePath", "src/main/java/com/example/backup/BackupServiceImpl.java",
+                "startLine", 80,
+                "endLine", 110
+        ));
+        Document pkgDoc = new Document("Package: com.example.backup.strategy", Map.of(
+                "chunkId", "P1",
+                "type", "PACKAGE",
+                "repositoryId", "repo-1",
+                "packageName", "com.example.backup.strategy",
+                "elementName", "com.example.backup.strategy",
+                "startLine", 1,
+                "endLine", 1
+        ));
+        Document uncitedDoc = new Document("class Helper {}", Map.of(
+                "chunkId", "C1",
+                "type", "CLASS",
+                "repositoryId", "repo-1",
+                "packageName", "com.example.util",
+                "className", "Helper",
+                "elementName", "Helper",
+                "filePath", "src/main/java/com/example/util/Helper.java",
+                "startLine", 1,
+                "endLine", 20
+        ));
+
+        retrievalService.documentsToReturn = List.of(uncitedDoc, pkgDoc, fileDoc, fileDoc2);
+        promptBuilder.resultToReturn = new PromptContextResult(
+                "Prompt",
+                List.of(uncitedDoc, pkgDoc, fileDoc, fileDoc2),
+                List.of()
+        );
+        llmClient.answerToReturn = "Backup creation runs in BackupServiceImpl "
+                + "[cite: BackupServiceImpl.java:42-78#createBackup] "
+                + "and restoration is in the same class [cite: src/main/java/com/example/backup/BackupServiceImpl.java:85-95]. "
+                + "Strategies live in [cite: package:com.example.backup.strategy]. "
+                + "Hallucinated claim [cite: Fake.java:10-20#nope] and [cite: UNKNOWN:1-1#foo].";
+
+        ChatRequest request = new ChatRequest("Explain backups", 10, "repo-1");
+        request.setMode(ChatMode.PROJECT_SUMMARY);
+        ChatResponse response = chatService.answer(request);
+
+        assertEquals(ChatMode.PROJECT_SUMMARY, promptBuilder.lastMode);
+        assertTrue(promptBuilder.lastIncludeCitations, "Live chat must enable includeCitations by default");
+
+        String answer = response.getAnswer();
+        assertTrue(answer.contains("[1]"), "Expected first verified citation index [1]");
+        assertTrue(answer.contains("[2]"), "Expected second verified citation index [2]");
+        assertFalse(answer.contains("[3]"), "Same grouped file must reuse index [1]");
+        assertFalse(answer.contains("[cite:"), "No raw [cite: ...] markers may leak");
+        assertFalse(answer.contains("UNKNOWN:1-1"), "Hallucinated UNKNOWN:1-1 must be stripped");
+        assertEquals(
+                "Backup creation runs in BackupServiceImpl [1] "
+                        + "and restoration is in the same class [1]. "
+                        + "Strategies live in [2]. "
+                        + "Hallucinated claim and.",
+                answer
+        );
+
+        assertEquals(3, response.getGroupedSources().size());
+        assertEquals(1, response.getGroupedSources().get(0).getCitationIndex());
+        assertEquals("src/main/java/com/example/backup/BackupServiceImpl.java", response.getGroupedSources().get(0).getFilePath());
+        assertEquals(2, response.getGroupedSources().get(1).getCitationIndex());
+        assertEquals("PACKAGE", response.getGroupedSources().get(1).getSourceType());
+        assertEquals("com.example.backup.strategy", response.getGroupedSources().get(1).getPackageName());
+        assertNull(response.getGroupedSources().get(2).getCitationIndex(), "Uncited source must remain last with null citationIndex");
+        assertEquals("src/main/java/com/example/util/Helper.java", response.getGroupedSources().get(2).getFilePath());
+    }
+
+    @Test
+    @DisplayName("Disabling live citations skips citation template injection and leaves raw answer untouched")
+    void testCitationsDisabledPassesFalse() {
+        chatService.setCitationsEnabled(false);
+
+        Document d1 = new Document("d1", Map.of("chunkId", "D1", "type", "METHOD", "filePath", "src/D1.java"));
+        retrievalService.documentsToReturn = List.of(d1);
+        promptBuilder.resultToReturn = new PromptContextResult("Prompt", List.of(d1), List.of());
+        llmClient.answerToReturn = "Plain answer";
+
+        ChatResponse response = chatService.answer(new ChatRequest("Explain D1", 5, "repo-1"));
+
+        assertFalse(promptBuilder.lastIncludeCitations);
+        assertEquals("Plain answer", response.getAnswer());
+        assertNull(response.getGroupedSources().get(0).getCitationIndex());
+    }
+
     // ── Test Doubles ──────────────────────────────────────────
 
     private static class StubRetrievalService extends RetrievalServiceImpl {
@@ -198,6 +304,8 @@ class ChatServiceImplTest {
 
     private static class StubPromptBuilder extends PromptBuilder {
         PromptContextResult resultToReturn;
+        ChatMode lastMode;
+        boolean lastIncludeCitations;
 
         public StubPromptBuilder() {
             super(new PromptRouter(), new PromptTemplateLoader(new DefaultResourceLoader()), null, null);
@@ -205,19 +313,24 @@ class ChatServiceImplTest {
 
         @Override
         public PromptContextResult buildPromptContext(String query, List<Document> contextDocuments,
-                                                      String repositoryId, QueryIntent intent) {
+                                                      String repositoryId, QueryIntent intent,
+                                                      ChatMode mode, boolean includeCitations) {
+            this.lastMode = mode;
+            this.lastIncludeCitations = includeCitations;
             return resultToReturn;
         }
     }
 
     private static class StubLLMClient extends LLMClient {
+        String answerToReturn = "Generated answer";
+
         public StubLLMClient() {
             super(null);
         }
 
         @Override
         public String generateAnswer(String promptText) {
-            return "Generated answer";
+            return answerToReturn;
         }
     }
 

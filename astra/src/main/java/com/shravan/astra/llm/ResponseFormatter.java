@@ -110,14 +110,21 @@ public class ResponseFormatter {
 
         for (ChunkResponse chunk : chunks) {
             String repoId = chunk.getRepositoryId() != null ? chunk.getRepositoryId() : "default";
-            String filePath = chunk.getFilePath() != null ? chunk.getFilePath() : "";
-            String groupKey = repoId + ":" + filePath;
+            String filePath = normalizeFilePath(chunk.getFilePath());
+            String pkgName = resolvePackageName(chunk);
+            boolean isPackage = isPackageChunk(chunk, filePath, pkgName);
+
+            String groupKey = isPackage
+                    ? repoId + ":PACKAGE:" + (pkgName.isBlank() ? "default" : pkgName)
+                    : repoId + ":" + filePath;
 
             GroupedSourceResponse group = groupedMap.computeIfAbsent(groupKey, k -> {
                 GroupedSourceResponse g = new GroupedSourceResponse();
                 g.setRepositoryId(repoId);
-                g.setFilePath(filePath);
+                g.setFilePath(isPackage ? "" : filePath);
                 g.setClassName(chunk.getClassName());
+                g.setSourceType(isPackage ? "PACKAGE" : "FILE");
+                g.setPackageName(pkgName.isBlank() ? null : pkgName);
                 return g;
             });
 
@@ -125,17 +132,61 @@ public class ResponseFormatter {
                     && chunk.getClassName() != null && !chunk.getClassName().isBlank()) {
                 group.setClassName(chunk.getClassName());
             }
+            if ((group.getPackageName() == null || group.getPackageName().isBlank())
+                    && !pkgName.isBlank()) {
+                group.setPackageName(pkgName);
+            }
 
             group.getChunks().add(chunk);
 
-            if (chunk.getStartLine() > 0 && chunk.getEndLine() >= chunk.getStartLine()) {
+            if (!isPackage && chunk.getStartLine() > 0 && chunk.getEndLine() >= chunk.getStartLine()) {
                 String range = chunk.getStartLine() + "-" + chunk.getEndLine();
                 if (!group.getLineRanges().contains(range)) {
                     group.getLineRanges().add(range);
                 }
             }
+
+            if (!isPackage) {
+                String symbol = chunk.getElementName();
+                if (symbol == null || symbol.isBlank()) {
+                    symbol = chunk.getClassName();
+                }
+                if (symbol != null && !symbol.isBlank()) {
+                    String trimmed = symbol.trim();
+                    if (!group.getSymbols().contains(trimmed)) {
+                        group.getSymbols().add(trimmed);
+                    }
+                }
+            }
         }
 
         return new ArrayList<>(groupedMap.values());
+    }
+
+    private boolean isPackageChunk(ChunkResponse chunk, String normalizedFilePath, String pkgName) {
+        if (chunk == null) {
+            return false;
+        }
+        if ("PACKAGE".equalsIgnoreCase(chunk.getType())) {
+            return true;
+        }
+        return normalizedFilePath.isBlank()
+                && (chunk.getClassName() == null || chunk.getClassName().isBlank())
+                && !pkgName.isBlank()
+                && (chunk.getType() == null || chunk.getType().isBlank());
+    }
+
+    private String resolvePackageName(ChunkResponse chunk) {
+        if (chunk == null) {
+            return "";
+        }
+        if (chunk.getPackageName() != null && !chunk.getPackageName().isBlank()) {
+            return chunk.getPackageName().trim();
+        }
+        if ("PACKAGE".equalsIgnoreCase(chunk.getType())
+                && chunk.getElementName() != null && !chunk.getElementName().isBlank()) {
+            return chunk.getElementName().trim();
+        }
+        return "";
     }
 }

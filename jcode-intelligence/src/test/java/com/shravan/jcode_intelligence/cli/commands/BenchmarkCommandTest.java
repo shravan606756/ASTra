@@ -575,6 +575,135 @@ class BenchmarkCommandTest {
         assertTrue(failText.contains("bad digest"), failText);
     }
 
+    @Test
+    @DisplayName("Interactive official picker binds selected suite even when --strategy skips configuration prompts")
+    void interactivePickerWithStrategyFlagStillBindsSelectedOfficialSuite() {
+        AtomicReference<BenchmarkRequest> captured = new AtomicReference<>();
+        ApiClient client = new ApiClient("http://localhost:8080") {
+            @Override
+            public List<String> listRepositories() {
+                return List.of("jp-local", "r4j-local");
+            }
+
+            @Override
+            public RepositoryStatsDTO getRepositoryStats(String repositoryId) {
+                RepositoryStatsDTO dto = new RepositoryStatsDTO();
+                dto.setEnrichmentStatus("READY");
+                if ("jp-local".equals(repositoryId)) {
+                    dto.setSourceLocation("https://github.com/javaparser/javaparser.git");
+                } else {
+                    dto.setSourceLocation("https://github.com/resilience4j/resilience4j.git");
+                }
+                return dto;
+            }
+
+            @Override
+            public BenchmarkResponse runBenchmark(BenchmarkRequest request) {
+                captured.set(request);
+                return new BenchmarkResponse();
+            }
+        };
+
+        // Pick option [2] (Resilience4j) while passing --strategy DENSE_ONLY so promptForSuite is false
+        BenchmarkCommand cmd = new BenchmarkCommand(client, context, consoleUI, new Scanner("2\n"));
+        assertEquals(CommandResult.SUCCESS, cmd.execute(List.of("--strategy", "DENSE_ONLY")));
+        assertNotNull(captured.get());
+        assertEquals("r4j-local", captured.get().getRepositoryId());
+        assertEquals("resilience4j-graph-rag", captured.get().getSuiteName());
+        assertEquals("DENSE_ONLY", captured.get().getRetrievalConfiguration());
+    }
+
+    @Test
+    @DisplayName("Reproducible command preserves scoring/cache/repeats/candidateCap with quoting, and cleans unpersisted backend exports")
+    void reproducibleCommandAndStatelessBackendExportCleanup(@TempDir Path root) throws Exception {
+        AtomicReference<AblationRequest> captured = new AtomicReference<>();
+        AtomicReference<Path> lastBackendExport = new AtomicReference<>();
+        ApiClient client = new ApiClient("http://localhost:8080") {
+            @Override
+            public AblationComparison compareAblation(AblationRequest request) {
+                captured.set(request);
+                try {
+                    Path dir = Files.createTempDirectory(root, "backend-export-");
+                    Files.writeString(dir.resolve("experiment-manifest.json"), "{}", StandardCharsets.UTF_8);
+                    lastBackendExport.set(dir);
+                    return new AblationComparison(new Export(dir.toString(), 1, 1), List.of());
+                } catch (java.io.IOException e) {
+                    throw new RuntimeException(e);
+                }
+            }
+        };
+
+        // 1. Non-interactive overrides (--cache-mode COLD, --repeats 3, --candidate-cap 75, --scoring LEGACY, spaced --dataset)
+        ByteArrayOutputStream out1 = new ByteArrayOutputStream();
+        PrintStream orig = System.out;
+        try {
+            System.setOut(new PrintStream(out1, true, StandardCharsets.UTF_8));
+            BenchmarkCommand cmd = new BenchmarkCommand(client, context, consoleUI, new Scanner(""), c -> 0);
+            assertEquals(CommandResult.SUCCESS, cmd.execute(List.of(
+                    "--ablation", "--repo", "jp-local", "--dataset", "suites/my suite.json",
+                    "--preset", "graph-impact", "--cache-mode", "COLD", "--repeats", "3",
+                    "--candidate-cap", "75", "--scoring", "LEGACY", "--no-verify", "--no-analyze")));
+        } finally {
+            System.setOut(orig);
+        }
+        String text1 = stripAnsi(out1.toString(StandardCharsets.UTF_8));
+        assertTrue(text1.contains("--dataset \"suites/my suite.json\""), text1);
+        assertTrue(text1.contains("--scoring LEGACY"), text1);
+        assertTrue(text1.contains("--cache-mode COLD"), text1);
+        assertTrue(text1.contains("--repeats 3"), text1);
+        assertTrue(text1.contains("--candidate-cap 75"), text1);
+        assertFalse(captured.get().persistExport());
+        assertFalse(Files.exists(lastBackendExport.get()), "Unpersisted backend export must be cleaned on success");
+
+        // 2. Failing stateless run also removes backend export
+        Path scriptsDir = Files.createDirectories(root.resolve("scripts/benchmark_eval"));
+        Files.createFile(scriptsDir.resolve("verify_manifests.py"));
+        BenchmarkCommand failCmd = new BenchmarkCommand(client, context, consoleUI, new Scanner(""), c -> 2);
+        assertEquals(CommandResult.ERROR, failCmd.execute(List.of(
+                "--ablation", "--repo", "jp-local", "--preset", "graph-impact", "--scripts-dir", scriptsDir.toString())));
+        assertFalse(Files.exists(lastBackendExport.get()), "Unpersisted backend export must be cleaned on verification failure");
+
+        // 3. Explicit --output-dir (with spaces) persists backend export, sets persist=true, and quotes --output-dir
+        Path spacedSaveDir = root.resolve("saved runs");
+        ByteArrayOutputStream out3 = new ByteArrayOutputStream();
+        PrintStream orig3 = System.out;
+        try {
+            System.setOut(new PrintStream(out3, true, StandardCharsets.UTF_8));
+            BenchmarkCommand saveCmd = new BenchmarkCommand(client, context, consoleUI, new Scanner(""), c -> 0);
+            assertEquals(CommandResult.SUCCESS, saveCmd.execute(List.of(
+                    "--ablation", "--repo", "jp-local", "--preset", "graph-impact",
+                    "--no-verify", "--no-analyze", "--output-dir", spacedSaveDir.toString())));
+        } finally {
+            System.setOut(orig3);
+        }
+        String text3 = stripAnsi(out3.toString(StandardCharsets.UTF_8));
+        assertTrue(text3.contains("--output-dir \"" + spacedSaveDir + "\""), text3);
+        assertTrue(captured.get().persistExport());
+        assertTrue(Files.exists(lastBackendExport.get()), "Backend export should remain when --output-dir is set");
+
+        // 4. Multi-manifest verification details and multi-family holmByFamily render cleanly without min collapse
+        ByteArrayOutputStream renderOut = new ByteArrayOutputStream();
+        PrintStream orig4 = System.out;
+        try {
+            System.setOut(new PrintStream(renderOut, true, StandardCharsets.UTF_8));
+            BenchmarkCommand renderCmd = new BenchmarkCommand(client, context, consoleUI, new Scanner(""));
+            renderCmd.renderManifestVerification(new BenchmarkCommand.ProcessOutput(0, """
+                    {"status":"PASS","durationMs":500.0,"manifests":2,"comparisons":2,"queryRows":60,"repository":"r1, r2","commit":null,"datasetSha256":null,"manifestDetails":[{"repository":"r1","commit":"aaaa1111","datasetSha256":"1111222233334444"},{"repository":"r2","commit":"bbbb2222","datasetSha256":"5555666677778888"}],"verifiedArms":["A6","A9"],"errors":[]}
+                    """, List.of()));
+            var aNode = renderCmd.renderPairedAnalysis(new BenchmarkCommand.ProcessOutput(0, """
+                    {"armA":"A6","armB":"A9","seed":42,"repos":["r1","r2"],"pairedQueries":60,"holmScope":"f1, f2","metrics":[{"metric":"answerReciprocalRank@10","n":60,"baseline":0.4,"candidate":0.3,"delta":-0.1,"wins":5,"losses":15,"ties":40,"signFlipP":0.01,"holmP":null,"holmByFamily":{"f1":0.02,"f2":0.08},"ciLow":-0.18,"ciHigh":-0.02,"niVerdict":"INFERIOR","lowerIsBetter":false}],"resources":[]}
+                    """, List.of()));
+            renderCmd.renderSummaryAndKeyDeltas(aNode, null, "STRUCTURED");
+        } finally {
+            System.setOut(orig4);
+        }
+        String rendered = stripAnsi(renderOut.toString(StandardCharsets.UTF_8));
+        assertTrue(rendered.contains("r1 @ aaaa111 | SHA-256: 111122223333"), rendered);
+        assertTrue(rendered.contains("r2 @ bbbb222 | SHA-256: 555566667777"), rendered);
+        assertTrue(rendered.contains("f1: 0.0200, f2: 0.0800"), rendered);
+        assertTrue(rendered.contains("Holm f1=0.0200"), rendered);
+    }
+
     private static String stripAnsi(String text) {
         return text.replaceAll("\u001B\\[[;\\d]*[mK]", "");
     }

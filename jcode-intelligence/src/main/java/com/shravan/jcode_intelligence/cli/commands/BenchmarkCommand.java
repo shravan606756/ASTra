@@ -403,6 +403,11 @@ public class BenchmarkCommand implements Command {
             }
         }
 
+        // Bind picked official suite even when configuration prompts were skipped (--strategy / --top-k / --no-graph).
+        if (suiteName == null && customQuestions.isEmpty() && selectedOfficialSuite != null) {
+            suiteName = selectedOfficialSuite.suiteName();
+        }
+
         // SPARSE_ONLY has no dense/graph fusion and must always run LEGACY without falling back to STRUCTURED.
         if ("SPARSE_ONLY".equalsIgnoreCase(retrievalStrategy)) {
             if ("STRUCTURED".equalsIgnoreCase(rankingMode)) {
@@ -961,6 +966,7 @@ public class BenchmarkCommand implements Command {
                 || "--preset".equals(norm)
                 || "--arms".equals(norm)
                 || "--cache-mode".equals(norm)
+                || "--scoring".equals(norm)
                 || "--repeats".equals(norm)
                 || "--cycles".equals(norm)
                 || "--candidate-cap".equals(norm)
@@ -1006,8 +1012,10 @@ public class BenchmarkCommand implements Command {
                       --suite, --dataset <name|path> Official suite name or local JSON file path
                       --preset <name>                graph-impact | ranking-mode | full-matrix | custom
                       --arms <list>                  Comma-separated arms (e.g. A6,A9) or group (requires custom/omitted preset)
+                      --scoring <STRUCTURED|LEGACY|BOTH>  Override heuristic ranking mode (default per preset)
                       --cache-mode <WARM|COLD>       Graph cache mode (default: WARM)
                       --repeats <1..100>             Experiment repetition cycles (default: 1)
+                      --candidate-cap <1..10000>     Override Stage 1/2 merged candidate cap
                       --top-k <1..1000>              Retrieval cutoff depth (default: 50)
                       --verify / --no-verify         Verify exported manifests (default: enabled)
                       --analyze / --no-analyze       Run paired statistical analysis (default: enabled)
@@ -1175,6 +1183,7 @@ public class BenchmarkCommand implements Command {
         String datasetFlag = null;
         String presetFlag = null;
         String armsFlag = null;
+        String scoringFlag = null;
         String cacheModeFlag = null;
         Integer repeatsFlag = null;
         Integer candidateCapFlag = null;
@@ -1197,6 +1206,7 @@ public class BenchmarkCommand implements Command {
                     case "--dataset" -> datasetFlag = requireFlagValue(args, ++i, arg);
                     case "--preset" -> presetFlag = requireFlagValue(args, ++i, arg);
                     case "--arms" -> armsFlag = requireFlagValue(args, ++i, arg);
+                    case "--scoring" -> scoringFlag = requireFlagValue(args, ++i, arg);
                     case "--cache-mode", "--cache" -> cacheModeFlag = requireFlagValue(args, ++i, arg);
                     case "--repeats", "--cycles" -> repeatsFlag = parsePositiveBoundedInt(
                             requireFlagValue(args, ++i, arg), "--repeats", 1, 100);
@@ -1252,6 +1262,16 @@ public class BenchmarkCommand implements Command {
             }
             if (explicitPreset == null && armsFlag != null) {
                 explicitPreset = AblationPreset.CUSTOM;
+            }
+
+            String parsedScoringFlag = null;
+            if (scoringFlag != null) {
+                String normScoring = scoringFlag.trim().toUpperCase(Locale.ROOT);
+                if (!List.of("STRUCTURED", "LEGACY", "BOTH").contains(normScoring)) {
+                    throw new IllegalArgumentException(
+                            "Invalid --scoring '" + scoringFlag + "'. Expected STRUCTURED, LEGACY, or BOTH.");
+                }
+                parsedScoringFlag = normScoring;
             }
 
             WarmColdState parsedCacheFlag = null;
@@ -1372,7 +1392,9 @@ public class BenchmarkCommand implements Command {
                     }
                     arms = normalizeAblationArms(rawArms);
                     AblationRunOptions.arms(arms);
-                    if (interactiveConfig && armsFlag == null) {
+                    if (parsedScoringFlag != null) {
+                        scoring = parsedScoringFlag;
+                    } else if (interactiveConfig && armsFlag == null) {
                         consoleUI.printInfo("Select scoring mode:");
                         consoleUI.printInfo("  [1] STRUCTURED (default)");
                         consoleUI.printInfo("  [2] LEGACY");
@@ -1408,6 +1430,9 @@ public class BenchmarkCommand implements Command {
                 default -> throw new IllegalStateException("Unsupported preset: " + preset);
             }
 
+            if (parsedScoringFlag != null) {
+                scoring = parsedScoringFlag;
+            }
             if (topK == null) {
                 topK = interactiveConfig ? promptAblationTopK() : 50;
             }
@@ -1457,20 +1482,21 @@ public class BenchmarkCommand implements Command {
                     repositoryId, suiteDisplay, preset.cliName(), topK,
                     verifyEnabled ? "ON" : "OFF", analyzeEnabled ? "ON" : "OFF"));
             consoleUI.printInfo("Reproducible command: " + buildReproducibleAblationCommand(
-                    repositoryId, suiteName, datasetPath, preset, arms, cacheMode, repeats,
-                    topK, verifyEnabled, analyzeEnabled, powerEnabled, verboseFlag, outputDir));
+                    repositoryId, suiteName, datasetPath, preset, arms, scoring, cacheMode, repeats,
+                    candidateCapFlag, topK, verifyEnabled, analyzeEnabled, powerEnabled, verboseFlag, outputDir));
 
             // 5. Execute backend ablation request
             if (apiClient == null) {
                 consoleUI.printError("Benchmark client is not initialized.");
                 return CommandResult.ERROR;
             }
+            boolean saveToDisk = outputDir != null && !outputDir.isBlank();
             String requestOutputDir = (outputDir != null && !Path.of(outputDir).isAbsolute()
                     && !outputDir.contains("..")) ? outputDir : "runs";
             var request = new AblationRequest(
                     repositoryId, suiteName, datasetPath, arms,
                     cacheMode, repeats, 83L, candidateCapFlag, topK, 20, 16000,
-                    requestOutputDir, scoring, "policy", "fixed");
+                    requestOutputDir, scoring, "policy", "fixed", saveToDisk);
             request.fixedTraversalModes();
             request.productionDepthModes();
 
@@ -1486,9 +1512,12 @@ public class BenchmarkCommand implements Command {
             }
 
             // 6. Post-run verification, statistical analysis, power analysis & artifact persistence / cleanup
-            boolean saveToDisk = outputDir != null && !outputDir.isBlank();
             boolean needsEvalScripts = verifyEnabled || analyzeEnabled || powerEnabled;
             Path tempDir = null;
+            Path backendExportDir = (!saveToDisk && report != null && report.directory() != null
+                    && !report.directory().isBlank())
+                    ? Path.of(report.directory()).toAbsolutePath().normalize()
+                    : null;
             try {
                 Path workingDir = null;
                 if (saveToDisk) {
@@ -1582,6 +1611,9 @@ public class BenchmarkCommand implements Command {
             } finally {
                 if (tempDir != null) {
                     deleteRecursivelyQuietly(tempDir);
+                }
+                if (backendExportDir != null && !backendExportDir.equals(tempDir)) {
+                    deleteRecursivelyQuietly(backendExportDir);
                 }
             }
         } catch (InterruptedException e) {
@@ -1706,8 +1738,10 @@ public class BenchmarkCommand implements Command {
             String datasetPath,
             AblationPreset preset,
             String arms,
+            String scoring,
             WarmColdState cacheMode,
             int repeats,
+            Integer candidateCap,
             int topK,
             boolean verify,
             boolean analyze,
@@ -1716,19 +1750,32 @@ public class BenchmarkCommand implements Command {
             String outputDir) {
         StringBuilder sb = new StringBuilder("benchmark --ablation --repo ").append(repo);
         if (datasetPath != null && !datasetPath.isBlank()) {
-            sb.append(" --dataset ").append(datasetPath);
+            sb.append(" --dataset ").append(quoteCliArg(datasetPath));
         } else if (suiteName != null && !suiteName.isBlank()) {
-            sb.append(" --suite ").append(suiteName);
+            sb.append(" --suite ").append(quoteCliArg(suiteName));
         }
         sb.append(" --preset ").append(preset.cliName());
         if (preset == AblationPreset.CUSTOM) {
             sb.append(" --arms ").append(arms);
-            if (cacheMode != WarmColdState.WARM) {
-                sb.append(" --cache-mode ").append(cacheMode.name());
-            }
-            if (repeats != 1) {
-                sb.append(" --repeats ").append(repeats);
-            }
+        }
+        String defaultScoring = switch (preset) {
+            case GRAPH_IMPACT -> "STRUCTURED";
+            case RANKING_MODE, FULL_MATRIX -> "BOTH";
+            case CUSTOM -> ("legacy-vs-structured".equalsIgnoreCase(arms) || "scoring".equalsIgnoreCase(arms))
+                    ? "BOTH"
+                    : "STRUCTURED";
+        };
+        if (scoring != null && !scoring.isBlank() && !defaultScoring.equalsIgnoreCase(scoring)) {
+            sb.append(" --scoring ").append(scoring.toUpperCase(Locale.ROOT));
+        }
+        if (cacheMode != WarmColdState.WARM) {
+            sb.append(" --cache-mode ").append(cacheMode.name());
+        }
+        if (repeats != 1) {
+            sb.append(" --repeats ").append(repeats);
+        }
+        if (candidateCap != null) {
+            sb.append(" --candidate-cap ").append(candidateCap);
         }
         sb.append(" --top-k ").append(topK);
         sb.append(verify ? " --verify" : " --no-verify");
@@ -1740,9 +1787,20 @@ public class BenchmarkCommand implements Command {
             sb.append(" --verbose");
         }
         if (outputDir != null && !outputDir.isBlank()) {
-            sb.append(" --output-dir ").append(outputDir);
+            sb.append(" --output-dir ").append(quoteCliArg(outputDir));
         }
         return sb.toString();
+    }
+
+    private static String quoteCliArg(String value) {
+        if (value == null || value.isEmpty()) {
+            return "\"\"";
+        }
+        boolean needsQuotes = value.chars().anyMatch(Character::isWhitespace) || value.contains("\"");
+        if (!needsQuotes) {
+            return value;
+        }
+        return "\"" + value.replace("\"", "\\\"") + "\"";
     }
 
     private static void stageAblationArtifacts(
@@ -1888,11 +1946,21 @@ public class BenchmarkCommand implements Command {
                 + formatInteger(queryRows) + (queryRows == 1 ? " query row" : " query rows")
                 + " across " + comparisons + (comparisons == 1 ? " comparison" : " comparisons"));
 
-        String repo = root.path("repository").isMissingNode() || root.path("repository").isNull()
-                ? "-" : root.path("repository").asText("-");
-        String shortCommit = shortHex(root.path("commit").asText(null), 7);
-        String shortSha = shortHex(root.path("datasetSha256").asText(null), 12);
-        consoleUI.printInfo("  Repository: " + repo + " @ " + shortCommit + " | SHA-256: " + shortSha);
+        JsonNode details = root.path("manifestDetails");
+        if (root.path("manifests").asInt(1) > 1 && details.isArray() && !details.isEmpty()) {
+            for (JsonNode entry : details) {
+                String mRepo = entry.path("repository").asText("-");
+                String mCommit = shortHex(entry.path("commit").asText(null), 7);
+                String mSha = shortHex(entry.path("datasetSha256").asText(null), 12);
+                consoleUI.printInfo("  Repository: " + mRepo + " @ " + mCommit + " | SHA-256: " + mSha);
+            }
+        } else {
+            String repo = root.path("repository").isMissingNode() || root.path("repository").isNull()
+                    ? "-" : root.path("repository").asText("-");
+            String shortCommit = shortHex(root.path("commit").asText(null), 7);
+            String shortSha = shortHex(root.path("datasetSha256").asText(null), 12);
+            consoleUI.printInfo("  Repository: " + repo + " @ " + shortCommit + " | SHA-256: " + shortSha);
+        }
 
         List<String> arms = new ArrayList<>();
         for (JsonNode armNode : root.path("verifiedArms")) {
@@ -1988,6 +2056,8 @@ public class BenchmarkCommand implements Command {
         int ties = row.path("ties").asInt(0);
         Double signFlipP = row.path("signFlipP").isNumber() ? row.path("signFlipP").asDouble() : null;
         Double holmP = row.path("holmP").isNumber() ? row.path("holmP").asDouble() : null;
+        JsonNode holmByFamily = row.path("holmByFamily");
+        String holmCell = formatHolmCell(holmP, holmByFamily);
         double ciLow = row.path("ciLow").asDouble(0.0);
         double ciHigh = row.path("ciHigh").asDouble(0.0);
         String verdict = row.path("niVerdict").isTextual() ? row.path("niVerdict").asText() : "-";
@@ -2004,7 +2074,7 @@ public class BenchmarkCommand implements Command {
                 deltaStr,
                 wins + "/" + losses + "/" + ties,
                 formatPValue(signFlipP),
-                formatPValue(holmP),
+                holmCell,
                 ciStr,
                 verdictStr);
     }
@@ -2097,7 +2167,10 @@ public class BenchmarkCommand implements Command {
                     ? primaryRow.path("holmP").asDouble()
                     : (primaryRow.path("signFlipP").isNumber() ? primaryRow.path("signFlipP").asDouble() : null);
             verdictLine.append(primaryName).append(" = ").append(colorizeVerdict(verdictText));
-            if (pVal != null) {
+            JsonNode primaryByFamily = primaryRow.path("holmByFamily");
+            if (!primaryRow.path("holmP").isNumber() && primaryByFamily.isObject() && primaryByFamily.size() > 1) {
+                verdictLine.append(" (Holm ").append(formatHolmCell(null, primaryByFamily)).append(")");
+            } else if (pVal != null) {
                 verdictLine.append(" (Holm p=").append(formatPValue(pVal)).append(")");
             }
         } else {
@@ -2204,16 +2277,30 @@ public class BenchmarkCommand implements Command {
 
         List<String> watchOuts = new ArrayList<>();
         for (JsonNode row : analysisJson.path("metrics")) {
-            Double holmP = row.path("holmP").isNumber() ? row.path("holmP").asDouble() : null;
-            if (holmP == null || holmP >= 0.05) {
-                continue;
-            }
             boolean lowerIsBetter = row.path("lowerIsBetter").asBoolean(false);
             double delta = row.path("delta").asDouble(0.0);
             boolean unfavorable = (lowerIsBetter && delta > 1e-12) || (!lowerIsBetter && delta < -1e-12);
-            if (unfavorable) {
+            if (!unfavorable) {
+                continue;
+            }
+            Double holmP = row.path("holmP").isNumber() ? row.path("holmP").asDouble() : null;
+            if (holmP != null && holmP < 0.05) {
                 watchOuts.add(row.path("metric").asText() + " " + formatSignedMetric(delta, lowerIsBetter)
                         + " (Holm p=" + formatPValue(holmP) + ")");
+                continue;
+            }
+            JsonNode holmByFamily = row.path("holmByFamily");
+            if (holmP == null && holmByFamily.isObject() && holmByFamily.size() > 1) {
+                List<String> sigFamilies = new ArrayList<>();
+                holmByFamily.fields().forEachRemaining(entry -> {
+                    if (entry.getValue().isNumber() && entry.getValue().asDouble() < 0.05) {
+                        sigFamilies.add(entry.getKey() + "=" + formatPValue(entry.getValue().asDouble()));
+                    }
+                });
+                if (!sigFamilies.isEmpty()) {
+                    watchOuts.add(row.path("metric").asText() + " " + formatSignedMetric(delta, lowerIsBetter)
+                            + " (Holm " + String.join(", ", sigFamilies) + ")");
+                }
             }
         }
         if (watchOuts.isEmpty()) {
@@ -2266,6 +2353,21 @@ public class BenchmarkCommand implements Command {
         double threshold = twoDecimals ? 0.005 : 0.00005;
         double normalized = Math.abs(value) < 1e-12 ? 0.0 : (Math.abs(value) < threshold && value < 0 ? 0.0 : value);
         return String.format(Locale.ROOT, twoDecimals ? "%+.2f" : "%+.4f", normalized);
+    }
+
+    private static String formatHolmCell(Double holmP, JsonNode holmByFamily) {
+        if (holmP != null) {
+            return formatPValue(holmP);
+        }
+        if (holmByFamily != null && holmByFamily.isObject() && !holmByFamily.isEmpty()) {
+            List<String> parts = new ArrayList<>();
+            holmByFamily.fields().forEachRemaining(entry -> {
+                Double val = entry.getValue().isNumber() ? entry.getValue().asDouble() : null;
+                parts.add(entry.getKey() + ": " + formatPValue(val));
+            });
+            return String.join(", ", parts);
+        }
+        return "-";
     }
 
     private static String formatPValue(Double p) {

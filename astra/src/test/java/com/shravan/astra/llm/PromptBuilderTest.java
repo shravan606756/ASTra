@@ -173,6 +173,118 @@ class PromptBuilderTest {
                 "Default chat must not include citation template instructions");
     }
 
+    @Test
+    @DisplayName("PACKAGE chunks format as package:<name> without UNKNOWN:1-1 in both standard and graph modes")
+    void testPackageChunkSourceLabeling_noUnknown1To1() {
+        Map<String, Object> pkgMeta = Map.of(
+                "type", "PACKAGE",
+                "packageName", "com.example.backup",
+                "elementName", "com.example.backup",
+                "startLine", 1,
+                "endLine", 1
+        );
+        Document pkgDoc = new Document("Package: com.example.backup", pkgMeta);
+
+        PromptContextResult standardResult = promptBuilder.buildPromptContext(
+                "Explain backup package", List.of(pkgDoc), "repo-1", QueryIntent.PACKAGE);
+        assertTrue(standardResult.promptText().contains("package:com.example.backup"),
+                "Standard prompt must label PACKAGE chunks as package:<name>");
+        assertFalse(standardResult.promptText().contains("UNKNOWN:1-1"));
+        assertFalse(standardResult.promptText().contains("(Lines 1-1)"));
+
+        Map<String, Object> graphPkgMeta = new HashMap<>(pkgMeta);
+        graphPkgMeta.put(com.shravan.astra.service.RetrievalConstants.METADATA_RETRIEVAL_ROUTES,
+                List.of(com.shravan.astra.service.RetrievalConstants.ROUTE_GRAPH));
+        Document graphPkgDoc = new Document("Package: com.example.backup", graphPkgMeta);
+
+        PromptContextResult graphResult = promptBuilder.buildPromptContext(
+                "Explain architecture", List.of(graphPkgDoc), "repo-1", QueryIntent.ARCHITECTURE);
+        assertTrue(graphResult.promptText().contains("=== SOURCE LOCATIONS ==="),
+                "Graph architecture prompt must include SOURCE LOCATIONS section");
+        assertTrue(graphResult.promptText().contains("package:com.example.backup"),
+                "Graph architecture SOURCE LOCATIONS must label PACKAGE chunks as package:<name>");
+        assertFalse(graphResult.promptText().contains("UNKNOWN:1-1"));
+    }
+
+    @Test
+    @DisplayName("ArchitectureAnalyzer includes File and Lines for file-backed chunks and omits them for PACKAGE chunks")
+    void testArchitectureMode_includesFileAndLinesForCodeChunksOnly() {
+        Document pkgDoc = new Document("Package: com.example.service", Map.of(
+                "type", "PACKAGE",
+                "packageName", "com.example.service",
+                "elementName", "com.example.service",
+                "startLine", 1,
+                "endLine", 1
+        ));
+        Document classDoc = new Document("class BackupService {}", Map.of(
+                "type", "CLASS",
+                "packageName", "com.example.service",
+                "className", "BackupService",
+                "elementName", "BackupService",
+                "filePath", "src/main/java/com/example/service/BackupService.java",
+                "startLine", 10,
+                "endLine", 120
+        ));
+        Document methodDoc = new Document("void createBackup() {}", Map.of(
+                "type", "METHOD",
+                "packageName", "com.example.service",
+                "className", "BackupService",
+                "elementName", "createBackup",
+                "signature", "void createBackup()",
+                "filePath", "src/main/java/com/example/service/BackupService.java",
+                "startLine", 42,
+                "endLine", 78
+        ));
+
+        PromptContextResult result = promptBuilder.buildPromptContext(
+                "Explain architecture", List.of(pkgDoc, classDoc, methodDoc), "repo-1", QueryIntent.ARCHITECTURE);
+
+        String prompt = result.promptText();
+        assertTrue(prompt.contains("Package: com.example.service"));
+        assertTrue(prompt.contains("File: src/main/java/com/example/service/BackupService.java | Lines: 10-120"));
+        assertTrue(prompt.contains("File: src/main/java/com/example/service/BackupService.java | Lines: 42-78"));
+        assertFalse(prompt.contains("Lines: 1-1"));
+        assertFalse(prompt.contains("UNKNOWN:1-1"));
+    }
+
+    @Test
+    @DisplayName("ChatMode.PROJECT_SUMMARY routes to summarize-project.st while preserving architectural context")
+    void testProjectSummaryModeRoutesToSummarizeProjectTemplate() {
+        Document pkgDoc = new Document("Package: com.example.core", Map.of(
+                "type", "PACKAGE",
+                "packageName", "com.example.core",
+                "elementName", "com.example.core",
+                "startLine", 1,
+                "endLine", 1
+        ));
+        Document clsDoc = new Document("class Engine {}", Map.of(
+                "type", "CLASS",
+                "packageName", "com.example.core",
+                "className", "Engine",
+                "elementName", "Engine",
+                "filePath", "src/main/java/com/example/core/Engine.java",
+                "startLine", 5,
+                "endLine", 50
+        ));
+
+        PromptContextResult noCiteResult = promptBuilder.buildPromptContext(
+                "Provide a project summary", List.of(pkgDoc, clsDoc), "repo-1",
+                QueryIntent.ARCHITECTURE, ChatMode.PROJECT_SUMMARY, false);
+        assertTrue(noCiteResult.promptText().contains("PROJECT SUMMARY:"),
+                "PROJECT_SUMMARY must use summarize-project.st");
+        assertFalse(noCiteResult.promptText().contains("ARCHITECTURE OVERVIEW:"),
+                "PROJECT_SUMMARY must not use architecture.st");
+        assertTrue(noCiteResult.promptText().contains("File: src/main/java/com/example/core/Engine.java | Lines: 5-50"),
+                "PROJECT_SUMMARY must keep architectural context formatting");
+
+        PromptContextResult citeResult = promptBuilder.buildPromptContext(
+                "Provide a project summary", List.of(pkgDoc, clsDoc), "repo-1",
+                QueryIntent.ARCHITECTURE, ChatMode.PROJECT_SUMMARY, true);
+        assertTrue(citeResult.promptText().contains("PROJECT SUMMARY:"));
+        assertTrue(citeResult.promptText().contains("[cite: path/File.java:start-end#Symbol]"));
+        assertTrue(citeResult.promptText().contains("[cite: package:<packageName>]"));
+    }
+
     private static class StubJdbcTemplate extends JdbcTemplate {
         @Override
         @SuppressWarnings("unchecked")

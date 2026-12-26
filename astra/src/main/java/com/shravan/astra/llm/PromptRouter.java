@@ -1,5 +1,6 @@
 package com.shravan.astra.llm;
 
+import com.shravan.astra.dto.request.ChatMode;
 import com.shravan.astra.model.QueryIntent;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -29,6 +30,19 @@ public class PromptRouter {
         String template = intent.templateName();
         log.info("Routed intent {} to template: {}", intent, template);
         return template;
+    }
+
+    /**
+     * Routes based on a classified {@link QueryIntent} and explicit {@link ChatMode}.
+     * Preserves architectural retrieval while routing {@link ChatMode#PROJECT_SUMMARY}
+     * to {@code summarize-project.st}.
+     */
+    public String route(QueryIntent intent, ChatMode mode) {
+        if (mode == ChatMode.PROJECT_SUMMARY) {
+            log.info("Routed mode {} (intent {}) to template: summarize-project.st", mode, intent);
+            return "summarize-project.st";
+        }
+        return route(intent);
     }
 
     /**

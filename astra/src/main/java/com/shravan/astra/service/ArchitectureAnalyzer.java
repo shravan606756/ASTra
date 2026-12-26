@@ -93,8 +93,9 @@ public class ArchitectureAnalyzer {
         if (packages != null && !packages.isEmpty()) {
             sb.append("========== PACKAGE STRUCTURE ==========\n\n");
             for (Document doc : packages) {
-                Map<String, Object> meta = doc.getMetadata();
-                sb.append(String.format("Package: %s\n", meta.getOrDefault("packageName", "default")));
+                Map<String, Object> meta = doc.getMetadata() != null ? doc.getMetadata() : Map.of();
+                String pkg = resolvePackageName(meta);
+                sb.append(String.format("Package: %s\n", pkg.isBlank() ? "default" : pkg));
                 if (doc.getText() != null && !doc.getText().isBlank()) {
                     sb.append("Summary:\n").append(doc.getText()).append("\n");
                 }
@@ -129,11 +130,13 @@ public class ArchitectureAnalyzer {
     }
 
     private void appendComponentDetails(StringBuilder sb, Document doc) {
-        Map<String, Object> meta = doc.getMetadata();
+        Map<String, Object> meta = doc.getMetadata() != null ? doc.getMetadata() : Map.of();
+        String type = String.valueOf(meta.getOrDefault("type", "CLASS"));
         sb.append(String.format("Class: %s | Package: %s | Type: %s\n",
                 meta.getOrDefault("className", "UNKNOWN"),
                 meta.getOrDefault("packageName", ""),
-                meta.getOrDefault("type", "CLASS")));
+                type));
+        appendFileLocation(sb, meta, type);
         if (meta.get("superClass") != null) {
             sb.append(String.format("  Extends: %s\n", meta.get("superClass")));
         }
@@ -165,16 +168,69 @@ public class ArchitectureAnalyzer {
         if (methods != null && !methods.isEmpty()) {
             sb.append("========== ENTRY POINTS & ORCHESTRATION METHODS ==========\n\n");
             for (Document doc : methods) {
-                Map<String, Object> meta = doc.getMetadata();
+                Map<String, Object> meta = doc.getMetadata() != null ? doc.getMetadata() : Map.of();
+                String type = String.valueOf(meta.getOrDefault("type", "METHOD"));
                 sb.append(String.format("Method: %s#%s | Signature: %s\n",
                         meta.getOrDefault("className", ""),
                         meta.getOrDefault("elementName", ""),
                         meta.getOrDefault("signature", "")));
+                appendFileLocation(sb, meta, type);
                 if (doc.getText() != null && !doc.getText().isBlank()) {
                     sb.append("Source Code:\n```java\n").append(doc.getText()).append("\n```\n");
                 }
                 sb.append("\n");
             }
         }
+    }
+
+    private static void appendFileLocation(StringBuilder sb, Map<String, Object> meta, String type) {
+        if ("PACKAGE".equalsIgnoreCase(type)) {
+            return;
+        }
+        Object rawPath = meta.get("filePath");
+        if (rawPath == null) {
+            return;
+        }
+        String filePath = rawPath.toString().trim().replace('\\', '/');
+        if (filePath.isBlank()) {
+            return;
+        }
+        sb.append(String.format("File: %s", filePath));
+        Integer startLine = positiveLine(meta.get("startLine"));
+        Integer endLine = positiveLine(meta.get("endLine"));
+        if (startLine != null && endLine != null && endLine >= startLine) {
+            sb.append(String.format(" | Lines: %d-%d", startLine, endLine));
+        } else if (startLine != null) {
+            sb.append(String.format(" | Lines: %d-%d", startLine, startLine));
+        }
+        sb.append('\n');
+    }
+
+    private static String resolvePackageName(Map<String, Object> meta) {
+        Object pkg = meta.get("packageName");
+        if (pkg != null && !pkg.toString().isBlank()) {
+            return pkg.toString().trim();
+        }
+        Object elem = meta.get("elementName");
+        if (elem != null && !elem.toString().isBlank()) {
+            return elem.toString().trim();
+        }
+        return "";
+    }
+
+    private static Integer positiveLine(Object raw) {
+        if (raw instanceof Number n) {
+            int val = n.intValue();
+            return val > 0 ? val : null;
+        }
+        if (raw instanceof String s && !s.isBlank()) {
+            try {
+                int val = Integer.parseInt(s.trim());
+                return val > 0 ? val : null;
+            } catch (NumberFormatException ignored) {
+                return null;
+            }
+        }
+        return null;
     }
 }

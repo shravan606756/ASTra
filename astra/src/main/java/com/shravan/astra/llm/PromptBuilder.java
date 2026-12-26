@@ -42,6 +42,12 @@ public class PromptBuilder {
     public static final int GRAPH_MAX_CONTEXT_DOCUMENTS = 20;
     public static final int GRAPH_MAX_RENDERED_CONTEXT_CHARS = 16_000;
     private static final String EMPTY_CONTEXT_MESSAGE = "No relevant code chunks were found in the indexed repository.";
+    private static final String LIVE_CITATION_INSTRUCTIONS =
+            "- Cite supporting evidence immediately after claims using format: "
+                    + "[cite: path/File.java:start-end#Symbol] "
+                    + "(or [cite: path/File.java:start-end] if not tied to a specific symbol).\n"
+                    + "- When citing a PACKAGE summary chunk that has no file path, cite "
+                    + "[cite: package:<packageName>] and never fabricate file paths or 1-1 line numbers.\n";
 
     private final ThreadLocal<Boolean> benchmarkUniformBudgetOverride = new ThreadLocal<>();
 
@@ -115,6 +121,27 @@ public class PromptBuilder {
         String rawTemplate = templateLoader.getTemplate(templateName);
 
         boolean architectureMode = (intent == QueryIntent.ARCHITECTURE);
+        return assemblePromptContext(query, contextDocuments, repositoryId, rawTemplate, architectureMode, includeCitations);
+    }
+
+    /**
+     * Builds a prompt context result using both classified {@link QueryIntent} and explicit
+     * {@link ChatMode}, keeping architectural retrieval for {@link ChatMode#PROJECT_SUMMARY}
+     * while routing it to {@code summarize-project.st} and optionally injecting live citation
+     * instructions without altering the intent-specific template structure.
+     */
+    public PromptContextResult buildPromptContext(String query, List<Document> contextDocuments,
+                                                  String repositoryId, QueryIntent intent,
+                                                  ChatMode mode, boolean includeCitations) {
+        String templateName = router.route(intent, mode);
+        String rawTemplate = templateLoader.getTemplate(templateName);
+        if (includeCitations && !rawTemplate.contains("[cite:")) {
+            rawTemplate = injectCitationInstructions(rawTemplate);
+        }
+
+        boolean architectureMode = (intent == QueryIntent.ARCHITECTURE
+                || mode == ChatMode.ARCHITECTURE
+                || mode == ChatMode.PROJECT_SUMMARY);
         return assemblePromptContext(query, contextDocuments, repositoryId, rawTemplate, architectureMode, includeCitations);
     }
 
@@ -679,16 +706,25 @@ public class PromptBuilder {
     private void appendGraphDocumentBlock(StringBuilder sb, Document doc) {
         Map<String, Object> meta = doc.getMetadata() != null ? doc.getMetadata() : Map.of();
 
-        sb.append(String.format("File: %s (Lines %s-%s)\n",
-                meta.getOrDefault("filePath", "UNKNOWN"),
-                meta.getOrDefault("startLine", "?"),
-                meta.getOrDefault("endLine", "?")));
-        sb.append("Source: ").append(formatSourceLabel(doc)).append('\n');
-        sb.append(String.format("Type: %s | Package: %s | Class: %s | Element: %s\n",
-                meta.getOrDefault("type", "UNKNOWN"),
-                meta.getOrDefault("packageName", ""),
-                meta.getOrDefault("className", ""),
-                meta.getOrDefault("elementName", "")));
+        if (isPackageSource(meta)) {
+            String pkg = resolvePackageIdentifier(meta);
+            sb.append(String.format("Package: %s\n", pkg.isBlank() ? "default" : pkg));
+            sb.append("Source: ").append(formatSourceLabel(doc)).append('\n');
+            sb.append(String.format("Type: %s | Package: %s\n",
+                    meta.getOrDefault("type", "PACKAGE"),
+                    pkg.isBlank() ? "default" : pkg));
+        } else {
+            sb.append(String.format("File: %s (Lines %s-%s)\n",
+                    meta.getOrDefault("filePath", "UNKNOWN"),
+                    meta.getOrDefault("startLine", "?"),
+                    meta.getOrDefault("endLine", "?")));
+            sb.append("Source: ").append(formatSourceLabel(doc)).append('\n');
+            sb.append(String.format("Type: %s | Package: %s | Class: %s | Element: %s\n",
+                    meta.getOrDefault("type", "UNKNOWN"),
+                    meta.getOrDefault("packageName", ""),
+                    meta.getOrDefault("className", ""),
+                    meta.getOrDefault("elementName", "")));
+        }
 
         Object parent = meta.get("parentChunkId");
         if (parent != null) {
@@ -722,15 +758,21 @@ public class PromptBuilder {
 
     private static String formatSourceLabel(Document doc) {
         Map<String, Object> meta = doc.getMetadata() != null ? doc.getMetadata() : Map.of();
-        String filePath = String.valueOf(meta.getOrDefault("filePath", "UNKNOWN"));
-        String startLine = String.valueOf(meta.getOrDefault("startLine", "?"));
-        String endLine = String.valueOf(meta.getOrDefault("endLine", "?"));
-        String elementName = String.valueOf(meta.getOrDefault("elementName", ""));
-        String className = String.valueOf(meta.getOrDefault("className", ""));
-        String symbol = !elementName.isBlank() ? elementName : className;
-        String base = symbol.isBlank()
-                ? String.format("%s:%s-%s", filePath, startLine, endLine)
-                : String.format("%s:%s-%s#%s", filePath, startLine, endLine, symbol);
+        String base;
+        if (isPackageSource(meta)) {
+            String pkg = resolvePackageIdentifier(meta);
+            base = pkg.isBlank() ? "package:default" : "package:" + pkg;
+        } else {
+            String filePath = String.valueOf(meta.getOrDefault("filePath", "UNKNOWN"));
+            String startLine = String.valueOf(meta.getOrDefault("startLine", "?"));
+            String endLine = String.valueOf(meta.getOrDefault("endLine", "?"));
+            String elementName = String.valueOf(meta.getOrDefault("elementName", ""));
+            String className = String.valueOf(meta.getOrDefault("className", ""));
+            String symbol = !elementName.isBlank() ? elementName : className;
+            base = symbol.isBlank()
+                    ? String.format("%s:%s-%s", filePath, startLine, endLine)
+                    : String.format("%s:%s-%s#%s", filePath, startLine, endLine, symbol);
+        }
 
         Set<String> routes = new LinkedHashSet<>();
         Object routesObj = meta.get(RetrievalConstants.METADATA_RETRIEVAL_ROUTES);
@@ -807,17 +849,26 @@ public class PromptBuilder {
      */
     @SuppressWarnings("unchecked")
     private void appendDocumentBlock(StringBuilder sb, Document doc) {
-        Map<String, Object> meta = doc.getMetadata();
+        Map<String, Object> meta = doc.getMetadata() != null ? doc.getMetadata() : Map.of();
 
-        sb.append(String.format("File: %s (Lines %s-%s)\n",
-                meta.getOrDefault("filePath", "UNKNOWN"),
-                meta.getOrDefault("startLine", "?"),
-                meta.getOrDefault("endLine", "?")));
-        sb.append(String.format("Type: %s | Package: %s | Class: %s | Element: %s\n",
-                meta.getOrDefault("type", "UNKNOWN"),
-                meta.getOrDefault("packageName", ""),
-                meta.getOrDefault("className", ""),
-                meta.getOrDefault("elementName", "")));
+        if (isPackageSource(meta)) {
+            String pkg = resolvePackageIdentifier(meta);
+            sb.append(String.format("Package: %s\n", pkg.isBlank() ? "default" : pkg));
+            sb.append("Source: ").append(formatSourceLabel(doc)).append('\n');
+            sb.append(String.format("Type: %s | Package: %s\n",
+                    meta.getOrDefault("type", "PACKAGE"),
+                    pkg.isBlank() ? "default" : pkg));
+        } else {
+            sb.append(String.format("File: %s (Lines %s-%s)\n",
+                    meta.getOrDefault("filePath", "UNKNOWN"),
+                    meta.getOrDefault("startLine", "?"),
+                    meta.getOrDefault("endLine", "?")));
+            sb.append(String.format("Type: %s | Package: %s | Class: %s | Element: %s\n",
+                    meta.getOrDefault("type", "UNKNOWN"),
+                    meta.getOrDefault("packageName", ""),
+                    meta.getOrDefault("className", ""),
+                    meta.getOrDefault("elementName", "")));
+        }
 
         Object parent = meta.get("parentChunkId");
         if (parent != null) {
@@ -858,6 +909,62 @@ public class PromptBuilder {
      * @param mode chat mode
      * @return template filename
      */
+    private static String injectCitationInstructions(String rawTemplate) {
+        if (rawTemplate == null || rawTemplate.isBlank()) {
+            return LIVE_CITATION_INSTRUCTIONS;
+        }
+        String marker = "CRITICAL INSTRUCTIONS:\n";
+        int idx = rawTemplate.indexOf(marker);
+        if (idx >= 0) {
+            int insertPos = idx + marker.length();
+            return rawTemplate.substring(0, insertPos)
+                    + LIVE_CITATION_INSTRUCTIONS
+                    + rawTemplate.substring(insertPos);
+        }
+        String contextMarker = "--- RETRIEVED JAVA CODE CONTEXT ---";
+        int ctxIdx = rawTemplate.indexOf(contextMarker);
+        if (ctxIdx >= 0) {
+            return rawTemplate.substring(0, ctxIdx)
+                    + LIVE_CITATION_INSTRUCTIONS + "\n"
+                    + rawTemplate.substring(ctxIdx);
+        }
+        return LIVE_CITATION_INSTRUCTIONS + "\n" + rawTemplate;
+    }
+
+    private static boolean isPackageSource(Map<String, Object> meta) {
+        if (meta == null || meta.isEmpty()) {
+            return false;
+        }
+        String type = stringMeta(meta, "type");
+        if ("PACKAGE".equalsIgnoreCase(type)) {
+            return true;
+        }
+        String filePath = stringMeta(meta, "filePath");
+        if (!filePath.isBlank()) {
+            return false;
+        }
+        String packageName = stringMeta(meta, "packageName");
+        String className = stringMeta(meta, "className");
+        return !packageName.isBlank() && className.isBlank() && type.isBlank();
+    }
+
+    private static String resolvePackageIdentifier(Map<String, Object> meta) {
+        String pkg = stringMeta(meta, "packageName");
+        if (!pkg.isBlank()) {
+            return pkg;
+        }
+        String elem = stringMeta(meta, "elementName");
+        if (!elem.isBlank()) {
+            return elem;
+        }
+        return "";
+    }
+
+    private static String stringMeta(Map<String, Object> meta, String key) {
+        Object val = meta.get(key);
+        return val == null ? "" : val.toString().trim();
+    }
+
     private String getTemplateForMode(ChatMode mode) {
         return switch (mode) {
             case QUESTION_ANSWER -> "answer-question.st";

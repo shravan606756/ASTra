@@ -35,6 +35,11 @@ public class OpenApiConfig {
             paths.clear();
             paths.putAll(sorted);
             var components = api.getComponents();
+            components.getSchemas().values().forEach(schema -> {
+                if (schema.getProperties() != null) {
+                    schema.setProperties(new TreeMap<>(schema.getProperties()));
+                }
+            });
             components.setSchemas(new TreeMap<>(components.getSchemas()));
         };
     }

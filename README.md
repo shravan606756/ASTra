@@ -5,8 +5,7 @@
 <h1 align="center">ASTra</h1>
 
 <p align="center">
-  <strong>Stop reading code like text. Query it like a compiler.</strong><br>
-  AST-Level Semantic Intelligence & Surgical Retrieval for Java Codebases
+  <strong>Memory-bounded AST indexing and hybrid graph retrieval for large, multi-module Java repositories.</strong>
 </p>
 
 <p align="center">
@@ -17,17 +16,11 @@
   <a href="https://github.com/shravan606756/ASTra/issues"><img src="https://img.shields.io/github/issues/shravan606756/ASTra" alt="Open Issues"></a>
 </p>
 
-<p align="center">
-  <strong>Zero guesswork. Zero blind token splits. Complete architectural dominion.</strong>
-</p>
+Large Java repositories break conventional code search from both ends. Deeply nested packages, multi-module layouts, and long call or inheritance chains lose their meaning under flat text chunking—while AST and graph indexers that load an entire repository into memory run straight into a JVM `OutOfMemoryError` long before ingestion finishes.
 
-Standard AI code search is fundamentally broken. Blindly slicing source files into arbitrary token chunks butchers method boundaries, severs inheritance chains, and feeds LLMs hallucinated noise.
+ASTra classifies incoming repositories by scale and routes them automatically: normal repositories take a fast direct ingestion path, while large codebases switch to a memory-bounded streaming pipeline. Instead of accumulating full syntax trees and embeddings in heap, Stage 1 parses compilation units at the AST level and streams chunks in bounded batches with heap-pressure backpressure, token-budgeted embedding, and crash-safe staged writes—keeping JVM memory flat on a single machine. Stage 2 runs independently without blocking search, building a persisted code graph and call-site index under bounded AST retention.
 
-**ASTra doesn't guess. It dissects.**
-
-By compiling the Abstract Syntax Tree of every compilation unit, ASTra maps your entire Java repository into an interconnected, type-aware semantic graph. Ask anything in plain English—trace end-to-end execution flows, uncover hidden cross-package dependencies, or isolate exact implementations across hundreds of thousands of lines of code.
-
-No hallucinations. No superficial keyword matching. Just surgical, line-accurate truth in milliseconds.
+At query time, ASTra combines vector and BM25 retrieval with graph traversal across call sites, types, and cross-package relationships—shifting automatically from in-memory snapshots to indexed SQL traversal whenever a repository's graph outgrows RAM. Tested end-to-end on a single laptop against **NSA's Ghidra** (1,180+ packages, 21,000+ Java types, 160,000+ methods; 306K+ graph nodes and ~1.5M edges)—over **1.5× the Java codebase size of `spring-projects/spring-framework`**.
 
 ---
 

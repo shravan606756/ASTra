@@ -16,12 +16,15 @@
   <a href="https://github.com/shravan606756/ASTra/issues"><img src="https://img.shields.io/github/issues/shravan606756/ASTra" alt="Open Issues"></a>
 </p>
 
-Large Java repositories break conventional code search from both ends. Deeply nested packages, multi-module layouts, and long call or inheritance chains lose their meaning under flat text chunking—while AST and graph indexers that load an entire repository into memory run straight into a JVM `OutOfMemoryError` long before ingestion finishes.
+**Massive codebases. Limited memory. No compromise on intelligence.**
 
-ASTra classifies incoming repositories by scale and routes them automatically: normal repositories take a fast direct ingestion path, while large codebases switch to a memory-bounded streaming pipeline. Instead of accumulating full syntax trees and embeddings in heap, Stage 1 parses compilation units at the AST level and streams chunks in bounded batches with heap-pressure backpressure, token-budgeted embedding, and crash-safe staged writes—keeping JVM memory flat on a single machine. Stage 2 runs independently without blocking search, building a persisted code graph and call-site index under bounded AST retention.
+Conventional code search loses structural context through flat chunking, while memory-intensive AST and graph indexers struggle to scale beyond JVM heap limits.
 
-At query time, ASTra combines vector and BM25 retrieval with graph traversal across call sites, types, and cross-package relationships—shifting automatically from in-memory snapshots to indexed SQL traversal whenever a repository's graph outgrows RAM. Tested end-to-end on a single laptop against **NSA's Ghidra** (1,180+ packages, 21,000+ Java types, 160,000+ methods; 306K+ graph nodes and ~1.5M edges)—over **1.5× the Java codebase size of `spring-projects/spring-framework`**.
+**ASTra takes a different approach.** A scale-adaptive, memory-bounded ingestion pipeline combines AST-aware chunking, heap-pressure backpressure, and independent graph construction with hybrid vector, BM25, and graph-based retrieval — automatically adapting to repository scale.
 
+Validated end-to-end on **NSA's Ghidra** — 1,180+ packages, 21K+ Java types, 160K+ methods, 306K+ graph nodes, and ~1.5M edges. Over **1.5× the Java codebase size of `spring-projects/spring-framework`.**
+
+**All on a single laptop. No distributed infrastructure required.**
 ---
 
 ### Quick Indexing Examples

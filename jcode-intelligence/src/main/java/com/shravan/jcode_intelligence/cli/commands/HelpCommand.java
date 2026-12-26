@@ -85,10 +85,10 @@ public class HelpCommand implements Command {
 
         if (groups.get("REPOSITORY").stream().anyMatch(command -> "benchmark".equals(command.name()))) {
             System.out.println(text + "BENCHMARK" + reset);
-            System.out.println(text + "  benchmark <repository> --suite javaparser-graph-rag" + reset);
-            System.out.println(text + "  benchmark <repository> --suite javaparser --strategy hybrid" + reset);
-            System.out.println(text + "  Default suite: javaparser-graph-rag; default strategy: HYBRID_RRF (1)." + reset);
-            System.out.println(text + "  Run 'benchmark --help' for all options." + reset);
+            System.out.println(text + "  benchmark                                 Interactive single-run retrieval benchmark" + reset);
+            System.out.println(text + "  benchmark --ablation                      Interactive multi-arm ablation, verify & analysis" + reset);
+            System.out.println(text + "  benchmark <repository> --suite <name>     Run single-run benchmark directly" + reset);
+            System.out.println(text + "  Run 'benchmark --help' for presets, options, and examples." + reset);
             System.out.println();
         }
         System.out.println(muted + "────────────────────────────────────────────────────────" + reset);

@@ -66,28 +66,617 @@ class BenchmarkCommandTest {
         return bytes.toString(StandardCharsets.UTF_8);
     }
 
-    @ParameterizedTest
-    @CsvSource({"core,'A4,A5,A6,A9'", "standard,standard", "mechanisms,mechanisms",
-                "legacy-vs-structured,scoring", "'a6, A9','A6,A9'"})
-    void ablationControls(String preset, String expected) {
-        var captured = new AtomicReference<AblationRequest>();
-        var client = new ApiClient("http://localhost:8080") {
-            @Override public AblationComparison compareAblation(AblationRequest request) {
-                captured.set(request);
-                return new AblationComparison(new Export("runs/example", 1, 2), List.of(
+    @Test
+    @DisplayName("benchmark --ablation interactive default flow uses temp dir, runs verify then analyze, cleans up, and returns SUCCESS")
+    void interactiveAblationDefaultStatelessFlowCreatesAndCleansTempDir(@TempDir Path root) throws Exception {
+        Path exportSource = Files.createDirectory(root.resolve("server-export"));
+        Files.writeString(exportSource.resolve("experiment-manifest.json"), "{\"comparisons\":[]}", StandardCharsets.UTF_8);
+        Files.writeString(exportSource.resolve("queries-0.json"), "{}", StandardCharsets.UTF_8);
+        Path scriptsDir = Files.createDirectories(root.resolve("scripts/benchmark_eval"));
+        Files.createFile(scriptsDir.resolve("verify_manifests.py"));
+        Files.createFile(scriptsDir.resolve("analyze_ablation.py"));
+        Files.createFile(scriptsDir.resolve("power_analysis.py"));
+
+        AtomicReference<AblationRequest> capturedReq = new AtomicReference<>();
+        ApiClient client = new ApiClient("http://localhost:8080") {
+            @Override
+            public List<String> listRepositories() {
+                return List.of("jp-local");
+            }
+
+            @Override
+            public RepositoryStatsDTO getRepositoryStats(String repositoryId) {
+                RepositoryStatsDTO dto = new RepositoryStatsDTO();
+                dto.setEnrichmentStatus("READY");
+                dto.setSourceLocation("https://github.com/javaparser/javaparser.git");
+                dto.setSourceType("GIT");
+                dto.setCommitSha("622b7aa123");
+                dto.setGraphNodeCount(12000L);
+                dto.setGraphEdgeCount(45000L);
+                return dto;
+            }
+
+            @Override
+            public AblationComparison compareAblation(AblationRequest request) {
+                capturedReq.set(request);
+                return new AblationComparison(new Export(exportSource.toString(), 1, 2), List.of(
                         new ArmComparison("A6", .4375, .6, .23, .8, 12L, 51L),
                         new ArmComparison("A9", .8125, .7, .3, .9, 13L, 77L)));
             }
         };
-        var cmd = new BenchmarkCommand(client, context, consoleUI);
-        String table = outputOf(cmd, "ablation", "--repo", "sample", "--suite", "javaparser-graph-rag",
-                "--arms", preset, "--cycles", "2", "--seed", "101", "--matched-budget", "--uniform-context",
-                "--scoring", "both", "--depth-mode", "production", "--cache-mode", "cold", "--output", "pilot");
-        assertEquals(new AblationRequest("sample", "javaparser-graph-rag", null, expected,
-                com.shravan.jcode_intelligence.service.evaluation.ablation.AblationReport.WarmColdState.COLD,
-                2, 101L, 100, 50, 20, 16000, "pilot", "BOTH", "policy", "production"), captured.get());
-        for (var token : List.of("Answer MRR", "Hit@5", "NDCG@10", "Recall@25", "p50", "p95",
-                "A6", "A9", "0.4375", "0.8125", "77", "runs/example")) assertTrue(table.contains(token), table);
+
+        List<List<String>> executedCommands = new ArrayList<>();
+        List<Path> observedRunDirs = new ArrayList<>();
+        List<Boolean> manifestPresentDuringExec = new ArrayList<>();
+        String stdin = String.join("\n",
+                "1",  // [1] JavaParser
+                "",   // Preset [1] graph-impact
+                "",   // Top-K 50
+                "",   // Verify & analyze Y
+                "",   // Power N
+                ""    // Save artifacts N
+        ) + "\n";
+
+        var bytes = new ByteArrayOutputStream();
+        var origOut = System.out;
+        CommandResult result;
+        try {
+            System.setOut(new PrintStream(bytes, true, StandardCharsets.UTF_8));
+            BenchmarkCommand cmd = new BenchmarkCommand(
+                    client, context, consoleUI,
+                    new Scanner(new ByteArrayInputStream(stdin.getBytes(StandardCharsets.UTF_8))),
+                    command -> {
+                        executedCommands.add(command);
+                        Path runDir = Path.of(command.get(3));
+                        observedRunDirs.add(runDir);
+                        manifestPresentDuringExec.add(Files.isRegularFile(runDir.resolve("experiment-manifest.json")));
+                        return 0;
+                    });
+            result = cmd.execute(List.of("--ablation", "--scripts-dir", scriptsDir.toString()));
+        } finally {
+            System.setOut(origOut);
+        }
+
+        assertEquals(CommandResult.SUCCESS, result);
+        assertNotNull(capturedReq.get());
+        assertEquals("jp-local", capturedReq.get().repositoryId());
+        assertEquals("javaparser-graph-rag", capturedReq.get().suiteName());
+        assertEquals("A6,A9", capturedReq.get().arms());
+        assertEquals("STRUCTURED", capturedReq.get().scoring());
+        assertEquals(50, capturedReq.get().topK());
+        assertEquals(com.shravan.jcode_intelligence.service.evaluation.ablation.AblationReport.WarmColdState.WARM,
+                capturedReq.get().cacheMode());
+        assertEquals(1, capturedReq.get().cycles());
+
+        assertEquals(2, executedCommands.size());
+        assertTrue(executedCommands.get(0).get(2).endsWith("verify_manifests.py"));
+        assertTrue(executedCommands.get(1).get(2).endsWith("analyze_ablation.py"));
+        assertEquals(List.of(true, true), manifestPresentDuringExec);
+
+        Path tempRunDir = observedRunDirs.get(0);
+        assertTrue(tempRunDir.getFileName().toString().startsWith("astra-ablation-"));
+        assertFalse(Files.exists(tempRunDir), "Stateless temp directory must be deleted after completion");
+
+        String out = bytes.toString(StandardCharsets.UTF_8);
+        assertTrue(out.contains("Running: repo=jp-local | suite=javaparser-graph-rag.json | preset=graph-impact | topK=50 | verify=ON | analyze=ON"), out);
+        assertTrue(out.contains("Reproducible command: benchmark --ablation --repo jp-local --suite javaparser-graph-rag --preset graph-impact --top-k 50 --verify --analyze"), out);
+        assertTrue(out.contains("0.8125"));
+    }
+
+    @Test
+    @DisplayName("Stateless verify failure skips analysis, cleans temp dir, and returns ERROR; API and interrupt errors also return ERROR")
+    void statelessVerificationFailureSkipsAnalysisDeletesTempDirAndReturnsError(@TempDir Path root) throws Exception {
+        Path exportSource = Files.createDirectory(root.resolve("server-export-fail"));
+        Files.writeString(exportSource.resolve("experiment-manifest.json"), "{}", StandardCharsets.UTF_8);
+        Path scriptsDir = Files.createDirectories(root.resolve("scripts/benchmark_eval"));
+        Files.createFile(scriptsDir.resolve("verify_manifests.py"));
+        Files.createFile(scriptsDir.resolve("analyze_ablation.py"));
+
+        ApiClient okClient = new ApiClient("http://localhost:8080") {
+            @Override
+            public AblationComparison compareAblation(AblationRequest request) {
+                return new AblationComparison(new Export(exportSource.toString(), 1, 1), List.of(
+                        new ArmComparison("A6", .4, .5, .2, .7, 10L, 20L)));
+            }
+        };
+
+        List<List<String>> cmds = new ArrayList<>();
+        List<Path> tempDirs = new ArrayList<>();
+        BenchmarkCommand verifyFailCmd = new BenchmarkCommand(okClient, context, consoleUI, new Scanner(""), cmd -> {
+            cmds.add(cmd);
+            tempDirs.add(Path.of(cmd.get(3)));
+            return 2;
+        });
+
+        CommandResult verifyFailResult = verifyFailCmd.execute(List.of(
+                "--ablation", "--repo", "jp-local", "--preset", "graph-impact",
+                "--scripts-dir", scriptsDir.toString()));
+        assertEquals(CommandResult.ERROR, verifyFailResult);
+        assertEquals(1, cmds.size(), "Verification failure must skip analyze_ablation.py");
+        assertTrue(cmds.get(0).get(2).endsWith("verify_manifests.py"));
+        assertFalse(Files.exists(tempDirs.get(0)), "Temp directory must be deleted even on verification failure");
+
+        // API error propagates CommandResult.ERROR
+        ApiClient apiErrorClient = new ApiClient("http://localhost:8080") {
+            @Override
+            public AblationComparison compareAblation(AblationRequest request) {
+                throw new ApiException("Server unreachable", 503);
+            }
+        };
+        BenchmarkCommand apiErrCmd = new BenchmarkCommand(apiErrorClient, context, consoleUI, new Scanner(""));
+        assertEquals(CommandResult.ERROR, apiErrCmd.execute(List.of(
+                "--ablation", "--repo", "jp-local", "--preset", "graph-impact", "--no-verify", "--no-analyze")));
+
+        // InterruptedException cleans up temp dir, re-interrupts thread, and returns CommandResult.ERROR
+        List<Path> interruptedDirs = new ArrayList<>();
+        BenchmarkCommand interruptedCmd = new BenchmarkCommand(okClient, context, consoleUI, new Scanner(""), cmd -> {
+            interruptedDirs.add(Path.of(cmd.get(3)));
+            throw new InterruptedException("cancelled");
+        });
+        try {
+            CommandResult intRes = interruptedCmd.execute(List.of(
+                    "--ablation", "--repo", "jp-local", "--preset", "graph-impact",
+                    "--scripts-dir", scriptsDir.toString()));
+            assertEquals(CommandResult.ERROR, intRes);
+            assertTrue(Thread.currentThread().isInterrupted(), "Interrupted status must be restored");
+            assertFalse(Files.exists(interruptedDirs.get(0)), "Temp directory must be deleted on interruption");
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    @Test
+    @DisplayName("Artifact persistence with --output-dir retains manifests/CSVs and runs power analysis when enabled")
+    void artifactPersistenceRetainsExportedFiles(@TempDir Path root) throws Exception {
+        Path exportSource = Files.createDirectory(root.resolve("server-export-save"));
+        Files.writeString(exportSource.resolve("experiment-manifest.json"), "{\"comparisons\":[]}", StandardCharsets.UTF_8);
+        Files.writeString(exportSource.resolve("queries-0.json"), "{}", StandardCharsets.UTF_8);
+        Path scriptsDir = Files.createDirectories(root.resolve("scripts/benchmark_eval"));
+        Files.createFile(scriptsDir.resolve("verify_manifests.py"));
+        Files.createFile(scriptsDir.resolve("analyze_ablation.py"));
+        Files.createFile(scriptsDir.resolve("power_analysis.py"));
+        Path saveDir = root.resolve("saved-ablation");
+
+        ApiClient client = new ApiClient("http://localhost:8080") {
+            @Override
+            public AblationComparison compareAblation(AblationRequest request) {
+                return new AblationComparison(new Export(exportSource.toString(), 1, 2), List.of(
+                        new ArmComparison("A6", .45, .6, .3, .8, 11L, 25L),
+                        new ArmComparison("A9", .75, .8, .5, .9, 14L, 32L)));
+            }
+        };
+
+        List<List<String>> cmds = new ArrayList<>();
+        BenchmarkCommand cmd = new BenchmarkCommand(client, context, consoleUI, new Scanner(""), command -> {
+            cmds.add(command);
+            return 0;
+        });
+
+        CommandResult res = cmd.execute(List.of(
+                "--ablation", "--repo", "jp-local", "--preset", "graph-impact",
+                "--power", "--output-dir", saveDir.toString(), "--scripts-dir", scriptsDir.toString()));
+        assertEquals(CommandResult.SUCCESS, res);
+        assertEquals(3, cmds.size());
+        assertTrue(cmds.get(0).get(2).endsWith("verify_manifests.py"));
+        assertTrue(cmds.get(1).get(2).endsWith("analyze_ablation.py"));
+        assertTrue(cmds.get(2).get(2).endsWith("power_analysis.py"));
+        assertEquals(saveDir.toAbsolutePath().normalize().toString(), cmds.get(0).get(3));
+
+        assertTrue(Files.isRegularFile(saveDir.resolve("experiment-manifest.json")));
+        assertTrue(Files.isRegularFile(saveDir.resolve("queries-0.json")));
+        assertTrue(Files.isRegularFile(saveDir.resolve("ablation-summary.csv")));
+    }
+
+    @Test
+    @DisplayName("Ablation presets and non-interactive CLI flags map cleanly and reject invalid/conflicting combinations")
+    void ablationPresetsAndNonInteractiveFlagParity(@TempDir Path root) throws Exception {
+        Path scriptsDir = Files.createDirectories(root.resolve("scripts/benchmark_eval"));
+        Files.createFile(scriptsDir.resolve("verify_manifests.py"));
+        Files.createFile(scriptsDir.resolve("analyze_ablation.py"));
+
+        AtomicReference<AblationRequest> captured = new AtomicReference<>();
+        ApiClient client = new ApiClient("http://localhost:8080") {
+            @Override
+            public AblationComparison compareAblation(AblationRequest request) {
+                captured.set(request);
+                return new AblationComparison(new Export(root.resolve("none").toString(), 1, 1), List.of());
+            }
+        };
+        List<List<String>> executed = new ArrayList<>();
+        BenchmarkCommand cmd = new BenchmarkCommand(client, context, consoleUI, new Scanner(""), c -> {
+            executed.add(c);
+            return 0;
+        });
+
+        // 1. ranking-mode preset -> A9 with BOTH scoring, cross-comparison analysis
+        assertEquals(CommandResult.SUCCESS, cmd.execute(List.of(
+                "--ablation", "--repo", "jp-local", "--preset", "ranking-mode",
+                "--scripts-dir", scriptsDir.toString())));
+        assertEquals("A9", captured.get().arms());
+        assertEquals("BOTH", captured.get().scoring());
+        assertEquals(2, executed.size());
+        assertTrue(executed.get(1).containsAll(List.of("--arms", "A9,A9", "--comparison", "0", "--comparison-b", "1")));
+
+        // 2. full-matrix preset -> standard arms with BOTH scoring
+        executed.clear();
+        assertEquals(CommandResult.SUCCESS, cmd.execute(List.of(
+                "--ablation", "--repo", "jp-local", "--preset", "full-matrix",
+                "--no-verify", "--no-analyze")));
+        assertEquals("standard", captured.get().arms());
+        assertEquals("BOTH", captured.get().scoring());
+        assertTrue(executed.isEmpty());
+
+        // 3. custom arms + cache-mode COLD + repeats + top-k
+        assertEquals(CommandResult.SUCCESS, cmd.execute(List.of(
+                "--ablation", "--repo", "jp-local", "--preset", "custom",
+                "--arms", "core", "--cache-mode", "COLD", "--repeats", "3", "--top-k", "25",
+                "--no-verify", "--no-analyze")));
+        assertEquals("A4,A5,A6,A9", captured.get().arms());
+        assertEquals(com.shravan.jcode_intelligence.service.evaluation.ablation.AblationReport.WarmColdState.COLD,
+                captured.get().cacheMode());
+        assertEquals(3, captured.get().cycles());
+        assertEquals(25, captured.get().topK());
+
+        // 4. Conflicting/invalid flags and removed decoupled subcommands return CommandResult.ERROR
+        assertEquals(CommandResult.ERROR, cmd.execute(List.of("--ablation", "--repo", "r", "--verify", "--no-verify")));
+        assertEquals(CommandResult.ERROR, cmd.execute(List.of("--ablation", "--repo", "r", "--analyze", "--no-analyze")));
+        assertEquals(CommandResult.ERROR, cmd.execute(List.of("--ablation", "--repo", "r", "--power", "--no-analyze")));
+        assertEquals(CommandResult.ERROR, cmd.execute(List.of("--ablation", "--repo", "r", "--preset", "graph-impact", "--arms", "A6,A9")));
+        assertEquals(CommandResult.ERROR, cmd.execute(List.of("--ablation", "--repo", "r", "--suite", "s1", "--dataset", "d1")));
+        assertEquals(CommandResult.ERROR, cmd.execute(List.of("--ablation", "--repo", "r", "--repeats", "0")));
+        assertEquals(CommandResult.ERROR, cmd.execute(List.of("--ablation", "--repo", "r", "--unknown-flag")));
+        for (String legacy : List.of("ablation", "verify", "analyze", "power")) {
+            assertEquals(CommandResult.ERROR, cmd.execute(List.of(legacy)));
+        }
+    }
+
+    @Test
+    @DisplayName("drainAndWait separates stdout and stderr concurrently and emits lifecycle telemetry logs")
+    void drainAndWaitSeparatesStreamsAndEmitsTelemetry(@TempDir Path root) throws Exception {
+        ch.qos.logback.classic.Logger cmdLogger =
+                (ch.qos.logback.classic.Logger) org.slf4j.LoggerFactory.getLogger(BenchmarkCommand.class);
+        boolean prevAdditive = cmdLogger.isAdditive();
+        cmdLogger.setAdditive(false);
+        ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent> appender =
+                new ch.qos.logback.core.read.ListAppender<>();
+        appender.start();
+        cmdLogger.addAppender(appender);
+        try {
+            // 1. Success exit: stdout rendered cleanly to terminal, stderr forwarded at INFO without leaking to stdout
+            byte[] stdoutBytes = "Verification: PASS\n".getBytes(StandardCharsets.UTF_8);
+            byte[] stderrBytes = ("2026-12-26 11:46:00 INFO [verify_manifests] started\n"
+                    + "2026-12-26 11:46:00 INFO [verify_manifests] completed status=PASS durationMs=12.3\n")
+                    .getBytes(StandardCharsets.UTF_8);
+            Process okProc = mockProcess(0, stdoutBytes, stderrBytes);
+
+            ByteArrayOutputStream capturedOut = new ByteArrayOutputStream();
+            PrintStream orig = System.out;
+            int exit0;
+            try {
+                System.setOut(new PrintStream(capturedOut, true, StandardCharsets.UTF_8));
+                exit0 = BenchmarkCommand.drainAndWait(okProc, "verify_manifests.py");
+            } finally {
+                System.setOut(orig);
+            }
+            assertEquals(0, exit0);
+            assertEquals("Verification: PASS\n", capturedOut.toString(StandardCharsets.UTF_8));
+            assertTrue(appender.list.stream().anyMatch(ev ->
+                    ev.getLevel() == ch.qos.logback.classic.Level.INFO
+                            && ev.getFormattedMessage().contains("[verify_manifests.py]")
+                            && ev.getFormattedMessage().contains("durationMs=12.3")));
+
+            // 2. Non-zero exit: stderr forwarded at WARN
+            appender.list.clear();
+            Process failProc = mockProcess(1,
+                    "Verification: FAIL\n".getBytes(StandardCharsets.UTF_8),
+                    "2026-12-26 11:46:01 WARNING [verify_manifests] hash mismatch\n".getBytes(StandardCharsets.UTF_8));
+            int exit1;
+            PrintStream orig2 = System.out;
+            try {
+                System.setOut(new PrintStream(new ByteArrayOutputStream(), true, StandardCharsets.UTF_8));
+                exit1 = BenchmarkCommand.drainAndWait(failProc, "verify_manifests.py");
+            } finally {
+                System.setOut(orig2);
+            }
+            assertEquals(1, exit1);
+            assertTrue(appender.list.stream().anyMatch(ev ->
+                    ev.getLevel() == ch.qos.logback.classic.Level.WARN
+                            && ev.getFormattedMessage().contains("[verify_manifests.py] 2026-12-26 11:46:01 WARNING [verify_manifests] hash mismatch")));
+
+            // 3. Full ablation command emits [EVAL PYTHON START], [EVAL PYTHON END], and [EVAL TEMP CLEANUP]
+            appender.list.clear();
+            ch.qos.logback.classic.Level prevLevel = cmdLogger.getLevel();
+            cmdLogger.setLevel(ch.qos.logback.classic.Level.DEBUG);
+            try {
+                Path scriptsDir = Files.createDirectories(root.resolve("scripts/benchmark_eval"));
+                Files.createFile(scriptsDir.resolve("verify_manifests.py"));
+                Files.createFile(scriptsDir.resolve("analyze_ablation.py"));
+                ApiClient client = new ApiClient("http://localhost:8080") {
+                    @Override
+                    public AblationComparison compareAblation(AblationRequest request) {
+                        return new AblationComparison(new Export(root.resolve("none").toString(), 1, 1), List.of());
+                    }
+                };
+                BenchmarkCommand cmd = new BenchmarkCommand(client, context, consoleUI, new Scanner(""), c -> 0);
+                assertEquals(CommandResult.SUCCESS, cmd.execute(List.of(
+                        "--ablation", "--repo", "jp-local", "--preset", "graph-impact",
+                        "--scripts-dir", scriptsDir.toString())));
+                assertTrue(appender.list.stream().anyMatch(ev ->
+                        ev.getFormattedMessage().contains("[EVAL PYTHON START] script=verify_manifests.py staging=ephemeral")));
+                assertTrue(appender.list.stream().anyMatch(ev ->
+                        ev.getFormattedMessage().contains("[EVAL PYTHON END] script=verify_manifests.py exitCode=0")));
+                assertTrue(appender.list.stream().anyMatch(ev ->
+                        ev.getLevel() == ch.qos.logback.classic.Level.DEBUG
+                                && ev.getFormattedMessage().contains("[EVAL TEMP CLEANUP] removed=")));
+            } finally {
+                cmdLogger.setLevel(prevLevel);
+            }
+        } finally {
+            cmdLogger.detachAppender(appender);
+            cmdLogger.setAdditive(prevAdditive);
+        }
+    }
+
+    @Test
+    @DisplayName("Box-drawing tables keep aligned borders with ANSI colors and group dividers")
+    void ablationBoxBordersAlignWithAnsiColorsAndDividers(@TempDir Path root) throws Exception {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        PrintStream orig = System.out;
+        try {
+            System.setOut(new PrintStream(out, true, StandardCharsets.UTF_8));
+            BenchmarkCommand cmd = new BenchmarkCommand(new ApiClient("http://localhost:8080"), context, consoleUI, new Scanner(""));
+
+            // 1. Arm matrix separates LEGACY and STRUCTURED blocks with a horizontal divider
+            cmd.renderAblationMatrix(List.of(
+                    new ArmComparison("A6/LEGACY/policy/fixed", .40, .50, .35, .70, 12L, 22L),
+                    new ArmComparison("A9/LEGACY/policy/fixed", .52, .62, .45, .78, 18L, 35L),
+                    new ArmComparison("A6/STRUCTURED/policy/fixed", .44, .54, .38, .72, 13L, 24L),
+                    new ArmComparison("A9/STRUCTURED/policy/fixed", .68, .75, .58, .85, 21L, 40L)));
+
+            String matrixOut = stripAnsi(out.toString(StandardCharsets.UTF_8));
+            assertAllTableBordersAligned(matrixOut);
+            int legacyIdx = matrixOut.indexOf("A9/LEGACY/policy/fixed");
+            int structuredIdx = matrixOut.indexOf("A6/STRUCTURED/policy/fixed");
+            int dividerIdx = matrixOut.indexOf("├─", legacyIdx);
+            assertTrue(legacyIdx > 0 && dividerIdx > legacyIdx && structuredIdx > dividerIdx, matrixOut);
+
+            // 2. Paired analysis separates quality and cost metrics, renders <0.001, and keeps borders aligned with ANSI
+            out.reset();
+            String verifyPayload = """
+                    {"status":"PASS","durationMs":1870.5,"manifests":1,"comparisons":2,"queryRows":4860,"repository":"javaparser","commit":"abc1234567890","sparseGeneration":"s1","callSiteGeneration":"c1","graphGeneration":"g1","datasetSha256":"deadbeef1234567890","verifiedArms":["A6","A9"],"errors":[]}
+                    """;
+            cmd.renderManifestVerification(new BenchmarkCommand.ProcessOutput(0, verifyPayload, List.of()));
+
+            String analysisPayload = """
+                    {
+                      "armA":"A6","armB":"A9","seed":42,"repos":["javaparser"],"pairedQueries":10,"holmScope":"displayed","scoringMode":"STRUCTURED",
+                      "metrics":[
+                        {"metric":"answerReciprocalRank@10","n":10,"baseline":0.4000,"candidate":0.6000,"delta":0.2000,"wins":6,"losses":1,"ties":3,"signFlipP":0.0002,"holmP":0.0004,"ciLow":0.0500,"ciHigh":0.3500,"niVerdict":"NON_INFERIOR","lowerIsBetter":false},
+                        {"metric":"answerHitRate@10","n":10,"baseline":0.5000,"candidate":0.7000,"delta":0.2000,"wins":3,"losses":0,"ties":7,"signFlipP":0.1250,"holmP":0.2500,"ciLow":0.0000,"ciHigh":0.4000,"niVerdict":"INCONCLUSIVE","lowerIsBetter":false},
+                        {"metric":"ndcg@10","n":10,"baseline":0.0000,"candidate":0.1500,"delta":0.1500,"wins":2,"losses":0,"ties":8,"signFlipP":0.2500,"holmP":0.5000,"ciLow":0.0000,"ciHigh":0.3000,"niVerdict":"INFERIOR","lowerIsBetter":false},
+                        {"metric":"ms.endToEnd","n":10,"baseline":20.00,"candidate":25.00,"delta":5.00,"wins":8,"losses":2,"ties":0,"signFlipP":0.0600,"holmP":0.1200,"ciLow":-1.00,"ciHigh":11.00,"niVerdict":null,"lowerIsBetter":true},
+                        {"metric":"ms.graphTraversal","n":10,"baseline":0.00,"candidate":2.50,"delta":2.50,"wins":10,"losses":0,"ties":0,"signFlipP":0.0010,"holmP":0.0040,"ciLow":1.10,"ciHigh":3.90,"niVerdict":null,"lowerIsBetter":true},
+                        {"metric":"fusionRerankLossCount","n":10,"baseline":0.20,"candidate":1.50,"delta":1.30,"wins":7,"losses":1,"ties":2,"signFlipP":0.0186,"holmP":0.0372,"ciLow":0.20,"ciHigh":2.40,"niVerdict":null,"lowerIsBetter":true}
+                      ],
+                      "resources":[
+                        {"repo":"javaparser","arm":"A6","p50Ms":18.5,"p95Ms":31.2,"heapMiB":512.0,"graphCacheMiB":0.0},
+                        {"repo":"javaparser","arm":"A9","p50Ms":24.0,"p95Ms":42.7,"heapMiB":640.0,"graphCacheMiB":48.5}
+                      ]
+                    }
+                    """;
+            var analysisJson = cmd.renderPairedAnalysis(new BenchmarkCommand.ProcessOutput(0, analysisPayload, List.of()));
+
+            String powerPayload = """
+                    {"metric":"answerReciprocalRank@10","seed":42,"n":10,"meanDelta":0.2000,"sampleSd":0.3000,"targetPower":0.8,"tests":[{"test":"Nominal","alpha":0.05,"normalN":36,"pairedTN":45},{"test":"Holm worst case","alpha":0.05,"normalN":36,"pairedTN":45}]}
+                    """;
+            var powerJson = cmd.renderPowerAnalysis(new BenchmarkCommand.ProcessOutput(0, powerPayload, List.of()));
+            cmd.renderSummaryAndKeyDeltas(analysisJson, powerJson, "STRUCTURED");
+
+            String rawColored = out.toString(StandardCharsets.UTF_8);
+            assertTrue(rawColored.contains(com.shravan.jcode_intelligence.cli.ui.ColorPalette.SUCCESS));
+            assertTrue(rawColored.contains(com.shravan.jcode_intelligence.cli.ui.ColorPalette.WARNING));
+            assertTrue(rawColored.contains(com.shravan.jcode_intelligence.cli.ui.ColorPalette.ERROR));
+
+            String plain = stripAnsi(rawColored);
+            assertAllTableBordersAligned(plain);
+            assertTrue(plain.contains("MANIFEST VERIFICATION"), plain);
+            assertTrue(plain.contains("4,860 query rows across 2 comparisons"), plain);
+            assertTrue(plain.contains("javaparser @ abc1234 | SHA-256: deadbeef1234"), plain);
+            assertTrue(plain.contains("<0.001"), plain);
+
+            int ndcgIdx = plain.indexOf("ndcg@10");
+            int msEndIdx = plain.indexOf("ms.endToEnd");
+            int qualityCostSep = plain.indexOf("├─", ndcgIdx);
+            assertTrue(ndcgIdx > 0 && qualityCostSep > ndcgIdx && msEndIdx > qualityCostSep, plain);
+
+            assertTrue(plain.contains("SUMMARY & KEY DELTAS"), plain);
+            assertTrue(plain.contains("underpowered at n=10, need ~45 queries for 80% power"), plain);
+            assertTrue(plain.contains("answerReciprocalRank@10  0.4000 -> 0.6000 (+0.2000 / +50.0%) [6W / 1L / 3T]"), plain);
+            assertTrue(plain.contains("answerHitRate@10         0.5000 -> 0.7000 (+0.2000 / +20.0 pp) [3W / 0L / 7T]"), plain);
+            assertTrue(plain.contains("ndcg@10                  0.0000 -> 0.1500 (+0.1500) [2W / 0L / 8T]"), plain);
+            assertTrue(plain.contains("End-to-end 20.00 -> 25.00 ms (+5.00 ms) (traversal: +2.50 ms) | Graph cache 0.0 -> 48.5 MiB (+48.5 MiB)"), plain);
+            assertTrue(plain.contains("Watch-outs:"), plain);
+            assertTrue(plain.contains("fusionRerankLossCount +1.30 (Holm p=0.0372)"), plain);
+        } finally {
+            System.setOut(orig);
+        }
+    }
+
+    @Test
+    @DisplayName("Python stderr INFO lines stay hidden by default, surface with --verbose or non-zero exit, and non-JSON stdout falls back cleanly")
+    void ablationStderrSuppressionVerboseAndFallback(@TempDir Path root) throws Exception {
+        Path scriptsDir = Files.createDirectories(root.resolve("scripts/benchmark_eval"));
+        Files.createFile(scriptsDir.resolve("verify_manifests.py"));
+        Files.createFile(scriptsDir.resolve("analyze_ablation.py"));
+        ApiClient client = new ApiClient("http://localhost:8080") {
+            @Override
+            public AblationComparison compareAblation(AblationRequest request) {
+                return new AblationComparison(new Export(root.resolve("none").toString(), 1, 1), List.of());
+            }
+        };
+
+        BenchmarkCommand.ProcessResultExecutor mockExec = cmd -> {
+            if (cmd.get(2).endsWith("verify_manifests.py")) {
+                assertTrue(cmd.contains("--format") && cmd.contains("json"));
+                return new BenchmarkCommand.ProcessOutput(0, "plain-fallback-stdout\n", List.of("2026-12-26 INFO [verify] hidden-by-default"));
+            }
+            return new BenchmarkCommand.ProcessOutput(0, "{\"armA\":\"A6\",\"armB\":\"A9\",\"pairedQueries\":1,\"repos\":[\"r\"],\"holmScope\":\"displayed\",\"metrics\":[],\"resources\":[]}",
+                    List.of("2026-12-26 INFO [analyze] hidden-by-default"));
+        };
+
+        ByteArrayOutputStream silentOut = new ByteArrayOutputStream();
+        PrintStream orig = System.out;
+        try {
+            System.setOut(new PrintStream(silentOut, true, StandardCharsets.UTF_8));
+            BenchmarkCommand cmd = BenchmarkCommand.withProcessOutputExecutor(
+                    client, context, consoleUI, new Scanner(""), mockExec);
+            assertEquals(CommandResult.SUCCESS, cmd.execute(List.of(
+                    "--ablation", "--repo", "jp", "--preset", "graph-impact", "--scripts-dir", scriptsDir.toString())));
+        } finally {
+            System.setOut(orig);
+        }
+        String silentText = stripAnsi(silentOut.toString(StandardCharsets.UTF_8));
+        assertFalse(silentText.contains("hidden-by-default"), silentText);
+        assertTrue(silentText.contains("plain-fallback-stdout"), "Non-JSON stdout should fall back gracefully");
+
+        // With --verbose, stderr lines are surfaced cleanly
+        ByteArrayOutputStream verboseOut = new ByteArrayOutputStream();
+        PrintStream orig2 = System.out;
+        try {
+            System.setOut(new PrintStream(verboseOut, true, StandardCharsets.UTF_8));
+            BenchmarkCommand cmd = BenchmarkCommand.withProcessOutputExecutor(
+                    client, context, consoleUI, new Scanner(""), mockExec);
+            assertEquals(CommandResult.SUCCESS, cmd.execute(List.of(
+                    "--ablation", "--repo", "jp", "--preset", "graph-impact", "--verbose", "--scripts-dir", scriptsDir.toString())));
+        } finally {
+            System.setOut(orig2);
+        }
+        String verboseText = stripAnsi(verboseOut.toString(StandardCharsets.UTF_8));
+        assertTrue(verboseText.contains("[verify_manifests.py] 2026-12-26 INFO [verify] hidden-by-default"), verboseText);
+        assertTrue(verboseText.contains("--verbose"), verboseText);
+
+        // Non-zero exit prints stderr diagnostics even without --verbose
+        BenchmarkCommand.ProcessResultExecutor failExec = cmd -> new BenchmarkCommand.ProcessOutput(
+                2, "{\"status\":\"FAIL\",\"durationMs\":5.0,\"manifests\":0,\"comparisons\":0,\"queryRows\":0,\"verifiedArms\":[],\"errors\":[\"bad digest\"]}",
+                List.of("2026-12-26 WARNING [verify_manifests] hash mismatch"));
+        ByteArrayOutputStream failOut = new ByteArrayOutputStream();
+        PrintStream orig3 = System.out;
+        try {
+            System.setOut(new PrintStream(failOut, true, StandardCharsets.UTF_8));
+            BenchmarkCommand cmd = BenchmarkCommand.withProcessOutputExecutor(
+                    client, context, consoleUI, new Scanner(""), failExec);
+            assertEquals(CommandResult.ERROR, cmd.execute(List.of(
+                    "--ablation", "--repo", "jp", "--preset", "graph-impact", "--scripts-dir", scriptsDir.toString())));
+        } finally {
+            System.setOut(orig3);
+        }
+        String failText = stripAnsi(failOut.toString(StandardCharsets.UTF_8));
+        assertTrue(failText.contains("hash mismatch"), failText);
+        assertTrue(failText.contains("bad digest"), failText);
+    }
+
+    private static String stripAnsi(String text) {
+        return text.replaceAll("\u001B\\[[;\\d]*[mK]", "");
+    }
+
+    private static void assertAllTableBordersAligned(String plainText) {
+        List<String> tableLines = new ArrayList<>();
+        for (String line : plainText.split("\r?\n", -1)) {
+            if (line.startsWith("┌") || line.startsWith("├") || line.startsWith("│") || line.startsWith("└")) {
+                tableLines.add(line);
+                if (line.startsWith("└")) {
+                    int expectedLen = tableLines.get(0).length();
+                    for (String rowLine : tableLines) {
+                        assertEquals(expectedLen, rowLine.length(), "Misaligned table row:\n" + String.join("\n", tableLines));
+                    }
+                    tableLines.clear();
+                }
+            }
+        }
+        assertTrue(tableLines.isEmpty(), "Unclosed box table encountered");
+    }
+
+    private static Process mockProcess(int exitCode, byte[] stdout, byte[] stderr) {
+        return new Process() {
+            private final java.io.InputStream outStream = new ByteArrayInputStream(stdout);
+            private final java.io.InputStream errStream = new ByteArrayInputStream(stderr);
+
+            @Override
+            public java.io.OutputStream getOutputStream() {
+                return java.io.OutputStream.nullOutputStream();
+            }
+
+            @Override
+            public java.io.InputStream getInputStream() {
+                return outStream;
+            }
+
+            @Override
+            public java.io.InputStream getErrorStream() {
+                return errStream;
+            }
+
+            @Override
+            public int waitFor() {
+                return exitCode;
+            }
+
+            @Override
+            public int exitValue() {
+                return exitCode;
+            }
+
+            @Override
+            public void destroy() {
+            }
+        };
+    }
+
+    @Test
+    @DisplayName("Ablation binds matched official suite automatically when prompts are skipped and honors explicit --suite override")
+    void ablationBindsOfficialSuiteUnlessExplicitSuiteProvided() {
+        AtomicReference<AblationRequest> captured = new AtomicReference<>();
+        ApiClient client = new ApiClient("http://localhost:8080") {
+            @Override
+            public RepositoryStatsDTO getRepositoryStats(String repositoryId) {
+                RepositoryStatsDTO dto = new RepositoryStatsDTO();
+                dto.setEnrichmentStatus("DEGRADED");
+                dto.setSourceLocation("https://github.com/resilience4j/resilience4j.git");
+                dto.setSourceType("GIT");
+                return dto;
+            }
+
+            @Override
+            public AblationComparison compareAblation(AblationRequest request) {
+                captured.set(request);
+                return new AblationComparison(new Export("runs/r4j", 1, 1), List.of());
+            }
+        };
+
+        BenchmarkCommand cmd = new BenchmarkCommand(client, context, consoleUI, new Scanner(""));
+        assertEquals(CommandResult.SUCCESS, cmd.execute(List.of(
+                "--ablation", "--repo", "r4j-local", "--preset", "graph-impact", "--no-verify", "--no-analyze")));
+        assertEquals("resilience4j-graph-rag", captured.get().suiteName());
+        assertNull(captured.get().datasetPath());
+
+        assertEquals(CommandResult.SUCCESS, cmd.execute(List.of(
+                "--ablation", "--repo", "r4j-local", "--preset", "graph-impact",
+                "--suite", "custom-suite.json", "--no-verify", "--no-analyze")));
+        assertEquals("custom-suite.json", captured.get().datasetPath());
+        assertNull(captured.get().suiteName());
+    }
+
+    @Test
+    void resolveScriptLocatesScriptsOrFailsCleanly(@TempDir Path root) throws Exception {
+        Path module = Files.createDirectory(root.resolve("module"));
+        Path scripts = Files.createDirectories(root.resolve("scripts/benchmark_eval"));
+        Path file = Files.createFile(scripts.resolve("verify_manifests.py"));
+        assertEquals(file, BenchmarkCommand.resolveScript(root, null, null, "verify_manifests.py"));
+        assertEquals(file, BenchmarkCommand.resolveScript(module, null, null, "verify_manifests.py"));
+        assertEquals(file, BenchmarkCommand.resolveScript(module, null, scripts.toString(), "verify_manifests.py"));
+        assertEquals(file, BenchmarkCommand.resolveScript(module, scripts.toString(), "missing", "verify_manifests.py"));
+        assertThrows(IllegalArgumentException.class,
+                () -> BenchmarkCommand.resolveScript(module, module.toString(), null, "verify_manifests.py"));
     }
 
     @Test
@@ -104,130 +693,6 @@ class BenchmarkCommandTest {
         }
         assertEquals(new ArmComparison("A6", .125, .6, .33, .8, 7L, 113L),
                 com.shravan.jcode_intelligence.controller.BenchmarkController.comparisonRow("A6", arm));
-    }
-
-    @Test
-    void suitePathsAndDefaults() {
-        var captured = new AtomicReference<AblationRequest>();
-        var client = new ApiClient("http://localhost:8080") {
-            @Override public AblationComparison compareAblation(AblationRequest request) {
-                captured.set(request);
-                return new AblationComparison(new Export("runs", 1, 1), List.of());
-            }
-        };
-        var cmd = new BenchmarkCommand(client, context, consoleUI);
-        for (var suite : List.of("javaparser-graph-rag", "javaparser", "javaparser-graph-rag.json")) {
-            cmd.execute(List.of("ablation", "--repo", "repo", "--suite", suite));
-            assertEquals(suite, captured.get().suiteName());
-            assertNull(captured.get().datasetPath());
-        }
-        for (var path : List.of("custom.json", "/tmp/my suite.json", "../datasets/a.json")) {
-            cmd.execute(List.of("ablation", "--repo", "repo", "--suite", path));
-            assertEquals(path, captured.get().datasetPath());
-            assertNull(captured.get().suiteName());
-        }
-        cmd.execute(List.of("ablation", "--repo", "repo", "--arms", "legacy-vs-structured"));
-        assertEquals("both", captured.get().scoring());
-    }
-
-    @ParameterizedTest
-    @CsvSource({"verify,verify_manifests.py", "analyze,analyze_ablation.py", "power,power_analysis.py"})
-    void offlineCommands(String mode, String script, @TempDir Path root) throws Exception {
-        Path run = Files.createDirectory(root.resolve("pilot data"));
-        Path module = Files.createDirectory(root.resolve("module"));
-        Path scripts = Files.createDirectories(root.resolve("scripts/benchmark_eval"));
-        Path file = Files.createFile(scripts.resolve(script));
-        assertEquals(file, BenchmarkCommand.resolveScript(root, null, null, script));
-        assertEquals(file, BenchmarkCommand.resolveScript(module, null, null, script));
-        assertEquals(file, BenchmarkCommand.resolveScript(module, null, scripts.toString(), script));
-        assertEquals(file, BenchmarkCommand.resolveScript(module, scripts.toString(), "missing", script));
-        var calls = new ArrayList<List<String>>();
-        var cmd = new BenchmarkCommand(null, context, consoleUI, new Scanner(""), command -> {
-            calls.add(command);
-            return 7;
-        });
-        var args = new ArrayList<>(List.of(mode, "--dir", run.toString(), "--scripts-dir", scripts.toString()));
-        if (!mode.equals("verify")) args.addAll(List.of("--baseline", "A4", "--candidate", "A6"));
-        assertTrue(outputOf(cmd, args.toArray(String[]::new)).contains("code 7"));
-        var expected = new ArrayList<>(List.of("python3", "-B", file.toString(), run.toString(), "--seed", "42"));
-        if (!mode.equals("verify")) expected.addAll(List.of("--arms", "A4,A6"));
-        if (mode.equals("analyze")) expected.addAll(List.of("--nim", "0.02"));
-        if (mode.equals("power")) expected.addAll(List.of("--m", "1"));
-        assertEquals(List.of(expected), calls);
-        assertTrue(outputOf(cmd, mode).contains("--dir"));
-        assertTrue(outputOf(cmd, mode, "--dir", root.resolve("missing").toString()).contains("--dir"));
-        assertTrue(outputOf(cmd, mode, "--dir", run.toString(), "--scripts-dir", module.toString()).contains(script));
-        assertEquals(1, calls.size());
-        var missing = new BenchmarkCommand(null, context, consoleUI, new Scanner(""), command -> {
-            throw new java.io.IOException("not found");
-        });
-        assertTrue(outputOf(missing, args.toArray(String[]::new)).contains("python3"));
-    }
-
-    @Test
-    void offlineMultiRepositoryAnalysisPreservesFamiliesAndPaths(@TempDir Path dir) throws Exception {
-        var script = Files.createFile(dir.resolve("analyze_ablation.py"));
-        var second = Files.createDirectory(dir.resolve("second"));
-        var commands = new ArrayList<List<String>>();
-        var cmd = new BenchmarkCommand(null, context, consoleUI, new Scanner(""), command -> {
-            commands.add(command);
-            return 0;
-        });
-        String output = outputOf(cmd, "analyze", "--scripts-dir", dir.toString(), "--dir", dir.toString(),
-                "--dir", second.toString(), "--seed", "17", "--nim", "0.01", "--family", "one=recall",
-                "--family", "two=ndcg", "--output", "analysis results");
-        assertTrue(output.contains("analysis results"));
-        assertEquals(List.of(List.of("python3", "-B", script.toString(), dir.toString(), second.toString(),
-                "--seed", "17", "--family", "one=recall", "--family", "two=ndcg", "--arms", "A6,A9",
-                "--nim", "0.01", "--output", "analysis results")), commands);
-    }
-
-    @ParameterizedTest
-    @CsvSource({"verify,verify_manifests.py,PASS", "analyze,analyze_ablation.py,Delta", "power,power_analysis.py,Power"})
-    void offlineDefaultsStreamWithoutReports(String action, String script, String heading, @TempDir Path dir)
-            throws Exception {
-        Files.createFile(dir.resolve(script));
-        var cmd = new BenchmarkCommand(null, context, consoleUI, new Scanner(""), command -> {
-            assertFalse(command.contains("--output"));
-            assertTrue(command.contains("-B"));
-            System.out.println(heading);
-            return 0;
-        });
-        String output = outputOf(cmd, action, "--scripts-dir", dir.toString(), "--dir", dir.toString());
-        assertEquals(heading, output.strip());
-        try (var files = Files.list(dir)) {
-            assertEquals(List.of(dir.resolve(script)), files.toList());
-        }
-    }
-
-    @Test
-    void offlineReportOptionsGoDirectlyToPython(@TempDir Path dir) throws Exception {
-        var commands = new ArrayList<List<String>>();
-        var cmd = new BenchmarkCommand(null, context, consoleUI, new Scanner(""), command -> {
-            commands.add(command);
-            return 0;
-        });
-        for (String name : List.of("verify_manifests.py", "analyze_ablation.py", "power_analysis.py")) {
-            Files.createFile(dir.resolve(name));
-        }
-        outputOf(cmd, "verify", "--scripts-dir", dir.toString(), "--dir", dir.toString(), "--verbose");
-        assertTrue(commands.getLast().contains("--verbose"));
-        assertFalse(commands.getLast().contains("--output"));
-        outputOf(cmd, "analyze", "--scripts-dir", dir.toString(), "--dir", dir.toString(), "--all-metrics");
-        assertTrue(commands.getLast().contains("--all-metrics"));
-        assertFalse(commands.getLast().contains("--output"));
-        for (String action : List.of("verify", "analyze", "power")) {
-            var file = dir.resolve(action + " results" + switch (action) {
-                case "verify" -> ".json";
-                case "power" -> ".md";
-                default -> "";
-            });
-            String output = outputOf(cmd, action, "--scripts-dir", dir.toString(), "--dir", dir.toString(),
-                    "--output", file.toString());
-            assertTrue(output.contains(file.toString()));
-            var command = commands.getLast();
-            assertEquals(List.of("--output", file.toString()), command.subList(command.size() - 2, command.size()));
-        }
     }
 
     @Test
@@ -1319,11 +1784,23 @@ class BenchmarkCommandTest {
             System.setOut(original);
         }
         String text = output.toString(StandardCharsets.UTF_8);
-        assertTrue(text.contains("javaparser-graph-rag"));
-        assertTrue(text.contains("javaparser"));
-        assertTrue(text.contains("<name>-graph-rag.json"));
-        assertTrue(text.contains("HYBRID_RRF (default)"));
-        assertTrue(text.contains("benchmark <repository> --suite javaparser --strategy hybrid"));
+        assertTrue(text.contains("benchmark --ablation"));
+        assertTrue(text.contains("graph-impact"));
+        assertTrue(text.contains("ranking-mode"));
+        assertTrue(text.contains("full-matrix"));
+        assertTrue(text.contains("custom"));
+        assertTrue(text.contains("--verify / --no-verify"));
+        assertTrue(text.contains("--analyze / --no-analyze"));
+        assertTrue(text.contains("--power"));
+        assertTrue(text.contains("--cache-mode"));
+        assertTrue(text.contains("--repeats"));
+        assertTrue(text.contains("--output-dir"));
+        assertTrue(text.contains("Examples:"));
+        assertFalse(text.contains("benchmark ablation"));
+        assertFalse(text.contains("benchmark verify"));
+        assertFalse(text.contains("benchmark analyze"));
+        assertFalse(text.contains("benchmark power"));
+        assertFalse(text.contains("--matched-budget"));
     }
 
     private static String metricRow(String output, String label) {

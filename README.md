@@ -22,7 +22,7 @@ Conventional code search loses structural context through flat chunking, while m
 
 **ASTra takes a different approach.** A scale-adaptive, memory-bounded ingestion pipeline combines AST-aware chunking, heap-pressure backpressure, and independent graph construction with hybrid vector, BM25, and graph-based retrieval  automatically adapting to repository scale.
 
-Validated end-to-end on **NSA's Ghidra** ; 1,180+ packages, 21K+ Java types, 160K+ methods, 306K+ graph nodes, and ~1.5M edges. Over **1.5× the Java codebase size of `spring-projects/spring-framework`.**
+Validated end-to-end on **[NSA's Ghidra](https://github.com/NationalSecurityAgency/ghidra)** - `1,180+ packages`, `21K+ Java types`, `160K+ methods`, `306K+ graph nodes`, and `~1.5M edges`. Over **1.5×** the Java codebase size of **[`spring-projects/spring-framework`](https://github.com/spring-projects/spring-framework)**.
 
 **All on a single laptop. No distributed infrastructure required.**
 ---

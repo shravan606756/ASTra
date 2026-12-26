@@ -962,6 +962,8 @@ public class BenchmarkCommand implements Command {
                 || "--arms".equals(norm)
                 || "--cache-mode".equals(norm)
                 || "--repeats".equals(norm)
+                || "--cycles".equals(norm)
+                || "--candidate-cap".equals(norm)
                 || "--verify".equals(norm)
                 || "--no-verify".equals(norm)
                 || "--analyze".equals(norm)
@@ -1175,6 +1177,7 @@ public class BenchmarkCommand implements Command {
         String armsFlag = null;
         String cacheModeFlag = null;
         Integer repeatsFlag = null;
+        Integer candidateCapFlag = null;
         Integer topKFlag = null;
         Boolean verifyFlag = null;
         Boolean analyzeFlag = null;
@@ -1197,6 +1200,8 @@ public class BenchmarkCommand implements Command {
                     case "--cache-mode", "--cache" -> cacheModeFlag = requireFlagValue(args, ++i, arg);
                     case "--repeats", "--cycles" -> repeatsFlag = parsePositiveBoundedInt(
                             requireFlagValue(args, ++i, arg), "--repeats", 1, 100);
+                    case "--candidate-cap" -> candidateCapFlag = parsePositiveBoundedInt(
+                            requireFlagValue(args, ++i, arg), "--candidate-cap", 1, 10000);
                     case "--top-k", "--topk" -> topKFlag = parsePositiveBoundedInt(
                             requireFlagValue(args, ++i, arg), "--top-k", 1, 1000);
                     case "--verify" -> {
@@ -1464,7 +1469,7 @@ public class BenchmarkCommand implements Command {
                     && !outputDir.contains("..")) ? outputDir : "runs";
             var request = new AblationRequest(
                     repositoryId, suiteName, datasetPath, arms,
-                    cacheMode, repeats, 83L, null, topK, 20, 16000,
+                    cacheMode, repeats, 83L, candidateCapFlag, topK, 20, 16000,
                     requestOutputDir, scoring, "policy", "fixed");
             request.fixedTraversalModes();
             request.productionDepthModes();

@@ -190,13 +190,14 @@ class AblationExperimentTest {
         var response = new AblationExperimentService.Export("test", 2, 8);
         when(client.runAblation(any())).thenReturn(response);
         new BenchmarkCommand(client, null, mock(ConsoleUI.class)).execute(
-                List.of("ablation", "--repo", "repo", "--arms", "scoring", "--cycles", "2", "--candidate-cap", "100"));
+                List.of("--ablation", "--repo", "repo", "--arms", "scoring", "--cycles", "2",
+                        "--candidate-cap", "100", "--no-verify", "--no-analyze"));
         var capture = org.mockito.ArgumentCaptor.forClass(AblationRequest.class);
         verify(client).runAblation(capture.capture());
         var req = capture.getValue();
         assertEquals(2, req.cycles());
         assertEquals(100, req.candidateCap());
-        assertEquals("both", req.scoring());
+        assertEquals("BOTH", req.scoring());
         var service = mock(AblationExperimentService.class);
         when(service.run(req)).thenReturn(response);
         assertEquals(response, new BenchmarkController(mock(RetrievalBenchmark.class), service).runAblation(req));

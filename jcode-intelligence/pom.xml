@@ -37,7 +37,7 @@
 		<spring-ai.version>2.1.1</spring-ai.version>
 		<lucene.version>10.6.1</lucene.version>
 		<onnxruntime.version>1.32.0</onnxruntime.version>
-		<djl.version>0.40.0</djl.version>
+		<djl.version>0.41.0</djl.version>
 	</properties>
 	<dependencies>
 		<dependency>

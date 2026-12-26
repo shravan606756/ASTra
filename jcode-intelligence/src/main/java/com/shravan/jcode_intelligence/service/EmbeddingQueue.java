@@ -11,6 +11,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -19,6 +20,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 
@@ -38,6 +40,28 @@ public class EmbeddingQueue {
     public static final double EWMA_ALPHA = 0.2;
     /** Multiplier applied to EWMA for quiet-window timeout computation. */
     public static final double QUIET_WINDOW_MULTIPLIER = 1.5;
+
+    /** Lifecycle state for a tracked indexing job in the embedding queue. */
+    public enum JobState {
+        ACTIVE,
+        FAILED_FENCED,
+        SETTLED,
+        UNRESOLVED_FENCED
+    }
+
+    /** Snapshot of a job's tracking state and settlement counters. */
+    public record JobSettlementSummary(
+            String jobId,
+            String repositoryId,
+            JobState state,
+            int submittedCount,
+            int persistedCount,
+            int failedCount,
+            int cancelledCount,
+            int distinctPersistedIds
+    ) {}
+
+    private static final int MAX_TOMBSTONED_JOBS = 4096;
 
     /** Reasons for triggering a dynamic batch flush. */
     public enum FlushReason {
@@ -65,6 +89,13 @@ public class EmbeddingQueue {
     private final ConcurrentHashMap<String, Set<String>> completedJobPersistedIds = new ConcurrentHashMap<>();
     private final Set<String> failedJobs = ConcurrentHashMap.newKeySet();
     private final ConcurrentHashMap<String, Throwable> failedJobCauses = new ConcurrentHashMap<>();
+    private final Map<String, JobState> tombstonedJobs = Collections.synchronizedMap(
+            new java.util.LinkedHashMap<>(128, 0.75f, false) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, JobState> eldest) {
+                    return size() > MAX_TOMBSTONED_JOBS;
+                }
+            });
     private final AtomicBoolean admissionClosed = new AtomicBoolean(false);
 
     /**
@@ -146,8 +177,15 @@ public class EmbeddingQueue {
     }
 
     private void registerJob(String jobId, String repositoryId, JobHint hint) {
+        if (jobId == null || jobId.isBlank()) {
+            throw new IllegalArgumentException("jobId must not be null or blank");
+        }
         if (admissionClosed.get()) {
             throw new IllegalStateException("Cannot register job; embedding queue admission is closed");
+        }
+        JobState tomb = tombstonedJobs.get(jobId);
+        if (tomb != null || failedJobs.contains(jobId)) {
+            throw new IllegalStateException("Cannot register closed or fenced job: " + jobId + " (state=" + tomb + ")");
         }
         activeJobs.computeIfAbsent(jobId, id -> new JobTracker(id, repositoryId, hint));
         log.info("Registered indexing job: {} for repository: {} with hint: {}", jobId, repositoryId, hint);
@@ -247,14 +285,17 @@ public class EmbeddingQueue {
 
         JobTracker tracker = activeJobs.get(record.jobId());
         if (tracker == null) {
-            registerJob(record.jobId(), record.repositoryId());
-            tracker = activeJobs.get(record.jobId());
+            IllegalStateException ex = new IllegalStateException(
+                    "Cannot submit record; job is unregistered or already cleaned up: " + record.jobId());
+            record.acknowledgement().completeExceptionally(ex);
+            throw ex;
         }
 
-        if (tracker.isFailed() || failedJobs.contains(record.jobId())) {
+        if (tracker.isFailed() || tracker.getState() != JobState.ACTIVE
+                || failedJobs.contains(record.jobId()) || isTombstoned(record.jobId())) {
             record.acknowledgement().completeExceptionally(
-                    new IllegalStateException("Cannot submit record; job has failed: " + record.jobId()));
-            throw new IllegalStateException("Job " + record.jobId() + " has already failed; aborting submission");
+                    new IllegalStateException("Cannot submit record; job is failed or fenced: " + record.jobId()));
+            throw new IllegalStateException("Job " + record.jobId() + " has failed or is fenced; aborting submission");
         }
 
         tracker.submittedCount.incrementAndGet();
@@ -358,29 +399,39 @@ public class EmbeddingQueue {
         }
 
         int count = records.size();
+        JobTracker tracker = activeJobs.get(jobId);
+        if (tracker == null) {
+            String reason = isTombstoned(jobId)
+                    ? "Job " + jobId + " is closed or fenced (state=" + tombstonedJobs.get(jobId) + "); rejecting submission"
+                    : "Job " + jobId + " is not registered; rejecting submission";
+            IllegalStateException ex = new IllegalStateException(reason);
+            for (EmbeddedRecord r : records) {
+                r.acknowledgement().completeExceptionally(ex);
+            }
+            throw ex;
+        }
+
+        if (tracker.isFailed() || tracker.getState() != JobState.ACTIVE
+                || failedJobs.contains(jobId) || isTombstoned(jobId)) {
+            IllegalStateException ex = new IllegalStateException(
+                    "Job " + jobId + " has already failed or is fenced (state=" + tracker.getState() + "); aborting submission");
+            for (EmbeddedRecord r : records) {
+                r.acknowledgement().completeExceptionally(ex);
+            }
+            throw ex;
+        }
 
         // Reject oversized submitAll calls immediately, roll back count, and acknowledge each record exceptionally
         if (count > capacity) {
-            JobTracker existingTracker = activeJobs.computeIfAbsent(jobId, id -> new JobTracker(id, repoId));
-            existingTracker.submittedCount.addAndGet(count);
-            existingTracker.submittedCount.addAndGet(-count);
+            tracker.submittedCount.addAndGet(count);
+            tracker.submittedCount.addAndGet(-count);
             String msg = "Batch size " + count + " exceeds queue capacity " + capacity;
             IllegalStateException ex = new IllegalStateException(msg);
             for (EmbeddedRecord r : records) {
                 r.acknowledgement().completeExceptionally(ex);
             }
-            checkJobTerminalState(existingTracker);
+            checkJobTerminalState(tracker);
             throw ex;
-        }
-
-        JobTracker tracker = activeJobs.computeIfAbsent(jobId, id -> new JobTracker(id, repoId));
-
-        if (tracker.isFailed() || failedJobs.contains(jobId)) {
-            for (EmbeddedRecord r : records) {
-                r.acknowledgement().completeExceptionally(
-                        new IllegalStateException("Cannot submit record; job has failed: " + jobId));
-            }
-            throw new IllegalStateException("Job " + jobId + " has already failed; aborting submission");
         }
 
         tracker.submittedCount.addAndGet(count);
@@ -498,8 +549,11 @@ public class EmbeddingQueue {
         if (tracker != null) {
             tracker.submissionsCompleted.set(true);
             tracker.markFailed(cause);
+            tracker.setState(JobState.FAILED_FENCED);
             log.error("Job {} marked failed: {}", jobId, cause != null ? cause.getMessage() : "Unknown error");
             checkJobTerminalState(tracker);
+        } else if (jobId != null) {
+            tombstonedJobs.put(jobId, JobState.FAILED_FENCED);
         }
         lock.lock();
         try {
@@ -522,10 +576,10 @@ public class EmbeddingQueue {
     }
 
     /**
-     * Checks whether an indexing job is marked as failed or cancelled.
+     * Checks whether an indexing job is marked as failed, cancelled, or failure-tombstoned.
      *
      * @param jobId indexing job identifier
-     * @return true if the job is marked failed
+     * @return true if the job is marked failed or fenced
      */
     public boolean isJobFailed(String jobId) {
         if (jobId == null) {
@@ -535,7 +589,108 @@ public class EmbeddingQueue {
             return true;
         }
         JobTracker tracker = activeJobs.get(jobId);
-        return tracker != null && tracker.isFailed();
+        if (tracker != null) {
+            JobState s = tracker.getState();
+            return tracker.isFailed() || s == JobState.FAILED_FENCED || s == JobState.UNRESOLVED_FENCED;
+        }
+        JobState tomb = tombstonedJobs.get(jobId);
+        return tomb == JobState.FAILED_FENCED || tomb == JobState.UNRESOLVED_FENCED;
+    }
+
+    /**
+     * Returns whether {@code jobId} currently holds a tombstone in the closed/failed set.
+     */
+    public boolean isTombstoned(String jobId) {
+        return jobId != null && tombstonedJobs.containsKey(jobId);
+    }
+
+    /**
+     * Marks a failed job as {@link JobState#UNRESOLVED_FENCED} so its tracker, failure fence,
+     * and persisted-ID accounting are preserved until manual inspection or recovery.
+     */
+    public void markJobUnresolvedFenced(String jobId) {
+        if (jobId == null) {
+            return;
+        }
+        failedJobs.add(jobId);
+        JobTracker tracker = activeJobs.get(jobId);
+        if (tracker != null) {
+            tracker.submissionsCompleted.set(true);
+            tracker.markFailed(failedJobCauses.getOrDefault(jobId,
+                    new IllegalStateException("Job " + jobId + " left unresolved-fenced")));
+            tracker.setState(JobState.UNRESOLVED_FENCED);
+        } else {
+            tombstonedJobs.put(jobId, JobState.UNRESOLVED_FENCED);
+        }
+        lock.lock();
+        try {
+            recordsAvailable.signalAll();
+            recordsDrained.signalAll();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * Returns the current {@link JobState} for {@code jobId} (checking active trackers and tombstones).
+     */
+    public JobState getJobState(String jobId) {
+        if (jobId == null) {
+            return null;
+        }
+        JobTracker tracker = activeJobs.get(jobId);
+        if (tracker != null) {
+            return tracker.getState();
+        }
+        return tombstonedJobs.get(jobId);
+    }
+
+    /**
+     * Returns all job IDs currently held in {@link JobState#UNRESOLVED_FENCED} across both
+     * active trackers and retained tombstones.
+     */
+    public Set<String> getUnresolvedFencedJobIds() {
+        Set<String> result = new java.util.LinkedHashSet<>();
+        for (JobTracker tracker : activeJobs.values()) {
+            if (tracker.getState() == JobState.UNRESOLVED_FENCED) {
+                result.add(tracker.getJobId());
+            }
+        }
+        synchronized (tombstonedJobs) {
+            for (Map.Entry<String, JobState> entry : tombstonedJobs.entrySet()) {
+                if (entry.getValue() == JobState.UNRESOLVED_FENCED) {
+                    result.add(entry.getKey());
+                }
+            }
+        }
+        return Collections.unmodifiableSet(result);
+    }
+
+    /**
+     * Returns a point-in-time summary of counters and state for {@code jobId}, or {@code null} if untracked.
+     */
+    public JobSettlementSummary getJobSummary(String jobId) {
+        if (jobId == null) {
+            return null;
+        }
+        JobTracker tracker = activeJobs.get(jobId);
+        if (tracker != null) {
+            return new JobSettlementSummary(
+                    tracker.jobId,
+                    tracker.repositoryId,
+                    tracker.getState(),
+                    tracker.submittedCount.get(),
+                    tracker.persistedCount.get(),
+                    tracker.failedCount.get(),
+                    tracker.cancelledCount.get(),
+                    tracker.persistedRecordIds.size());
+        }
+        JobState tomb = tombstonedJobs.get(jobId);
+        if (tomb != null) {
+            return new JobSettlementSummary(jobId, null, tomb, 0, 0, 0, 0,
+                    completedJobPersistedIds.getOrDefault(jobId, Set.of()).size());
+        }
+        return null;
     }
 
     /**
@@ -555,6 +710,9 @@ public class EmbeddingQueue {
         }
         JobTracker tracker = activeJobs.get(jobId);
         if (tracker == null) {
+            if (completedJobPersistedIds.containsKey(jobId) || tombstonedJobs.get(jobId) == JobState.SETTLED) {
+                return;
+            }
             if (failedJobs.contains(jobId) || failedJobCauses.containsKey(jobId)) {
                 throw new IllegalStateException("Job " + jobId + " tracker missing while marked failed; cannot verify persistence settlement");
             }
@@ -643,9 +801,11 @@ public class EmbeddingQueue {
         } finally {
             if (tracker.completionFuture.isDone() && !tracker.isFailed()) {
                 completedJobPersistedIds.putIfAbsent(jobId, new java.util.HashSet<>(tracker.persistedRecordIds));
+                tracker.setState(JobState.SETTLED);
                 activeJobs.remove(jobId);
                 failedJobs.remove(jobId);
                 failedJobCauses.remove(jobId);
+                tombstonedJobs.put(jobId, JobState.SETTLED);
             }
         }
     }
@@ -894,16 +1054,38 @@ public class EmbeddingQueue {
     }
 
     /**
-     * Cleans up tracking state and stored failure causes for a completed or aborted job.
+     * Cleans up tracking state for a cleanly completed or cleanly settled &amp; rolled-back job.
+     *
+     * <p>If a failed job still has unsettled in-flight records or was already marked {@link JobState#UNRESOLVED_FENCED},
+     * tracking state and failure fence are preserved in {@link JobState#UNRESOLVED_FENCED} rather than erased.
+     * Cleaned jobs transition into the bounded tombstone set so stale workers cannot resurrect them.
      *
      * @param jobId indexing job identifier
      */
     public void cleanupJob(String jobId) {
         if (jobId != null) {
-            activeJobs.remove(jobId);
-            failedJobs.remove(jobId);
-            failedJobCauses.remove(jobId);
-            completedJobPersistedIds.remove(jobId);
+            JobTracker tracker = activeJobs.get(jobId);
+            if (tracker != null && (tracker.isFailed() || failedJobs.contains(jobId))) {
+                boolean settled = tracker.persistedCount.get() + tracker.failedCount.get() >= tracker.submittedCount.get();
+                if (!settled || tracker.getState() == JobState.UNRESOLVED_FENCED) {
+                    tracker.setState(JobState.UNRESOLVED_FENCED);
+                    failedJobs.add(jobId);
+                    log.warn("Refusing to clear unresolved failure fence for job '{}' (submitted={}, persisted={}, failed={}, state={})",
+                            jobId, tracker.submittedCount.get(), tracker.persistedCount.get(),
+                            tracker.failedCount.get(), tracker.getState());
+                    return;
+                }
+                tombstonedJobs.put(jobId, JobState.FAILED_FENCED);
+                activeJobs.remove(jobId);
+                failedJobs.remove(jobId);
+                failedJobCauses.remove(jobId);
+                completedJobPersistedIds.remove(jobId);
+            } else {
+                boolean failedBefore = failedJobs.remove(jobId) || failedJobCauses.remove(jobId) != null;
+                tombstonedJobs.put(jobId, failedBefore ? JobState.FAILED_FENCED : JobState.SETTLED);
+                activeJobs.remove(jobId);
+                completedJobPersistedIds.remove(jobId);
+            }
         }
         lock.lock();
         try {
@@ -911,6 +1093,41 @@ public class EmbeddingQueue {
             recordsDrained.signalAll();
         } finally {
             lock.unlock();
+        }
+    }
+
+    /**
+     * Records cancellation of an embedded record (discarded in queue or skipped in single-record writer fallback).
+     *
+     * @param record cancelled record
+     * @param cause  cancellation reason
+     */
+    public void recordCancelled(EmbeddedRecord record, Throwable cause) {
+        if (record == null) {
+            return;
+        }
+        record.acknowledgement().completeExceptionally(
+                cause != null ? cause : new IllegalStateException("Record cancelled for job " + record.jobId()));
+        if (record.jobId() != null) {
+            failedJobs.add(record.jobId());
+            if (cause != null) {
+                failedJobCauses.putIfAbsent(record.jobId(), cause);
+            }
+        }
+        JobTracker tracker = activeJobs.get(record.jobId());
+        if (tracker != null) {
+            tracker.cancelledCount.incrementAndGet();
+            tracker.failedCount.incrementAndGet();
+            tracker.markFailed(cause);
+            tracker.setState(JobState.FAILED_FENCED);
+            checkJobTerminalState(tracker);
+            lock.lock();
+            try {
+                recordsAvailable.signalAll();
+                recordsDrained.signalAll();
+            } finally {
+                lock.unlock();
+            }
         }
     }
 
@@ -965,6 +1182,7 @@ public class EmbeddingQueue {
             tracker.failedCount.incrementAndGet();
             tracker.recordErrors.add(cause != null ? cause.getMessage() : "Unknown write error");
             tracker.markFailed(cause);
+            tracker.setState(JobState.FAILED_FENCED);
             checkJobTerminalState(tracker);
             lock.lock();
             try {
@@ -1052,6 +1270,7 @@ public class EmbeddingQueue {
                 new IllegalStateException("Record discarded: job " + record.jobId() + " was cancelled or failed"));
         JobTracker tracker = activeJobs.get(record.jobId());
         if (tracker != null) {
+            tracker.cancelledCount.incrementAndGet();
             tracker.failedCount.incrementAndGet();
             checkJobTerminalState(tracker);
         }
@@ -1066,10 +1285,12 @@ public class EmbeddingQueue {
             if (persisted + failed >= total) {
                 if (!tracker.isFailed()) {
                     if (failed == 0) {
+                        tracker.setState(JobState.SETTLED);
                         completedJobPersistedIds.put(tracker.jobId, new java.util.HashSet<>(tracker.persistedRecordIds));
                         tracker.completionFuture.complete(null);
                         log.info("Job {} completed successfully (all {} records persisted)", tracker.jobId, persisted);
                     } else {
+                        tracker.setState(JobState.FAILED_FENCED);
                         tracker.markFailed(new RuntimeException(
                                 String.format("Job %s finished with %d failed record(s) out of %d total", tracker.jobId, failed, total)));
                     }
@@ -1103,8 +1324,10 @@ public class EmbeddingQueue {
         private final AtomicInteger submittedCount = new AtomicInteger(0);
         private final AtomicInteger persistedCount = new AtomicInteger(0);
         private final AtomicInteger failedCount = new AtomicInteger(0);
+        private final AtomicInteger cancelledCount = new AtomicInteger(0);
         private final AtomicBoolean submissionsCompleted = new AtomicBoolean(false);
         private final AtomicBoolean failed = new AtomicBoolean(false);
+        private final AtomicReference<JobState> state = new AtomicReference<>(JobState.ACTIVE);
         private final CompletableFuture<Void> completionFuture = new CompletableFuture<>();
         private final List<String> recordErrors = Collections.synchronizedList(new ArrayList<>());
         private final Set<String> persistedRecordIds = ConcurrentHashMap.newKeySet();
@@ -1151,6 +1374,22 @@ public class EmbeddingQueue {
 
         public int getFailedCount() {
             return failedCount.get();
+        }
+
+        public int getCancelledCount() {
+            return cancelledCount.get();
+        }
+
+        public JobState getState() {
+            return state.get();
+        }
+
+        void setState(JobState newState) {
+            if (newState == null) {
+                return;
+            }
+            state.updateAndGet(current ->
+                    current == JobState.UNRESOLVED_FENCED ? current : newState);
         }
 
         public CompletableFuture<Void> getCompletionFuture() {

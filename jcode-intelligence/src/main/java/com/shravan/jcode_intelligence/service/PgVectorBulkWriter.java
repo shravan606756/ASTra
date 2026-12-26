@@ -210,7 +210,7 @@ public class PgVectorBulkWriter implements SmartLifecycle {
         for (EmbeddedRecord record : batch) {
             if (record != null && queue.isJobFailed(record.jobId())) {
                 log.info("Discarding in-flight record {} for failed job '{}'", record.id(), record.jobId());
-                queue.recordFailed(record, new IllegalStateException("Job " + record.jobId() + " was failed or cancelled"));
+                queue.recordCancelled(record, new IllegalStateException("Job " + record.jobId() + " was failed or cancelled"));
             } else if (record != null) {
                 activeRecords.add(record);
             }
@@ -344,6 +344,16 @@ public class PgVectorBulkWriter implements SmartLifecycle {
         if (batch.size() > 1) {
             log.warn("Isolating failing records via single-record persistence fallback for {} records", batch.size());
             for (EmbeddedRecord record : batch) {
+                if (record == null) {
+                    continue;
+                }
+                if (queue.isJobFailed(record.jobId())) {
+                    log.info("Cancelling single-record fallback upsert for record {} of failed job '{}'",
+                            record.id(), record.jobId());
+                    queue.recordCancelled(record, new IllegalStateException(
+                            "Job " + record.jobId() + " was failed or cancelled"));
+                    continue;
+                }
                 try {
                     executeBulkUpsert(List.of(record));
                     queue.recordPersisted(record);

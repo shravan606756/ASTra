@@ -11,6 +11,7 @@ import com.shravan.jcode_intelligence.parser.EmbeddingBudgetValidator;
 import com.shravan.jcode_intelligence.parser.JavaProjectParser;
 import com.shravan.jcode_intelligence.parser.PackageSummaryGenerator;
 import com.shravan.jcode_intelligence.service.BatchEmbeddingHelper;
+import com.shravan.jcode_intelligence.service.EmbeddingBatchContext;
 import com.shravan.jcode_intelligence.service.EmbeddingQueue;
 import com.shravan.jcode_intelligence.service.RepositoryManagementService;
 import com.shravan.jcode_intelligence.sparse.mapper.LuceneDocumentMapper;
@@ -250,7 +251,8 @@ class StreamingIndexingServiceSparseTest {
         c1.setContent("public class FailTest {}");
 
         when(parser.parse(List.of(file1))).thenReturn(List.of(c1));
-        doThrow(new RuntimeException("Embedding model crashed")).when(helper).embedAndStage(anyString(), anyString(), anyList());
+        doThrow(new RuntimeException("Embedding model crashed")).when(helper)
+                .embedAndStage(anyString(), anyString(), anyList(), any(EmbeddingBatchContext.class));
         when(embeddingQueue.getPersistedRecordIds(anyString())).thenReturn(Set.of("persisted-id-1"));
 
         StreamingIndexingService service = new StreamingIndexingService(
@@ -312,11 +314,13 @@ class StreamingIndexingServiceSparseTest {
         c1.setContent("public class ReindexTest {}");
 
         when(parser.parse(List.of(file1))).thenReturn(List.of(c1));
-        // Repository already had pre-existing vectors from previous run
+        // Repository already had pre-existing vectors from previous run -> uses staged vector writes
         when(repoMgmtService.getRepositoryVectorIds(eq(repoId))).thenReturn(Set.of("old-vec-1", "old-vec-2"));
+        when(repoMgmtService.supportsStagedVectorPromotion()).thenReturn(true);
         // Current job re-persisted old-vec-1
         when(embeddingQueue.getPersistedRecordIds(anyString())).thenReturn(Set.of("old-vec-1"));
-        doThrow(new RuntimeException("Embedding worker failed")).when(helper).embedAndStage(anyString(), anyString(), anyList());
+        doThrow(new RuntimeException("Embedding worker failed")).when(helper)
+                .embedAndStage(anyString(), anyString(), anyList(), any(EmbeddingBatchContext.class));
 
         StreamingIndexingService service = new StreamingIndexingService(
                 parser, converter, budgetValidator, summaryGenerator,
@@ -326,9 +330,10 @@ class StreamingIndexingServiceSparseTest {
 
         assertThrows(RuntimeException.class, () -> service.index(repoId, List.of(file1)));
 
-        // Pre-existing vectors must NOT be deleted
+        // Pre-existing vectors must NOT be deleted; only staged G2 vectors are discarded
         verify(repoMgmtService, never()).deleteVectorsByIds(any());
         verify(repoMgmtService, never()).deleteRepositoryVectors(anyString());
+        verify(repoMgmtService).discardStagedVectors(eq(repoId), anyString());
         // Repository marked inconsistent
         verify(repoMgmtService).markRepositoryInconsistent(eq(repoId), anyString());
     }
@@ -341,13 +346,16 @@ class StreamingIndexingServiceSparseTest {
 
         CodeChunk c1 = new CodeChunk();
         c1.setId("c-reindex-success-1");
+        c1.setRepositoryId(repoId);
         c1.setContent("public class ReindexSuccessTest {}");
 
         when(parser.parse(List.of(file1))).thenReturn(List.of(c1));
-        // Repository had 2 vectors previously: old-obsolete-vec and retained-vec
-        when(repoMgmtService.getRepositoryVectorIds(eq(repoId))).thenReturn(Set.of("old-obsolete-vec", "retained-vec"));
-        // Current job persisted retained-vec and newly-persisted-vec
-        when(embeddingQueue.getPersistedRecordIds(anyString())).thenReturn(Set.of("retained-vec", "newly-persisted-vec"));
+        String retainedTargetId = DocumentIdGenerator.generateDeterministicId(c1);
+        // Repository had 2 vectors previously: old-obsolete-vec and retainedTargetId
+        when(repoMgmtService.getRepositoryVectorIds(eq(repoId))).thenReturn(Set.of("old-obsolete-vec", retainedTargetId));
+        when(repoMgmtService.supportsStagedVectorPromotion()).thenReturn(true);
+        // Current job persisted staged ID(s)
+        when(embeddingQueue.getPersistedRecordIds(anyString())).thenReturn(Set.of("staged-1"));
 
         LuceneGenerationStore spyStore = spy(store);
 
@@ -386,6 +394,7 @@ class StreamingIndexingServiceSparseTest {
         // Repository had 2 pre-existing vectors: "old-obsolete-id" and the deterministic ID for c1
         String retainedDocId = DocumentIdGenerator.generateDeterministicId(c1);
         when(repoMgmtService.getRepositoryVectorIds(eq(repoId))).thenReturn(Set.of("old-obsolete-id", retainedDocId));
+        when(repoMgmtService.supportsStagedVectorPromotion()).thenReturn(true);
 
         // Use a real EmbeddingQueue instance to verify actual completion lifecycle
         EmbeddingQueue realQueue = new EmbeddingQueue(new EmbeddingQueueConfig(200, 50, 10, 150, 2, 3, 50));
@@ -405,7 +414,7 @@ class StreamingIndexingServiceSparseTest {
                 realQueue.recordPersisted(record);
             }
             return null;
-        }).when(helper).embedAndStage(eq(repoId), anyString(), anyList());
+        }).when(helper).embedAndStage(eq(repoId), anyString(), anyList(), any(EmbeddingBatchContext.class));
 
         LuceneGenerationStore spyStore = spy(store);
 
@@ -441,7 +450,8 @@ class StreamingIndexingServiceSparseTest {
         c1.setContent("public class TimeoutTest {}");
 
         when(parser.parse(List.of(file1))).thenReturn(List.of(c1));
-        doThrow(new RuntimeException("Worker failed")).when(helper).embedAndStage(anyString(), anyString(), anyList());
+        doThrow(new RuntimeException("Worker failed")).when(helper)
+                .embedAndStage(anyString(), anyString(), anyList(), any(EmbeddingBatchContext.class));
         // Settlement wait times out
         doThrow(new TimeoutException("In-flight records did not settle")).when(embeddingQueue).awaitJobSettled(anyString(), any());
         when(embeddingQueue.getPersistedRecordIds(anyString())).thenReturn(Set.of("p-1"));
@@ -501,7 +511,7 @@ class StreamingIndexingServiceSparseTest {
         verify(embeddingQueue).cleanupJob(anyString());
 
         // Writers must never have been dispatched
-        verify(helper, never()).embedAndStage(anyString(), anyString(), anyList());
+        verify(helper, never()).embedAndStage(anyString(), anyString(), anyList(), any(EmbeddingBatchContext.class));
 
         // Dense vectors must NEVER be rolled back / deleted
         verify(repoMgmtService, never()).deleteVectorsByIds(any());
@@ -515,35 +525,39 @@ class StreamingIndexingServiceSparseTest {
     void testReindexUnchangedEditedDeletedRenamedFilesLifecycle() throws Exception {
         String repoId = "reindex-parity-repo";
 
+        CodeChunk chunkUnchanged = new CodeChunk();
+        chunkUnchanged.setId("c-unchanged");
+        chunkUnchanged.setRepositoryId(repoId);
+        chunkUnchanged.setContent("public class Unchanged {}");
+
+        CodeChunk chunkEdited = new CodeChunk();
+        chunkEdited.setId("c-edited");
+        chunkEdited.setRepositoryId(repoId);
+        chunkEdited.setContent("public class Edited { void v2() {} }");
+
+        CodeChunk chunkRenamed = new CodeChunk();
+        chunkRenamed.setId("c-renamed");
+        chunkRenamed.setRepositoryId(repoId);
+        chunkRenamed.setContent("public class Renamed {}");
+
         // Initial pre-existing dense vector IDs representing:
-        // - id-unchanged: file remains unchanged
-        // - id-edited-v1: file was edited in this revision
-        // - id-deleted: file was removed from the repo
-        // - id-old-named: file was renamed to NewName.java
-        String idUnchanged = "id-unchanged";
+        // - idUnchanged: file remains unchanged (matches deterministic ID of chunkUnchanged)
+        // - idEditedV1: file was edited in this revision
+        // - idDeleted: file was removed from the repo
+        // - idOldNamed: file was renamed to NewName.java
+        String idUnchanged = DocumentIdGenerator.generateDeterministicId(chunkUnchanged);
         String idEditedV1 = "id-edited-v1";
         String idDeleted = "id-deleted";
         String idOldNamed = "id-old-named";
         Set<String> preExistingIds = Set.of(idUnchanged, idEditedV1, idDeleted, idOldNamed);
 
         when(repoMgmtService.getRepositoryVectorIds(eq(repoId))).thenReturn(preExistingIds);
+        when(repoMgmtService.supportsStagedVectorPromotion()).thenReturn(true);
 
         // Files in the new revision: Unchanged.java, Edited.java, Renamed.java
         Path fileUnchanged = tempDir.resolve("Unchanged.java");
         Path fileEdited = tempDir.resolve("Edited.java");
         Path fileRenamed = tempDir.resolve("Renamed.java");
-
-        CodeChunk chunkUnchanged = new CodeChunk();
-        chunkUnchanged.setId("c-unchanged");
-        chunkUnchanged.setContent("public class Unchanged {}");
-
-        CodeChunk chunkEdited = new CodeChunk();
-        chunkEdited.setId("c-edited");
-        chunkEdited.setContent("public class Edited { void v2() {} }");
-
-        CodeChunk chunkRenamed = new CodeChunk();
-        chunkRenamed.setId("c-renamed");
-        chunkRenamed.setContent("public class Renamed {}");
 
         when(parser.parse(List.of(fileUnchanged))).thenReturn(List.of(chunkUnchanged));
         when(parser.parse(List.of(fileEdited))).thenReturn(List.of(chunkEdited));
@@ -619,30 +633,23 @@ class StreamingIndexingServiceSparseTest {
     }
 
     @Test
-    @DisplayName("Failed streaming reindex retags overwritten pre-existing vectors back to prior active generation")
-    void testFailedStreamingReindexRetagsOverwrittenVectors() throws Exception {
-        String repoId = "reindex-fail-retag-repo";
-        Path file1 = tempDir.resolve("FailRetagFile.java");
+    @DisplayName("Non-staged streaming reindex on existing repository fails fast before dispatching writes or overwriting live vectors")
+    void testNonStagedReindexFailsFastWithoutMutatingLiveVectors() throws Exception {
+        String repoId = "reindex-fail-nonstaged-repo";
+        Path file1 = tempDir.resolve("FailNonStagedFile.java");
 
         CodeChunk c1 = new CodeChunk();
-        c1.setId("c-retag-1");
-        c1.setContent("public class FailRetagTest {}");
+        c1.setId("c-nonstaged-1");
+        c1.setContent("public class FailNonStagedTest {}");
 
         when(parser.parse(List.of(file1))).thenReturn(List.of(c1));
 
-        String priorActiveGen = "gen_100000_prioractive";
         LuceneGenerationStore spyStore = spy(store);
-        doReturn(java.util.Optional.of(priorActiveGen)).when(spyStore).getCurrentGeneration(eq(repoId));
+        doReturn(java.util.Optional.of("gen_100000_prioractive")).when(spyStore).getCurrentGeneration(eq(repoId));
 
-        // Repository had 1 pre-existing vector: "retained-vec-id"
+        // Repository has pre-existing live vectors, but staged vector promotion is NOT supported
         when(repoMgmtService.getRepositoryVectorIds(eq(repoId))).thenReturn(Set.of("retained-vec-id"));
-
-        // During failed job, both "retained-vec-id" (overwritten) and "new-vec-id" were persisted
-        when(embeddingQueue.getPersistedRecordIds(anyString())).thenReturn(Set.of("retained-vec-id", "new-vec-id"));
-
-        // Simulate failure during worker execution
-        doThrow(new RuntimeException("Worker failure during batch execution"))
-                .when(helper).embedAndStage(eq(repoId), anyString(), anyList());
+        when(repoMgmtService.supportsStagedVectorPromotion()).thenReturn(false);
 
         StreamingIndexingService service = new StreamingIndexingService(
                 parser, converter, budgetValidator, summaryGenerator,
@@ -650,16 +657,18 @@ class StreamingIndexingServiceSparseTest {
                 repoMgmtService, helper, null, spyStore
         );
 
-        assertThrows(RuntimeException.class, () -> service.index(repoId, List.of(file1)));
+        IllegalStateException thrown = assertThrows(
+                IllegalStateException.class,
+                () -> service.index(repoId, List.of(file1)));
+        assertTrue(thrown.getMessage().contains("requires staged vector writes and promotion support"));
 
-        // Newly added vector must be rolled back
-        verify(repoMgmtService).deleteVectorsByIds(eq(Set.of("new-vec-id")));
-        // Retained vector must NOT be deleted
-        verify(repoMgmtService, never()).deleteVectorsByIds(argThat(set -> set.contains("retained-vec-id")));
-        // Retag overwritten vector back to priorActiveGen must be invoked
-        verify(repoMgmtService).retagVectorGeneration(eq(Set.of("retained-vec-id")), eq(priorActiveGen));
-        // Repository marked inconsistent
-        verify(repoMgmtService).markRepositoryInconsistent(eq(repoId), anyString());
+        // Zero workers dispatched, zero live vectors touched, zero retag fallback
+        verify(helper, never()).embedAndStage(anyString(), anyString(), anyList());
+        verify(helper, never()).embedAndStage(anyString(), anyString(), anyList(), any(EmbeddingBatchContext.class));
+        verify(repoMgmtService, never()).deleteVectorsByIds(any());
+        verify(repoMgmtService, never()).retagVectorGeneration(any(), any());
+        verify(repoMgmtService, never()).markRepositoryInconsistent(anyString(), anyString());
+        verify(spyStore, never()).publishGeneration(any());
     }
 
     @Test
@@ -692,7 +701,7 @@ class StreamingIndexingServiceSparseTest {
             List<Document> docs = inv.getArgument(2);
             capturedBatches.addAll(docs);
             return null;
-        }).when(helper).embedAndStage(eq(repoId), anyString(), anyList());
+        }).when(helper).embedAndStage(eq(repoId), anyString(), anyList(), any(EmbeddingBatchContext.class));
 
         StreamingIndexingService failingSvc = new StreamingIndexingService(
                 parser, converter, budgetValidator, summaryGenerator,
@@ -705,7 +714,8 @@ class StreamingIndexingServiceSparseTest {
         assertTrue(failure.getMessage().contains("publish fail"));
         assertTrue(java.util.Arrays.asList(failure.getSuppressed()).contains(discardFailure));
         verify(repoMgmtService).markRepositoryInconsistent(eq(repoId), anyString());
-        verify(embeddingQueue).cleanupJob(anyString());
+        verify(embeddingQueue).markJobUnresolvedFenced(anyString());
+        verify(embeddingQueue, never()).cleanupJob(anyString());
 
         assertEquals(1, capturedBatches.size());
         Document stagedDoc = capturedBatches.get(0);

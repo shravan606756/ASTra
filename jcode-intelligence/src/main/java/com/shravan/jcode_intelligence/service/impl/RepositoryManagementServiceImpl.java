@@ -134,9 +134,10 @@ public class RepositoryManagementServiceImpl implements RepositoryManagementServ
 
     @Override
     public List<String> listRepositories() {
-        // Also ensure repositories are returned if they exist in vector_store OR
+        // Also ensure repositories are returned if they exist in vector table OR
         // repository_statistics OR sparse index
-        String sql = "SELECT DISTINCT repository_id FROM repository_statistics UNION SELECT DISTINCT metadata->>'repositoryId' FROM vector_store WHERE metadata->>'repositoryId' IS NOT NULL";
+        String sql = "SELECT DISTINCT repository_id FROM repository_statistics UNION SELECT DISTINCT metadata->>'repositoryId' FROM "
+                + targetTableName + " WHERE metadata->>'repositoryId' IS NOT NULL";
         List<String> sqlRepos = jdbcTemplate.queryForList(sql, String.class);
         if (luceneGenerationStore != null) {
             Set<String> allRepos = new TreeSet<>(sqlRepos);
@@ -190,7 +191,7 @@ public class RepositoryManagementServiceImpl implements RepositoryManagementServ
             boolean sparseExisted = isSafeSparseId && (luceneGenerationStore != null) && luceneGenerationStore.hasIndex(safeRepoId);
             boolean callSiteExisted = isSafeSparseId && (callSiteIndexStore != null) && callSiteIndexStore.hasIndex(safeRepoId);
 
-            String sqlVector = "DELETE FROM vector_store WHERE metadata->>'repositoryId' = ?";
+            String sqlVector = "DELETE FROM " + targetTableName + " WHERE metadata->>'repositoryId' = ?";
             int deletedVectors = jdbcTemplate.update(sqlVector, safeRepoId);
 
             String sqlStats = "DELETE FROM repository_statistics WHERE repository_id = ?";
@@ -364,6 +365,10 @@ public class RepositoryManagementServiceImpl implements RepositoryManagementServ
             jdbcTemplate.update(sql, safeRepoId);
         } catch (Exception e) {
             log.error("Failed to mark repository '{}' as INCONSISTENT: {}", safeRepoId, e.getMessage(), e);
+            if (e instanceof RuntimeException re) {
+                throw re;
+            }
+            throw new IllegalStateException("Failed to mark repository '" + safeRepoId + "' as INCONSISTENT", e);
         }
     }
 
@@ -373,7 +378,7 @@ public class RepositoryManagementServiceImpl implements RepositoryManagementServ
             return 0;
         }
         String safeRepoId = repositoryId.trim();
-        String sql = "DELETE FROM vector_store WHERE metadata->>'repositoryId' = ?";
+        String sql = "DELETE FROM " + targetTableName + " WHERE metadata->>'repositoryId' = ?";
         return jdbcTemplate.update(sql, safeRepoId);
     }
 
@@ -390,7 +395,7 @@ public class RepositoryManagementServiceImpl implements RepositoryManagementServ
         if (validIds.isEmpty()) {
             return 0;
         }
-        String sql = "DELETE FROM vector_store WHERE id = ?::uuid";
+        String sql = "DELETE FROM " + targetTableName + " WHERE id = ?::uuid";
         int[][] batchResults = jdbcTemplate.batchUpdate(sql, validIds, 500, (ps, id) -> ps.setString(1, id));
         int totalDeleted = 0;
         for (int[] batch : batchResults) {
@@ -409,7 +414,7 @@ public class RepositoryManagementServiceImpl implements RepositoryManagementServ
             return Collections.emptySet();
         }
         String safeRepoId = repositoryId.trim();
-        String sql = "SELECT id::text FROM vector_store WHERE metadata->>'repositoryId' = ?";
+        String sql = "SELECT id::text FROM " + targetTableName + " WHERE metadata->>'repositoryId' = ?";
         try {
             List<String> ids = jdbcTemplate.query(sql, (rs, rowNum) -> rs.getString(1), safeRepoId);
             return new HashSet<>(ids);

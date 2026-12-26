@@ -157,10 +157,12 @@ class PgVectorBulkWriterTest {
             batch.add(new EmbeddedRecord(id, jobId, "repo-non-size", "c", Map.of("i", i), new float[]{0.1f}, new CompletableFuture<>()));
         }
 
-        // maxRetries is 2, so attempt 0, attempt 1, attempt 2 (3 calls) + 10 single-record fallbacks = 13 calls
+        // maxRetries is 2, so attempt 0, attempt 1, attempt 2 (3 bulk calls) + 1st single-record probe
+        // marks the job failed, cancelling the remaining 9 records without redundant DB upserts = 4 calls.
         writer.persistWithAdaptiveSplitting(batch, 0);
 
-        assertEquals(13, writeCallCount.get(), "Must retry without splitting into sub-batches of 5 and 5");
+        assertEquals(4, writeCallCount.get(), "Must retry without splitting and cancel remaining records once job fails");
+        assertTrue(queue.isJobFailed(jobId));
 
         for (EmbeddedRecord r : batch) {
             assertTrue(r.acknowledgement().isDone());

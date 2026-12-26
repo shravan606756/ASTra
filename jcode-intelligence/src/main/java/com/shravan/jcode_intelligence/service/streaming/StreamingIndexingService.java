@@ -10,15 +10,18 @@ import com.shravan.jcode_intelligence.service.GitService;
 import com.shravan.jcode_intelligence.service.impl.GitServiceImpl;
 import com.shravan.jcode_intelligence.sparse.store.CallSiteIndexStore;
 import com.shravan.jcode_intelligence.config.ChunkingConfig;
+import com.shravan.jcode_intelligence.config.EmbeddingBudgetConfig;
 import com.shravan.jcode_intelligence.config.LargeRepoIndexingConfig;
 import com.shravan.jcode_intelligence.config.MemoryClassificationConfig;
 import com.shravan.jcode_intelligence.converter.DocumentConverter;
 import com.shravan.jcode_intelligence.model.CodeChunk;
 import com.shravan.jcode_intelligence.model.IndexingStatistics;
+import com.shravan.jcode_intelligence.parser.CharBasedBudgetEstimator;
 import com.shravan.jcode_intelligence.parser.EmbeddingBudgetValidator;
 import com.shravan.jcode_intelligence.parser.IndexingStatisticsAccumulator;
 import com.shravan.jcode_intelligence.parser.JavaProjectParser;
 import com.shravan.jcode_intelligence.parser.PackageSummaryGenerator;
+import com.shravan.jcode_intelligence.parser.spi.ChunkBudgetEstimator;
 import com.shravan.jcode_intelligence.service.BatchEmbeddingHelper;
 import com.shravan.jcode_intelligence.service.EmbeddingBatchContext;
 import com.shravan.jcode_intelligence.service.EmbeddingQueue;
@@ -42,11 +45,13 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.*;
+import java.util.stream.Stream;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -121,13 +126,19 @@ import java.util.concurrent.atomic.AtomicReference;
 public class StreamingIndexingService {
 
     private static final Logger log = LoggerFactory.getLogger(StreamingIndexingService.class);
+    private static final int WORKER_PROGRESS_LOG_INTERVAL = 10;
 
     private volatile Duration settlementTimeout = Duration.ofSeconds(30);
+    private volatile MemoryPressureController pressureControllerOverride;
 
     void setSettlementTimeoutForTesting(Duration settlementTimeout) {
         if (settlementTimeout != null && !settlementTimeout.isNegative()) {
             this.settlementTimeout = settlementTimeout;
         }
+    }
+
+    void setPressureControllerForTesting(MemoryPressureController pressureController) {
+        this.pressureControllerOverride = pressureController;
     }
 
     private final JavaProjectParser parser;
@@ -429,7 +440,12 @@ public class StreamingIndexingService {
         int configuredWorkers = Math.max(1, chunkingConfig.getMaxParallelWorkers());
         int queueCapacity = embeddingQueue.getCapacity();
         int maxSubBatchSize = Math.max(1, Math.min(chunkingConfig.getBatchSize(), queueCapacity));
-        int threshold = computeDynamicPassBatchSize();
+        MemoryPressureController pressureController = (this.pressureControllerOverride != null)
+                ? this.pressureControllerOverride
+                : new MemoryPressureController(largeRepoConfig);
+        int[] thresholdRef = new int[]{
+                computeDynamicPassBatchSize(pressureController.sampleHeap(), pressureController.isInPressure())
+        };
 
         String jobId = "job-streaming-" + repoId + "-" + System.currentTimeMillis();
 
@@ -489,17 +505,18 @@ public class StreamingIndexingService {
 
         PackageSummaryGenerator.Accumulator packageAccumulator = packageSummaryGenerator.createAccumulator();
         IndexingStatisticsAccumulator statsAccumulator = new IndexingStatisticsAccumulator();
+        EmbeddingBudgetValidator.AuditAccumulator auditAccumulator = budgetValidator.createAuditAccumulator();
         List<CodeChunk> chunkBuffer = new ArrayList<>();
         int totalFiles = (eligibleFiles != null) ? eligibleFiles.size() : 0;
         int processedFiles = 0;
-        int passCounter = 0;
+        int[] passCounterRef = new int[]{0};
 
         try {
             embeddingQueue.registerJob(jobId, repoId, configuredWorkers, maxSubBatchSize, Integer.MAX_VALUE);
             jobRegistered = true;
             log.info(
-                    "[LARGE REPO - STREAMING STEP 1] Registered streaming job '{}' for repository '{}' (workers: {}, subBatchSize: {}, pass threshold: {})",
-                    jobId, repoId, configuredWorkers, maxSubBatchSize, threshold);
+                    "[LARGE REPO - STREAMING STEP 1] Registered streaming job '{}' for repository '{}' (files={}, workers={}, subBatchSize={}, initialPassThreshold={})",
+                    jobId, repoId, totalFiles, configuredWorkers, maxSubBatchSize, thresholdRef[0]);
             if (repositoryManagementService != null) {
                 preExistingVectorIds = repositoryManagementService.getRepositoryVectorIds(repoId);
                 if (preExistingVectorIds == null) {
@@ -539,20 +556,38 @@ public class StreamingIndexingService {
                         }
 
                         // Drain threshold-sized slices while buffer reaches dynamic threshold or memory pressure occurs
-                        while (chunkBuffer.size() >= threshold || shouldFlushOnMemoryPressure(chunkBuffer, largeRepoConfig.getBatchSize())) {
+                        while (true) {
+                            String flushTriggerReason = null;
+                            if (chunkBuffer.size() >= thresholdRef[0]) {
+                                flushTriggerReason = "THRESHOLD";
+                            } else {
+                                MemoryPressureController.PressureDecision decision = pressureController.evaluateFlush(
+                                        chunkBuffer.size(),
+                                        embeddingQueue.size(),
+                                        configuredWorkers - semaphore.availablePermits());
+                                if (decision.shouldFlush()) {
+                                    flushTriggerReason = "PRESSURE_" + decision.trigger().name();
+                                }
+                            }
+                            if (flushTriggerReason == null) {
+                                break;
+                            }
                             checkFailure(firstFailureRef);
-                            passCounter++;
-                            int sliceSize = Math.min(chunkBuffer.size(), threshold);
+                            int currentPass = ++passCounterRef[0];
+                            int sliceSize = Math.min(chunkBuffer.size(), thresholdRef[0]);
                             List<CodeChunk> slice = new ArrayList<>(chunkBuffer.subList(0, sliceSize));
                             chunkBuffer.subList(0, sliceSize).clear();
                             double percent = totalFiles > 0 ? (processedFiles * 100.0 / totalFiles) : 100.0;
                             log.info(
-                                    "[STREAMING PASS {}] Accumulated {} chunk(s) (files parsed: {}/{} [{}], buffer remaining: {}). Flushing pass {} to workers...",
-                                    passCounter, slice.size(), processedFiles, totalFiles, String.format("%.1f%%", percent), chunkBuffer.size(),
-                                    passCounter);
-                            flushChunkSlice(slice, repoId, jobId, maxSubBatchSize, semaphore, executor,
+                                    "[STREAMING PASS {}] trigger={} accumulated={} (files={}/{} [{}%], bufferRemaining={}, queueSize={}, activeWorkers={}). Flushing to workers...",
+                                    currentPass, flushTriggerReason, slice.size(), processedFiles, totalFiles,
+                                    String.format("%.1f", percent), chunkBuffer.size(), embeddingQueue.size(),
+                                    Math.max(0, configuredWorkers - semaphore.availablePermits()));
+                            flushChunkSlice(slice, repoId, jobId, configuredWorkers, maxSubBatchSize, semaphore, executor,
                                     inFlightFutures, firstFailureRef, helper, totalSubmittedDocs, totalBatchesDispatched,
-                                    passCounter, sparseSession, useStagedVectorWrites, newTargetVectorIds);
+                                    currentPass, sparseSession, useStagedVectorWrites, newTargetVectorIds, auditAccumulator);
+                            thresholdRef[0] = computeDynamicPassBatchSize(
+                                    pressureController.sampleHeap(), pressureController.isInPressure(), thresholdRef[0]);
                         }
                     }
                 }
@@ -563,31 +598,72 @@ public class StreamingIndexingService {
                 }
             }
 
-            // Append package summaries after all files have been parsed
+            // Emit package summaries incrementally in bounded batches after all files have been parsed
             checkFailure(firstFailureRef);
-            List<CodeChunk> packageSummaries = packageAccumulator.generateSummaries();
-            if (packageSummaries != null && !packageSummaries.isEmpty()) {
-                statsAccumulator.accumulate(packageSummaries);
-                chunkBuffer.addAll(packageSummaries);
+            int summarySliceLimit = Math.max(1, Math.min(thresholdRef[0], maxSubBatchSize));
+            if (packageAccumulator.getPackageDataMap().size() > 0) {
+                log.info(
+                        "[STREAMING STAGE - PACKAGE SUMMARIES] repo='{}' packages={} sliceLimit={}",
+                        repoId, packageAccumulator.getPackageDataMap().size(), summarySliceLimit);
+            }
+            final LuceneGenerationStore.StagingSession finalSparseSession = sparseSession;
+            final boolean finalUseStagedVectorWrites = useStagedVectorWrites;
+            AtomicInteger totalPackageSummaries = new AtomicInteger(0);
+            java.util.function.Consumer<List<CodeChunk>> packageBatchConsumer = pkgBatch -> {
+                if (pkgBatch == null || pkgBatch.isEmpty()) {
+                    return;
+                }
+                checkFailure(firstFailureRef);
+                totalPackageSummaries.addAndGet(pkgBatch.size());
+                statsAccumulator.accumulate(pkgBatch);
+                chunkBuffer.addAll(pkgBatch);
+                while (chunkBuffer.size() >= thresholdRef[0]) {
+                    checkFailure(firstFailureRef);
+                    int currentPass = ++passCounterRef[0];
+                    int sliceSize = Math.min(chunkBuffer.size(), thresholdRef[0]);
+                    List<CodeChunk> slice = new ArrayList<>(chunkBuffer.subList(0, sliceSize));
+                    chunkBuffer.subList(0, sliceSize).clear();
+                    log.info(
+                            "[STREAMING PASS {}] trigger=PACKAGE_SUMMARY flushing={} (bufferRemaining={}, queueSize={}, activeWorkers={})",
+                            currentPass, slice.size(), chunkBuffer.size(), embeddingQueue.size(),
+                            Math.max(0, configuredWorkers - semaphore.availablePermits()));
+                    flushChunkSlice(slice, repoId, jobId, configuredWorkers, maxSubBatchSize, semaphore, executor,
+                            inFlightFutures, firstFailureRef, helper, totalSubmittedDocs, totalBatchesDispatched,
+                            currentPass, finalSparseSession, finalUseStagedVectorWrites, newTargetVectorIds, auditAccumulator);
+                }
+            };
+            int emittedCount = packageAccumulator.emitSummariesInBatches(summarySliceLimit, packageBatchConsumer);
+            if (emittedCount == 0) {
+                List<CodeChunk> fallbackSummaries = packageAccumulator.generateSummaries();
+                if (fallbackSummaries != null && !fallbackSummaries.isEmpty()) {
+                    for (int off = 0; off < fallbackSummaries.size(); off += summarySliceLimit) {
+                        packageBatchConsumer.accept(fallbackSummaries.subList(
+                                off, Math.min(off + summarySliceLimit, fallbackSummaries.size())));
+                    }
+                }
             }
 
-            // Flush final partial batch
+            // Flush final partial batch cleanly at EOF regardless of buffer size or pressure state
             while (!chunkBuffer.isEmpty()) {
                 checkFailure(firstFailureRef);
-                passCounter++;
-                int sliceSize = Math.min(chunkBuffer.size(), threshold);
+                int currentPass = ++passCounterRef[0];
+                int sliceSize = Math.min(chunkBuffer.size(), thresholdRef[0]);
                 List<CodeChunk> slice = new ArrayList<>(chunkBuffer.subList(0, sliceSize));
                 chunkBuffer.subList(0, sliceSize).clear();
                 log.info(
-                        "[STREAMING FINAL PASS {}] Completed all {} files. Package summaries: {}. Flushing final {} chunk(s) (buffer remaining: {})...",
-                        passCounter, totalFiles, (packageSummaries != null ? packageSummaries.size() : 0), slice.size(),
-                        chunkBuffer.size());
-                flushChunkSlice(slice, repoId, jobId, maxSubBatchSize, semaphore, executor,
+                        "[STREAMING FINAL PASS {}] trigger=FINAL_EOF files={} packageSummaries={} flushing={} (bufferRemaining={}, queueSize={}, activeWorkers={})",
+                        currentPass, totalFiles, totalPackageSummaries.get(), slice.size(), chunkBuffer.size(),
+                        embeddingQueue.size(), Math.max(0, configuredWorkers - semaphore.availablePermits()));
+                flushChunkSlice(slice, repoId, jobId, configuredWorkers, maxSubBatchSize, semaphore, executor,
                         inFlightFutures, firstFailureRef, helper, totalSubmittedDocs, totalBatchesDispatched,
-                        passCounter, sparseSession, useStagedVectorWrites, newTargetVectorIds);
+                        currentPass, sparseSession, useStagedVectorWrites, newTargetVectorIds, auditAccumulator);
             }
 
             // Reclaim all permits to ensure all in-flight worker tasks have finished execution
+            log.info(
+                    "[STREAMING STAGE - AWAIT WORKERS] repo='{}' job='{}' submittedDocs={} dispatchedBatches={} activeWorkers={}",
+                    repoId, jobId, totalSubmittedDocs.get(), totalBatchesDispatched.get(),
+                    Math.max(0, configuredWorkers - semaphore.availablePermits()));
             if (!semaphore.tryAcquire(configuredWorkers, 15, TimeUnit.MINUTES)) {
                 throw new TimeoutException("Timed out after 15 minutes waiting for worker permits to be released");
             }
@@ -608,6 +684,10 @@ public class StreamingIndexingService {
             checkFailure(firstFailureRef);
 
             // Complete job and await persistence
+            log.info(
+                    "[STREAMING STAGE - AWAIT PERSISTENCE] repo='{}' job='{}' totalEmbeddedDocs={} totalBatches={} queueSize={} persistedSoFar={}",
+                    repoId, jobId, totalSubmittedDocs.get(), totalBatchesDispatched.get(),
+                    embeddingQueue.size(), embeddingQueue.getJobPersistedCount(jobId));
             embeddingQueue.completeJob(jobId);
             Set<String> persistedRecordIds = embeddingQueue.awaitJobCompletion(jobId, Duration.ofMinutes(15));
             if (persistedRecordIds == null || persistedRecordIds.isEmpty()) {
@@ -707,6 +787,10 @@ public class StreamingIndexingService {
                                 repoId, cleanEx.getMessage());
                     }
                 }
+            }
+
+            if (auditAccumulator != null) {
+                budgetValidator.logAuditSummary(repoId, auditAccumulator);
             }
 
             long duration = System.currentTimeMillis() - startTime;
@@ -928,28 +1012,15 @@ public class StreamingIndexingService {
     }
 
     /**
-     * Drains, converts, audits, partitions, and stages a chunk slice to {@link EmbeddingQueue}.
-     *
-     * <p>Sub-batches are bounded by {@code maxSubBatchSize} (capped by queue capacity) and dispatched
-     * onto virtual threads using a concurrency semaphore.
-     *
-     * @param slice                  the list of CodeChunks in this wave (cleared on completion)
-     * @param repoId                 repository identifier
-     * @param jobId                  job identifier
-     * @param maxSubBatchSize        maximum allowed documents per sub-batch (capped by queue capacity)
-     * @param semaphore              worker concurrency limiter
-     * @param executor               virtual thread task executor
-     * @param inFlightFutures        tracker for outstanding worker futures
-     * @param firstFailureRef        atomic holder for the first producer failure
-     * @param helper                 batch embedding helper with progressive retry
-     * @param totalSubmittedDocs     atomic counter tracking submitted documents
-     * @param totalBatchesDispatched atomic counter tracking dispatched sub-batches
-     * @param passNumber             1-based streaming pass index
+     * Converts, refragments, audits, stages, and dispatches a chunk slice in bounded sub-slices
+     * aligned with {@code maxSubBatchSize}, acquiring a worker semaphore permit before preparing each
+     * sub-slice so a blocked embedding provider caps in-memory prepared {@link Document} objects.
      */
     private void flushChunkSlice(
             List<CodeChunk> slice,
             String repoId,
             String jobId,
+            int configuredWorkers,
             int maxSubBatchSize,
             Semaphore semaphore,
             ExecutorService executor,
@@ -961,86 +1032,27 @@ public class StreamingIndexingService {
             int passNumber,
             LuceneGenerationStore.StagingSession sparseSession,
             boolean useStagedVectorWrites,
-            Set<String> targetVectorIds
+            Set<String> targetVectorIds,
+            EmbeddingBudgetValidator.AuditAccumulator auditAccumulator
     ) {
         if (slice == null || slice.isEmpty()) {
             return;
         }
 
-        // Assign repository ID
-        for (CodeChunk chunk : slice) {
-            chunk.setRepositoryId(repoId);
-        }
-
-        // Convert and validate each flush
-        List<Document> docs = converter.convert(slice);
-        budgetValidator.validateAndAudit(docs, slice);
-
+        int dispatchSliceCap = Math.max(1, maxSubBatchSize);
+        ChunkBudgetEstimator budgetEstimator = budgetValidator.getBudgetEstimator();
+        boolean refragmentOverflow = shouldRefragmentOnOverflow(budgetEstimator);
         String genId = (sparseSession != null) ? sparseSession.getGenerationName() : null;
         String rev = (sparseSession != null) ? sparseSession.getRevision() : null;
-        if (genId != null || rev != null) {
-            List<Document> taggedDocs = new ArrayList<>(docs.size());
-            for (Document d : docs) {
-                Map<String, Object> meta = new LinkedHashMap<>(d.getMetadata() != null ? d.getMetadata() : Map.of());
-                if (genId != null && !genId.isBlank()) {
-                    meta.put(RetrievalConstants.METADATA_GENERATION_ID, genId);
-                }
-                if (rev != null && !rev.isBlank()) {
-                    meta.put(RetrievalConstants.METADATA_REVISION, rev);
-                }
-                taggedDocs.add(d.mutate().metadata(meta).build());
-            }
-            docs = taggedDocs;
-        }
+        int subBatchCounter = 0;
 
-        // Stage validated converted documents into sparse index before dispatch
-        if (sparseSession != null) {
-            try {
-                sparseSession.writeDocuments(docs);
-            } catch (IOException e) {
-                throw new RuntimeException("Failed to stage sparse documents for pass " + passNumber, e);
-            }
-        }
+        Iterator<CodeChunk> chunks = slice.iterator();
+        Iterator<Document> converted = Collections.emptyIterator();
+        Iterator<Document> pending = Collections.emptyIterator();
 
-        List<Document> denseDocs = docs;
-        if (useStagedVectorWrites && genId != null && !genId.isBlank()) {
-            List<Document> stagedDenseDocs = new ArrayList<>(docs.size());
-            for (Document d : docs) {
-                String chunkId = d.getMetadata() != null ? (String) d.getMetadata().get("chunkId") : null;
-                String targetId = (d.getId() != null && !d.getId().isBlank())
-                        ? d.getId()
-                        : com.shravan.jcode_intelligence.model.EmbeddedRecord.generateDeterministicId(
-                                repoId, chunkId, d.getText());
-                targetVectorIds.add(targetId);
-                String stagedId = java.util.UUID.nameUUIDFromBytes(
-                        ("stage:" + genId + ":" + targetId).getBytes(java.nio.charset.StandardCharsets.UTF_8))
-                        .toString();
-                Map<String, Object> stagedMeta = new LinkedHashMap<>(d.getMetadata() != null ? d.getMetadata() : Map.of());
-                stagedMeta.remove("repositoryId");
-                stagedMeta.put("_stagedRepoId", repoId);
-                stagedMeta.put("_stagedGenerationId", genId);
-                stagedMeta.put("_stagedTargetId", targetId);
-                stagedDenseDocs.add(Document.builder()
-                        .id(stagedId)
-                        .text(d.getText())
-                        .metadata(stagedMeta)
-                        .build());
-            }
-            denseDocs = stagedDenseDocs;
-        }
-
-        int docCount = denseDocs.size();
-        int subBatchesInPass = (docCount + maxSubBatchSize - 1) / maxSubBatchSize;
-        log.info("[STREAMING PASS {} - DISPATCH] Converted {} chunks into {} documents. Dispatching {} sub-batches (capped at {}) across virtual thread workers...",
-                passNumber, slice.size(), docCount, subBatchesInPass, maxSubBatchSize);
-
-        // Split documents into copied sub-batches capped by queue capacity
-        for (int i = 0; i < docCount; i += maxSubBatchSize) {
+        while (pending.hasNext() || converted.hasNext() || chunks.hasNext()) {
             checkFailure(firstFailureRef);
-
-            int end = Math.min(i + maxSubBatchSize, docCount);
-            List<Document> copiedSubBatch = new ArrayList<>(denseDocs.subList(i, end));
-
+            // Acquire worker permit BEFORE preparing documents so slow providers apply backpressure
             try {
                 semaphore.acquire();
             } catch (InterruptedException ie) {
@@ -1048,60 +1060,174 @@ public class StreamingIndexingService {
                 throw new RuntimeException("Interrupted while acquiring embedding worker permit", ie);
             }
 
-            if (firstFailureRef.get() != null) {
-                semaphore.release();
-                checkFailure(firstFailureRef);
-            }
-
-            final int capturedPass = passNumber;
-            final int capturedSubBatch = (i / maxSubBatchSize) + 1;
-            final List<Document> finalStagedBatch = copiedSubBatch;
-            final AtomicReference<Future<?>> handleRef = new AtomicReference<>();
-            final boolean[] taskFinished = new boolean[]{false};
+            boolean initialPermitHeld = true;
             try {
-                Future<?> handle = executor.submit(() -> {
-                    try {
-                        helper.embedAndStage(repoId, jobId, finalStagedBatch,
-                                new EmbeddingBatchContext(capturedPass, capturedSubBatch));
-                        totalSubmittedDocs.addAndGet(finalStagedBatch.size());
-                        totalBatchesDispatched.incrementAndGet();
-                    } catch (Throwable t) {
-                        firstFailureRef.compareAndSet(null, t);
-                        log.error("[STREAMING WORKER FAILURE] repo='{}' job='{}' pass={} subBatch={} error={}",
-                                repoId, jobId, capturedPass, capturedSubBatch, t.getMessage());
-                        if (t instanceof RuntimeException re) {
-                            throw re;
-                        }
-                        if (t instanceof Error err) {
-                            throw err;
-                        }
-                        throw new RuntimeException(t);
-                    } finally {
-                        synchronized (handleRef) {
-                            taskFinished[0] = true;
-                            Future<?> tracked = handleRef.get();
-                            if (tracked != null) {
-                                inFlightFutures.remove(tracked);
-                            }
-                        }
-                        semaphore.release();
-                    }
-                });
-                synchronized (handleRef) {
-                    handleRef.set(handle);
-                    if (!taskFinished[0]) {
-                        inFlightFutures.add(handle);
+                if (firstFailureRef.get() != null) {
+                    checkFailure(firstFailureRef);
+                }
+
+                List<Document> docs = new ArrayList<>(dispatchSliceCap);
+                while (docs.size() < dispatchSliceCap) {
+                    if (pending.hasNext()) {
+                        docs.add(pending.next());
+                    } else if (converted.hasNext()) {
+                        Document doc = converted.next();
+                        pending = (refragmentOverflow && budgetEstimator != null
+                                ? DocumentConverter.refragmentDocument(doc, budgetEstimator)
+                                : Stream.of(doc)).iterator();
+                    } else if (chunks.hasNext()) {
+                        CodeChunk chunk = chunks.next();
+                        chunk.setRepositoryId(repoId);
+                        List<Document> next = converter.convert(List.of(chunk));
+                        converted = next != null ? next.iterator() : Collections.emptyIterator();
+                    } else {
+                        break;
                     }
                 }
-            } catch (Throwable submitEx) {
-                semaphore.release();
-                firstFailureRef.compareAndSet(null, submitEx);
-                throw submitEx;
+                if (docs.isEmpty()) {
+                    continue;
+                }
+                if (auditAccumulator != null) {
+                    budgetValidator.validate(docs, auditAccumulator);
+                } else {
+                    budgetValidator.validateAndAudit(docs, slice);
+                }
+
+                if (!docs.isEmpty() && (genId != null || rev != null)) {
+                    List<Document> taggedDocs = new ArrayList<>(docs.size());
+                    for (Document d : docs) {
+                        Map<String, Object> meta = new LinkedHashMap<>(d.getMetadata() != null ? d.getMetadata() : Map.of());
+                        if (genId != null && !genId.isBlank()) {
+                            meta.put(RetrievalConstants.METADATA_GENERATION_ID, genId);
+                        }
+                        if (rev != null && !rev.isBlank()) {
+                            meta.put(RetrievalConstants.METADATA_REVISION, rev);
+                        }
+                        taggedDocs.add(d.mutate().metadata(meta).build());
+                    }
+                    docs = taggedDocs;
+                }
+
+                // Stage validated converted documents into sparse index before dense dispatch
+                if (sparseSession != null && !docs.isEmpty()) {
+                    try {
+                        sparseSession.writeDocuments(docs);
+                    } catch (IOException e) {
+                        throw new RuntimeException("Failed to stage sparse documents for pass " + passNumber, e);
+                    }
+                }
+
+                List<Document> denseDocs = docs;
+                if (useStagedVectorWrites && genId != null && !genId.isBlank() && !docs.isEmpty()) {
+                    List<Document> stagedDenseDocs = new ArrayList<>(docs.size());
+                    for (Document d : docs) {
+                        String chunkId = d.getMetadata() != null ? (String) d.getMetadata().get("chunkId") : null;
+                        String targetId = (d.getId() != null && !d.getId().isBlank())
+                                ? d.getId()
+                                : com.shravan.jcode_intelligence.model.EmbeddedRecord.generateDeterministicId(
+                                        repoId, chunkId, d.getText());
+                        targetVectorIds.add(targetId);
+                        String stagedId = java.util.UUID.nameUUIDFromBytes(
+                                ("stage:" + genId + ":" + targetId).getBytes(java.nio.charset.StandardCharsets.UTF_8))
+                                .toString();
+                        Map<String, Object> stagedMeta = new LinkedHashMap<>(d.getMetadata() != null ? d.getMetadata() : Map.of());
+                        stagedMeta.remove("repositoryId");
+                        stagedMeta.put("_stagedRepoId", repoId);
+                        stagedMeta.put("_stagedGenerationId", genId);
+                        stagedMeta.put("_stagedTargetId", targetId);
+                        stagedDenseDocs.add(Document.builder()
+                                .id(stagedId)
+                                .text(d.getText())
+                                .metadata(stagedMeta)
+                                .build());
+                    }
+                    denseDocs = stagedDenseDocs;
+                }
+
+                final int capturedPass = passNumber;
+                final int capturedSubBatch = ++subBatchCounter;
+                final List<Document> finalStagedBatch = denseDocs;
+                final AtomicReference<Future<?>> handleRef = new AtomicReference<>();
+                final boolean[] taskFinished = new boolean[]{false};
+                try {
+                    Future<?> handle = executor.submit(() -> {
+                        try {
+                            helper.embedAndStage(repoId, jobId, finalStagedBatch,
+                                    new EmbeddingBatchContext(capturedPass, capturedSubBatch));
+                            int cumulativeEmbedded = totalSubmittedDocs.addAndGet(finalStagedBatch.size());
+                            int batchesDispatched = totalBatchesDispatched.incrementAndGet();
+                            boolean logAtInfo = batchesDispatched <= configuredWorkers
+                                    || (batchesDispatched % WORKER_PROGRESS_LOG_INTERVAL == 0);
+                            if (logAtInfo || log.isDebugEnabled()) {
+                                String threadName = Thread.currentThread().getName();
+                                String workerLabel = (threadName != null && !threadName.isBlank())
+                                        ? threadName
+                                        : "virtual-" + Thread.currentThread().threadId();
+                                int activeWorkers = Math.max(1, configuredWorkers - semaphore.availablePermits());
+                                int qSize = embeddingQueue.size();
+                                int cumulativePersisted = embeddingQueue.getJobPersistedCount(jobId);
+                                if (logAtInfo) {
+                                    log.info(
+                                            "[STREAMING WORKER PROGRESS] repo='{}' pass={} subBatch={} worker='{}' batchDocs={} activeWorkers={} queueSize={} cumulativeEmbedded={} cumulativePersisted={}",
+                                            repoId, capturedPass, capturedSubBatch, workerLabel, finalStagedBatch.size(),
+                                            activeWorkers, qSize, cumulativeEmbedded, cumulativePersisted);
+                                } else {
+                                    log.debug(
+                                            "[STREAMING WORKER PROGRESS] repo='{}' pass={} subBatch={} worker='{}' batchDocs={} activeWorkers={} queueSize={} cumulativeEmbedded={} cumulativePersisted={}",
+                                            repoId, capturedPass, capturedSubBatch, workerLabel, finalStagedBatch.size(),
+                                            activeWorkers, qSize, cumulativeEmbedded, cumulativePersisted);
+                                }
+                            }
+                        } catch (Throwable t) {
+                            firstFailureRef.compareAndSet(null, t);
+                            log.error("[STREAMING WORKER FAILURE] repo='{}' job='{}' pass={} subBatch={} error={}",
+                                    repoId, jobId, capturedPass, capturedSubBatch, t.getMessage());
+                            if (t instanceof RuntimeException re) {
+                                throw re;
+                            }
+                            if (t instanceof Error err) {
+                                throw err;
+                            }
+                            throw new RuntimeException(t);
+                        } finally {
+                            synchronized (handleRef) {
+                                taskFinished[0] = true;
+                                Future<?> tracked = handleRef.get();
+                                if (tracked != null) {
+                                    inFlightFutures.remove(tracked);
+                                }
+                            }
+                            semaphore.release();
+                        }
+                    });
+                    initialPermitHeld = false;
+                    synchronized (handleRef) {
+                        handleRef.set(handle);
+                        if (!taskFinished[0]) {
+                            inFlightFutures.add(handle);
+                        }
+                    }
+                } catch (Throwable submitEx) {
+                    firstFailureRef.compareAndSet(null, submitEx);
+                    throw submitEx;
+                }
+            } finally {
+                if (initialPermitHeld) {
+                    semaphore.release();
+                }
             }
         }
 
         // Release flushed references
         slice.clear();
+    }
+
+    private static boolean shouldRefragmentOnOverflow(ChunkBudgetEstimator estimator) {
+        if (estimator instanceof CharBasedBudgetEstimator cbe && cbe.getEmbeddingBudgetConfig() != null) {
+            return cbe.getEmbeddingBudgetConfig().getContextOverflowPolicy()
+                    == EmbeddingBudgetConfig.ContextOverflowPolicy.REFRAGMENT;
+        }
+        return true;
     }
 
     private void checkFailure(AtomicReference<Throwable> firstFailureRef) {
@@ -1118,27 +1244,34 @@ public class StreamingIndexingService {
     }
 
     /**
-     * Computes the dynamic streaming batch size based on real-time available JVM heap memory.
-     *
-     * <p>If {@code largeRepoConfig.getBatchSize()} is configured below 500 (such as in unit test environments),
-     * that explicit value is respected directly. In production workloads, the available heap
-     * (maxMemory - usedMemory) is factored with the configured {@code budgetFraction} to dynamically
-     * size the streaming accumulation buffer to utilize available hardware efficiently.
-     *
-     * @return dynamic threshold in code chunks
+     * Computes the dynamic streaming batch size based on real-time available JVM heap memory,
+     * bounded above by {@code largeRepoConfig.getMaxPassChunks()}.
      */
     public int computeDynamicPassBatchSize() {
+        return computeDynamicPassBatchSize(MemoryPressureController.HeapSnapshot.captureFromRuntime(), false);
+    }
+
+    /**
+     * Computes the bounded dynamic streaming pass size for the provided heap snapshot and pressure state.
+     */
+    public int computeDynamicPassBatchSize(MemoryPressureController.HeapSnapshot snapshot, boolean inPressure) {
+        return computeDynamicPassBatchSize(snapshot, inPressure, -1);
+    }
+
+    private int computeDynamicPassBatchSize(
+            MemoryPressureController.HeapSnapshot snapshot,
+            boolean inPressure,
+            int previousThreshold) {
         int configuredBase = Math.max(1, largeRepoConfig.getBatchSize());
+        int maxCap = Math.max(1, largeRepoConfig.getMaxPassChunks());
         if (configuredBase < 500) {
-            return configuredBase;
+            return Math.min(configuredBase, maxCap);
         }
 
-        Runtime runtime = Runtime.getRuntime();
-        long maxMemory = runtime.maxMemory();
-        long totalMemory = runtime.totalMemory();
-        long freeMemory = runtime.freeMemory();
-        long usedMemory = totalMemory - freeMemory;
-        long realTimeAvailableMemory = Math.max(0, maxMemory - usedMemory);
+        MemoryPressureController.HeapSnapshot effectiveSnapshot = snapshot != null
+                ? snapshot
+                : MemoryPressureController.HeapSnapshot.captureFromRuntime();
+        long realTimeAvailableMemory = effectiveSnapshot.availableBytes();
 
         double budgetFraction = (memoryClassificationConfig != null)
                 ? memoryClassificationConfig.getBudgetFraction()
@@ -1148,42 +1281,25 @@ public class StreamingIndexingService {
         long bytesPerChunk = 20_480L; // Calibrated ~20 KB per buffered in-memory CodeChunk
         long calculatedChunks = dynamicBudgetBytes / bytesPerChunk;
 
-        int dynamicThreshold = (int) Math.max(configuredBase, Math.min(Integer.MAX_VALUE, calculatedChunks));
+        int clampedBase = Math.min(configuredBase, maxCap);
+        int dynamicThreshold = (int) Math.max(clampedBase, Math.min((long) maxCap, calculatedChunks));
+        if (inPressure) {
+            int pressureFloor = Math.max(1, Math.min(largeRepoConfig.getMinPressureFlushChunks(), clampedBase));
+            dynamicThreshold = Math.max(pressureFloor, Math.min(dynamicThreshold, clampedBase / 2));
+        }
 
-        double availMb = realTimeAvailableMemory / (1024.0 * 1024.0);
-        double budgetMb = dynamicBudgetBytes / (1024.0 * 1024.0);
-        log.info("[STREAMING DYNAMIC HEAP SIZING] Real-time available heap: {} MB (budget: {}%, {} MB). Pass threshold dynamically sized to {} chunks (base floor: {})",
-                String.format("%.1f", availMb), String.format("%.0f", budgetFraction * 100.0), String.format("%.1f", budgetMb), dynamicThreshold, configuredBase);
+        if (previousThreshold < 0 || dynamicThreshold != previousThreshold) {
+            double availMb = realTimeAvailableMemory / (1024.0 * 1024.0);
+            double budgetMb = dynamicBudgetBytes / (1024.0 * 1024.0);
+            log.info("[STREAMING DYNAMIC HEAP SIZING] Real-time available heap: {} MB (budget: {}%, {} MB, inPressure={}). Pass threshold dynamically sized to {} chunks (base floor: {}, max cap: {})",
+                    String.format("%.1f", availMb), String.format("%.0f", budgetFraction * 100.0), String.format("%.1f", budgetMb),
+                    inPressure, dynamicThreshold, clampedBase, maxCap);
+        } else if (log.isDebugEnabled()) {
+            log.debug("[STREAMING DYNAMIC HEAP SIZING] Pass threshold unchanged at {} chunks (inPressure={})",
+                    dynamicThreshold, inPressure);
+        }
 
         return dynamicThreshold;
-    }
-
-    /**
-     * Evaluates real-time JVM heap headroom against the safety relief valve threshold.
-     *
-     * <p>If real-time unallocated heap (free memory + unallocated heap up to max) drops below
-     * {@code safetyHeadroomFraction} of max heap, accumulation is immediately aborted and any
-     * non-empty buffer is flushed early to relieve memory pressure before an OutOfMemoryError occurs.
-     *
-     * @param chunkBuffer    the in-memory accumulated chunk buffer
-     * @param configuredBase the configured base batch size
-     * @return true if memory pressure requires an immediate emergency flush, false otherwise
-     */
-    private boolean shouldFlushOnMemoryPressure(List<CodeChunk> chunkBuffer, int configuredBase) {
-        if (chunkBuffer == null || chunkBuffer.isEmpty()) {
-            return false;
-        }
-        Runtime runtime = Runtime.getRuntime();
-        long max = runtime.maxMemory();
-        long free = max - (runtime.totalMemory() - runtime.freeMemory());
-        double headroom = (largeRepoConfig != null) ? largeRepoConfig.getSafetyHeadroomFraction() : 0.25;
-        // If real-time available heap drops below safety headroom fraction of max heap, flush early to prevent OOM
-        if (free < (long) (max * headroom)) {
-            log.warn("[STREAMING MEMORY PRESSURE FLUSH] Available heap dropped to {} MB (< {}% of max). Flushing {} buffered chunks early to relieve memory pressure.",
-                    free / (1024 * 1024), String.format("%.0f", headroom * 100.0), chunkBuffer.size());
-            return true;
-        }
-        return false;
     }
 
     private boolean shutdownAndAwaitTermination(ExecutorService executor) {

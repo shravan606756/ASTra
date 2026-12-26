@@ -106,13 +106,14 @@ public class MethodFragmenter implements CodeFragmenter {
                     .filter(s -> !s.isBlank())
                     .orElseGet(stmt::toString);
 
-            // If a single AST statement exceeds the fragment budget by itself (e.g. giant generated switch or array init)
-            if (budgetEstimator.exceedsFragmentBudget(stmtText)) {
+            // Check whether this single statement (with enclosing headers/preamble) exceeds fragment budget
+            String currentPreamble = extractVariableContext(allPrecedingStatements);
+            if (isSingleStatementOversized(
+                    stmtText, signature, currentPreamble, fragmentIndex, enclosingClass, packageName)) {
                 // First flush any accumulated normal statements
                 if (currentFragmentText.length() > 0) {
                     int fragmentEndLine = (i > 0) ? extractor.getEndLine(statements.get(i - 1)) : fragmentStartLine;
-                    String contextPreamble = extractVariableContext(allPrecedingStatements);
-                    String fullContent = formatFragmentContent(signature, contextPreamble, currentFragmentText.toString(), fragmentIndex, enclosingClass, packageName);
+                    String fullContent = formatFragmentContent(signature, currentPreamble, currentFragmentText.toString(), fragmentIndex, enclosingClass, packageName);
 
                     CodeChunk chunk = buildFragmentChunk(declaration, cu, parentChunkId, methodName, signature, fullContent, fragmentIndex, originalLength, callableType);
                     chunk.setStartLine(fragmentStartLine);
@@ -123,6 +124,7 @@ public class MethodFragmenter implements CodeFragmenter {
                     currentFragmentStatements = new ArrayList<>();
                     currentFragmentText = new StringBuilder();
                     fragmentIndex++;
+                    currentPreamble = extractVariableContext(allPrecedingStatements);
                 }
 
                 // Apply fallback line-based sub-fragmentation to the giant single statement preserving all characters
@@ -139,27 +141,32 @@ public class MethodFragmenter implements CodeFragmenter {
                 continue;
             }
 
-            // Normal statement accumulation
-            if (currentFragmentText.length() > 0 &&
-                    budgetEstimator.exceedsFragmentBudget(currentFragmentText.toString() + stmtText)) {
+            // Normal statement accumulation: check full formatted fragment (headers + signature + preamble + body)
+            if (currentFragmentText.length() > 0) {
+                String candidateFull = formatFragmentContent(
+                        signature, currentPreamble, currentFragmentText.toString() + stmtText + "\n",
+                        fragmentIndex, enclosingClass, packageName);
+                if (exceedsFragmentBudgetInclusive(candidateFull)) {
+                    int fragmentEndLine = (i > 0) ? extractor.getEndLine(statements.get(i - 1)) : fragmentStartLine;
 
-                int fragmentEndLine = (i > 0) ? extractor.getEndLine(statements.get(i - 1)) : fragmentStartLine;
+                    String fullContent = formatFragmentContent(signature, currentPreamble, currentFragmentText.toString(), fragmentIndex, enclosingClass, packageName);
 
-                String contextPreamble = extractVariableContext(allPrecedingStatements);
-                String fullContent = formatFragmentContent(signature, contextPreamble, currentFragmentText.toString(), fragmentIndex, enclosingClass, packageName);
+                    CodeChunk chunk = buildFragmentChunk(
+                            declaration, cu, parentChunkId, methodName, signature,
+                            fullContent, fragmentIndex, originalLength, callableType);
+                    chunk.setStartLine(fragmentStartLine);
+                    chunk.setEndLine(fragmentEndLine);
+                    fragments.add(chunk);
 
-                CodeChunk chunk = buildFragmentChunk(
-                        declaration, cu, parentChunkId, methodName, signature,
-                        fullContent, fragmentIndex, originalLength, callableType);
-                chunk.setStartLine(fragmentStartLine);
-                chunk.setEndLine(fragmentEndLine);
-                fragments.add(chunk);
-
-                allPrecedingStatements.addAll(currentFragmentStatements);
-                currentFragmentStatements = new ArrayList<>();
-                currentFragmentText = new StringBuilder();
-                fragmentIndex++;
-                fragmentStartLine = extractor.getStartLine(stmt);
+                    allPrecedingStatements.addAll(currentFragmentStatements);
+                    currentFragmentStatements = new ArrayList<>();
+                    currentFragmentText = new StringBuilder();
+                    fragmentIndex++;
+                    fragmentStartLine = extractor.getStartLine(stmt);
+                    // Re-evaluate stmt against the refreshed preamble; the buffer is now empty, so this cannot flush again.
+                    i--;
+                    continue;
+                }
             }
 
             currentFragmentStatements.add(stmt);
@@ -205,7 +212,9 @@ public class MethodFragmenter implements CodeFragmenter {
                                            String enclosingClass,
                                            String packageName) {
 
-        int maxFragmentChars = budgetEstimator.getMaxFragmentBudget();
+        int maxFragmentChars = Math.max(1, budgetEstimator.getMaxFragmentBudget());
+        int maxFragmentTokens = Math.max(1, budgetEstimator.getMaxFragmentTokens());
+        String contextPreamble = extractVariableContext(allPrecedingStatements);
         String effectiveStmtText = stmt.getTokenRange()
                 .map(Object::toString)
                 .filter(s -> !s.isBlank())
@@ -226,43 +235,60 @@ public class MethodFragmenter implements CodeFragmenter {
                     ? (stmtEndLine > 0 ? Math.min(stmtStartLine + lineIdx, stmtEndLine) : stmtStartLine + lineIdx)
                     : -1;
 
-            // If appending this line exceeds budget, flush accumulated buffer first
-            if (currentSubBuffer.length() > 0 && currentSubBuffer.length() + line.length() > maxFragmentChars) {
-                String contextPreamble = extractVariableContext(allPrecedingStatements);
-                String fullContent = formatFragmentContent(signature, contextPreamble, currentSubBuffer.toString(), currentFragmentIndex, enclosingClass, packageName);
+            // Check whether appending this line (including headers/context/braces) exceeds fragment budget
+            if (currentSubBuffer.length() > 0) {
+                String candidateBody = currentSubBuffer.toString() + line + "\n";
+                if (!fitsSubFragmentBody(candidateBody, signature, contextPreamble,
+                        currentFragmentIndex, enclosingClass, packageName, maxFragmentChars, maxFragmentTokens)) {
+                    String fullContent = formatFragmentContent(signature, contextPreamble, currentSubBuffer.toString(), currentFragmentIndex, enclosingClass, packageName);
 
-                CodeChunk chunk = buildFragmentChunk(declaration, cu, parentChunkId, methodName, signature, fullContent, currentFragmentIndex, originalLength, callableType);
-                chunk.setStartLine(clampLine(subBufferStartLine, stmtEndLine));
-                chunk.setEndLine(clampLine(subBufferEndLine, stmtEndLine));
-                fragments.add(chunk);
+                    CodeChunk chunk = buildFragmentChunk(declaration, cu, parentChunkId, methodName, signature, fullContent, currentFragmentIndex, originalLength, callableType);
+                    chunk.setStartLine(clampLine(subBufferStartLine, stmtEndLine));
+                    chunk.setEndLine(clampLine(subBufferEndLine, stmtEndLine));
+                    fragments.add(chunk);
 
-                currentSubBuffer = new StringBuilder();
-                currentFragmentIndex++;
+                    currentSubBuffer = new StringBuilder();
+                    currentFragmentIndex++;
+                    subBufferStartLine = currentLineNumber;
+                }
             }
 
-            // If the single line itself exceeds maxFragmentChars, partition it iteratively so NO characters are discarded
-            if (line.length() > maxFragmentChars) {
+            // If the single line itself exceeds the available fragment char or token budget, partition it iteratively
+            while (!fitsSingleLineSlice(line + "\n", signature, contextPreamble,
+                    currentFragmentIndex, enclosingClass, packageName, maxFragmentChars, maxFragmentTokens)) {
+                if (currentSubBuffer.length() > 0) {
+                    String fullContent = formatFragmentContent(signature, contextPreamble, currentSubBuffer.toString(), currentFragmentIndex, enclosingClass, packageName);
+
+                    CodeChunk chunk = buildFragmentChunk(declaration, cu, parentChunkId, methodName, signature, fullContent, currentFragmentIndex, originalLength, callableType);
+                    chunk.setStartLine(clampLine(subBufferStartLine, stmtEndLine));
+                    chunk.setEndLine(clampLine(currentLineNumber, stmtEndLine));
+                    fragments.add(chunk);
+
+                    currentSubBuffer = new StringBuilder();
+                    currentFragmentIndex++;
+                }
+
                 int partNumber = 1;
-                while (line.length() > maxFragmentChars) {
-                    if (currentSubBuffer.length() > 0) {
-                        String contextPreamble = extractVariableContext(allPrecedingStatements);
-                        String fullContent = formatFragmentContent(signature, contextPreamble, currentSubBuffer.toString(), currentFragmentIndex, enclosingClass, packageName);
-
-                        CodeChunk chunk = buildFragmentChunk(declaration, cu, parentChunkId, methodName, signature, fullContent, currentFragmentIndex, originalLength, callableType);
-                        chunk.setStartLine(clampLine(subBufferStartLine, stmtEndLine));
-                        chunk.setEndLine(clampLine(currentLineNumber, stmtEndLine));
-                        fragments.add(chunk);
-
-                        currentSubBuffer = new StringBuilder();
-                        currentFragmentIndex++;
+                while (!fitsSingleLineSlice(line + "\n", signature, contextPreamble,
+                        currentFragmentIndex, enclosingClass, packageName, maxFragmentChars, maxFragmentTokens)) {
+                    String explicitContinuation = String.format("\n// ... [sub-fragment line continued in part %d]", partNumber + 1);
+                    int sliceLen = computeFittingLineSliceLength(
+                            line, explicitContinuation, signature, contextPreamble,
+                            currentFragmentIndex, enclosingClass, packageName, maxFragmentChars, maxFragmentTokens);
+                    if (sliceLen <= 0) {
+                        int fallbackStep = Math.max(64, maxFragmentChars);
+                        if (line.length() <= fallbackStep) {
+                            log.warn("Fragment overhead leaves no body budget for method '{}' (fragment {}); keeping remaining {}-char line whole to avoid per-code-point fragmentation",
+                                    methodName, currentFragmentIndex, line.length());
+                            break;
+                        }
+                        sliceLen = codePointBoundary(line, Math.min(line.length() - 1, fallbackStep));
+                        log.warn("Fragment overhead leaves no body budget for method '{}' (fragment {}); slicing at bounded {}-char fallback step",
+                                methodName, currentFragmentIndex, sliceLen);
                     }
-
-                    int sliceLen = Math.min(line.length(), maxFragmentChars);
                     String sliceText = line.substring(0, sliceLen);
                     line = line.substring(sliceLen);
 
-                    String contextPreamble = extractVariableContext(allPrecedingStatements);
-                    String explicitContinuation = String.format("\n// ... [sub-fragment line continued in part %d]", partNumber + 1);
                     String fullContent = formatFragmentContent(signature, contextPreamble, sliceText + explicitContinuation, currentFragmentIndex, enclosingClass, packageName);
 
                     CodeChunk chunk = buildFragmentChunk(declaration, cu, parentChunkId, methodName, signature, fullContent, currentFragmentIndex, originalLength, callableType);
@@ -273,21 +299,17 @@ public class MethodFragmenter implements CodeFragmenter {
                     currentFragmentIndex++;
                     partNumber++;
                 }
-
-                currentSubBuffer.append(line).append("\n");
-                subBufferStartLine = currentLineNumber;
-                subBufferEndLine = currentLineNumber;
-            } else {
-                if (currentSubBuffer.length() == 0) {
-                    subBufferStartLine = currentLineNumber;
-                }
-                currentSubBuffer.append(line).append("\n");
-                subBufferEndLine = currentLineNumber;
+                break;
             }
+
+            if (currentSubBuffer.length() == 0) {
+                subBufferStartLine = currentLineNumber;
+            }
+            currentSubBuffer.append(line).append("\n");
+            subBufferEndLine = currentLineNumber;
         }
 
         if (currentSubBuffer.length() > 0) {
-            String contextPreamble = extractVariableContext(allPrecedingStatements);
             String fullContent = formatFragmentContent(signature, contextPreamble, currentSubBuffer.toString(), currentFragmentIndex, enclosingClass, packageName);
 
             CodeChunk chunk = buildFragmentChunk(declaration, cu, parentChunkId, methodName, signature, fullContent, currentFragmentIndex, originalLength, callableType);
@@ -299,6 +321,141 @@ public class MethodFragmenter implements CodeFragmenter {
         }
 
         return currentFragmentIndex;
+    }
+
+    private boolean isSingleStatementOversized(String stmtText,
+                                               String signature,
+                                               String contextPreamble,
+                                               int fragmentIndex,
+                                               String enclosingClass,
+                                               String packageName) {
+        if (budgetEstimator.exceedsFragmentBudget(stmtText)) {
+            return true;
+        }
+        String overheadOnly = formatFragmentContent(signature, contextPreamble, "", fragmentIndex, enclosingClass, packageName);
+        int maxFragmentChars = budgetEstimator.getMaxFragmentBudget();
+        if (overheadOnly.length() >= maxFragmentChars) {
+            return false;
+        }
+        String fullStmt = formatFragmentContent(signature, contextPreamble, stmtText + "\n", fragmentIndex, enclosingClass, packageName);
+        return exceedsFragmentBudgetInclusive(fullStmt);
+    }
+
+    private boolean exceedsFragmentBudgetInclusive(String candidateFormattedContent) {
+        if (budgetEstimator.exceedsFragmentBudget(candidateFormattedContent)) {
+            return true;
+        }
+        int maxFragmentTokens = budgetEstimator.getMaxFragmentTokens();
+        return maxFragmentTokens > 0 && budgetEstimator.estimateTokens(candidateFormattedContent) > maxFragmentTokens;
+    }
+
+    private boolean fitsSubFragmentBody(String bodyText,
+                                        String signature,
+                                        String contextPreamble,
+                                        int fragmentIndex,
+                                        String enclosingClass,
+                                        String packageName,
+                                        int maxFragmentChars,
+                                        int maxFragmentTokens) {
+        String overhead = formatFragmentContent(signature, contextPreamble, "", fragmentIndex, enclosingClass, packageName);
+        if (overhead.length() >= maxFragmentChars) {
+            return bodyText.length() <= maxFragmentChars;
+        }
+        String full = formatFragmentContent(signature, contextPreamble, bodyText, fragmentIndex, enclosingClass, packageName);
+        if (full.length() > maxFragmentChars) {
+            return false;
+        }
+        int overheadTokens = budgetEstimator.estimateTokens(overhead);
+        if (overheadTokens >= maxFragmentTokens) {
+            return true;
+        }
+        return budgetEstimator.estimateTokens(full) <= maxFragmentTokens;
+    }
+
+    private boolean fitsSingleLineSlice(String lineWithNewline,
+                                        String signature,
+                                        String contextPreamble,
+                                        int fragmentIndex,
+                                        String enclosingClass,
+                                        String packageName,
+                                        int maxFragmentChars,
+                                        int maxFragmentTokens) {
+        if (lineWithNewline.length() <= 1) {
+            return true;
+        }
+        return fitsSubFragmentBody(lineWithNewline, signature, contextPreamble, fragmentIndex,
+                enclosingClass, packageName, maxFragmentChars, maxFragmentTokens);
+    }
+
+    private int computeFittingLineSliceLength(String line,
+                                            String continuation,
+                                            String signature,
+                                            String contextPreamble,
+                                            int fragmentIndex,
+                                            String enclosingClass,
+                                            String packageName,
+                                            int maxFragmentChars,
+                                            int maxFragmentTokens) {
+        String overhead = formatFragmentContent(signature, contextPreamble, "", fragmentIndex, enclosingClass, packageName);
+        int overheadLen = overhead.length();
+        int overheadTokens = budgetEstimator.estimateTokens(overhead);
+        maxFragmentChars = Math.min(maxFragmentChars, budgetEstimator.getMaxDocumentBudget());
+        maxFragmentTokens = Math.min(maxFragmentTokens, budgetEstimator.getMaxDocumentTokens());
+        if (overheadLen >= maxFragmentChars) {
+            maxFragmentChars = budgetEstimator.getMaxDocumentBudget();
+        }
+        int maxBodyChars;
+        if (maxFragmentChars > overheadLen + continuation.length() + 16) {
+            maxBodyChars = maxFragmentChars - overheadLen - continuation.length();
+        } else if (maxFragmentChars > overheadLen + 16) {
+            maxBodyChars = maxFragmentChars - overheadLen;
+        } else {
+            maxBodyChars = maxFragmentChars;
+        }
+        int hi = Math.min(line.length() - 1, Math.max(1, maxBodyChars));
+        if (hi < 1) {
+            return 0;
+        }
+        // If repeated context alone exceeds the fragment token target, use the document
+        // limit to choose a safe body slice. The converter can refragment oversized context.
+        if (overheadTokens >= maxFragmentTokens) {
+            maxFragmentTokens = budgetEstimator.getMaxDocumentTokens();
+        }
+
+        int safeHi = codePointBoundary(line, hi);
+        if (safeHi > line.length()) {
+            safeHi = line.length();
+        }
+        String candidateHi = formatFragmentContent(signature, contextPreamble,
+                line.substring(0, safeHi) + continuation, fragmentIndex, enclosingClass, packageName);
+        if (candidateHi.length() <= maxFragmentChars && budgetEstimator.estimateTokens(candidateHi) <= maxFragmentTokens) {
+            return safeHi;
+        }
+
+        int lo = 1;
+        int best = 0;
+        while (lo <= hi) {
+            int mid = lo + (hi - lo) / 2;
+            int safeMid = codePointBoundary(line, mid);
+            String candidate = formatFragmentContent(signature, contextPreamble,
+                    line.substring(0, safeMid) + continuation, fragmentIndex, enclosingClass, packageName);
+            if (candidate.length() <= maxFragmentChars && budgetEstimator.estimateTokens(candidate) <= maxFragmentTokens) {
+                best = safeMid;
+                lo = mid + 1;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        return best;
+    }
+
+    private static int codePointBoundary(String line, int end) {
+        end = Math.max(1, end);
+        if (end < line.length() && Character.isHighSurrogate(line.charAt(end - 1))
+                && Character.isLowSurrogate(line.charAt(end))) {
+            return end > 1 ? end - 1 : end + 1;
+        }
+        return end;
     }
 
     private int clampLine(int line, int maxLine) {

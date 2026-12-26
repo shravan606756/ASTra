@@ -2687,11 +2687,11 @@ public class RetrievalStrategySelector {
             String[] idArray = chunkIds.toArray(new String[0]);
 
             if (repositoryId != null && !repositoryId.isBlank()) {
-                sql = "SELECT id, content, metadata FROM " + targetTableName + " WHERE metadata->>'chunkId' = ANY (?) AND metadata->>'repositoryId' = ?";
-                params = new Object[]{idArray, repositoryId};
+                sql = "SELECT id, content, metadata FROM " + targetTableName + " WHERE (metadata->>'chunkId' = ANY (?) OR metadata->>'parent_chunk_id' = ANY (?)) AND metadata->>'repositoryId' = ?";
+                params = new Object[]{idArray, idArray, repositoryId};
             } else {
-                sql = "SELECT id, content, metadata FROM " + targetTableName + " WHERE metadata->>'chunkId' = ANY (?)";
-                params = new Object[]{idArray};
+                sql = "SELECT id, content, metadata FROM " + targetTableName + " WHERE (metadata->>'chunkId' = ANY (?) OR metadata->>'parent_chunk_id' = ANY (?))";
+                params = new Object[]{idArray, idArray};
             }
 
             return executeQuery(sql, params, RetrievalConstants.ROUTE_PARENT);
@@ -3919,7 +3919,8 @@ public class RetrievalStrategySelector {
         Set<String> existingKeys = new HashSet<>();
         Set<String> existingChunkIds = new HashSet<>();
         for (Document doc : documents) {
-            existingKeys.add(getDeduplicationKey(doc));
+            existingKeys.add(String.valueOf(doc.getMetadata() != null
+                    ? doc.getMetadata().getOrDefault("chunkId", doc.getId()) : doc.getId()));
             if (doc.getMetadata() != null) {
                 Object cId = doc.getMetadata().get("chunkId");
                 if (cId != null && !String.valueOf(cId).isBlank()) {
@@ -3959,10 +3960,7 @@ public class RetrievalStrategySelector {
 
         Map<String, List<Document>> parentsByChunkId = new HashMap<>();
         for (Document parent : fetchedParents) {
-            Object cId = parent.getMetadata() != null ? parent.getMetadata().get("chunkId") : null;
-            if (cId != null) {
-                parentsByChunkId.computeIfAbsent(String.valueOf(cId), k -> new ArrayList<>()).add(parent);
-            }
+            cacheParentByChunkId(parentsByChunkId, parent);
         }
 
         List<Document> parentDocuments = collectStandaloneParents(candidateParentIds, parentsByChunkId, existingKeys, Integer.MAX_VALUE);
@@ -4147,19 +4145,13 @@ public class RetrievalStrategySelector {
             Document tagged = d.mutate().metadata(meta).build();
             if (RetrievalConstants.ORIGIN_PARENT_CONTEXT.equals(origin)) {
                 baselineParents.add(tagged);
-                Object cid = meta.get("chunkId");
-                if (cid != null && !String.valueOf(cid).isBlank()) {
-                    parentCacheByChunkId.computeIfAbsent(String.valueOf(cid).trim(), k -> new ArrayList<>()).add(tagged);
-                }
+                cacheParentByChunkId(parentCacheByChunkId, tagged);
             } else {
                 nonParentBaseline.add(tagged);
                 String type = String.valueOf(meta.getOrDefault("type", ""));
                 if ("CLASS".equalsIgnoreCase(type) || "INTERFACE".equalsIgnoreCase(type)
                         || "ENUM".equalsIgnoreCase(type) || "RECORD".equalsIgnoreCase(type)) {
-                    Object cid = meta.get("chunkId");
-                    if (cid != null && !String.valueOf(cid).isBlank()) {
-                        parentCacheByChunkId.computeIfAbsent(String.valueOf(cid).trim(), k -> new ArrayList<>()).add(tagged);
-                    }
+                    cacheParentByChunkId(parentCacheByChunkId, tagged);
                 }
             }
         }
@@ -4401,13 +4393,24 @@ public class RetrievalStrategySelector {
         if (!uncachedMissingParentIds.isEmpty() && jdbcTemplate != null) {
             List<Document> fetchedParents = lookupByChunkIds(uncachedMissingParentIds, repositoryId);
             for (Document parent : fetchedParents) {
-                Object cId = parent.getMetadata() != null ? parent.getMetadata().get("chunkId") : null;
-                if (cId != null) {
-                    parentCacheByChunkId.computeIfAbsent(String.valueOf(cId).trim(), k -> new ArrayList<>()).add(parent);
-                }
+                cacheParentByChunkId(parentCacheByChunkId, parent);
             }
         }
         return attachInlineOwnerContext(targetDocs, parentCacheByChunkId);
+    }
+
+    private static void cacheParentByChunkId(Map<String, List<Document>> cache, Document parent) {
+        Set<String> keys = new LinkedHashSet<>();
+        Map<String, Object> metadata = parent.getMetadata();
+        for (String key : List.of("chunkId", "parent_chunk_id")) {
+            Object value = metadata.get(key);
+            if (value != null && !String.valueOf(value).isBlank()) {
+                keys.add(String.valueOf(value).trim());
+            }
+        }
+        for (String key : keys) {
+            cache.computeIfAbsent(key, ignored -> new ArrayList<>()).add(parent);
+        }
     }
 
     private static void collectChunkId(Document doc, Set<String> out) {
@@ -4847,6 +4850,10 @@ public class RetrievalStrategySelector {
         }
         String repoId = String.valueOf(meta.getOrDefault("repositoryId", "default"));
         String type = String.valueOf(meta.getOrDefault("type", ""));
+
+        if (meta.containsKey("parent_chunk_id") && meta.get("chunkId") != null) {
+            return repoId + ":" + meta.get("chunkId");
+        }
 
         // Package summaries have no filePath/line range, key by package identity
         if ("PACKAGE".equalsIgnoreCase(type)) {

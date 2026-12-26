@@ -62,6 +62,7 @@ public class EmbeddingQueue {
     ) {}
 
     private static final int MAX_TOMBSTONED_JOBS = 4096;
+    public static final int MAX_RETAINED_ERROR_MESSAGES = 100;
 
     /** Reasons for triggering a dynamic batch flush. */
     public enum FlushReason {
@@ -667,6 +668,17 @@ public class EmbeddingQueue {
     }
 
     /**
+     * Returns the current number of persisted records tracked for an active job, or 0 if not active.
+     */
+    public int getJobPersistedCount(String jobId) {
+        if (jobId == null) {
+            return 0;
+        }
+        JobTracker tracker = activeJobs.get(jobId);
+        return tracker != null ? tracker.persistedCount.get() : 0;
+    }
+
+    /**
      * Returns a point-in-time summary of counters and state for {@code jobId}, or {@code null} if untracked.
      */
     public JobSettlementSummary getJobSummary(String jobId) {
@@ -1180,7 +1192,7 @@ public class EmbeddingQueue {
         JobTracker tracker = activeJobs.get(record.jobId());
         if (tracker != null) {
             tracker.failedCount.incrementAndGet();
-            tracker.recordErrors.add(cause != null ? cause.getMessage() : "Unknown write error");
+            tracker.addRetainedError(cause != null ? cause.getMessage() : "Unknown write error");
             tracker.markFailed(cause);
             tracker.setState(JobState.FAILED_FENCED);
             checkJobTerminalState(tracker);
@@ -1395,5 +1407,31 @@ public class EmbeddingQueue {
         public CompletableFuture<Void> getCompletionFuture() {
             return completionFuture;
         }
+
+        void addRetainedError(String message) {
+            synchronized (recordErrors) {
+                if (recordErrors.size() < MAX_RETAINED_ERROR_MESSAGES) {
+                    recordErrors.add(message != null ? message : "Unknown persistence error");
+                }
+            }
+        }
+
+        public List<String> getRecordErrors() {
+            synchronized (recordErrors) {
+                return List.copyOf(recordErrors);
+            }
+        }
+    }
+
+    /**
+     * Returns an immutable snapshot of retained error messages for an active job tracker
+     * (bounded by {@link #MAX_RETAINED_ERROR_MESSAGES}).
+     */
+    public List<String> getRetainedErrorMessages(String jobId) {
+        if (jobId == null) {
+            return List.of();
+        }
+        JobTracker tracker = activeJobs.get(jobId);
+        return tracker != null ? tracker.getRecordErrors() : List.of();
     }
 }

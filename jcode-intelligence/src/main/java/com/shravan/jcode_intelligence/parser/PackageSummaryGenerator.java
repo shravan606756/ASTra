@@ -84,6 +84,36 @@ public class PackageSummaryGenerator {
             return packageChunks;
         }
 
+        /**
+         * Incrementally builds and emits package summary chunks in bounded batches
+         * so streaming indexing never materializes all package summaries at once.
+         *
+         * @param batchLimit maximum summaries emitted per callback (must be &gt;= 1)
+         * @param consumer   callback receiving each bounded batch
+         * @return total number of emitted package summaries
+         */
+        public int emitSummariesInBatches(int batchLimit, java.util.function.Consumer<List<CodeChunk>> consumer) {
+            if (consumer == null || packageDataMap.isEmpty()) {
+                return 0;
+            }
+            int effectiveLimit = Math.max(1, batchLimit);
+            List<CodeChunk> batch = new ArrayList<>(effectiveLimit);
+            int totalEmitted = 0;
+            for (PackageSummaryData data : packageDataMap.values()) {
+                batch.add(buildPackageSummaryChunk(
+                        data.packageName, data.totalTopLevelTypes, data.first100Entries, data.typeCounts));
+                totalEmitted++;
+                if (batch.size() >= effectiveLimit) {
+                    consumer.accept(batch);
+                    batch = new ArrayList<>(effectiveLimit);
+                }
+            }
+            if (!batch.isEmpty()) {
+                consumer.accept(batch);
+            }
+            return totalEmitted;
+        }
+
         public Map<String, PackageSummaryData> getPackageDataMap() {
             return Collections.unmodifiableMap(packageDataMap);
         }

@@ -1070,6 +1070,44 @@ class EmbeddingQueueTest {
         assertEquals(EmbeddingQueue.JobState.UNRESOLVED_FENCED, queue.getJobState(jobId));
         assertTrue(queue.getUnresolvedFencedJobIds().contains(jobId));
     }
+
+    @Test
+    void retainsNonNullDiagnosticForNullExceptionMessage() throws Exception {
+        String jobId = "job-null-error";
+        queue.registerJob(jobId, "repo");
+        EmbeddedRecord record = new EmbeddedRecord("error", jobId, "repo", "text",
+                Map.of(), new float[]{0.1f}, new CompletableFuture<>());
+        queue.submit(record);
+        queue.recordFailed(record, new RuntimeException((String) null));
+        assertEquals(1, queue.getJobSummary(jobId).failedCount());
+        assertEquals(List.of("Unknown persistence error"), queue.getRetainedErrorMessages(jobId));
+    }
+
+    @Test
+    @DisplayName("Caps retained persistence error messages at MAX_RETAINED_ERROR_MESSAGES while keeping exact failed count")
+    void capsRetainedErrorMessagesWhilePreservingTotalCount() throws Exception {
+        String jobId = "job-error-cap";
+        queue.registerJob(jobId, "repo-cap");
+
+        int totalErrors = EmbeddingQueue.MAX_RETAINED_ERROR_MESSAGES + 75;
+        List<EmbeddedRecord> submitted = new java.util.ArrayList<>(totalErrors);
+        for (int i = 0; i < totalErrors; i++) {
+            EmbeddedRecord rec = new EmbeddedRecord(
+                    "err-" + i, jobId, "repo-cap", "text " + i, Map.of(), new float[]{0.1f}, new CompletableFuture<>());
+            queue.submit(rec);
+            submitted.add(rec);
+        }
+        for (int i = 0; i < totalErrors; i++) {
+            queue.recordFailed(submitted.get(i), new RuntimeException("Write error #" + i));
+        }
+
+        EmbeddingQueue.JobSettlementSummary summary = queue.getJobSummary(jobId);
+        assertNotNull(summary);
+        assertEquals(totalErrors, summary.failedCount(),
+                "Aggregate failedCount must remain exact beyond retained message cap");
+        assertEquals(EmbeddingQueue.MAX_RETAINED_ERROR_MESSAGES, queue.getRetainedErrorMessages(jobId).size(),
+                "Retained error messages must stay bounded by MAX_RETAINED_ERROR_MESSAGES");
+    }
 }
 
 

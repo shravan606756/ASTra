@@ -18,8 +18,14 @@ import org.springframework.context.annotation.PropertySource;
 @Configuration
 @PropertySource("classpath:springdoc-defaults.properties")
 public class OpenApiConfig {
+    // Matches Java String.isBlank() / Character.isWhitespace(int) across all Unicode code points.
+    // Unlike ECMAScript \s, Java treats U+00A0, U+2007, U+202F, and U+FEFF as non-blank,
+    // and treats U+001C-U+001F as blank.
+    private static final String JAVA_NON_BLANK_PATTERN =
+            "[^\\u0009-\\u000D\\u001C-\\u0020\\u1680\\u2000-\\u2006\\u2008-\\u200A\\u2028-\\u2029\\u205F\\u3000]";
+
     private Schema<?> nonBlankString() {
-        return new JsonSchema().type("string").pattern("\\S");
+        return new JsonSchema().type("string").pattern(JAVA_NON_BLANK_PATTERN);
     }
 
     private Server localServer() {

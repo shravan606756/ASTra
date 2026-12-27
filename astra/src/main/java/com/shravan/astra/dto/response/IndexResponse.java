@@ -11,6 +11,7 @@ public class IndexResponse {
     private String status;
     private String message;
     private int indexedChunksCount;
+    @Schema(types = {"string", "null"})
     private String repositoryId;
     @Schema(types = {"string", "null"}, description = "Outcome of the graph step, separate from indexing.", example = "SKIPPED")
     private String enrichmentStatus;

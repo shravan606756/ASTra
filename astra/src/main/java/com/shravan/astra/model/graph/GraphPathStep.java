@@ -1,4 +1,4 @@
-package com.shravan.astra.graph;
+package com.shravan.astra.model.graph;
 
 /**
  * Single edge transition within a bounded graph traversal path.

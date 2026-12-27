@@ -1,4 +1,4 @@
-package com.shravan.astra.graph;
+package com.shravan.astra.model.graph;
 
 /**
  * Lifecycle state of a code-graph generation in PostgreSQL.

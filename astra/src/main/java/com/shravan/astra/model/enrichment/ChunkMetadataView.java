@@ -1,4 +1,4 @@
-package com.shravan.astra.enrichment;
+package com.shravan.astra.model.enrichment;
 
 import java.util.Collections;
 import java.util.Map;

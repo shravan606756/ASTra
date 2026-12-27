@@ -16,7 +16,7 @@ import com.github.javaparser.symbolsolver.javaparsermodel.JavaParserFacade;
 import com.github.javaparser.symbolsolver.resolution.typesolvers.CombinedTypeSolver;
 import com.github.javaparser.symbolsolver.resolution.typesolvers.JavaParserTypeSolver;
 import com.github.javaparser.symbolsolver.resolution.typesolvers.ReflectionTypeSolver;
-import com.shravan.astra.enrichment.WorkspaceFingerprint;
+import com.shravan.astra.parser.WorkspaceFingerprint;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 

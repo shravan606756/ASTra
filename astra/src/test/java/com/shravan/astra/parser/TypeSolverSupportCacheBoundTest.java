@@ -18,7 +18,7 @@ import com.github.javaparser.symbolsolver.resolution.typesolvers.JavaParserTypeS
 import com.github.javaparser.symbolsolver.resolution.typesolvers.ReflectionTypeSolver;
 import com.shravan.astra.enrichment.RepositoryEnrichmentStateStore;
 import com.shravan.astra.enrichment.Stage1ChunkHydrator;
-import com.shravan.astra.enrichment.WorkspaceFingerprint;
+import com.shravan.astra.parser.WorkspaceFingerprint;
 import com.shravan.astra.graph.CodeGraphExtractor;
 import com.shravan.astra.graph.CodeGraphService;
 import com.shravan.astra.service.RepositoryConcurrencyManager;

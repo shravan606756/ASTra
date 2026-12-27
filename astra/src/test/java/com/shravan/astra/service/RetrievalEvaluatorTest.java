@@ -988,29 +988,29 @@ class RetrievalEvaluatorTest {
         assertTrue(connectedTriplets.completePathSuccess());
 
         // Structured GraphPathSteps with identical human labels but distinct targetNodeId vs sourceNodeId must fail.
-        var s1 = new com.shravan.astra.graph.GraphPathStep(
-                "e1", com.shravan.astra.graph.GraphEdgeKind.CALLS, "OUTGOING", "DIRECT", 1, 0.9,
+        var s1 = new com.shravan.astra.model.graph.GraphPathStep(
+                "e1", com.shravan.astra.model.graph.GraphEdgeKind.CALLS, "OUTGOING", "DIRECT", 1, 0.9,
                 "nFoo", "nB1", "Foo.run", "Helper.step");
-        var s2MismatchNode = new com.shravan.astra.graph.GraphPathStep(
-                "e2", com.shravan.astra.graph.GraphEdgeKind.CALLS, "OUTGOING", "DIRECT", 1, 0.9,
+        var s2MismatchNode = new com.shravan.astra.model.graph.GraphPathStep(
+                "e2", com.shravan.astra.model.graph.GraphEdgeKind.CALLS, "OUTGOING", "DIRECT", 1, 0.9,
                 "nB2", "nBar", "Helper.step", "Bar.end");
         var disconnectedGraphDoc = new Document("class Foo {}", Map.of(
                 "filePath", "src/Foo.java", "chunkId", "p.Foo::CLASS", "className", "Foo",
                 "elementName", "Foo", "type", "CLASS", "summarized", true,
                 RetrievalConstants.METADATA_GRAPH_PATHS, List.of(
-                        com.shravan.astra.graph.GraphPath.of("nFoo", "EXPLICIT", 1.0, "g1",
+                        com.shravan.astra.model.graph.GraphPath.of("nFoo", "EXPLICIT", 1.0, "g1",
                                 List.of(s1, s2MismatchNode), 0.9, 0.85))));
         assertFalse(evaluator.scoreEvidence(query, List.of(disconnectedGraphDoc), null).completePathSuccess());
 
         // INCOMING traversal stores steps from target back to caller; matching consecutive targetNodeId -> sourceNodeId still succeeds.
-        var s2SameNode = new com.shravan.astra.graph.GraphPathStep(
-                "e3", com.shravan.astra.graph.GraphEdgeKind.CALLS, "INCOMING", "DIRECT", 1, 0.9,
+        var s2SameNode = new com.shravan.astra.model.graph.GraphPathStep(
+                "e3", com.shravan.astra.model.graph.GraphEdgeKind.CALLS, "INCOMING", "DIRECT", 1, 0.9,
                 "nB1", "nBar", "Helper.step", "Bar.end");
         var incomingOrderDoc = new Document("class Foo {}", Map.of(
                 "filePath", "src/Foo.java", "chunkId", "p.Foo::CLASS", "className", "Foo",
                 "elementName", "Foo", "type", "CLASS", "summarized", true,
                 RetrievalConstants.METADATA_GRAPH_PATHS, List.of(
-                        com.shravan.astra.graph.GraphPath.of("nBar", "EXPLICIT", 1.0, "g1",
+                        com.shravan.astra.model.graph.GraphPath.of("nBar", "EXPLICIT", 1.0, "g1",
                                 List.of(s2SameNode, s1), 0.9, 0.85))));
         assertTrue(evaluator.scoreEvidence(query, List.of(incomingOrderDoc), null).completePathSuccess());
     }

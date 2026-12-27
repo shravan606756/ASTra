@@ -107,7 +107,7 @@ public record QueryObservation(
                 trace.degradedDenseFallback, trace.degradedSparseFallback, trace.rerankerFallback);
     }
 
-    private static boolean matchesPreHydrationNode(com.shravan.astra.graph.GraphNodeRecord node,
+    private static boolean matchesPreHydrationNode(com.shravan.astra.model.graph.GraphNodeRecord node,
                                                    RelevantChunkDefinition chunk) {
         if (node == null || node.chunkId() == null || !node.chunkId().startsWith(chunk.getOwner() + "::")) {
             return false;

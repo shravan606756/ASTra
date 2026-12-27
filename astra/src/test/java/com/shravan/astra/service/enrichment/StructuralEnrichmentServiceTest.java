@@ -13,8 +13,8 @@ import com.shravan.astra.dto.request.ChatRequest;
 import com.shravan.astra.dto.response.EnrichResponse;
 import com.shravan.astra.enrichment.RepositoryEnrichmentStateStore;
 import com.shravan.astra.enrichment.Stage1ChunkHydrator;
-import com.shravan.astra.enrichment.ChunkMetadataView;
-import com.shravan.astra.enrichment.WorkspaceFingerprint;
+import com.shravan.astra.model.enrichment.ChunkMetadataView;
+import com.shravan.astra.parser.WorkspaceFingerprint;
 import com.shravan.astra.exception.EnrichmentGenerationFenceException;
 import com.shravan.astra.exception.EnrichmentNotIndexedException;
 import com.shravan.astra.exception.EnrichmentParityException;
@@ -23,8 +23,8 @@ import com.shravan.astra.exception.IndexingConflictException;
 import com.shravan.astra.graph.CodeGraphExtractor;
 import com.shravan.astra.graph.CodeGraphService;
 import com.shravan.astra.graph.CodeGraphStore;
-import com.shravan.astra.graph.GraphEdgeRecord;
-import com.shravan.astra.graph.GraphNodeRecord;
+import com.shravan.astra.model.graph.GraphEdgeRecord;
+import com.shravan.astra.model.graph.GraphNodeRecord;
 import com.shravan.astra.parser.TypeSolverSupport;
 import com.shravan.astra.model.CodeChunk;
 import com.shravan.astra.model.enrichment.EnrichmentAttemptStatus;
@@ -180,7 +180,7 @@ class StructuralEnrichmentServiceTest {
                     JavaParser javaParser,
                     Path workspaceRoot,
                     Path file,
-                    Map<String, com.shravan.astra.enrichment.WorkspaceFingerprint.FileEntry> observedDigests)
+                    Map<String, com.shravan.astra.parser.WorkspaceFingerprint.FileEntry> observedDigests)
                     throws IOException {
                 totalParses.incrementAndGet();
                 parseCountsByFile.computeIfAbsent(file.getFileName().toString(), k -> new AtomicInteger()).incrementAndGet();

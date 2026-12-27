@@ -1,5 +1,8 @@
 package com.shravan.astra.graph;
 
+import com.shravan.astra.model.graph.GraphEdgeKind;
+import com.shravan.astra.model.graph.GraphEdgeRecord;
+
 import com.shravan.astra.model.*;
 import com.shravan.astra.service.evaluation.ablation.*;
 import com.shravan.astra.config.IntentRetrievalConfig;

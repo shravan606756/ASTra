@@ -723,7 +723,7 @@ class RetrievalBenchmarkTest {
                         org.mockito.ArgumentMatchers.any(),
                         org.mockito.ArgumentMatchers.any()))
                 .thenReturn(new com.shravan.astra.graph.CodeGraphService.GraphRetrievalOutcome(
-                        com.shravan.astra.graph.GraphCoherenceResult.coherent("g1", "g1"),
+                        com.shravan.astra.model.graph.GraphCoherenceResult.coherent("g1", "g1"),
                         List.of(), List.of()));
 
         RetrievalStrategySelector realSelector = new RetrievalStrategySelector(

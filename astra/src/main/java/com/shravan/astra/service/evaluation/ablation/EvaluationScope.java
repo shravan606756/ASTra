@@ -38,7 +38,7 @@ public final class EvaluationScope implements AutoCloseable {
         public long graphCacheBytes;
         public int cachedSnapshots;
         public final Map<String, Long> nanos = new ConcurrentHashMap<>();
-        public final List<com.shravan.astra.graph.GraphTraversalHit> hits = Collections.synchronizedList(new ArrayList<>());
+        public final List<com.shravan.astra.model.graph.GraphTraversalHit> hits = Collections.synchronizedList(new ArrayList<>());
         public final List<Document> hydrated = Collections.synchronizedList(new ArrayList<>());
         public final List<Document> fusionInput = Collections.synchronizedList(new ArrayList<>());
         public volatile ExpectedQueryPlan plan;

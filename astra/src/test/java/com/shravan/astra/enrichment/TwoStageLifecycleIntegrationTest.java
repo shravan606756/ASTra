@@ -14,10 +14,10 @@ import com.shravan.astra.dto.response.RepositoryStatsDTO;
 import com.shravan.astra.graph.CodeGraphExtractor;
 import com.shravan.astra.graph.CodeGraphService;
 import com.shravan.astra.graph.CodeGraphStore;
-import com.shravan.astra.graph.GraphEdgeKind;
-import com.shravan.astra.graph.GraphEdgeRecord;
-import com.shravan.astra.graph.GraphGenerationStatus;
-import com.shravan.astra.graph.GraphNodeRecord;
+import com.shravan.astra.model.graph.GraphEdgeKind;
+import com.shravan.astra.model.graph.GraphEdgeRecord;
+import com.shravan.astra.model.graph.GraphGenerationStatus;
+import com.shravan.astra.model.graph.GraphNodeRecord;
 import com.shravan.astra.model.QueryIntent;
 import com.shravan.astra.model.RetrievalStrategy;
 import com.shravan.astra.model.enrichment.EnrichmentAttemptStatus;
@@ -250,7 +250,7 @@ class TwoStageLifecycleIntegrationTest {
             graphStore.warmActiveRepositoriesAsync(5).join();
             var directExpand = graphService.expandConnectedNodes(
                     repoId, List.of(), List.of("LedgerClient", "post"),
-                    com.shravan.astra.graph.GraphTraversalOptions.defaults());
+                    com.shravan.astra.model.graph.GraphTraversalOptions.defaults());
             assertFalse(directExpand.hits().isEmpty(),
                     "Expected graph neighbors from LedgerClient.post, got hits=" + directExpand.hits()
                             + ", coherence=" + directExpand.coherence());

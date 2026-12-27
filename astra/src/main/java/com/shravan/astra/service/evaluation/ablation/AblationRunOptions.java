@@ -1,7 +1,7 @@
 package com.shravan.astra.service.evaluation.ablation;
 
 import com.shravan.astra.config.RetrievalConfig.HeuristicRankingMode;
-import com.shravan.astra.graph.GraphEdgeKind;
+import com.shravan.astra.model.graph.GraphEdgeKind;
 import java.util.List;
 
 /** A cycle runs every cyclic permutation once per query. Zero candidate cap uses configured depth. */

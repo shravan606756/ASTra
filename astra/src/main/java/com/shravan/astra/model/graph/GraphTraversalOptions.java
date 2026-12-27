@@ -1,4 +1,4 @@
-package com.shravan.astra.graph;
+package com.shravan.astra.model.graph;
 
 import java.util.Collection;
 import java.util.LinkedHashSet;

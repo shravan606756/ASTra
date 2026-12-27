@@ -1,4 +1,4 @@
-package com.shravan.astra.graph;
+package com.shravan.astra.model.graph;
 
 /**
  * Outcome of assessing whether a repository's active/expected generation can supply a coherent code graph.

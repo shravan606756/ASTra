@@ -1,6 +1,6 @@
 package com.shravan.astra.service;
 
-import com.shravan.astra.graph.EdgeTraversalProfile;
+import com.shravan.astra.model.graph.EdgeTraversalProfile;
 import com.shravan.astra.model.QualifiedTarget;
 import com.shravan.astra.model.QueryIntent;
 import com.shravan.astra.model.StructuralQueryPlan;

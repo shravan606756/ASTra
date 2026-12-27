@@ -644,9 +644,9 @@ class RepositoryManagementServiceTransactionTest {
                         null, EnrichmentStatus.DEGRADED, "cs-g1", "graph-g1",
                         "partial coverage", Instant.now(), Instant.now(), null, null)));
         when(graphStore.getActiveGeneration("ghidra")).thenReturn(Optional.of(
-                new com.shravan.astra.graph.GraphGenerationRecord(
+                new com.shravan.astra.model.graph.GraphGenerationRecord(
                         "ghidra", "graph-g1", "job-1", "sparse-g1", "5cf2bde00",
-                        1L, com.shravan.astra.graph.GraphGenerationStatus.ACTIVE,
+                        1L, com.shravan.astra.model.graph.GraphGenerationStatus.ACTIVE,
                         true, null, true, 306355, 1497276)));
 
         RepositoryStatsDTO enriched = service.getRepositoryStats("ghidra");

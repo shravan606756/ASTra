@@ -1,8 +1,8 @@
 package com.shravan.astra.service;
 
-import com.shravan.astra.graph.GraphEdgeKind;
-import com.shravan.astra.graph.GraphPath;
-import com.shravan.astra.graph.GraphPathStep;
+import com.shravan.astra.model.graph.GraphEdgeKind;
+import com.shravan.astra.model.graph.GraphPath;
+import com.shravan.astra.model.graph.GraphPathStep;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;

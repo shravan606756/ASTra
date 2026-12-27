@@ -1,5 +1,10 @@
 package com.shravan.astra.service;
 
+import com.shravan.astra.model.graph.GraphCoherenceResult;
+import com.shravan.astra.model.graph.GraphPath;
+import com.shravan.astra.model.graph.GraphTraversalHit;
+import com.shravan.astra.model.graph.GraphTraversalOptions;
+
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.shravan.astra.config.IntentRetrievalConfig;
 import com.shravan.astra.config.RetrievalConfig;
@@ -836,26 +841,26 @@ class GraphRetrievalFusionAndPromptTest {
         ReciprocalRankFusion rrf = new ReciprocalRankFusion(retConfig);
 
         // Build real GraphPaths for tier-1, tier-2, and missing/unknown tier
-        com.shravan.astra.graph.GraphPath pTier1 = com.shravan.astra.graph.GraphPath.of(
+        com.shravan.astra.model.graph.GraphPath pTier1 = com.shravan.astra.model.graph.GraphPath.of(
                 "seed-1", "EXACT_QUALIFIED_DECLARATION", 0.95, "gen-2",
-                List.of(new com.shravan.astra.graph.GraphPathStep(
-                        "e1", com.shravan.astra.graph.GraphEdgeKind.CALLS, "OUTGOING", "DIRECT",
+                List.of(new com.shravan.astra.model.graph.GraphPathStep(
+                        "e1", com.shravan.astra.model.graph.GraphEdgeKind.CALLS, "OUTGOING", "DIRECT",
                         1, 0.95, "seed-1", "tier1-node", "Anchor.entry", "VerifiedCollab.step")),
                 0.85, 0.85);
-        com.shravan.astra.graph.GraphPath pTier2 = com.shravan.astra.graph.GraphPath.of(
+        com.shravan.astra.model.graph.GraphPath pTier2 = com.shravan.astra.model.graph.GraphPath.of(
                 "seed-1", "EXACT_QUALIFIED_DECLARATION", 0.95, "gen-2",
                 List.of(
-                        new com.shravan.astra.graph.GraphPathStep(
-                                "e2a", com.shravan.astra.graph.GraphEdgeKind.CALLS, "OUTGOING", "DIRECT",
+                        new com.shravan.astra.model.graph.GraphPathStep(
+                                "e2a", com.shravan.astra.model.graph.GraphEdgeKind.CALLS, "OUTGOING", "DIRECT",
                                 1, 0.95, "seed-1", "mid", "Anchor.entry", "Mid.relay"),
-                        new com.shravan.astra.graph.GraphPathStep(
-                                "e2b", com.shravan.astra.graph.GraphEdgeKind.CALLS, "OUTGOING", "INHERITED",
+                        new com.shravan.astra.model.graph.GraphPathStep(
+                                "e2b", com.shravan.astra.model.graph.GraphEdgeKind.CALLS, "OUTGOING", "INHERITED",
                                 2, 0.90, "mid", "tier2-node", "Mid.relay", "InheritedCollab.handle")),
                 0.80, 0.85);
-        com.shravan.astra.graph.GraphPath pMissing = com.shravan.astra.graph.GraphPath.of(
+        com.shravan.astra.model.graph.GraphPath pMissing = com.shravan.astra.model.graph.GraphPath.of(
                 "seed-1", "EXACT_QUALIFIED_DECLARATION", 0.95, "gen-2",
-                List.of(new com.shravan.astra.graph.GraphPathStep(
-                        "e3", com.shravan.astra.graph.GraphEdgeKind.CALLS, "OUTGOING", "DIRECT",
+                List.of(new com.shravan.astra.model.graph.GraphPathStep(
+                        "e3", com.shravan.astra.model.graph.GraphEdgeKind.CALLS, "OUTGOING", "DIRECT",
                         null, 0.95, "seed-1", "missing-tier-node", "Anchor.entry", "UnknownTier.help")),
                 0.88, 0.85);
 

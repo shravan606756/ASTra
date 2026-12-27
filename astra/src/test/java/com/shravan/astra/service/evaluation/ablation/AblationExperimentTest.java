@@ -335,7 +335,7 @@ class AblationExperimentTest {
         when(call.sparseGenerationId()).thenReturn("s1");
         when(call.revision()).thenReturn("a".repeat(40));
 
-        var graphRecord = mock(com.shravan.astra.graph.GraphGenerationRecord.class);
+        var graphRecord = mock(com.shravan.astra.model.graph.GraphGenerationRecord.class);
         when(graphRecord.coherent()).thenReturn(true);
         when(graphRecord.generationId()).thenReturn("g1");
         when(graphRecord.sparseGenerationId()).thenReturn("s1");

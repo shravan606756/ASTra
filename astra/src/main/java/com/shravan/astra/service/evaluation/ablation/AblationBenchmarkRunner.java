@@ -13,7 +13,7 @@ import com.shravan.astra.dto.response.QueryBenchmarkResultDTO.QueryQualityMetric
 import com.shravan.astra.dto.response.QueryBenchmarkResultDTO.RetrievedChunkDTO;
 import com.shravan.astra.enrichment.RepositoryEnrichmentStateStore;
 import com.shravan.astra.graph.CodeGraphStore;
-import com.shravan.astra.graph.GraphGenerationRecord;
+import com.shravan.astra.model.graph.GraphGenerationRecord;
 import com.shravan.astra.llm.LLMClient;
 import com.shravan.astra.llm.PromptBuilder;
 import com.shravan.astra.llm.PromptContextResult;
@@ -452,8 +452,8 @@ public class AblationBenchmarkRunner {
                 .max()
                 .orElse(retrievalConfig.getGraphMaxHops());
         double hopDecay = Math.max(0.0, Math.min(1.0, retrievalConfig.getGraphHopDecay()));
-        double tier3BaseWeight = com.shravan.astra.graph.GraphEdgeRecord.defaultWeight(
-                com.shravan.astra.graph.GraphEdgeKind.CALLS, "HEURISTIC");
+        double tier3BaseWeight = com.shravan.astra.model.graph.GraphEdgeRecord.defaultWeight(
+                com.shravan.astra.model.graph.GraphEdgeKind.CALLS, "HEURISTIC");
         return tier3BaseWeight * Math.pow(hopDecay, Math.min(2, Math.max(1, effectiveGraphMaxHops)));
     }
 

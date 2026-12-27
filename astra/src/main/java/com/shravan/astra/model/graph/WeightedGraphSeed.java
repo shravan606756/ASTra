@@ -1,4 +1,4 @@
-package com.shravan.astra.graph;
+package com.shravan.astra.model.graph;
 
 /**
  * Canonical scored graph seed admitted into bounded traversal frontier.

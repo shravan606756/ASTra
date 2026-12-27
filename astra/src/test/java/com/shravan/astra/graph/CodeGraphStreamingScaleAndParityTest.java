@@ -1,5 +1,13 @@
 package com.shravan.astra.graph;
 
+import com.shravan.astra.model.graph.EdgeTraversalProfile;
+import com.shravan.astra.model.graph.GraphEdgeKind;
+import com.shravan.astra.model.graph.GraphEdgeRecord;
+import com.shravan.astra.model.graph.GraphNodeRecord;
+import com.shravan.astra.model.graph.GraphTraversalHit;
+import com.shravan.astra.model.graph.GraphTraversalOptions;
+import com.shravan.astra.model.graph.WeightedGraphSeed;
+
 import com.shravan.astra.config.ChunkingConfig;
 import com.shravan.astra.config.EmbeddingQueueConfig;
 import com.shravan.astra.config.JavaParserConfig;

@@ -1,5 +1,16 @@
 package com.shravan.astra.graph;
 
+import com.shravan.astra.model.graph.EdgeTraversalProfile;
+import com.shravan.astra.model.graph.GraphCoherenceResult;
+import com.shravan.astra.model.graph.GraphEdgeKind;
+import com.shravan.astra.model.graph.GraphEdgeRecord;
+import com.shravan.astra.model.graph.GraphGenerationRecord;
+import com.shravan.astra.model.graph.GraphGenerationStatus;
+import com.shravan.astra.model.graph.GraphNodeRecord;
+import com.shravan.astra.model.graph.GraphTraversalHit;
+import com.shravan.astra.model.graph.GraphTraversalOptions;
+import com.shravan.astra.model.graph.WeightedGraphSeed;
+
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.github.javaparser.JavaParser;
 import com.shravan.astra.config.ChunkingConfig;

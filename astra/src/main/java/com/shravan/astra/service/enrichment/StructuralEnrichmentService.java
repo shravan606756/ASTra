@@ -10,7 +10,7 @@ import com.shravan.astra.dto.response.EnrichResponse;
 import com.shravan.astra.enrichment.RepositoryEnrichmentStateStore;
 import com.shravan.astra.enrichment.Stage1ChunkHydrator;
 import com.shravan.astra.enrichment.Stage1ProvenanceReconciler;
-import com.shravan.astra.enrichment.WorkspaceFingerprint;
+import com.shravan.astra.parser.WorkspaceFingerprint;
 import com.shravan.astra.exception.EnrichmentGenerationFenceException;
 import com.shravan.astra.exception.EnrichmentNotIndexedException;
 import com.shravan.astra.exception.EnrichmentParityException;

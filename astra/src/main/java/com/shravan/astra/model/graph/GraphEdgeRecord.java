@@ -1,4 +1,4 @@
-package com.shravan.astra.graph;
+package com.shravan.astra.model.graph;
 
 /**
  * Immutable code-graph edge connecting deterministic source and target node UUIDs

@@ -2,9 +2,9 @@ package com.shravan.astra.service;
 
 import com.shravan.astra.service.evaluation.ablation.EvaluationScope;
 
-import com.shravan.astra.graph.EdgeTraversalProfile;
-import com.shravan.astra.graph.GraphPath;
-import com.shravan.astra.graph.GraphPathStep;
+import com.shravan.astra.model.graph.EdgeTraversalProfile;
+import com.shravan.astra.model.graph.GraphPath;
+import com.shravan.astra.model.graph.GraphPathStep;
 import com.shravan.astra.model.QualifiedTarget;
 import com.shravan.astra.model.StructuralQueryPlan;
 import com.shravan.astra.model.calls.CallSiteEvidence;
@@ -164,7 +164,7 @@ record StructuralEvidenceAssessment(double relation, double confidence, double s
         if (path.steps().isEmpty()) return 0;
         double minimum = 1;
         for (GraphPathStep step : path.steps()) {
-            if (step.edgeKind() == com.shravan.astra.graph.GraphEdgeKind.METHOD_REF) return 0;
+            if (step.edgeKind() == com.shravan.astra.model.graph.GraphEdgeKind.METHOD_REF) return 0;
             if (step.edgeKind() == null || (!incoming(step) && !"OUTGOING".equalsIgnoreCase(step.direction()))) return 0;
             minimum = Math.min(minimum, EdgeTraversalProfile.BALANCED.directionalMultiplier(step.edgeKind(), incoming(step), policy));
         }
@@ -178,7 +178,7 @@ record StructuralEvidenceAssessment(double relation, double confidence, double s
         }
         if (policy == EdgeTraversalProfile.TraversalRelationPolicy.IMPLEMENTATIONS_OUTGOING) {
             boolean containsImplements = path.steps().stream()
-                    .anyMatch(step -> step.edgeKind() == com.shravan.astra.graph.GraphEdgeKind.IMPLEMENTS);
+                    .anyMatch(step -> step.edgeKind() == com.shravan.astra.model.graph.GraphEdgeKind.IMPLEMENTS);
             if (!containsImplements) return 0;
         }
         return minimum;

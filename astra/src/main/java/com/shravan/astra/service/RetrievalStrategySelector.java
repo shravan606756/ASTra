@@ -6,12 +6,12 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.ObjectReader;
 import com.shravan.astra.enrichment.RepositoryEnrichmentStateStore;
 import com.shravan.astra.graph.CodeGraphService;
-import com.shravan.astra.graph.EdgeTraversalProfile;
-import com.shravan.astra.graph.GraphCoherenceResult;
-import com.shravan.astra.graph.GraphPath;
-import com.shravan.astra.graph.GraphTraversalHit;
-import com.shravan.astra.graph.WeightedGraphSeed;
-import com.shravan.astra.graph.GraphTraversalOptions;
+import com.shravan.astra.model.graph.EdgeTraversalProfile;
+import com.shravan.astra.model.graph.GraphCoherenceResult;
+import com.shravan.astra.model.graph.GraphPath;
+import com.shravan.astra.model.graph.GraphTraversalHit;
+import com.shravan.astra.model.graph.WeightedGraphSeed;
+import com.shravan.astra.model.graph.GraphTraversalOptions;
 import com.shravan.astra.model.calls.CallSiteRecord;
 import com.shravan.astra.model.calls.CallTarget;
 import com.shravan.astra.model.enrichment.EnrichmentStatus;
@@ -388,7 +388,7 @@ public class RetrievalStrategySelector {
                 && queryGraphOutcome.get() == null) {
             if (graphRequest.activation().activation() == RetrievalConfig.GraphActivation.OFF) {
                 queryGraphOutcome.set(new CodeGraphService.GraphRetrievalOutcome(
-                        com.shravan.astra.graph.GraphCoherenceResult.skippedByIntent(
+                        com.shravan.astra.model.graph.GraphCoherenceResult.skippedByIntent(
                                 "Graph expansion skipped for intent " + intent.name()
                                         + " (graphWeight=" + retrievalConfig.getGraphWeight(intent) + ")"),
                         List.of(),
@@ -3680,7 +3680,7 @@ public class RetrievalStrategySelector {
             log.warn("Graph neighbor vector_store lookup failed for '{}': {}; serving existing retrieval path",
                     repositoryId, e.getMessage());
             CodeGraphService.GraphRetrievalOutcome failed = new CodeGraphService.GraphRetrievalOutcome(
-                    com.shravan.astra.graph.GraphCoherenceResult.failed(
+                    com.shravan.astra.model.graph.GraphCoherenceResult.failed(
                             "Graph neighbor document lookup failed: " + e.getMessage()),
                     List.of(),
                     List.of());

@@ -965,9 +965,9 @@ class AblationBenchmarkRunnerTest {
         com.shravan.astra.graph.CodeGraphStore mockStore =
                 org.mockito.Mockito.mock(com.shravan.astra.graph.CodeGraphStore.class);
         org.mockito.Mockito.when(mockStore.getActiveGeneration("ablation-repo")).thenReturn(Optional.of(
-                new com.shravan.astra.graph.GraphGenerationRecord(
+                new com.shravan.astra.model.graph.GraphGenerationRecord(
                         "ablation-repo", "g1", "j1", "s1", "rev", 1L,
-                        com.shravan.astra.graph.GraphGenerationStatus.ACTIVE,
+                        com.shravan.astra.model.graph.GraphGenerationStatus.ACTIVE,
                         true, null, true, 5, 5)));
         org.mockito.Mockito.when(mockStore.countEdgesByTier("ablation-repo", "g1", 3)).thenReturn(0);
 
@@ -988,9 +988,9 @@ class AblationBenchmarkRunnerTest {
         assertTrue(report.tier3ComparisonStatus().contains("UNAVAILABLE"));
 
         // 4. Default-weight (0.25) Tier 3 WEAK edge constructed via GraphEdgeRecord passes A10 shared decay threshold while excluded by A9
-        var weakEdge = new com.shravan.astra.graph.GraphEdgeRecord(
+        var weakEdge = new com.shravan.astra.model.graph.GraphEdgeRecord(
                 "repo", "g1", "e-weak", "S", "T",
-                com.shravan.astra.graph.GraphEdgeKind.CALLS,
+                com.shravan.astra.model.graph.GraphEdgeKind.CALLS,
                 "WEAK", "cS", "cT", "F.java", 1, 1, "C", "m()", "");
         assertEquals(3, weakEdge.edgeTier());
         assertEquals(0.25, weakEdge.edgeWeight(), 1e-9);
@@ -1082,9 +1082,9 @@ class AblationBenchmarkRunnerTest {
         com.shravan.astra.graph.CodeGraphStore tier3Store =
                 org.mockito.Mockito.mock(com.shravan.astra.graph.CodeGraphStore.class);
         org.mockito.Mockito.when(tier3Store.getActiveGeneration("ablation-repo")).thenReturn(Optional.of(
-                new com.shravan.astra.graph.GraphGenerationRecord(
+                new com.shravan.astra.model.graph.GraphGenerationRecord(
                         "ablation-repo", "g1", "j1", "s1", "rev", 1L,
-                        com.shravan.astra.graph.GraphGenerationStatus.ACTIVE,
+                        com.shravan.astra.model.graph.GraphGenerationStatus.ACTIVE,
                         true, null, true, 5, 5)));
         org.mockito.Mockito.when(tier3Store.countEdgesByTier("ablation-repo", "g1", 3)).thenReturn(4);
         double[] observedMinThresholdDuringRun = new double[] { -1.0 };
@@ -1122,9 +1122,9 @@ class AblationBenchmarkRunnerTest {
         com.shravan.astra.graph.CodeGraphStore flakyMidRunGraphStore =
                 org.mockito.Mockito.mock(com.shravan.astra.graph.CodeGraphStore.class);
         org.mockito.Mockito.when(flakyMidRunGraphStore.getActiveGeneration("ablation-repo"))
-                .thenReturn(Optional.of(new com.shravan.astra.graph.GraphGenerationRecord(
+                .thenReturn(Optional.of(new com.shravan.astra.model.graph.GraphGenerationRecord(
                         "ablation-repo", "g1", "j1", "s1", "rev", 1L,
-                        com.shravan.astra.graph.GraphGenerationStatus.ACTIVE,
+                        com.shravan.astra.model.graph.GraphGenerationStatus.ACTIVE,
                         true, null, true, 5, 5)))
                 .thenThrow(new RuntimeException("transient graph pool failure"));
         AblationBenchmarkRunner sparsePinnedRunner = new AblationBenchmarkRunner(

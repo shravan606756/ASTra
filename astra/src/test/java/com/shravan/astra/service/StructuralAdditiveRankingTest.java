@@ -2,10 +2,10 @@ package com.shravan.astra.service;
 
 import com.shravan.astra.config.IntentRetrievalConfig;
 import com.shravan.astra.config.RetrievalConfig;
-import com.shravan.astra.graph.EdgeTraversalProfile;
-import com.shravan.astra.graph.GraphEdgeKind;
-import com.shravan.astra.graph.GraphPath;
-import com.shravan.astra.graph.GraphPathStep;
+import com.shravan.astra.model.graph.EdgeTraversalProfile;
+import com.shravan.astra.model.graph.GraphEdgeKind;
+import com.shravan.astra.model.graph.GraphPath;
+import com.shravan.astra.model.graph.GraphPathStep;
 import com.shravan.astra.model.QueryIntent;
 import com.shravan.astra.model.StructuralQueryPlan;
 import com.shravan.astra.model.calls.CallSiteEvidence;

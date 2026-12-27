@@ -1,4 +1,4 @@
-package com.shravan.astra.graph;
+package com.shravan.astra.model.graph;
 
 import com.shravan.astra.model.QueryIntent;
 import com.shravan.astra.model.StructuralQueryPlan;

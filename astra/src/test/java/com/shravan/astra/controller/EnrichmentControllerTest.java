@@ -12,8 +12,8 @@ import com.shravan.astra.exception.IndexingConflictException;
 import com.shravan.astra.graph.CodeGraphExtractor;
 import com.shravan.astra.graph.CodeGraphService;
 import com.shravan.astra.graph.CodeGraphStore;
-import com.shravan.astra.graph.GraphEdgeRecord;
-import com.shravan.astra.graph.GraphNodeRecord;
+import com.shravan.astra.model.graph.GraphEdgeRecord;
+import com.shravan.astra.model.graph.GraphNodeRecord;
 import com.shravan.astra.model.CodeChunk;
 import com.shravan.astra.model.enrichment.EnrichmentAttemptStatus;
 import com.shravan.astra.model.enrichment.EnrichmentSourceType;
@@ -281,7 +281,7 @@ class EnrichmentControllerTest {
             tagged.add(d.mutate().metadata(m).build());
         }
         staging.writeDocuments(tagged);
-        String fp = com.shravan.astra.enrichment.WorkspaceFingerprint.compute(srcDir).fingerprint();
+        String fp = com.shravan.astra.parser.WorkspaceFingerprint.compute(srcDir).fingerprint();
         staging.setProvenance(new com.shravan.astra.model.enrichment.Stage1Provenance(
                 gen, srcType, srcLocation, gitBranch, commitSha, fp, 1, Instant.now()));
         luceneStore.publishGeneration(staging);

@@ -1,7 +1,7 @@
 package com.shravan.astra.service.streaming;
 
 import com.shravan.astra.enrichment.RepositoryEnrichmentStateStore;
-import com.shravan.astra.enrichment.WorkspaceFingerprint;
+import com.shravan.astra.parser.WorkspaceFingerprint;
 import com.shravan.astra.graph.CodeGraphService;
 import com.shravan.astra.model.enrichment.EnrichmentSourceType;
 import com.shravan.astra.model.enrichment.Stage1Provenance;

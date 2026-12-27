@@ -1,5 +1,14 @@
 package com.shravan.astra.graph;
 
+import com.shravan.astra.model.graph.EdgeTraversalProfile;
+import com.shravan.astra.model.graph.GraphEdgeKind;
+import com.shravan.astra.model.graph.GraphEdgeRecord;
+import com.shravan.astra.model.graph.GraphNodeRecord;
+import com.shravan.astra.model.graph.GraphPath;
+import com.shravan.astra.model.graph.GraphTraversalHit;
+import com.shravan.astra.model.graph.GraphTraversalOptions;
+import com.shravan.astra.model.graph.WeightedGraphSeed;
+
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 

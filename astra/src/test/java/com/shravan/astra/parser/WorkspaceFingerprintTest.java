@@ -1,4 +1,4 @@
-package com.shravan.astra.enrichment;
+package com.shravan.astra.parser;
 
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;

@@ -1,5 +1,7 @@
 package com.shravan.astra.enrichment;
 
+import com.shravan.astra.model.enrichment.ChunkMetadataView;
+
 import com.shravan.astra.config.EmbeddingQueueConfig;
 import com.shravan.astra.config.RetrievalConfig;
 import com.shravan.astra.sparse.mapper.LuceneDocumentMapper;

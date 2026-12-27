@@ -85,11 +85,11 @@ class RetrievalStrategySelectorTest {
         incomingMeta.put(RetrievalConstants.METADATA_FROZEN_REF_RANK, 99);
         incomingMeta.put(RetrievalConstants.METADATA_DENSE_SCORE, 0.99);
         incomingMeta.put(RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_GRAPH));
-        var path = com.shravan.astra.graph.GraphPath.of("seed", "EXPLICIT", 1, "gen",
-                List.of(new com.shravan.astra.graph.GraphPathStep("edge",
-                        com.shravan.astra.graph.GraphEdgeKind.CALLS, "OUTGOING", "DIRECT", 1, 0.9,
+        var path = com.shravan.astra.model.graph.GraphPath.of("seed", "EXPLICIT", 1, "gen",
+                List.of(new com.shravan.astra.model.graph.GraphPathStep("edge",
+                        com.shravan.astra.model.graph.GraphEdgeKind.CALLS, "OUTGOING", "DIRECT", 1, 0.9,
                         "seed", "physical-graph", "Anchor.entry", "Service.run")), 0.8, 0.85);
-        GraphEvidenceMerger.applyTraversalHit(incomingMeta, new com.shravan.astra.graph.GraphTraversalHit(
+        GraphEvidenceMerger.applyTraversalHit(incomingMeta, new com.shravan.astra.model.graph.GraphTraversalHit(
                 "physical-graph", 0.8, 1, null, null, List.of(path), path.pathConfidence(), 1, "gen"));
         Document alias = new Document("physical-graph", "void run() {}", incomingMeta);
         Method merge = RetrievalStrategySelector.class.getDeclaredMethod("mergeDuplicatePreservingFrozenRef", Document.class, Document.class);
@@ -1360,7 +1360,7 @@ class RetrievalStrategySelectorTest {
                         org.mockito.Mockito.anyString(), org.mockito.Mockito.anyList(),
                         org.mockito.Mockito.anyList(), org.mockito.Mockito.any()))
                 .thenReturn(new com.shravan.astra.graph.CodeGraphService.GraphRetrievalOutcome(
-                        com.shravan.astra.graph.GraphCoherenceResult.coherent("g1", "s1"),
+                        com.shravan.astra.model.graph.GraphCoherenceResult.coherent("g1", "s1"),
                         List.of(), List.of()));
 
         Document denseDoc = new Document("dense-1", "public class Foo {}", Map.of(
@@ -1664,9 +1664,9 @@ class RetrievalStrategySelectorTest {
         com.shravan.astra.graph.CodeGraphService mockGraph =
                 mock(com.shravan.astra.graph.CodeGraphService.class);
         when(mockGraph.expandConnectedNodes(any(), any(), any(),
-                any(com.shravan.astra.graph.GraphTraversalOptions.class)))
+                any(com.shravan.astra.model.graph.GraphTraversalOptions.class)))
                 .thenReturn(new com.shravan.astra.graph.CodeGraphService.GraphRetrievalOutcome(
-                        com.shravan.astra.graph.GraphCoherenceResult.coherent("gen1", "gen1"),
+                        com.shravan.astra.model.graph.GraphCoherenceResult.coherent("gen1", "gen1"),
                         List.of(), List.of()));
 
         RetrievalStrategySelector graphSelector = new RetrievalStrategySelector(
@@ -1676,8 +1676,8 @@ class RetrievalStrategySelectorTest {
 
         graphSelector.fetchCandidates("findFoo", 50, "repo-budget", RetrievalStrategy.HYBRID, QueryIntent.METHOD);
 
-        org.mockito.ArgumentCaptor<com.shravan.astra.graph.GraphTraversalOptions> optsCaptor =
-                org.mockito.ArgumentCaptor.forClass(com.shravan.astra.graph.GraphTraversalOptions.class);
+        org.mockito.ArgumentCaptor<com.shravan.astra.model.graph.GraphTraversalOptions> optsCaptor =
+                org.mockito.ArgumentCaptor.forClass(com.shravan.astra.model.graph.GraphTraversalOptions.class);
         org.mockito.Mockito.verify(mockGraph).expandConnectedNodes(
                 org.mockito.ArgumentMatchers.eq("repo-budget"), any(), any(), optsCaptor.capture());
         assertEquals(6, optsCaptor.getValue().maxCandidates(),
@@ -1734,11 +1734,11 @@ class RetrievalStrategySelectorTest {
                 mock(com.shravan.astra.graph.CodeGraphService.class);
         when(mockGraph.expandConnectedNodes(
                 org.mockito.ArgumentMatchers.eq(repoId), any(), any(),
-                any(com.shravan.astra.graph.GraphTraversalOptions.class)))
+                any(com.shravan.astra.model.graph.GraphTraversalOptions.class)))
                 .thenReturn(new com.shravan.astra.graph.CodeGraphService.GraphRetrievalOutcome(
-                        com.shravan.astra.graph.GraphCoherenceResult.coherent("gen1", "gen1"),
+                        com.shravan.astra.model.graph.GraphCoherenceResult.coherent("gen1", "gen1"),
                         List.of("graph-1"),
-                        List.of(new com.shravan.astra.graph.GraphTraversalHit(
+                        List.of(new com.shravan.astra.model.graph.GraphTraversalHit(
                                 "graph-1", 0.91, 1, null, List.of()))));
 
         retConfig.setGraphWeight(QueryIntent.METHOD, 0.0);
@@ -1808,11 +1808,11 @@ class RetrievalStrategySelectorTest {
                 mock(com.shravan.astra.graph.CodeGraphService.class);
         when(mockGraph.expandConnectedNodes(
                 org.mockito.ArgumentMatchers.eq(repoId), any(), any(),
-                any(com.shravan.astra.graph.GraphTraversalOptions.class)))
+                any(com.shravan.astra.model.graph.GraphTraversalOptions.class)))
                 .thenReturn(new com.shravan.astra.graph.CodeGraphService.GraphRetrievalOutcome(
-                        com.shravan.astra.graph.GraphCoherenceResult.coherent("gen1", "gen1"),
+                        com.shravan.astra.model.graph.GraphCoherenceResult.coherent("gen1", "gen1"),
                         List.of("B"),
-                        List.of(new com.shravan.astra.graph.GraphTraversalHit(
+                        List.of(new com.shravan.astra.model.graph.GraphTraversalHit(
                                 "B", 0.85, 1, null, List.of("A.a -[CALLS]-> B.b")))));
 
         RetrievalStrategySelector singlePassSelector = new RetrievalStrategySelector(
@@ -1898,7 +1898,7 @@ class RetrievalStrategySelectorTest {
                 mock(com.shravan.astra.graph.CodeGraphService.class);
         when(mockGraph.expandConnectedNodes(
                 org.mockito.ArgumentMatchers.eq(repoId), any(), any(),
-                any(com.shravan.astra.graph.GraphTraversalOptions.class)))
+                any(com.shravan.astra.model.graph.GraphTraversalOptions.class)))
                 .thenAnswer(inv -> {
                     @SuppressWarnings("unchecked")
                     List<String> syms = inv.getArgument(2);
@@ -1907,9 +1907,9 @@ class RetrievalStrategySelectorTest {
                     assertTrue(hydrationGate.await(5, java.util.concurrent.TimeUnit.SECONDS));
                     String targetId = isFailQuery ? "fail-node" : "ok-node";
                     return new com.shravan.astra.graph.CodeGraphService.GraphRetrievalOutcome(
-                            com.shravan.astra.graph.GraphCoherenceResult.coherent("gen1", "gen1"),
+                            com.shravan.astra.model.graph.GraphCoherenceResult.coherent("gen1", "gen1"),
                             List.of(targetId),
-                            List.of(new com.shravan.astra.graph.GraphTraversalHit(
+                            List.of(new com.shravan.astra.model.graph.GraphTraversalHit(
                                     targetId, 0.9, 1, null, List.of())));
                 });
 
@@ -2013,14 +2013,14 @@ class RetrievalStrategySelectorTest {
                 mock(com.shravan.astra.graph.CodeGraphService.class);
         when(mockGraph.expandConnectedNodes(
                 org.mockito.ArgumentMatchers.eq(repoId), any(), any(),
-                any(com.shravan.astra.graph.GraphTraversalOptions.class)))
+                any(com.shravan.astra.model.graph.GraphTraversalOptions.class)))
                 .thenReturn(new com.shravan.astra.graph.CodeGraphService.GraphRetrievalOutcome(
-                        com.shravan.astra.graph.GraphCoherenceResult.coherent("gen1", "gen1"),
+                        com.shravan.astra.model.graph.GraphCoherenceResult.coherent("gen1", "gen1"),
                         List.of("all-three-2", "graph-only-4"),
                         List.of(
-                                new com.shravan.astra.graph.GraphTraversalHit(
+                                new com.shravan.astra.model.graph.GraphTraversalHit(
                                         "all-three-2", 0.90, 1, null, List.of("Svc.handleConsensus -[CALLS]-> Worker.runWorker")),
-                                new com.shravan.astra.graph.GraphTraversalHit(
+                                new com.shravan.astra.model.graph.GraphTraversalHit(
                                         "graph-only-4", 0.70, 1, null, List.of("Worker.runWorker -[CALLS]-> Audit.downstreamAudit")))));
 
         RetrievalStrategySelector unifiedSelector = new RetrievalStrategySelector(
@@ -2093,9 +2093,9 @@ class RetrievalStrategySelectorTest {
                 mock(com.shravan.astra.graph.CodeGraphService.class);
         when(mockGraph.expandConnectedNodes(
                 org.mockito.ArgumentMatchers.eq(repoId), any(), any(),
-                any(com.shravan.astra.graph.GraphTraversalOptions.class)))
+                any(com.shravan.astra.model.graph.GraphTraversalOptions.class)))
                 .thenReturn(new com.shravan.astra.graph.CodeGraphService.GraphRetrievalOutcome(
-                        com.shravan.astra.graph.GraphCoherenceResult.coherent("gen1", "gen1"),
+                        com.shravan.astra.model.graph.GraphCoherenceResult.coherent("gen1", "gen1"),
                         List.of(), List.of()));
 
         RetrievalStrategySelector selectorAll = new RetrievalStrategySelector(
@@ -2170,7 +2170,7 @@ class RetrievalStrategySelectorTest {
                     .build());
         }
         List<Document> graphExtras = new ArrayList<>();
-        List<com.shravan.astra.graph.GraphTraversalHit> graphHits = new ArrayList<>();
+        List<com.shravan.astra.model.graph.GraphTraversalHit> graphHits = new ArrayList<>();
         List<String> graphIds = new ArrayList<>();
         for (int i = 1; i <= 4; i++) {
             String gid = "gdoc-" + i;
@@ -2183,7 +2183,7 @@ class RetrievalStrategySelectorTest {
                             "elementName", "graph" + i, "filePath", "G" + i + ".java",
                             "startLine", i * 10, "endLine", i * 10 + 5))
                     .build());
-            graphHits.add(new com.shravan.astra.graph.GraphTraversalHit(
+            graphHits.add(new com.shravan.astra.model.graph.GraphTraversalHit(
                     gid, 0.95 - (i * 0.05), 1, null, List.of()));
         }
 
@@ -2205,9 +2205,9 @@ class RetrievalStrategySelectorTest {
                 mock(com.shravan.astra.graph.CodeGraphService.class);
         when(mockGraph.expandConnectedNodes(
                 org.mockito.ArgumentMatchers.eq(repoId), any(), any(),
-                any(com.shravan.astra.graph.GraphTraversalOptions.class)))
+                any(com.shravan.astra.model.graph.GraphTraversalOptions.class)))
                 .thenReturn(new com.shravan.astra.graph.CodeGraphService.GraphRetrievalOutcome(
-                        com.shravan.astra.graph.GraphCoherenceResult.coherent("gen1", "gen1"),
+                        com.shravan.astra.model.graph.GraphCoherenceResult.coherent("gen1", "gen1"),
                         graphIds, graphHits));
 
         RetrievalStrategySelector realSelector = new RetrievalStrategySelector(
@@ -2336,11 +2336,11 @@ class RetrievalStrategySelectorTest {
                 mock(com.shravan.astra.graph.CodeGraphService.class);
         when(mockGraph.expandConnectedNodes(
                 org.mockito.ArgumentMatchers.eq(repoId), any(), any(),
-                any(com.shravan.astra.graph.GraphTraversalOptions.class)))
+                any(com.shravan.astra.model.graph.GraphTraversalOptions.class)))
                 .thenReturn(new com.shravan.astra.graph.CodeGraphService.GraphRetrievalOutcome(
-                        com.shravan.astra.graph.GraphCoherenceResult.coherent("gen1", "gen1"),
+                        com.shravan.astra.model.graph.GraphCoherenceResult.coherent("gen1", "gen1"),
                         List.of("graph-neigh"),
-                        List.of(new com.shravan.astra.graph.GraphTraversalHit(
+                        List.of(new com.shravan.astra.model.graph.GraphTraversalHit(
                                 "graph-neigh", 0.88, 1, null, List.of()))));
 
         RetrievalStrategySelector degradedSqlSelector = new RetrievalStrategySelector(
@@ -2442,14 +2442,14 @@ class RetrievalStrategySelectorTest {
                 mock(com.shravan.astra.graph.CodeGraphService.class);
         when(mockGraph.expandConnectedNodes(
                 org.mockito.ArgumentMatchers.eq(repoId), any(), any(),
-                any(com.shravan.astra.graph.GraphTraversalOptions.class)))
+                any(com.shravan.astra.model.graph.GraphTraversalOptions.class)))
                 .thenReturn(new com.shravan.astra.graph.CodeGraphService.GraphRetrievalOutcome(
-                        com.shravan.astra.graph.GraphCoherenceResult.coherent("gen-live", "gen-live"),
+                        com.shravan.astra.model.graph.GraphCoherenceResult.coherent("gen-live", "gen-live"),
                         List.of(validUuid1, validUuid2MismatchGen, nonUuidId),
                         List.of(
-                                new com.shravan.astra.graph.GraphTraversalHit(validUuid1, 0.9, 1, null, List.of()),
-                                new com.shravan.astra.graph.GraphTraversalHit(validUuid2MismatchGen, 0.85, 1, null, List.of()),
-                                new com.shravan.astra.graph.GraphTraversalHit(nonUuidId, 0.8, 1, null, List.of()))));
+                                new com.shravan.astra.model.graph.GraphTraversalHit(validUuid1, 0.9, 1, null, List.of()),
+                                new com.shravan.astra.model.graph.GraphTraversalHit(validUuid2MismatchGen, 0.85, 1, null, List.of()),
+                                new com.shravan.astra.model.graph.GraphTraversalHit(nonUuidId, 0.8, 1, null, List.of()))));
 
         RetrievalStrategySelector selectorUuid = new RetrievalStrategySelector(
                 testVectorStore, relationalLikeJdbc, symbolExtractor, config, archBuilder,
@@ -2482,11 +2482,11 @@ class RetrievalStrategySelectorTest {
         capturedSql.clear();
         when(mockGraph.expandConnectedNodes(
                 org.mockito.ArgumentMatchers.eq(repoId), any(), any(),
-                any(com.shravan.astra.graph.GraphTraversalOptions.class)))
+                any(com.shravan.astra.model.graph.GraphTraversalOptions.class)))
                 .thenReturn(new com.shravan.astra.graph.CodeGraphService.GraphRetrievalOutcome(
-                        com.shravan.astra.graph.GraphCoherenceResult.coherent("gen-live", "gen-live"),
+                        com.shravan.astra.model.graph.GraphCoherenceResult.coherent("gen-live", "gen-live"),
                         List.of(nonUuidId),
-                        List.of(new com.shravan.astra.graph.GraphTraversalHit(nonUuidId, 0.8, 1, null, List.of()))));
+                        List.of(new com.shravan.astra.model.graph.GraphTraversalHit(nonUuidId, 0.8, 1, null, List.of()))));
         selectorUuid.retrieve("seed workflow", QueryIntent.WORKFLOW, repoId, RetrievalStrategy.HYBRID);
         assertTrue(capturedSql.stream().noneMatch(s -> s != null && s.contains("WHERE id::text = ANY (?)")),
                 "Relational DataSource must never run id::text = ANY (?) scan on non-UUID IDs");
@@ -2564,18 +2564,18 @@ class RetrievalStrategySelectorTest {
         };
 
         List<String> capturedSeeds = new ArrayList<>();
-        com.shravan.astra.graph.GraphTraversalOptions[] capturedOpts = new com.shravan.astra.graph.GraphTraversalOptions[1];
+        com.shravan.astra.model.graph.GraphTraversalOptions[] capturedOpts = new com.shravan.astra.model.graph.GraphTraversalOptions[1];
         com.shravan.astra.graph.CodeGraphService mockGraph =
                 mock(com.shravan.astra.graph.CodeGraphService.class);
         when(mockGraph.expandConnectedNodes(
                 org.mockito.ArgumentMatchers.eq(repoId), any(), any(),
-                any(com.shravan.astra.graph.GraphTraversalOptions.class)))
+                any(com.shravan.astra.model.graph.GraphTraversalOptions.class)))
                 .thenAnswer(inv -> {
                     Collection<String> seeds = inv.getArgument(1);
                     capturedSeeds.addAll(seeds);
                     capturedOpts[0] = inv.getArgument(3);
                     return new com.shravan.astra.graph.CodeGraphService.GraphRetrievalOutcome(
-                            com.shravan.astra.graph.GraphCoherenceResult.coherent("gg1", genId),
+                            com.shravan.astra.model.graph.GraphCoherenceResult.coherent("gg1", genId),
                             List.of(), List.of());
                 });
 
@@ -2604,7 +2604,7 @@ class RetrievalStrategySelectorTest {
                 "WORKFLOW graph traversal budget must be capped <= 12 even when configuredMaxCandidates=20");
         assertEquals(1, capturedOpts[0].maxTier(),
                 "WORKFLOW graph traversal must restrict edges to edge_tier <= 1");
-        assertEquals(com.shravan.astra.graph.EdgeTraversalProfile.WORKFLOW_FLOW, capturedOpts[0].profile());
+        assertEquals(com.shravan.astra.model.graph.EdgeTraversalProfile.WORKFLOW_FLOW, capturedOpts[0].profile());
     }
 
     @Test
@@ -2648,18 +2648,18 @@ class RetrievalStrategySelectorTest {
             }
         };
 
-        List<com.shravan.astra.graph.GraphTraversalOptions> recordedOpts = new ArrayList<>();
+        List<com.shravan.astra.model.graph.GraphTraversalOptions> recordedOpts = new ArrayList<>();
         com.shravan.astra.graph.CodeGraphService mockGraph =
                 mock(com.shravan.astra.graph.CodeGraphService.class);
         when(mockGraph.expandConnectedNodes(
                 org.mockito.ArgumentMatchers.eq(repoId), any(), any(),
-                any(com.shravan.astra.graph.GraphTraversalOptions.class)))
+                any(com.shravan.astra.model.graph.GraphTraversalOptions.class)))
                 .thenAnswer(inv -> {
                     recordedOpts.add(inv.getArgument(3));
                     return new com.shravan.astra.graph.CodeGraphService.GraphRetrievalOutcome(
-                            com.shravan.astra.graph.GraphCoherenceResult.coherent("gen-sel", "gen-sel"),
+                            com.shravan.astra.model.graph.GraphCoherenceResult.coherent("gen-sel", "gen-sel"),
                             List.of("ts-impl"),
-                            List.of(new com.shravan.astra.graph.GraphTraversalHit(
+                            List.of(new com.shravan.astra.model.graph.GraphTraversalHit(
                                     "ts-impl", 0.90, 1, null, List.of("CombinedTypeSolver -[IMPLEMENTS]-> TypeSolver"))));
                 });
 
@@ -2711,9 +2711,9 @@ class RetrievalStrategySelectorTest {
             assertEquals(1, opts.maxTier(), "Selective CLASS/METHOD graph expansion must use edge_tier <= 1");
             assertTrue(opts.maxCandidates() <= 6, "Selective CLASS/METHOD graph expansion must cap maxCandidates <= 6");
         }
-        assertEquals(com.shravan.astra.graph.EdgeTraversalProfile.HIERARCHY, recordedOpts.get(0).profile());
-        assertEquals(com.shravan.astra.graph.EdgeTraversalProfile.CALLERS, recordedOpts.get(1).profile());
-        assertEquals(com.shravan.astra.graph.EdgeTraversalProfile.WORKFLOW_FLOW, recordedOpts.get(2).profile());
+        assertEquals(com.shravan.astra.model.graph.EdgeTraversalProfile.HIERARCHY, recordedOpts.get(0).profile());
+        assertEquals(com.shravan.astra.model.graph.EdgeTraversalProfile.CALLERS, recordedOpts.get(1).profile());
+        assertEquals(com.shravan.astra.model.graph.EdgeTraversalProfile.WORKFLOW_FLOW, recordedOpts.get(2).profile());
         assertEquals(0.0, retConfig.getGraphWeight(QueryIntent.CLASS), 1e-9,
                 "Selective activation must not mutate shared RetrievalConfig graph weight");
 
@@ -2732,7 +2732,7 @@ class RetrievalStrategySelectorTest {
                 .thenAnswer(inv -> {
                     relSeedCapture[0] = inv.getArgument(1);
                     return new com.shravan.astra.graph.CodeGraphService.GraphRetrievalOutcome(
-                            com.shravan.astra.graph.GraphCoherenceResult.coherent("gen-rel", "gen-rel"),
+                            com.shravan.astra.model.graph.GraphCoherenceResult.coherent("gen-rel", "gen-rel"),
                             List.of(), List.of());
                 });
         Document prodClass = Document.builder().id("prod-1").text("class Node {}")
@@ -2800,7 +2800,7 @@ class RetrievalStrategySelectorTest {
         seedJdbc.defaultClassResponse = List.of(extraSeed);
 
         List<List<String>> capturedSeeds = new ArrayList<>();
-        List<com.shravan.astra.graph.GraphTraversalOptions> capturedOpts = new ArrayList<>();
+        List<com.shravan.astra.model.graph.GraphTraversalOptions> capturedOpts = new ArrayList<>();
         com.shravan.astra.graph.CodeGraphService spyGraph =
                 mock(com.shravan.astra.graph.CodeGraphService.class);
         when(spyGraph.expandConnectedNodes(org.mockito.ArgumentMatchers.eq(repoId), any(), any(), any()))
@@ -2808,7 +2808,7 @@ class RetrievalStrategySelectorTest {
                     capturedSeeds.add(inv.getArgument(1));
                     capturedOpts.add(inv.getArgument(3));
                     return new com.shravan.astra.graph.CodeGraphService.GraphRetrievalOutcome(
-                            com.shravan.astra.graph.GraphCoherenceResult.coherent("gen-b", "gen-b"),
+                            com.shravan.astra.model.graph.GraphCoherenceResult.coherent("gen-b", "gen-b"),
                             List.of(), List.of());
                 });
 
@@ -2890,7 +2890,7 @@ class RetrievalStrategySelectorTest {
         when(mockGraph.expandConnectedNodes(
                 org.mockito.ArgumentMatchers.eq(repoId), any(), any(), any()))
                 .thenReturn(new com.shravan.astra.graph.CodeGraphService.GraphRetrievalOutcome(
-                        com.shravan.astra.graph.GraphCoherenceResult.unavailable("No active graph generation"),
+                        com.shravan.astra.model.graph.GraphCoherenceResult.unavailable("No active graph generation"),
                         List.of(), List.of()));
 
         RetrievalStrategySelector isoSelector = new RetrievalStrategySelector(
@@ -3078,9 +3078,9 @@ class RetrievalStrategySelectorTest {
         assertTrue(missingFrontier.seeds().stream().anyMatch(seed -> "JavaParser.parse(String)".equals(seed.symbol())
                 && seed.nodeId() == null));
         var exact = overloadFrontier.seeds().stream().filter(seed -> seed.nodeId().equals("jp-parse-str")).findFirst().orElseThrow();
-        assertEquals(com.shravan.astra.graph.WeightedGraphSeed.SeedOrigin.EXACT_QUALIFIED_DECLARATION, exact.origin());
+        assertEquals(com.shravan.astra.model.graph.WeightedGraphSeed.SeedOrigin.EXACT_QUALIFIED_DECLARATION, exact.origin());
         assertTrue(overloadFrontier.seeds().stream().filter(seed -> seed.nodeId().equals("jp-parse-reader"))
-                .noneMatch(seed -> seed.origin() == com.shravan.astra.graph.WeightedGraphSeed.SeedOrigin.EXACT_QUALIFIED_DECLARATION));
+                .noneMatch(seed -> seed.origin() == com.shravan.astra.model.graph.WeightedGraphSeed.SeedOrigin.EXACT_QUALIFIED_DECLARATION));
     }
 
     @Test
@@ -3177,7 +3177,7 @@ class RetrievalStrategySelectorTest {
                 List.of(consensusDoc),
                 false);
 
-        List<String> seedIds = frontier.seeds().stream().map(com.shravan.astra.graph.WeightedGraphSeed::seedKey).toList();
+        List<String> seedIds = frontier.seeds().stream().map(com.shravan.astra.model.graph.WeightedGraphSeed::seedKey).toList();
         assertFalse(seedIds.contains("cs-unresolved-only"),
                 "Unresolved-only call-site candidate must NEVER seed graph expansion: " + seedIds);
         assertEquals(1, seedIds.stream().filter("exact-a"::equals).count(), "Duplicate canonical seed must be deduplicated");
@@ -3188,8 +3188,8 @@ class RetrievalStrategySelectorTest {
         var callSiteSeed = frontier.seeds().stream().filter(s -> "cs-verified".equals(s.seedKey())).findFirst().orElseThrow();
         var singleSeed = frontier.seeds().stream().filter(s -> "single-text".equals(s.seedKey())).findFirst().orElseThrow();
 
-        assertEquals(com.shravan.astra.graph.WeightedGraphSeed.SeedOrigin.EXACT_QUALIFIED_DECLARATION, exactSeed.origin());
-        assertEquals(com.shravan.astra.graph.WeightedGraphSeed.SeedOrigin.DENSE_SPARSE_CONSENSUS, consensusSeed.origin());
+        assertEquals(com.shravan.astra.model.graph.WeightedGraphSeed.SeedOrigin.EXACT_QUALIFIED_DECLARATION, exactSeed.origin());
+        assertEquals(com.shravan.astra.model.graph.WeightedGraphSeed.SeedOrigin.DENSE_SPARSE_CONSENSUS, consensusSeed.origin());
         assertTrue(exactSeed.weight() > consensusSeed.weight());
         assertTrue(consensusSeed.weight() > callSiteSeed.weight());
         assertTrue(callSiteSeed.weight() > singleSeed.weight());
@@ -3330,16 +3330,16 @@ class RetrievalStrategySelectorTest {
         String verifiedGraphId = UUID.nameUUIDFromBytes("graph-verified-1".getBytes()).toString();
         String unverifiedGraphId = UUID.nameUUIDFromBytes("graph-unverified-2".getBytes()).toString();
         testJdbcTemplate.defaultTypeResponse = List.of();
-        com.shravan.astra.graph.GraphPath pVerified = com.shravan.astra.graph.GraphPath.of(
+        com.shravan.astra.model.graph.GraphPath pVerified = com.shravan.astra.model.graph.GraphPath.of(
                 dense.get(0).getId(), "EXPLICIT", 1.0, "test_gen",
-                List.of(new com.shravan.astra.graph.GraphPathStep(
-                        "e-1", com.shravan.astra.graph.GraphEdgeKind.CALLS, "INCOMING", "SYMBOL",
+                List.of(new com.shravan.astra.model.graph.GraphPathStep(
+                        "e-1", com.shravan.astra.model.graph.GraphEdgeKind.CALLS, "INCOMING", "SYMBOL",
                         1, 0.90, verifiedGraphId, dense.get(0).getId(), "GraphOwner.discovered", "Cls1.method1")),
                 0.85, 0.85);
-        com.shravan.astra.graph.GraphPath pUnverified = com.shravan.astra.graph.GraphPath.of(
+        com.shravan.astra.model.graph.GraphPath pUnverified = com.shravan.astra.model.graph.GraphPath.of(
                 dense.get(0).getId(), "EXPLICIT", 1.0, "test_gen",
-                List.of(new com.shravan.astra.graph.GraphPathStep(
-                        "e-2", com.shravan.astra.graph.GraphEdgeKind.CALLS, "INCOMING", "HEURISTIC",
+                List.of(new com.shravan.astra.model.graph.GraphPathStep(
+                        "e-2", com.shravan.astra.model.graph.GraphEdgeKind.CALLS, "INCOMING", "HEURISTIC",
                         null, 0.95, unverifiedGraphId, dense.get(0).getId(), "Bad.guess", "Cls1.method1")),
                 0.95, 0.85);
 
@@ -3347,12 +3347,12 @@ class RetrievalStrategySelectorTest {
                 mock(com.shravan.astra.graph.CodeGraphService.class);
         when(mockGraph.expandConnectedNodes(any(), any(), any(), any())).thenReturn(
                 new com.shravan.astra.graph.CodeGraphService.GraphRetrievalOutcome(
-                        com.shravan.astra.graph.GraphCoherenceResult.coherent("test_gen", "test_gen"),
+                        com.shravan.astra.model.graph.GraphCoherenceResult.coherent("test_gen", "test_gen"),
                         List.of(verifiedGraphId, unverifiedGraphId),
                         List.of(
-                                new com.shravan.astra.graph.GraphTraversalHit(
+                                new com.shravan.astra.model.graph.GraphTraversalHit(
                                         verifiedGraphId, 0.85, 1, null, null, List.of(pVerified), pVerified.pathConfidence(), 1, "test_gen"),
-                                new com.shravan.astra.graph.GraphTraversalHit(
+                                new com.shravan.astra.model.graph.GraphTraversalHit(
                                         unverifiedGraphId, 0.95, 1, null, null, List.of(pUnverified), pUnverified.pathConfidence(), null, "test_gen"))));
 
         JdbcTemplate graphJdbc = new TestJdbcTemplate() {
@@ -3413,20 +3413,20 @@ class RetrievalStrategySelectorTest {
                 "Standalone parent document must not consume a ranked slot when inlined as ownerContext");
 
         // Distinct clauses execute distinct traversal policies under the original joint budget.
-        var singleCaptor = org.mockito.ArgumentCaptor.forClass(com.shravan.astra.graph.GraphTraversalOptions.class);
+        var singleCaptor = org.mockito.ArgumentCaptor.forClass(com.shravan.astra.model.graph.GraphTraversalOptions.class);
         org.mockito.Mockito.verify(mockGraph).expandConnectedNodes(any(), any(), any(), singleCaptor.capture());
         org.mockito.Mockito.clearInvocations(mockGraph);
         sel.retrieveWithOutcome("Who calls Cls1.method1() and which classes implement Worker?",
                 QueryIntent.RELATIONSHIP, "repo-struct", RetrievalStrategy.HYBRID, 8);
-        var optionsCaptor = org.mockito.ArgumentCaptor.forClass(com.shravan.astra.graph.GraphTraversalOptions.class);
+        var optionsCaptor = org.mockito.ArgumentCaptor.forClass(com.shravan.astra.model.graph.GraphTraversalOptions.class);
         org.mockito.Mockito.verify(mockGraph, org.mockito.Mockito.times(2))
                 .expandConnectedNodes(any(), any(), any(), optionsCaptor.capture());
         var options = optionsCaptor.getAllValues();
-        assertEquals(Set.of(com.shravan.astra.graph.EdgeTraversalProfile.TraversalRelationPolicy.CALLERS_INCOMING,
-                        com.shravan.astra.graph.EdgeTraversalProfile.TraversalRelationPolicy.IMPLEMENTATIONS_INCOMING),
-                options.stream().map(com.shravan.astra.graph.GraphTraversalOptions::relationPolicy).collect(java.util.stream.Collectors.toSet()));
-        assertTrue(options.stream().mapToInt(com.shravan.astra.graph.GraphTraversalOptions::maxCandidates).sum() <= singleCaptor.getValue().maxCandidates());
-        assertTrue(options.stream().mapToInt(com.shravan.astra.graph.GraphTraversalOptions::maxVisitedNodes).sum() <= rc.getGraphMaxVisitedNodes());
+        assertEquals(Set.of(com.shravan.astra.model.graph.EdgeTraversalProfile.TraversalRelationPolicy.CALLERS_INCOMING,
+                        com.shravan.astra.model.graph.EdgeTraversalProfile.TraversalRelationPolicy.IMPLEMENTATIONS_INCOMING),
+                options.stream().map(com.shravan.astra.model.graph.GraphTraversalOptions::relationPolicy).collect(java.util.stream.Collectors.toSet()));
+        assertTrue(options.stream().mapToInt(com.shravan.astra.model.graph.GraphTraversalOptions::maxCandidates).sum() <= singleCaptor.getValue().maxCandidates());
+        assertTrue(options.stream().mapToInt(com.shravan.astra.model.graph.GraphTraversalOptions::maxVisitedNodes).sum() <= rc.getGraphMaxVisitedNodes());
     }
 
     @Test
@@ -3528,7 +3528,7 @@ class RetrievalStrategySelectorTest {
                 mock(com.shravan.astra.graph.CodeGraphService.class);
         when(emptyGraph.expandConnectedNodes(any(), any(), any(), any())).thenReturn(
                 new com.shravan.astra.graph.CodeGraphService.GraphRetrievalOutcome(
-                        com.shravan.astra.graph.GraphCoherenceResult.unavailable("No graph available"),
+                        com.shravan.astra.model.graph.GraphCoherenceResult.unavailable("No graph available"),
                         List.of(), List.of()));
         RetrievalStrategySelector legFallbackSel = new RetrievalStrategySelector(
                 testVectorStore, testJdbcTemplate, symbolExtractor, localConfig, archBuilder,
@@ -3711,19 +3711,19 @@ class RetrievalStrategySelectorTest {
 
         TestLuceneStore lucene = new TestLuceneStore(new RetrievalConfig());
         List<Document> graphOnlyBatch = new ArrayList<>();
-        List<com.shravan.astra.graph.GraphTraversalHit> graphHits = new ArrayList<>();
+        List<com.shravan.astra.model.graph.GraphTraversalHit> graphHits = new ArrayList<>();
         List<String> graphNodeIds = new ArrayList<>();
 
         // Overlap with baseline doc #1 (consumes 0 discovery slots!)
         String overlapId = dense.get(0).getId();
-        var overlapPath = com.shravan.astra.graph.GraphPath.of(
+        var overlapPath = com.shravan.astra.model.graph.GraphPath.of(
                 qualifiedId, "EXPLICIT", 1.0, "test_gen",
-                List.of(new com.shravan.astra.graph.GraphPathStep(
-                        "e-ov", com.shravan.astra.graph.GraphEdgeKind.CALLS, "INCOMING", "SYMBOL",
+                List.of(new com.shravan.astra.model.graph.GraphPathStep(
+                        "e-ov", com.shravan.astra.model.graph.GraphEdgeKind.CALLS, "INCOMING", "SYMBOL",
                         1, 0.90, overlapId, qualifiedId, "BaseCls.m1", "TargetOwner.targetOp")),
                 0.88, 0.85);
         graphNodeIds.add(overlapId);
-        graphHits.add(new com.shravan.astra.graph.GraphTraversalHit(
+        graphHits.add(new com.shravan.astra.model.graph.GraphTraversalHit(
                 overlapId, 0.88, 1, null, null, List.of(overlapPath), overlapPath.pathConfidence(), 1, "test_gen"));
 
         String ownerChunkId = "shared-parent-owner";
@@ -3732,13 +3732,13 @@ class RetrievalStrategySelectorTest {
         for (int g = 1; g <= 12; g++) {
             String gid = UUID.nameUUIDFromBytes(("graph-only-" + g).getBytes()).toString();
             graphNodeIds.add(gid);
-            var gp = com.shravan.astra.graph.GraphPath.of(
+            var gp = com.shravan.astra.model.graph.GraphPath.of(
                     qualifiedId, "EXPLICIT", 1.0, "test_gen",
-                    List.of(new com.shravan.astra.graph.GraphPathStep(
-                            "eg-" + g, com.shravan.astra.graph.GraphEdgeKind.CALLS, "INCOMING", "SYMBOL",
+                    List.of(new com.shravan.astra.model.graph.GraphPathStep(
+                            "eg-" + g, com.shravan.astra.model.graph.GraphEdgeKind.CALLS, "INCOMING", "SYMBOL",
                             1, 0.90 - g * 0.01, gid, qualifiedId, "G" + g + ".call", "TargetOwner.targetOp")),
                     0.85 - g * 0.01, 0.85);
-            graphHits.add(new com.shravan.astra.graph.GraphTraversalHit(
+            graphHits.add(new com.shravan.astra.model.graph.GraphTraversalHit(
                     gid, 0.85 - g * 0.01, 1, null, null, List.of(gp), gp.pathConfidence(), 1, "test_gen"));
             Document gd = new Document(gid, "void call" + g + "() {}", Map.of(
                     "chunkId", "g-chunk-" + g,
@@ -3755,7 +3755,7 @@ class RetrievalStrategySelectorTest {
                 mock(com.shravan.astra.graph.CodeGraphService.class);
         when(mockGraph.expandConnectedNodes(any(), any(), any(), any())).thenReturn(
                 new com.shravan.astra.graph.CodeGraphService.GraphRetrievalOutcome(
-                        com.shravan.astra.graph.GraphCoherenceResult.coherent("test_gen", "test_gen"),
+                        com.shravan.astra.model.graph.GraphCoherenceResult.coherent("test_gen", "test_gen"),
                         graphNodeIds, graphHits));
 
         java.util.concurrent.atomic.AtomicInteger parentSqlCount = new java.util.concurrent.atomic.AtomicInteger();
@@ -3902,17 +3902,17 @@ class RetrievalStrategySelectorTest {
         String graphExtraId = UUID.nameUUIDFromBytes("conc-g-extra".getBytes()).toString();
         com.shravan.astra.graph.CodeGraphService mockGraph =
                 mock(com.shravan.astra.graph.CodeGraphService.class);
-        var gp = com.shravan.astra.graph.GraphPath.of(
+        var gp = com.shravan.astra.model.graph.GraphPath.of(
                 dense.get(0).getId(), "EXPLICIT", 1.0, "test_gen",
-                List.of(new com.shravan.astra.graph.GraphPathStep(
-                        "ec-1", com.shravan.astra.graph.GraphEdgeKind.CALLS, "INCOMING", "SYMBOL",
+                List.of(new com.shravan.astra.model.graph.GraphPathStep(
+                        "ec-1", com.shravan.astra.model.graph.GraphEdgeKind.CALLS, "INCOMING", "SYMBOL",
                         1, 0.9, graphExtraId, dense.get(0).getId(), "Caller.x", "Conc.a")),
                 0.85, 0.85);
         when(mockGraph.expandConnectedNodes(any(), any(), any(), any())).thenReturn(
                 new com.shravan.astra.graph.CodeGraphService.GraphRetrievalOutcome(
-                        com.shravan.astra.graph.GraphCoherenceResult.coherent("test_gen", "test_gen"),
+                        com.shravan.astra.model.graph.GraphCoherenceResult.coherent("test_gen", "test_gen"),
                         List.of(graphExtraId),
-                        List.of(new com.shravan.astra.graph.GraphTraversalHit(
+                        List.of(new com.shravan.astra.model.graph.GraphTraversalHit(
                                 graphExtraId, 0.85, 1, null, null, List.of(gp), gp.pathConfidence(), 1, "test_gen"))));
 
         JdbcTemplate concJdbc = new TestJdbcTemplate() {

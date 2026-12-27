@@ -1,7 +1,5 @@
-package com.shravan.astra.enrichment;
+package com.shravan.astra.parser;
 
-import com.shravan.astra.parser.IndexableJavaFileFilter;
-import com.shravan.astra.parser.JavaSourceDiscovery;
 
 import java.io.IOException;
 import java.io.InputStream;

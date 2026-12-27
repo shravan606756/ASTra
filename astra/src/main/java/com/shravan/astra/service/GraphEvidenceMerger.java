@@ -1,7 +1,7 @@
 package com.shravan.astra.service;
 
-import com.shravan.astra.graph.GraphPath;
-import com.shravan.astra.graph.GraphTraversalHit;
+import com.shravan.astra.model.graph.GraphPath;
+import com.shravan.astra.model.graph.GraphTraversalHit;
 import com.shravan.astra.model.calls.CallSiteEvidence;
 import org.springframework.ai.document.Document;
 

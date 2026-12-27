@@ -1618,10 +1618,10 @@ class RetrievalRerankerTest {
         }
 
         // Verified graph-only tier-1 caller with compatible INCOMING CALLS path
-        com.shravan.astra.graph.GraphPath callerPath = com.shravan.astra.graph.GraphPath.of(
+        com.shravan.astra.model.graph.GraphPath callerPath = com.shravan.astra.model.graph.GraphPath.of(
                 "anchor-exec", "EXPLICIT", 1.0, "gen-1",
-                List.of(new com.shravan.astra.graph.GraphPathStep(
-                        "e-call-1", com.shravan.astra.graph.GraphEdgeKind.CALLS, "INCOMING", "SYMBOL",
+                List.of(new com.shravan.astra.model.graph.GraphPathStep(
+                        "e-call-1", com.shravan.astra.model.graph.GraphEdgeKind.CALLS, "INCOMING", "SYMBOL",
                         1, 0.95, "graph-caller-1", "anchor-exec", "CallerA.run", "Service.execute")),
                 0.85, 0.85);
         Map<String, Object> graphCallerMeta = new LinkedHashMap<>();
@@ -1631,7 +1631,7 @@ class RetrievalRerankerTest {
         graphCallerMeta.put("elementName", "run");
         graphCallerMeta.put(RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_GRAPH));
         graphCallerMeta.put(RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_GRAPH_ONLY);
-        GraphEvidenceMerger.applyTraversalHit(graphCallerMeta, new com.shravan.astra.graph.GraphTraversalHit(
+        GraphEvidenceMerger.applyTraversalHit(graphCallerMeta, new com.shravan.astra.model.graph.GraphTraversalHit(
                 "graph-caller-1", 0.85, 1, null, null, List.of(callerPath), callerPath.pathConfidence(), 1, "gen-1"));
         pool.add(new Document("graph-caller-1", "void run() { service.execute(); }", graphCallerMeta));
 
@@ -1643,10 +1643,10 @@ class RetrievalRerankerTest {
         pool.add(directCallCaller);
 
         // Missing-tier graph-only candidate (must NEVER promote into top-5)
-        com.shravan.astra.graph.GraphPath missingTierPath = com.shravan.astra.graph.GraphPath.of(
+        com.shravan.astra.model.graph.GraphPath missingTierPath = com.shravan.astra.model.graph.GraphPath.of(
                 "anchor-exec", "EXPLICIT", 1.0, "gen-1",
-                List.of(new com.shravan.astra.graph.GraphPathStep(
-                        "e-miss", com.shravan.astra.graph.GraphEdgeKind.CALLS, "INCOMING", "HEURISTIC",
+                List.of(new com.shravan.astra.model.graph.GraphPathStep(
+                        "e-miss", com.shravan.astra.model.graph.GraphEdgeKind.CALLS, "INCOMING", "HEURISTIC",
                         null, 0.99, "missing-tier", "anchor-exec", "Unknown.bad", "Service.execute")),
                 0.95, 0.85);
         Map<String, Object> missMeta = new LinkedHashMap<>();
@@ -1656,7 +1656,7 @@ class RetrievalRerankerTest {
         missMeta.put("elementName", "bad");
         missMeta.put(RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_GRAPH));
         missMeta.put(RetrievalConstants.METADATA_FUSION_PROVENANCE, RetrievalConstants.PROVENANCE_GRAPH_ONLY);
-        GraphEvidenceMerger.applyTraversalHit(missMeta, new com.shravan.astra.graph.GraphTraversalHit(
+        GraphEvidenceMerger.applyTraversalHit(missMeta, new com.shravan.astra.model.graph.GraphTraversalHit(
                 "missing-tier", 0.95, 1, null, null, List.of(missingTierPath), missingTierPath.pathConfidence(), null, "gen-1"));
         pool.add(new Document("missing-tier", "void bad() {}", missMeta));
 

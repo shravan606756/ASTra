@@ -1,5 +1,7 @@
 package com.shravan.astra.enrichment;
 
+import com.shravan.astra.parser.WorkspaceFingerprint;
+
 import com.shravan.astra.config.ChunkingConfig;
 import com.shravan.astra.config.EmbeddingQueueConfig;
 import com.shravan.astra.config.JavaParserConfig;
@@ -10,9 +12,9 @@ import com.shravan.astra.exception.EnrichmentGenerationFenceException;
 import com.shravan.astra.graph.CodeGraphExtractor;
 import com.shravan.astra.graph.CodeGraphService;
 import com.shravan.astra.graph.CodeGraphStore;
-import com.shravan.astra.graph.GraphCoherenceResult;
-import com.shravan.astra.graph.GraphEdgeRecord;
-import com.shravan.astra.graph.GraphNodeRecord;
+import com.shravan.astra.model.graph.GraphCoherenceResult;
+import com.shravan.astra.model.graph.GraphEdgeRecord;
+import com.shravan.astra.model.graph.GraphNodeRecord;
 import com.shravan.astra.model.CodeChunk;
 import com.shravan.astra.model.enrichment.EnrichmentAttemptStatus;
 import com.shravan.astra.model.enrichment.EnrichmentSourceType;

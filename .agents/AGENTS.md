@@ -1,10 +1,19 @@
 # Engineering guide for ASTra
 
+## Strict Git and workflow guardrails
+
+- **Never create, switch, or delete branches** on your own. Work on the currently checked-out branch unless the user explicitly instructs otherwise.
+- **Never commit or amend a commit** unless the user explicitly asks. Leave verified changes in the working tree for review.
+- **Never push**, including force-pushing, unless the user explicitly instructs you to push in the current turn.
+- **Never run remote or history-rewriting Git commands** such as `git fetch`, `git pull`, `git rebase`, or `git reset --hard` unless explicitly requested.
+- **Ask the author before starting external services** unless they have already authorized the action. This includes starting Docker, pulling images, launching containers, starting PostgreSQL, enabling pgvector, starting Ollama, downloading or loading `nomic-embed-text`, and running the full Spring Boot server.
+- **Never edit or commit local untracked files** in `astra/data/`, `.idea/`, or at `astra/src/main/resources/application.properties`. Put shareable defaults in `astra/src/main/resources/application-example.properties` and keep secrets out of fixtures and logs.
+
 ## Project and local workflow
 
 ASTra indexes Java repositories, retrieves code and call evidence, and answers questions with source citations. The Spring Boot API and terminal client share a Maven module. PostgreSQL with pgvector stores vectors and relational state. Lucene backs sparse retrieval. JavaParser supplies syntax and symbol analysis. Python tools compare exported benchmark runs offline.
 
-Check `astra/pom.xml` before changing dependencies. The build targets Java 21, Spring Boot 4.2.1, Spring AI 2.1.1, Lucene 10.6.1 and JavaParser symbol solver 3.29.0. CI uses JDK 21. Use the Maven wrapper with a populated local cache for offline work.
+Check `astra/pom.xml` before changing dependencies. The build targets Java 21, Spring Boot 4.2.1, Spring AI 2.1.1, Lucene 10.6.1, and JavaParser symbol solver 3.29.0. CI uses JDK 21. Use the Maven wrapper with a populated local cache for offline work.
 
 Run from the repository root. The first command uses the local offline selection. CI generates duration-balanced includes with SurefireTestShardGenerator and runs Maven verify for each shard on Ubuntu and Windows. It has no literal three-class exclusion flag.
 
@@ -18,19 +27,19 @@ python3 -m compileall eval
 python3 -m unittest discover -s eval -p 'test_*.py' -v
 ```
 
-Use `bin/astra.sh` or `bin\astra.bat` to launch the CLI against a configured backend. The wrapper forwards arguments to the module launcher. See [local setup](docs/local-setup.md) for prerequisites. Never edit or commit local `astra/src/main/resources/application.properties`, `astra/data/` or `.idea/`. Put shareable defaults in `application-example.properties` and keep secrets out of fixtures and logs.
+Use `bin/astra.sh` or `bin\astra.bat` to launch the CLI against a configured backend. The wrapper forwards arguments to the module launcher. See [local setup](../docs/local-setup.md) for prerequisites.
 
 ## Directory contract
 
-- `astra/` owns the Maven build, wrapper, application sources, resources and tests. Keep Java changes within its existing source sets.
-- `bin/` contains user-facing launchers. Resolve the checkout from the script directory, preserve argument boundaries and retain executable shell modes.
-- `docs/openapi.yaml` is the generated API contract. Maintain design and lifecycle explanations in `docs/implementation.md`. Keep benchmark definitions, provenance and inventory exclusions under `docs/benchmarks/`. Preserve pinned dataset revisions and relative links.
-- `eval/` holds Python analysis, manifest verification and tests. BenchmarkCommand searches here from the repository or module working directory.
-- `.github/` owns workflow definitions. Update path filters, discovery and shard inputs when relocating files.
+- `../astra` owns the Maven build, wrapper, application sources, resources and tests. Keep Java changes within its existing source sets.
+- `../bin` contains user-facing launchers. Resolve the checkout from the script directory, preserve argument boundaries and retain executable shell modes.
+- `../docs/openapi.yaml` is the generated API contract. Maintain design and lifecycle explanations in `docs/implementation.md`. Keep benchmark definitions, provenance and inventory exclusions under `docs/benchmarks/`. Preserve pinned dataset revisions and relative links.
+- `../eval` holds Python analysis, manifest verification and tests. BenchmarkCommand searches here from the repository or module working directory.
+- `../.github` owns workflow definitions. Update path filters, discovery and shard inputs when relocating files.
 
 ## Where does my new class go?
 
-Begin under `astra/src/main/java/com/shravan/astra`. Identify the boundary the code owns, then check its imports against neighboring types. Use the narrowest existing package. Consult the corresponding test tree before creating a directory.
+Begin under `../astra/src/main/java/com/shravan/astra`. Identify the boundary the code owns, then check its imports against neighboring types. Use the narrowest existing package. Consult the corresponding test tree before creating a directory.
 
 1. Does it cross HTTP? Put binding types in DTO packages and transport logic in controllers. Is it a terminal command? Use the CLI packages.
 2. Does it persist or hydrate data? Choose the repository for relational work or the existing sparse store for Lucene.
@@ -82,15 +91,21 @@ For an intentional endpoint, status, validation, default or field change, update
 ./astra/mvnw -B -o -Daether.syncContext.named.factory=noop -f astra/pom.xml test -Dtest=OpenApiSpecSyncTest -DupdateOpenApi=true
 ```
 
-For internal refactors require an empty diff against the starting commit for `docs/openapi.yaml`. Investigate unexpected changes before regenerating anything.
+For internal refactors require an empty diff against the starting commit for `../docs/openapi.yaml`. Investigate unexpected changes before regenerating anything.
 
 ## Tests and review
 
-Mirror each production class's exact package under `astra/src/test/java/com/shravan/astra/` for every unit test, including regression cases. Keep package-private tests beside the implementation. Reserve root tests for application-wide scenarios. Use JUnit Jupiter, Mockito and existing controller slices. Exercise boundary values and degraded paths alongside successful cases. Keep offline tests independent of live databases and model servers. Preserve explicit environment gates on integration tests.
+Mirror each production class's exact package under `../astra/src/test/java/com/shravan/astra` for every unit test, including regression cases. Keep package-private tests beside the implementation. Reserve root tests for application-wide scenarios. Use JUnit Jupiter, Mockito and existing controller slices. Exercise boundary values and degraded paths alongside successful cases. Keep offline tests independent of live databases and model servers. Preserve explicit environment gates on integration tests.
+
+### Tests that need live services
+
+Keep live integration tests in scope. Identify the affected tests and the dependencies they need. Ask the author whether they have a preferred test environment or can authorize the specific setup steps. Name the target database or containers and mention any downloads, database changes, and cleanup the tests require.
+
+Run independent offline checks while awaiting a reply. Once authorized, use the agreed setup, run the affected tests, and report their results. If approval is pending or declined, list the unrun tests and the missing prerequisites. Silence does not grant permission.
 
 ### Before opening a pull request
 
-- Record the starting SHA and inspect the working tree. Preserve unrelated edits. Use `git mv` for relocations. Update imports, reflection strings, documentation links, logger names and historical test FQNs in `astra/src/test/resources/test-durations.csv`.
+- Record the starting SHA and inspect the working tree. Preserve unrelated edits. Use `git mv` for relocations. Update imports, reflection strings, documentation links, logger names and historical test FQNs in `../astra/src/test/resources/test-durations.csv`.
 - Run targeted tests, the clean offline suite, both API drift checks and the shell and Python commands above. Report failures and environment-gated skips separately.
 - Check `git diff --check`, `git diff --cached --check`, the base-to-HEAD diff and `git status -s`. Verify script modes and remove generated artifacts from the change.
 - Group each reviewable concern in a Conventional Commit such as `refactor(service): group retrieval helpers`. Explain any intentional behavior or schema change and record verification results.

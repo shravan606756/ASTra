@@ -275,7 +275,7 @@ class CallsFeatureIntegrationTest {
     }
 
     @Test
-    @DisplayName("POST /api/v1/chat routes ChatMode.CALLS with structured callTarget and validates non-CALLS blank queries")
+    @DisplayName("POST /api/chat routes ChatMode.CALLS with structured callTarget and validates non-CALLS blank queries")
     void testChatControllerCallsRouteAndValidationCompatibility() throws Exception {
         Path fixture = createResilientStyleFixture(tempDir.resolve("repo-controller"));
         indexingService.indexProject(fixture.toString(), "repo-controller", true);
@@ -294,7 +294,7 @@ class CallsFeatureIntegrationTest {
                 .build();
 
         // Structurally valid ChatMode.CALLS payload omitting query and passing callTarget
-        mockMvc.perform(post("/api/v1/chat")
+        mockMvc.perform(post("/api/chat")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {
@@ -309,7 +309,7 @@ class CallsFeatureIntegrationTest {
                 .andExpect(jsonPath("$.callLookup.interfaceDispatchCandidates[0].callerClass").value("BackupAsyncWorker"));
 
         // Non-CALLS request with blank query reports validation error directly under 'query'
-        mockMvc.perform(post("/api/v1/chat")
+        mockMvc.perform(post("/api/chat")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {
@@ -323,7 +323,7 @@ class CallsFeatureIntegrationTest {
                 .andExpect(jsonPath("$.details.queryOrCallTargetValid").doesNotExist());
 
         // CALLS request with both callTarget and query blank reports validation error under 'callTarget'
-        mockMvc.perform(post("/api/v1/chat")
+        mockMvc.perform(post("/api/chat")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {
@@ -606,7 +606,7 @@ class CallsFeatureIntegrationTest {
     }
 
     @Test
-    @DisplayName("CLI CallsCommand rejects malformed targets before HTTP call, sends ChatMode.CALLS via /api/v1/chat, and Gson roundtrips ChatResponse")
+    @DisplayName("CLI CallsCommand rejects malformed targets before HTTP call, sends ChatMode.CALLS via /api/chat, and Gson roundtrips ChatResponse")
     void testCliCommandAndGsonRoundTrip() throws IOException {
         Path fixture = createResilientStyleFixture(tempDir.resolve("repo-cli"));
         indexingService.indexProject(fixture.toString(), "repo-cli", true);

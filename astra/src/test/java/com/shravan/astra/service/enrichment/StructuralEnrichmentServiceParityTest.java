@@ -150,7 +150,7 @@ class StructuralEnrichmentServiceParityTest {
             EnrichmentParityException modEx = assertThrows(EnrichmentParityException.class,
                     () -> service.enrich(repoId));
             assertEquals(EnrichmentParityException.ErrorCode.SOURCE_DRIFT_DETECTED, modEx.getErrorCode());
-            mvc.perform(post("/api/v1/repositories/" + repoId + "/enrich")
+            mvc.perform(post("/api/repositories/" + repoId + "/enrich")
                             .contentType(MediaType.APPLICATION_JSON)
                             .content("{}"))
                     .andExpect(status().isConflict())
@@ -290,7 +290,7 @@ class StructuralEnrichmentServiceParityTest {
             EnrichmentParityException exB = assertThrows(EnrichmentParityException.class,
                     () -> service.enrichWithWorkspace(repoId, checkoutB));
             assertEquals(EnrichmentParityException.ErrorCode.WORKSPACE_MISMATCH, exB.getErrorCode());
-            mvc.perform(post("/api/v1/repositories/" + repoId + "/enrich")
+            mvc.perform(post("/api/repositories/" + repoId + "/enrich")
                             .contentType(MediaType.APPLICATION_JSON)
                             .content("{\"projectPath\":\"" + checkoutB.toString().replace("\\", "\\\\") + "\"}"))
                     .andExpect(status().isConflict())

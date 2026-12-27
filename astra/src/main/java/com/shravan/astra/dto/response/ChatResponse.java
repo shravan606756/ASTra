@@ -1,5 +1,7 @@
 package com.shravan.astra.dto.response;
 
+import io.swagger.v3.oas.annotations.media.Schema;
+
 import java.util.List;
 import java.util.Map;
 
@@ -26,6 +28,7 @@ public class ChatResponse {
     private Map<String, Integer> retrievedChunkTypes;
 
     /** Total retrieval latency in milliseconds. Populated when astra.debug.intent=true. */
+    @Schema(description = "Time spent retrieving context in milliseconds.", example = "42")
     private Long retrievalLatencyMs;
 
     /** Total number of candidate chunks retrieved before prompt budgeting. Populated when astra.debug.intent=true. */

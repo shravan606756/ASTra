@@ -1,0 +1,2054 @@
+openapi: 3.1.0
+info:
+  title: ASTra API
+  description: "Index and enrich code, chat with repositories, and evaluate retrieval."
+  version: 0.1.0
+servers:
+- url: http://localhost:8080
+  description: Local ASTra server
+tags:
+- name: Chat
+  description: Code retrieval and answers.
+- name: Enrichment
+  description: Structural analysis of indexed sources.
+- name: Evaluation
+  description: Evaluate retrieval and generation.
+- name: Health
+  description: Service availability.
+- name: Indexing
+  description: Build searchable code indexes.
+- name: Repositories
+  description: Manage repository indexes.
+paths:
+  /api/benchmark/ablation/compare:
+    post:
+      tags:
+      - Evaluation
+      summary: Compare ablation arms
+      description: Return per-arm metrics alongside the experiment export.
+      operationId: compare
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ComparisonRequest"
+        required: true
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AblationComparison"
+        "400":
+          description: Invalid input
+          content:
+            application/json:
+              schema:
+                type: object
+        "409":
+          description: Conflicting repository state
+          content:
+            application/json:
+              schema:
+                type: object
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                type: object
+  /api/benchmark/ablation/run:
+    post:
+      tags:
+      - Evaluation
+      summary: Run an ablation
+      description: Export results for the selected experiment arms.
+      operationId: runAblation
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AblationRequest"
+        required: true
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Export"
+        "400":
+          description: Invalid input
+          content:
+            application/json:
+              schema:
+                type: object
+        "409":
+          description: Conflicting repository state
+          content:
+            application/json:
+              schema:
+                type: object
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                type: object
+  /api/benchmark/run:
+    post:
+      tags:
+      - Evaluation
+      summary: Run a benchmark
+      description: Evaluate retrieval against a suite or custom questions.
+      operationId: runBenchmark
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/BenchmarkRequest"
+        required: true
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BenchmarkResponse"
+        "400":
+          description: Invalid input
+          content:
+            application/json:
+              schema:
+                type: object
+        "409":
+          description: Conflicting repository state
+          content:
+            application/json:
+              schema:
+                type: object
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                type: object
+  /api/chat:
+    post:
+      tags:
+      - Chat
+      summary: Query an index
+      description: Answer a question or look up calls in a repository.
+      operationId: chat
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ChatRequest"
+        required: true
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChatResponse"
+        "400":
+          description: Invalid input
+          content:
+            application/json:
+              schema:
+                type: object
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                type: object
+  /api/health:
+    get:
+      tags:
+      - Health
+      summary: Check health
+      description: Return the application status.
+      operationId: health
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties:
+                  type: string
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                type: object
+  /api/index:
+    post:
+      tags:
+      - Indexing
+      summary: Index a codebase
+      description: "Use gitUrl when supplied, otherwise use projectPath."
+      operationId: indexUnified
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/IndexRequest"
+        required: true
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IndexResponse"
+        "400":
+          description: Missing source or invalid repository identifier
+          content:
+            application/json:
+              schema:
+                anyOf:
+                - $ref: "#/components/schemas/IndexResponse"
+                - {}
+        "409":
+          description: Conflicting repository state
+          content:
+            application/json:
+              schema:
+                type: object
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                type: object
+  /api/index/git:
+    post:
+      tags:
+      - Indexing
+      summary: Index a Git repository
+      description: Clone gitUrl and index the requested branch.
+      operationId: indexGit
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/IndexRequest"
+        required: true
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IndexResponse"
+        "400":
+          description: Missing source or invalid repository identifier
+          content:
+            application/json:
+              schema:
+                anyOf:
+                - $ref: "#/components/schemas/IndexResponse"
+                - {}
+        "409":
+          description: Conflicting repository state
+          content:
+            application/json:
+              schema:
+                type: object
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                type: object
+  /api/index/local:
+    post:
+      tags:
+      - Indexing
+      summary: Index local sources
+      description: Read projectPath on the server.
+      operationId: indexLocal
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/IndexRequest"
+        required: true
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IndexResponse"
+        "400":
+          description: Missing source or invalid repository identifier
+          content:
+            application/json:
+              schema:
+                anyOf:
+                - $ref: "#/components/schemas/IndexResponse"
+                - {}
+        "409":
+          description: Conflicting repository state
+          content:
+            application/json:
+              schema:
+                type: object
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                type: object
+  /api/repositories:
+    get:
+      tags:
+      - Repositories
+      summary: List repositories
+      description: Return indexed repository identifiers.
+      operationId: listRepositories
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: string
+        "400":
+          description: Invalid input
+          content:
+            application/json:
+              schema:
+                type: object
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                type: object
+  /api/repositories/{id}:
+    delete:
+      tags:
+      - Repositories
+      summary: Remove a repository
+      description: Delete the repository index.
+      operationId: removeRepository
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        "204":
+          description: Index removed
+        "400":
+          description: Invalid input
+          content:
+            application/json:
+              schema:
+                type: object
+        "404":
+          description: Repository not found
+        "409":
+          description: Repository deletion conflicts with indexing
+          content:
+            application/json:
+              schema:
+                type: object
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                type: object
+  /api/repositories/{id}/stats:
+    get:
+      tags:
+      - Repositories
+      summary: Get repository statistics
+      description: Return index statistics for the repository.
+      operationId: getRepositoryStats
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RepositoryStatsDTO"
+        "400":
+          description: Invalid input
+          content:
+            application/json:
+              schema:
+                type: object
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                type: object
+  /api/repositories/{id}/usable:
+    get:
+      tags:
+      - Repositories
+      summary: Check index usability
+      description: Report whether the repository has a usable index.
+      operationId: isRepositoryUsable
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: boolean
+        "400":
+          description: Invalid input
+          content:
+            application/json:
+              schema:
+                type: object
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                type: object
+  /api/repositories/{repositoryId}/enrich:
+    post:
+      tags:
+      - Enrichment
+      summary: Enrich a repository
+      description: Build graph data for an indexed repository.
+      operationId: enrichRepository
+      parameters:
+      - name: repositoryId
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/EnrichRequest"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EnrichResponse"
+        "400":
+          description: Invalid input
+          content:
+            application/json:
+              schema:
+                type: object
+        "404":
+          description: Repository not indexed
+          content:
+            application/json:
+              schema:
+                type: object
+        "409":
+          description: Conflicting repository state
+          content:
+            application/json:
+              schema:
+                type: object
+        "422":
+          description: Source unavailable
+          content:
+            application/json:
+              schema:
+                type: object
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                type: object
+components:
+  schemas:
+    AblationComparison:
+      type: object
+      properties:
+        export:
+          $ref: "#/components/schemas/Export"
+        rows:
+          type: array
+          items:
+            $ref: "#/components/schemas/ArmComparison"
+    AblationRequest:
+      type: object
+      properties:
+        arms:
+          type: string
+        cacheMode:
+          type: string
+          enum:
+          - COLD
+          - WARM
+        candidateCap:
+          type: integer
+          format: int32
+        contextCharacters:
+          type: integer
+          format: int32
+        contextDocuments:
+          type: integer
+          format: int32
+        cycles:
+          type: integer
+          format: int32
+        datasetPath:
+          type: string
+        depth:
+          type: string
+        outputDirectory:
+          type: string
+        persist:
+          type: boolean
+        repositoryId:
+          type: string
+        scoring:
+          type: string
+        seed:
+          type: integer
+          format: int64
+        suiteName:
+          type: string
+        topK:
+          type: integer
+          format: int32
+        traversal:
+          type: string
+    ArmComparison:
+      type: object
+      properties:
+        answerMrr:
+          type: number
+          format: double
+        arm:
+          type: string
+        hit5:
+          type: number
+          format: double
+        ndcg10:
+          type: number
+          format: double
+        p50:
+          type: integer
+          format: int64
+        p95:
+          type: integer
+          format: int64
+        recall25:
+          type: number
+          format: double
+    BenchmarkGenerationSummaryDTO:
+      type: object
+      properties:
+        averageCitationCorrectness:
+          type: number
+          format: double
+        averageCitationPrecision:
+          type: number
+          format: double
+        averageCorrectness:
+          type: number
+          format: double
+        averageExpectedSourceRecall:
+          type: number
+          format: double
+        averageFaithfulness:
+          type: number
+          format: double
+        averageGenerationLatencyMs:
+          type: number
+          format: double
+        averageJudgeLatencyMs:
+          type: number
+          format: double
+        averagePromptTokens:
+          type: number
+          format: double
+        averageRelevancy:
+          type: number
+          format: double
+        averageTokensPerQuery:
+          type: number
+          format: double
+        batchCount:
+          type: integer
+          format: int32
+        correctnessApproximate:
+          type: boolean
+        failedGenerations:
+          type: integer
+          format: int32
+        observedGenerationModel:
+          type: string
+        observedJudgeModel:
+          type: string
+        revisionStatus:
+          type: string
+        successfulGenerations:
+          type: integer
+          format: int32
+        totalCitationsAttempted:
+          type: integer
+          format: int32
+        totalCitationsStructurallyValid:
+          type: integer
+          format: int32
+        totalCitationsValidSyntax:
+          type: integer
+          format: int32
+        totalCompletionTokens:
+          type: integer
+          format: int64
+        totalPromptTokens:
+          type: integer
+          format: int64
+        totalQueriesEvaluated:
+          type: integer
+          format: int32
+        totalTokens:
+          type: integer
+          format: int64
+        totalUngroundedClaims:
+          type: integer
+          format: int32
+    BenchmarkRequest:
+      type: object
+      properties:
+        async:
+          type: boolean
+        customQuestionMode:
+          type: boolean
+          readOnly: true
+        customQuestions:
+          type: array
+          items:
+            $ref: "#/components/schemas/CustomBenchmarkQuestionDTO"
+        evaluateGeneration:
+          type: boolean
+        graphEnabled:
+          type: boolean
+        heuristicRankingMode:
+          type: string
+        questions:
+          type: array
+          items:
+            type: string
+        repositoryId:
+          type: string
+        repositoryName:
+          type: string
+        rerankingStrategy:
+          type: string
+        resolvedRepositoryName:
+          type: string
+          readOnly: true
+        retrievalConfiguration:
+          type: string
+        sourceRevision:
+          type: string
+        sourceRoot:
+          type: string
+        suiteBase64:
+          type: string
+          description: Base64-encoded benchmark suite JSON.
+        suiteName:
+          type: string
+          description: Built-in suite name.
+          example: javaparser-graph-rag
+        topK:
+          type: integer
+          format: int32
+          exclusiveMinimum: 0
+    BenchmarkResponse:
+      type: object
+      properties:
+        effectiveStrategy:
+          type: string
+        effectiveStrategyEnum:
+          type: string
+          enum:
+          - DENSE
+          - SPARSE
+          - HYBRID
+        failedQueryCount:
+          type: integer
+          format: int32
+        graphEnabled:
+          type: boolean
+        graphFallbackReason:
+          type: string
+        graphStatus:
+          type: string
+        mode:
+          type: string
+        repositoryId:
+          type: string
+        repositoryName:
+          type: string
+        rerankingStrategy:
+          type: string
+        results:
+          type: array
+          items:
+            $ref: "#/components/schemas/QueryBenchmarkResultDTO"
+        retrievalConfiguration:
+          type: string
+        suiteName:
+          type: string
+        summary:
+          $ref: "#/components/schemas/BenchmarkSummaryDTO"
+        timestamp:
+          type: string
+        topK:
+          type: integer
+          format: int32
+    BenchmarkSummaryDTO:
+      type: object
+      properties:
+        allEvidenceHitRate:
+          type: number
+          format: double
+        answerHitRateAt10:
+          type: number
+          format: double
+        answerHitRateAt20:
+          type: number
+          format: double
+        answerHitRateAt25:
+          type: number
+          format: double
+        answerHitRateAt3:
+          type: number
+          format: double
+        answerHitRateAt5:
+          type: number
+          format: double
+        answerMrrAt10:
+          type: number
+          format: double
+        answerMrrAt20:
+          type: number
+          format: double
+        answerMrrAt25:
+          type: number
+          format: double
+        answerMrrAt3:
+          type: number
+          format: double
+        answerMrrAt5:
+          type: number
+          format: double
+        answerNdcgAt10:
+          type: number
+          format: double
+        answerNdcgAt20:
+          type: number
+          format: double
+        answerNdcgAt25:
+          type: number
+          format: double
+        answerNdcgAt3:
+          type: number
+          format: double
+        answerNdcgAt5:
+          type: number
+          format: double
+        avgEmbeddingLatencyMs:
+          type: number
+          format: double
+        avgRerankingLatencyMs:
+          type: number
+          format: double
+        avgRetrievedChunks:
+          type: number
+          format: double
+        avgTotalLatencyMs:
+          type: number
+          format: double
+        avgVectorSearchLatencyMs:
+          type: number
+          format: double
+        contextPrecision:
+          type: number
+          format: double
+        contextRecall:
+          type: number
+          format: double
+        cutoffMetrics:
+          type: object
+          additionalProperties:
+            $ref: "#/components/schemas/CutoffMetricsDTO"
+        degradedDenseFallbackCount:
+          type: integer
+          format: int32
+        degradedSparseFallbackCount:
+          type: integer
+          format: int32
+        edgePrecision:
+          type: number
+          format: double
+        edgeRecall:
+          type: number
+          format: double
+        failedQueries:
+          type: integer
+          format: int32
+        failureCount:
+          type: integer
+          format: int32
+        generationSummary:
+          $ref: "#/components/schemas/BenchmarkGenerationSummaryDTO"
+        graphFallbackCount:
+          type: integer
+          format: int32
+        hasGroundTruth:
+          type: boolean
+        heuristicRankingMode:
+          type: string
+        hitRateAt10:
+          type: number
+          format: double
+        hitRateAt20:
+          type: number
+          format: double
+        hitRateAt25:
+          type: number
+          format: double
+        hitRateAt3:
+          type: number
+          format: double
+        hitRateAt5:
+          type: number
+          format: double
+        map:
+          type: number
+          format: double
+        maxLatencyMs:
+          type: number
+          format: double
+        mrr:
+          type: number
+          format: double
+        ndcgAt10:
+          type: number
+          format: double
+        ndcgAt25:
+          type: number
+          format: double
+        ndcgAt3:
+          type: number
+          format: double
+        ndcgAt5:
+          type: number
+          format: double
+        p50LatencyMs:
+          type: number
+          format: double
+        p95LatencyMs:
+          type: number
+          format: double
+        precisionAt25:
+          type: number
+          format: double
+        precisionAt3:
+          type: number
+          format: double
+        precisionAt5:
+          type: number
+          format: double
+        recallAt10:
+          type: number
+          format: double
+        recallAt20:
+          type: number
+          format: double
+        recallAt25:
+          type: number
+          format: double
+        recallAt3:
+          type: number
+          format: double
+        recallAt5:
+          type: number
+          format: double
+        rerankerFallbackCount:
+          type: integer
+          format: int32
+        rerankingStrategy:
+          type: string
+        successfulQueries:
+          type: integer
+          format: int32
+        suppliedAllEvidenceHitRate:
+          type: number
+          format: double
+        suppliedSpanFraction:
+          type: number
+          format: double
+        timeoutCount:
+          type: integer
+          format: int32
+        totalDurationMs:
+          type: integer
+          format: int64
+        totalQueries:
+          type: integer
+          format: int32
+    CallEvidenceItem:
+      type: object
+      properties:
+        calleeName:
+          type: string
+        calleeOwner:
+          type: string
+        calleeSignature:
+          type: string
+        callerChunkId:
+          type: string
+        callerClass:
+          type: string
+        callerEndLine:
+          type: integer
+          format: int32
+        callerMethod:
+          type: string
+        callerSignature:
+          type: string
+        callerStartLine:
+          type: integer
+          format: int32
+        filePath:
+          type: string
+        inLambda:
+          type: boolean
+        kind:
+          type: string
+        line:
+          type: integer
+          format: int32
+        note:
+          type: string
+        receiverExpression:
+          type: string
+        receiverType:
+          type: string
+        recursive:
+          type: boolean
+        resolved:
+          type: boolean
+        snippet:
+          type: string
+        springAnnotation:
+          type: string
+        springBeanName:
+          type: string
+        springWiringVerified:
+          type: boolean
+    CallLookupResponse:
+      type: object
+      properties:
+        analysisLimits:
+          type: array
+          items:
+            type: string
+        confirmedCalls:
+          type: array
+          items:
+            $ref: "#/components/schemas/CallEvidenceItem"
+        generationId:
+          type: string
+        interfaceDispatchCandidates:
+          type: array
+          items:
+            $ref: "#/components/schemas/CallEvidenceItem"
+        methodReferences:
+          type: array
+          items:
+            $ref: "#/components/schemas/CallEvidenceItem"
+        normalizedTarget:
+          type: string
+        queryLatencyMs:
+          type: integer
+          format: int64
+        relatedSpringUsages:
+          type: array
+          items:
+            $ref: "#/components/schemas/CallEvidenceItem"
+        repositoryId:
+          type: string
+        schemaVersion:
+          type: integer
+          format: int32
+        sparseGenerationId:
+          type: string
+        status:
+          type: string
+        statusMessage:
+          type: string
+        target:
+          type: string
+        targetKind:
+          type: string
+        truncated:
+          type: boolean
+        unresolvedCandidates:
+          type: array
+          items:
+            $ref: "#/components/schemas/CallEvidenceItem"
+    ChatRequest:
+      type: object
+      anyOf:
+      - properties:
+          query:
+            pattern: "[^\\u0009-\\u000D\\u001C-\\u0020\\u1680\\u2000-\\u2006\\u2008-\\\
+              u200A\\u2028-\\u2029\\u205F\\u3000]"
+        required:
+        - query
+      - properties:
+          mode:
+            const: CALLS
+          callTarget:
+            pattern: "[^\\u0009-\\u000D\\u001C-\\u0020\\u1680\\u2000-\\u2006\\u2008-\\\
+              u200A\\u2028-\\u2029\\u205F\\u3000]"
+        required:
+        - callTarget
+        - mode
+      properties:
+        callTarget:
+          type: string
+          description: Symbol to look up in calls mode.
+          example: parse
+        includeExplanation:
+          type: boolean
+        mode:
+          type: string
+          enum:
+          - AUTO
+          - QUESTION_ANSWER
+          - EXPLAIN_CLASS
+          - EXPLAIN_METHOD
+          - ARCHITECTURE
+          - PROJECT_SUMMARY
+          - WORKFLOW
+          - RELATIONSHIP
+          - SEARCH
+          - DESIGN
+          - CALLS
+        query:
+          type: string
+          description: A non-blank query is required unless mode is CALLS and callTarget
+            is non-blank.
+        rawTopK:
+          type: integer
+          format: int32
+          readOnly: true
+        repositoryId:
+          type: string
+        topK:
+          type: integer
+          format: int32
+          description: "Number of results. When omitted, defaults to 50 for mode=CALLS\
+            \ and 5 for all other modes."
+          example: 5
+    ChatResponse:
+      type: object
+      properties:
+        answer:
+          type: string
+        callLookup:
+          $ref: "#/components/schemas/CallLookupResponse"
+        classifiedIntent:
+          type: string
+        groupedSources:
+          type: array
+          items:
+            $ref: "#/components/schemas/GroupedSourceResponse"
+        omittedChunkCount:
+          type: integer
+          format: int32
+        query:
+          type: string
+        retrievalLatencyMs:
+          type: integer
+          format: int64
+          description: Time spent retrieving context in milliseconds.
+          example: 42
+        retrievalStrategy:
+          type: string
+        retrievedChunkCount:
+          type: integer
+          format: int32
+        retrievedChunkTypes:
+          type: object
+          additionalProperties:
+            type: integer
+            format: int32
+        sources:
+          type: array
+          items:
+            $ref: "#/components/schemas/ChunkResponse"
+        suppliedChunkCount:
+          type: integer
+          format: int32
+    ChunkResponse:
+      type: object
+      properties:
+        className:
+          type: string
+        content:
+          type: string
+        elementName:
+          type: string
+        endLine:
+          type: integer
+          format: int32
+        filePath:
+          type: string
+        packageName:
+          type: string
+        repositoryId:
+          type: string
+        signature:
+          type: string
+        startLine:
+          type: integer
+          format: int32
+        type:
+          type: string
+    Citation:
+      type: object
+      properties:
+        endLine:
+          type: integer
+          format: int32
+        filePath:
+          type: string
+        rawText:
+          type: string
+        startLine:
+          type: integer
+          format: int32
+        symbol:
+          type: string
+        validSyntax:
+          type: boolean
+    CitationValidationDTO:
+      type: object
+      properties:
+        citationCorrectness:
+          type: number
+          format: double
+        expectedSourceRecall:
+          type: number
+          format: double
+        matchedExpectedSources:
+          type: integer
+          format: int32
+        revisionStatus:
+          type: string
+        structurallyValidCitations:
+          type: integer
+          format: int32
+        totalCitations:
+          type: integer
+          format: int32
+        totalExpectedSources:
+          type: integer
+          format: int32
+        validSyntaxCitations:
+          type: integer
+          format: int32
+        verdicts:
+          type: array
+          items:
+            $ref: "#/components/schemas/CitationValidationResult"
+    CitationValidationResult:
+      type: object
+      properties:
+        citation:
+          $ref: "#/components/schemas/Citation"
+        entityStatus:
+          type: string
+          enum:
+          - VALID
+          - ENTITY_NOT_FOUND
+          - AMBIGUOUS_MATCH
+          - PARSE_ERROR
+          - NOT_APPLICABLE
+          - SKIPPED
+        fileStatus:
+          type: string
+          enum:
+          - VALID
+          - NOT_FOUND
+          - TRAVERSAL_REJECTED
+          - OUT_OF_BOUNDS
+          - INVALID_SYNTAX
+          - SKIPPED
+        message:
+          type: string
+        revisionStatus:
+          type: string
+          enum:
+          - MATCHED
+          - DIRTY
+          - MISMATCHED
+          - UNAVAILABLE
+        skipped:
+          type: boolean
+        structurallyValid:
+          type: boolean
+    CitationVerdict:
+      type: object
+      properties:
+        citationIndex:
+          type: integer
+          format: int32
+        citationMarker:
+          type: string
+        rationale:
+          type: string
+        resolved:
+          type: boolean
+        resolvedFilePath:
+          type: string
+        sentence:
+          type: string
+        supported:
+          type: boolean
+        verdict:
+          type: string
+    ClaimVerdict:
+      type: object
+      properties:
+        claim:
+          type: string
+        grounded:
+          type: boolean
+        verdict:
+          type: string
+    Clause:
+      type: object
+      properties:
+        anchors:
+          type: array
+          items:
+            type: string
+        direction:
+          type: string
+          enum:
+          - NONE
+          - INCOMING
+          - OUTGOING
+          - BOTH
+        relation:
+          type: string
+          enum:
+          - LOCALIZATION
+          - CALLERS
+          - CALLEES
+          - IMPLEMENTATIONS
+          - INHERITANCE
+          - WORKFLOW
+          - UNCERTAIN
+    ComparisonRequest:
+      type: object
+      properties:
+        datasetBase64:
+          type: string
+        request:
+          $ref: "#/components/schemas/AblationRequest"
+    CustomBenchmarkQuestionDTO:
+      type: object
+      properties:
+        category:
+          type: string
+        expectedIntent:
+          type: string
+        query:
+          type: string
+        queryId:
+          type: string
+        referenceAnswer:
+          type: string
+        relevantChunks:
+          type: array
+          items:
+            $ref: "#/components/schemas/RelevantChunkDefinition"
+    CutoffMetricsDTO:
+      type: object
+      properties:
+        anchorOnlyMrr:
+          type: number
+          format: double
+        answerHitRate:
+          type: number
+          format: double
+        answerNdcg:
+          type: number
+          format: double
+        answerReciprocalRank:
+          type: number
+          format: double
+        averagePrecision:
+          type: number
+          format: double
+        hitRate:
+          type: number
+          format: double
+        ndcg:
+          type: number
+          format: double
+        precision:
+          type: number
+          format: double
+        recall:
+          type: number
+          format: double
+        reciprocalRank:
+          type: number
+          format: double
+    EffectiveRetrievalPolicy:
+      type: object
+      properties:
+        callSitesPermitted:
+          type: boolean
+        candidateInputCapacity:
+          type: integer
+          format: int32
+        effectiveGraphWeight:
+          type: number
+          format: double
+        graphActivation:
+          type: string
+          enum:
+          - "OFF"
+          - SELECTIVE
+          - "ON"
+        graphTraversalPermitted:
+          type: boolean
+        heuristicRankingMode:
+          type: string
+          enum:
+          - LEGACY
+          - STRUCTURED
+        requestedOutputDepth:
+          type: integer
+          format: int32
+        strategy:
+          type: string
+          enum:
+          - DENSE
+          - SPARSE
+          - HYBRID
+        structuredAdjustmentsApplicable:
+          type: boolean
+    EnrichRequest:
+      type: object
+      properties:
+        projectPath:
+          type: string
+    EnrichResponse:
+      type: object
+      properties:
+        callSiteCount:
+          type: integer
+          format: int32
+        callSitesGenerationId:
+          type: string
+        durationMs:
+          type: integer
+          format: int64
+        graphEdgeCount:
+          type: integer
+          format: int32
+        graphGenerationId:
+          type: string
+        graphNodeCount:
+          type: integer
+          format: int32
+        message:
+          type: string
+        repositoryId:
+          type: string
+        sparseGenerationId:
+          type: string
+        status:
+          type: string
+    EvidenceScore:
+      type: object
+      properties:
+        allGroupsHit:
+          type: boolean
+        answerIds:
+          type: array
+          items:
+            type: integer
+            format: int32
+          uniqueItems: true
+        completePathSuccess:
+          type: boolean
+        edgePrecision:
+          type: number
+          format: double
+        edgeRecall:
+          type: number
+          format: double
+        evidenceIds:
+          type: array
+          items:
+            type: integer
+            format: int32
+          uniqueItems: true
+        requiredEvidenceGroupCoverage:
+          type: number
+          format: double
+    ExpectedQueryPlan:
+      type: object
+      properties:
+        clauses:
+          type: array
+          items:
+            $ref: "#/components/schemas/Clause"
+        targets:
+          type: array
+          items:
+            type: string
+    Export:
+      type: object
+      properties:
+        comparisons:
+          type: integer
+          format: int32
+        directory:
+          type: string
+        executions:
+          type: integer
+          format: int32
+    GroupedSourceResponse:
+      type: object
+      properties:
+        chunks:
+          type: array
+          items:
+            $ref: "#/components/schemas/ChunkResponse"
+        citationIndex:
+          type: integer
+          format: int32
+        className:
+          type: string
+        filePath:
+          type: string
+        lineRanges:
+          type: array
+          items:
+            type: string
+        packageName:
+          type: string
+        repositoryId:
+          type: string
+        sourceType:
+          type: string
+        symbols:
+          type: array
+          items:
+            type: string
+    IndexRequest:
+      type: object
+      properties:
+        branch:
+          type: string
+        gitUrl:
+          type: string
+        includeGraph:
+          type: boolean
+          description: Request graph enrichment after indexing.
+          example: false
+        projectPath:
+          type: string
+          description: Source directory on the server.
+          example: /projects/demo
+        repositoryId:
+          type: string
+    IndexResponse:
+      type: object
+      properties:
+        enrichmentMessage:
+          type:
+          - string
+          - "null"
+        enrichmentStatus:
+          type:
+          - string
+          - "null"
+          description: "Outcome of the graph step, separate from indexing."
+          example: SKIPPED
+        indexedChunksCount:
+          type: integer
+          format: int32
+        message:
+          type: string
+        repositoryId:
+          type:
+          - string
+          - "null"
+        status:
+          type: string
+    QueryBenchmarkResultDTO:
+      type: object
+      properties:
+        candidateCount:
+          type: integer
+          format: int32
+        category:
+          type: string
+        citationValidation:
+          $ref: "#/components/schemas/CitationValidationDTO"
+        classifiedIntent:
+          type: string
+        completionTokens:
+          type: integer
+          format: int32
+        errorMessage:
+          type: string
+        expectedIntent:
+          type: string
+        expectedPlan:
+          $ref: "#/components/schemas/ExpectedQueryPlan"
+        generationLatencyMs:
+          type: integer
+          format: int64
+        generationResult:
+          $ref: "#/components/schemas/QueryGenerationResultDTO"
+        graphCandidateCount:
+          type: integer
+          format: int32
+        graphFallbackReason:
+          type: string
+        graphStatus:
+          type: string
+        hasGroundTruth:
+          type: boolean
+        intentMatch:
+          type: boolean
+        judgeLatencyMs:
+          type: integer
+          format: int64
+        observation:
+          $ref: "#/components/schemas/QueryObservation"
+        operationalMetrics:
+          $ref: "#/components/schemas/QueryOperationalMetricsDTO"
+        planCorrect:
+          type: boolean
+        predictedPlan:
+          $ref: "#/components/schemas/ExpectedQueryPlan"
+        promptTokens:
+          type: integer
+          format: int32
+        qualityMetrics:
+          $ref: "#/components/schemas/QueryQualityMetricsDTO"
+        query:
+          type: string
+        queryId:
+          type: string
+        rankedEvidence:
+          $ref: "#/components/schemas/EvidenceScore"
+        retrievedChunks:
+          type: array
+          items:
+            $ref: "#/components/schemas/RetrievedChunkDTO"
+        returnedDepth:
+          type: integer
+          format: int32
+        status:
+          type: string
+        totalTokens:
+          type: integer
+          format: int32
+        unmatchedGroundTruths:
+          type: array
+          items:
+            $ref: "#/components/schemas/RelevantChunkDefinition"
+    QueryGenerationResultDTO:
+      type: object
+      properties:
+        citationPrecision:
+          type: number
+          format: double
+        citationVerdicts:
+          type: array
+          items:
+            $ref: "#/components/schemas/CitationVerdict"
+        claimVerdicts:
+          type: array
+          items:
+            $ref: "#/components/schemas/ClaimVerdict"
+        correctness:
+          type: number
+          format: double
+        correctnessApproximate:
+          type: boolean
+        failureReason:
+          type: string
+        faithfulness:
+          type: number
+          format: double
+        generatedAnswer:
+          type: string
+        relevancy:
+          type: number
+          format: double
+        status:
+          type: string
+        totalClaims:
+          type: integer
+          format: int32
+        ungroundedClaims:
+          type: integer
+          format: int32
+    QueryObservation:
+      type: object
+      properties:
+        cachedSnapshots:
+          type: integer
+          format: int32
+        candidateCap:
+          type: integer
+          format: int32
+        candidateCount:
+          type: integer
+          format: int32
+        candidateToRankingLoss:
+          type: array
+          items:
+            type: integer
+            format: int32
+          uniqueItems: true
+        candidateVsRankedVsDelivered:
+          type: object
+          additionalProperties:
+            $ref: "#/components/schemas/StageHistory"
+        candidates:
+          $ref: "#/components/schemas/EvidenceScore"
+        contextCharacters:
+          type: integer
+          format: int32
+        degradedDenseFallback:
+          type: boolean
+        degradedSparseFallback:
+          type: boolean
+        delivered:
+          $ref: "#/components/schemas/EvidenceScore"
+        deliveredCharacters:
+          type: integer
+          format: int32
+        effectiveCandidateLimit:
+          type: integer
+          format: int32
+        effectiveHops:
+          type: integer
+          format: int32
+        effectivePolicy:
+          $ref: "#/components/schemas/EffectiveRetrievalPolicy"
+        effectiveTier:
+          type: integer
+          format: int32
+        effectiveVisitLimit:
+          type: integer
+          format: int32
+        estimatedContextTokens:
+          type: integer
+          format: int32
+        estimatedGraphCacheBytes:
+          type: integer
+          format: int64
+        estimatedTokens:
+          type: integer
+          format: int32
+        expectedPlan:
+          $ref: "#/components/schemas/ExpectedQueryPlan"
+        fusionInput:
+          $ref: "#/components/schemas/EvidenceScore"
+        fusionRerankEvidenceLoss:
+          type: array
+          items:
+            type: integer
+            format: int32
+          uniqueItems: true
+        graphToRankingLoss:
+          type: array
+          items:
+            type: integer
+            format: int32
+          uniqueItems: true
+        latencyMs:
+          type: object
+          additionalProperties:
+            type: number
+            format: double
+        oversizedSnapshot:
+          type: boolean
+        planCorrect:
+          type: boolean
+        postFusionRerankRecall:
+          type: number
+          format: double
+        postHydrationAnswerIds:
+          type: array
+          items:
+            type: integer
+            format: int32
+          uniqueItems: true
+        postHydrationGraphRecall:
+          type: number
+          format: double
+        preHydrationAnswerIds:
+          type: array
+          items:
+            type: integer
+            format: int32
+          uniqueItems: true
+        preHydrationGraphRecall:
+          type: number
+          format: double
+        predictedPlan:
+          $ref: "#/components/schemas/ExpectedQueryPlan"
+        ranked:
+          $ref: "#/components/schemas/EvidenceScore"
+        rawPoolSize:
+          type: integer
+          format: int32
+        requestedDepth:
+          type: integer
+          format: int32
+        requestedHops:
+          type: integer
+          format: int32
+        requestedTier:
+          type: integer
+          format: int32
+        rerankMs:
+          type: integer
+          format: int64
+        rerankPairCount:
+          type: integer
+          format: int32
+        rerankerFallback:
+          type: boolean
+        returnedDepth:
+          type: integer
+          format: int32
+        sampledPeakHeapBytes:
+          type: integer
+          format: int64
+        usedHeapBytes:
+          type: integer
+          format: int64
+    QueryOperationalMetricsDTO:
+      type: object
+      properties:
+        candidateCount:
+          type: integer
+          format: int32
+        embeddingLatencyMs:
+          type: integer
+          format: int64
+        rerankingLatencyMs:
+          type: integer
+          format: int64
+        retrievedChunkCount:
+          type: integer
+          format: int32
+        totalLatencyMs:
+          type: integer
+          format: int64
+        vectorSearchLatencyMs:
+          type: integer
+          format: int64
+    QueryQualityMetricsDTO:
+      type: object
+      properties:
+        allEvidenceHit:
+          type: number
+          format: double
+        answerHitRateAt10:
+          type: number
+          format: double
+        answerHitRateAt20:
+          type: number
+          format: double
+        answerHitRateAt25:
+          type: number
+          format: double
+        answerHitRateAt3:
+          type: number
+          format: double
+        answerHitRateAt5:
+          type: number
+          format: double
+        answerNdcgAt10:
+          type: number
+          format: double
+        answerNdcgAt20:
+          type: number
+          format: double
+        answerNdcgAt25:
+          type: number
+          format: double
+        answerNdcgAt3:
+          type: number
+          format: double
+        answerNdcgAt5:
+          type: number
+          format: double
+        answerReciprocalRankAt10:
+          type: number
+          format: double
+        answerReciprocalRankAt20:
+          type: number
+          format: double
+        answerReciprocalRankAt25:
+          type: number
+          format: double
+        answerReciprocalRankAt3:
+          type: number
+          format: double
+        answerReciprocalRankAt5:
+          type: number
+          format: double
+        averagePrecision:
+          type: number
+          format: double
+        contextPrecision:
+          type: number
+          format: double
+        contextRecall:
+          type: number
+          format: double
+        cutoffMetrics:
+          type: object
+          additionalProperties:
+            $ref: "#/components/schemas/CutoffMetricsDTO"
+        edgePrecision:
+          type: number
+          format: double
+        edgeRecall:
+          type: number
+          format: double
+        firstRelevantRank:
+          type: integer
+          format: int32
+        hitRateAt10:
+          type: number
+          format: double
+        hitRateAt20:
+          type: number
+          format: double
+        hitRateAt25:
+          type: number
+          format: double
+        hitRateAt3:
+          type: number
+          format: double
+        hitRateAt5:
+          type: number
+          format: double
+        ndcgAt10:
+          type: number
+          format: double
+        ndcgAt25:
+          type: number
+          format: double
+        ndcgAt3:
+          type: number
+          format: double
+        ndcgAt5:
+          type: number
+          format: double
+        precisionAt25:
+          type: number
+          format: double
+        precisionAt3:
+          type: number
+          format: double
+        precisionAt5:
+          type: number
+          format: double
+        recallAt10:
+          type: number
+          format: double
+        recallAt20:
+          type: number
+          format: double
+        recallAt25:
+          type: number
+          format: double
+        recallAt3:
+          type: number
+          format: double
+        recallAt5:
+          type: number
+          format: double
+        reciprocalRank:
+          type: number
+          format: double
+        signatureOnlyMatchedCount:
+          type: integer
+          format: int32
+        suppliedAllEvidenceHit:
+          type: number
+          format: double
+        suppliedSpanFraction:
+          type: number
+          format: double
+    RelevantChunkDefinition:
+      type: object
+      properties:
+        chunkType:
+          type: string
+        endLine:
+          type: integer
+          format: int32
+        evidenceForm:
+          type: string
+        filePath:
+          type: string
+        owner:
+          type: string
+        relevance:
+          type: integer
+          format: int32
+        role:
+          type: string
+          enum:
+          - ANCHOR
+          - ANSWER
+        signature:
+          type: string
+        signatureOnly:
+          type: boolean
+        startLine:
+          type: integer
+          format: int32
+        symbol:
+          type: string
+    RepositoryStatsDTO:
+      type: object
+      properties:
+        classes:
+          type: integer
+          format: int32
+        commitSha:
+          type: string
+        constructors:
+          type: integer
+          format: int32
+        enrichmentStatus:
+          type: string
+        enums:
+          type: integer
+          format: int32
+        fields:
+          type: integer
+          format: int32
+        fragments:
+          type: integer
+          format: int32
+        graphEdgeCount:
+          type: integer
+          format: int64
+        graphNodeCount:
+          type: integer
+          format: int64
+        indexingTimeMs:
+          type: integer
+          format: int64
+        interfaces:
+          type: integer
+          format: int32
+        largestClass:
+          type: string
+        largestMethod:
+          type: string
+        methods:
+          type: integer
+          format: int32
+        packages:
+          type: integer
+          format: int32
+        records:
+          type: integer
+          format: int32
+        sourceLocation:
+          type: string
+        sourceType:
+          type: string
+        status:
+          type: string
+        totalChunks:
+          type: integer
+          format: int32
+    RetrievedChunkDTO:
+      type: object
+      properties:
+        chunkId:
+          type: string
+        className:
+          type: string
+        elementName:
+          type: string
+        filePath:
+          type: string
+        matchReason:
+          type: string
+        rank:
+          type: integer
+          format: int32
+        relevanceGrade:
+          type: integer
+          format: int32
+        relevant:
+          type: boolean
+        type:
+          type: string
+    StageHistory:
+      type: object
+      properties:
+        candidate:
+          type: boolean
+        delivered:
+          type: boolean
+        ranked:
+          type: boolean

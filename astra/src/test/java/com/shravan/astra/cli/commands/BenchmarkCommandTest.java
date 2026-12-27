@@ -2096,7 +2096,7 @@ class BenchmarkCommandTest {
         com.sun.net.httpserver.HttpServer server = com.sun.net.httpserver.HttpServer.create(
                 new java.net.InetSocketAddress("127.0.0.1", 0), 0);
         try {
-            server.createContext("/api/v1/benchmark/run", exchange -> {
+            server.createContext("/api/benchmark/run", exchange -> {
                 try {
                     Thread.sleep(250);
                 } catch (InterruptedException e) {
@@ -2109,7 +2109,7 @@ class BenchmarkCommandTest {
                     os.write(resp);
                 }
             });
-            server.createContext("/api/v1/benchmark/ablation/compare", exchange -> {
+            server.createContext("/api/benchmark/ablation/compare", exchange -> {
                 try {
                     Thread.sleep(250);
                 } catch (InterruptedException e) {

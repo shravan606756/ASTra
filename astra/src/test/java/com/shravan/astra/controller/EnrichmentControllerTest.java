@@ -86,7 +86,7 @@ class EnrichmentControllerTest {
     Path tempDir;
 
     @Test
-    @DisplayName("POST /api/v1/repositories/{id}/enrich handles LOCAL, GIT commit_sha check & drift, missing source, 404 unindexed, 409 lock conflict")
+    @DisplayName("POST /api/repositories/{id}/enrich handles LOCAL, GIT commit_sha check & drift, missing source, 404 unindexed, 409 lock conflict")
     void testEnrichEndpointHttpMappingsAndSourceResolution() throws Exception {
         RetrievalConfig rc = new RetrievalConfig();
         rc.setIndexDir(tempDir.resolve("sparse").toString());
@@ -127,7 +127,7 @@ class EnrichmentControllerTest {
 
         try {
             // 1. Unindexed repo -> 404 Not Found
-            mvc.perform(post("/api/v1/repositories/missing-repo/enrich"))
+            mvc.perform(post("/api/repositories/missing-repo/enrich"))
                     .andExpect(status().isNotFound())
                     .andExpect(jsonPath("$.status").value(404));
 
@@ -141,7 +141,7 @@ class EnrichmentControllerTest {
                     "repo-local-ok", localProj, EnrichmentSourceType.LOCAL, localProj.toString(), null, null,
                     luceneStore, stateStore);
 
-            mvc.perform(post("/api/v1/repositories/repo-local-ok/enrich"))
+            mvc.perform(post("/api/repositories/repo-local-ok/enrich"))
                     .andExpect(status().isOk())
                     .andExpect(jsonPath("$.repositoryId").value("repo-local-ok"))
                     .andExpect(jsonPath("$.status").value("READY"))
@@ -159,7 +159,7 @@ class EnrichmentControllerTest {
                     luceneStore, stateStore);
             org.springframework.util.FileSystemUtils.deleteRecursively(goneProj);
 
-            mvc.perform(post("/api/v1/repositories/repo-local-gone/enrich"))
+            mvc.perform(post("/api/repositories/repo-local-gone/enrich"))
                     .andExpect(status().isUnprocessableEntity())
                     .andExpect(jsonPath("$.status").value(422));
             assertEquals(EnrichmentStatus.FAILED, stateStore.getEffectiveStatus("repo-local-gone", goneGen));
@@ -182,7 +182,7 @@ class EnrichmentControllerTest {
                     "repo-git-ok", remoteGit, EnrichmentSourceType.GIT, remoteGit.toUri().toString(), branchName, sha1,
                     luceneStore, stateStore);
 
-            mvc.perform(post("/api/v1/repositories/repo-git-ok/enrich"))
+            mvc.perform(post("/api/repositories/repo-git-ok/enrich"))
                     .andExpect(status().isOk())
                     .andExpect(jsonPath("$.status").value("READY"))
                     .andExpect(jsonPath("$.sparseGenerationId").value(gitGen));
@@ -196,7 +196,7 @@ class EnrichmentControllerTest {
                 git.commit().setMessage("v2").setAuthor("t", "t@e.com").setCommitter("t", "t@e.com").call();
             }
 
-            mvc.perform(post("/api/v1/repositories/repo-git-ok/enrich"))
+            mvc.perform(post("/api/repositories/repo-git-ok/enrich"))
                     .andExpect(status().isOk())
                     .andExpect(jsonPath("$.status").value("READY"))
                     .andExpect(jsonPath("$.sparseGenerationId").value(gitGen));
@@ -204,7 +204,7 @@ class EnrichmentControllerTest {
 
             // An unavailable origin still returns 422 and preserves the published generations.
             Files.move(remoteGit, tempDir.resolve("offline-origin"));
-            mvc.perform(post("/api/v1/repositories/repo-git-ok/enrich"))
+            mvc.perform(post("/api/repositories/repo-git-ok/enrich"))
                     .andExpect(status().isUnprocessableEntity())
                     .andExpect(jsonPath("$.message", containsString("Failed to clone Git source")));
             var preservedGit = stateStore.findByRepositoryId("repo-git-ok").orElseThrow();
@@ -217,7 +217,7 @@ class EnrichmentControllerTest {
             // 6. Active lock conflict -> 409 Conflict
             concurrencyManager.acquireOrThrow("repo-local-ok");
             try {
-                mvc.perform(post("/api/v1/repositories/repo-local-ok/enrich")
+                mvc.perform(post("/api/repositories/repo-local-ok/enrich")
                                 .contentType(MediaType.APPLICATION_JSON)
                                 .content("{\"projectPath\":\"" + localProj.toString().replace("\\", "\\\\") + "\"}"))
                         .andExpect(status().isConflict())
@@ -226,8 +226,8 @@ class EnrichmentControllerTest {
                 concurrencyManager.release("repo-local-ok");
             }
 
-            // 7. POST /api/v1/index/git & /local with includeGraph=true forward flag and surface enrichment fields
-            mvc.perform(post("/api/v1/index/git")
+            // 7. POST /api/index/git & /local with includeGraph=true forward flag and surface enrichment fields
+            mvc.perform(post("/api/index/git")
                             .contentType(MediaType.APPLICATION_JSON)
                             .content("{\"gitUrl\":\"https://github.com/org/repo.git\",\"repositoryId\":\"repo-opt-git\",\"branch\":\"main\",\"includeGraph\":true}"))
                     .andExpect(status().isOk())
@@ -235,7 +235,7 @@ class EnrichmentControllerTest {
                     .andExpect(jsonPath("$.indexedChunksCount").value(25))
                     .andExpect(jsonPath("$.enrichmentStatus").value("READY"));
 
-            mvc.perform(post("/api/v1/index/local")
+            mvc.perform(post("/api/index/local")
                             .contentType(MediaType.APPLICATION_JSON)
                             .content("{\"projectPath\":\"/tmp/local-opt\",\"repositoryId\":\"repo-opt-local\",\"includeGraph\":true}"))
                     .andExpect(status().isOk())

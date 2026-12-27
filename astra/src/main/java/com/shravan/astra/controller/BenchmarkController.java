@@ -1,5 +1,11 @@
 package com.shravan.astra.controller;
 
+import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.tags.Tag;
+import io.swagger.v3.oas.annotations.responses.ApiResponse;
+import io.swagger.v3.oas.annotations.responses.ApiResponses;
+import io.swagger.v3.oas.annotations.media.Content;
+import io.swagger.v3.oas.annotations.media.Schema;
 import com.shravan.astra.dto.request.BenchmarkRequest;
 import com.shravan.astra.dto.response.BenchmarkResponse;
 import com.shravan.astra.service.RetrievalBenchmark;
@@ -25,7 +31,7 @@ import java.util.Map;
  *
  * <p>Usage:
  * <pre>
- *   POST /api/v1/benchmark/run
+ *   POST /api/benchmark/run
  *   Body: {
  *     "repositoryId": "javaparser",
  *     "suiteName": "javaparser-graph-rag",
@@ -35,8 +41,9 @@ import java.util.Map;
  *   }
  * </pre>
  */
+@Tag(name = "Evaluation", description = "Evaluate retrieval and generation.")
 @RestController
-@RequestMapping("/api/v1/benchmark")
+@RequestMapping("/api/benchmark")
 public class BenchmarkController {
 
     private final RetrievalBenchmark benchmark;
@@ -65,6 +72,16 @@ public class BenchmarkController {
         return ResponseEntity.badRequest().body(Map.of("message", String.valueOf(error.getMessage())));
     }
 
+    @Operation(summary = "Run an ablation", description = "Export results for the selected experiment arms.")
+    @ApiResponses({
+            @ApiResponse(responseCode = "200", description = "OK", useReturnTypeSchema = true),
+            @ApiResponse(responseCode = "400", description = "Invalid input",
+                    content = @Content(schema = @Schema(type = "object"))),
+            @ApiResponse(responseCode = "409", description = "Conflicting repository state",
+                    content = @Content(schema = @Schema(type = "object"))),
+            @ApiResponse(responseCode = "500", description = "Internal server error",
+                    content = @Content(schema = @Schema(type = "object")))
+    })
     @PostMapping("/ablation/run")
     public AblationExperimentService.Export runAblation(@RequestBody AblationRequest request)
             throws java.io.IOException {
@@ -76,6 +93,16 @@ public class BenchmarkController {
     public record AblationComparison(AblationExperimentService.Export export, List<ArmComparison> rows) {}
     public record ComparisonRequest(AblationRequest request, String datasetBase64) {}
 
+    @Operation(summary = "Compare ablation arms", description = "Return per-arm metrics alongside the experiment export.")
+    @ApiResponses({
+            @ApiResponse(responseCode = "200", description = "OK", useReturnTypeSchema = true),
+            @ApiResponse(responseCode = "400", description = "Invalid input",
+                    content = @Content(schema = @Schema(type = "object"))),
+            @ApiResponse(responseCode = "409", description = "Conflicting repository state",
+                    content = @Content(schema = @Schema(type = "object"))),
+            @ApiResponse(responseCode = "500", description = "Internal server error",
+                    content = @Content(schema = @Schema(type = "object")))
+    })
     @PostMapping("/ablation/compare")
     public AblationComparison compare(@RequestBody ComparisonRequest input) throws Exception {
         var request = input.request();
@@ -139,6 +166,16 @@ public class BenchmarkController {
         return sorted.isEmpty() ? null : sorted.get((int) Math.ceil(fraction * sorted.size()) - 1);
     }
 
+    @Operation(summary = "Run a benchmark", description = "Evaluate retrieval against a suite or custom questions.")
+    @ApiResponses({
+            @ApiResponse(responseCode = "200", description = "OK", useReturnTypeSchema = true),
+            @ApiResponse(responseCode = "400", description = "Invalid input",
+                    content = @Content(schema = @Schema(type = "object"))),
+            @ApiResponse(responseCode = "409", description = "Conflicting repository state",
+                    content = @Content(schema = @Schema(type = "object"))),
+            @ApiResponse(responseCode = "500", description = "Internal server error",
+                    content = @Content(schema = @Schema(type = "object")))
+    })
     @PostMapping("/run")
     public ResponseEntity<BenchmarkResponse> runBenchmark(@Valid @RequestBody BenchmarkRequest request) {
         if (request.getSuiteBase64() != null) {

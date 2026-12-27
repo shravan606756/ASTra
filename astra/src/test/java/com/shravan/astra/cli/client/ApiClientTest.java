@@ -32,7 +32,7 @@ class ApiClientTest {
             String body = bodies[i];
             HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
             try {
-                server.createContext("/api/v1/repositories", exchange -> {
+                server.createContext("/api/repositories", exchange -> {
                     byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
                     exchange.getResponseHeaders().set("Content-Type", "application/json");
                     exchange.sendResponseHeaders(code, bytes.length);
@@ -72,7 +72,7 @@ class ApiClientTest {
 
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         try {
-            server.createContext("/api/v1/repositories", exchange -> {
+            server.createContext("/api/repositories", exchange -> {
                 seenUri.set(exchange.getRequestURI().getRawPath());
                 seenBody.set(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
                 byte[] resp = ("{\"repositoryId\":\"my repo\",\"status\":\"READY\","
@@ -93,7 +93,7 @@ class ApiClientTest {
             assertEquals(Duration.ofMinutes(15), client.getEnrichTimeout());
 
             EnrichResponse response = client.enrichRepository("my repo", new EnrichRequest("/tmp/src"));
-            assertEquals("/api/v1/repositories/my%20repo/enrich", seenUri.get());
+            assertEquals("/api/repositories/my%20repo/enrich", seenUri.get());
             assertTrue(seenBody.get().contains("/tmp/src"));
             assertNotNull(response);
             assertEquals("READY", response.getStatus());

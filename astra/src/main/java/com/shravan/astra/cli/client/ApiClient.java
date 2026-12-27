@@ -99,7 +99,7 @@ public class ApiClient {
     public boolean health() {
         try {
             HttpRequest request = HttpRequest.newBuilder()
-                    .uri(URI.create(baseUrl + "/api/v1/health"))
+                    .uri(URI.create(baseUrl + "/api/health"))
                     .timeout(requestTimeout)
                     .GET()
                     .build();
@@ -130,7 +130,7 @@ public class ApiClient {
      * a JSON array containing only strings.
      */
     public java.util.List<String> listRepositories() {
-        java.util.List<?> raw = get("/api/v1/repositories", java.util.List.class);
+        java.util.List<?> raw = get("/api/repositories", java.util.List.class);
         if (raw == null) {
             return null;
         }
@@ -152,7 +152,7 @@ public class ApiClient {
             return false;
         }
         String encoded = encodePathSegment(repositoryId);
-        Boolean usable = get("/api/v1/repositories/" + encoded + "/usable", Boolean.class);
+        Boolean usable = get("/api/repositories/" + encoded + "/usable", Boolean.class);
         if (usable == null) {
             throw new ApiException("Backend returned an invalid usability response.");
         }
@@ -165,7 +165,7 @@ public class ApiClient {
      * @return true if removed, false if not found.
      */
     public boolean removeRepository(String repositoryId) {
-        return delete("/api/v1/repositories/" + encodePathSegment(repositoryId));
+        return delete("/api/repositories/" + encodePathSegment(repositoryId));
     }
 
     /**
@@ -173,7 +173,7 @@ public class ApiClient {
      */
     @SuppressWarnings("unchecked")
     public com.shravan.astra.dto.response.RepositoryStatsDTO getRepositoryStats(String repositoryId) {
-        return get("/api/v1/repositories/" + encodePathSegment(repositoryId) + "/stats",
+        return get("/api/repositories/" + encodePathSegment(repositoryId) + "/stats",
                 com.shravan.astra.dto.response.RepositoryStatsDTO.class);
     }
 
@@ -185,7 +185,7 @@ public class ApiClient {
             throw new ApiException("Repository ID must not be blank.");
         }
         EnrichRequest payload = (request != null) ? request : new EnrichRequest();
-        return post("/api/v1/repositories/" + encodePathSegment(repositoryId) + "/enrich",
+        return post("/api/repositories/" + encodePathSegment(repositoryId) + "/enrich",
                 payload, EnrichResponse.class, enrichTimeout);
     }
 
@@ -201,7 +201,7 @@ public class ApiClient {
      */
     public com.shravan.astra.dto.response.IndexResponse index(
             com.shravan.astra.dto.request.IndexRequest request) {
-        return post("/api/v1/index", request, com.shravan.astra.dto.response.IndexResponse.class,
+        return post("/api/index", request, com.shravan.astra.dto.response.IndexResponse.class,
                 indexTimeout);
     }
 
@@ -210,7 +210,7 @@ public class ApiClient {
      */
     public com.shravan.astra.dto.response.ChatResponse ask(
             com.shravan.astra.dto.request.ChatRequest request) {
-        return post("/api/v1/chat", request, com.shravan.astra.dto.response.ChatResponse.class);
+        return post("/api/chat", request, com.shravan.astra.dto.response.ChatResponse.class);
     }
 
     /**
@@ -224,7 +224,7 @@ public class ApiClient {
         Duration timeout = (request != null && request.isEvaluateGeneration())
                 ? generationBenchmarkTimeout
                 : benchmarkTimeout;
-        return post("/api/v1/benchmark/run", request,
+        return post("/api/benchmark/run", request,
                 com.shravan.astra.dto.response.BenchmarkResponse.class, timeout);
     }
 
@@ -262,7 +262,7 @@ public class ApiClient {
                 }
             }
         }
-        return post("/api/v1/benchmark/ablation/compare", new ComparisonRequest(request, upload),
+        return post("/api/benchmark/ablation/compare", new ComparisonRequest(request, upload),
                 AblationComparison.class, ablationTimeout);
     }
 

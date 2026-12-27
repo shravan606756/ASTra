@@ -347,7 +347,7 @@ class UnenrichedGuardrailRegressionTest {
 
             // Controller maps IllegalStateException to HTTP 400 Bad Request
             MockMvc mvc = MockMvcBuilders.standaloneSetup(new BenchmarkController(benchmark)).build();
-            mvc.perform(post("/api/v1/benchmark/run")
+            mvc.perform(post("/api/benchmark/run")
                             .contentType(MediaType.APPLICATION_JSON)
                             .content("""
                                     {

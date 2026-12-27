@@ -8,7 +8,7 @@ import com.shravan.astra.model.benchmark.BenchmarkSuite;
 import com.shravan.astra.model.benchmark.OfficialBenchmarkRegistry.MatchedLocalIndex;
 import com.shravan.astra.model.benchmark.OfficialBenchmarkRegistry.OfficialBenchmarkSuite;
 import com.shravan.astra.model.benchmark.OfficialBenchmarkRegistry;
-import com.shravan.astra.service.BenchmarkDatasetProvider;
+import com.shravan.astra.service.evaluation.BenchmarkDatasetProvider;
 import com.shravan.astra.dto.response.AblationReport.*;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.beans.factory.annotation.Value;

@@ -4,7 +4,7 @@ import com.shravan.astra.model.enrichment.EnrichmentStatus;
 import com.shravan.astra.model.enrichment.RepositoryEnrichmentState;
 import com.shravan.astra.model.enrichment.Stage1Provenance;
 import com.shravan.astra.repository.RepositoryEnrichmentStateStore;
-import com.shravan.astra.service.RepositoryConcurrencyManager;
+import com.shravan.astra.service.indexing.RepositoryConcurrencyManager;
 import com.shravan.astra.sparse.store.LuceneGenerationStore;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;

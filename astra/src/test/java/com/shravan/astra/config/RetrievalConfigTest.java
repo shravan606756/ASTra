@@ -260,13 +260,13 @@ class RetrievalConfigTest {
     @Test
     @DisplayName("Resolves OFF / SELECTIVE / ON graph activation with strict explicit vs implicit zero precedence")
     void testResolveGraphActivationPrecedence() {
-        var callerMethodPlan = com.shravan.astra.service.StructuralQueryPlanner.plan(
+        var callerMethodPlan = com.shravan.astra.service.retrieval.StructuralQueryPlanner.plan(
                 "Who calls Foo.bar()?", com.shravan.astra.model.QueryIntent.METHOD);
-        var localizationClassPlan = com.shravan.astra.service.StructuralQueryPlanner.plan(
+        var localizationClassPlan = com.shravan.astra.service.retrieval.StructuralQueryPlanner.plan(
                 "Where is Foo located?", com.shravan.astra.model.QueryIntent.CLASS);
-        var callerSearchPlan = com.shravan.astra.service.StructuralQueryPlanner.plan(
+        var callerSearchPlan = com.shravan.astra.service.retrieval.StructuralQueryPlanner.plan(
                 "find references to Foo", com.shravan.astra.model.QueryIntent.SEARCH);
-        var workflowPlan = com.shravan.astra.service.StructuralQueryPlanner.plan(
+        var workflowPlan = com.shravan.astra.service.retrieval.StructuralQueryPlanner.plan(
                 "Trace workflow of Foo", com.shravan.astra.model.QueryIntent.WORKFLOW);
 
         // 1. Implicit zero (CLASS/METHOD default 0.0) + confident relationship -> SELECTIVE
@@ -316,7 +316,7 @@ class RetrievalConfigTest {
         RetrievalConfig defaults = new RetrievalConfig();
         for (com.shravan.astra.model.QueryIntent qIntent :
                 com.shravan.astra.model.QueryIntent.values()) {
-            var callersPlan = com.shravan.astra.service.StructuralQueryPlanner.plan(
+            var callersPlan = com.shravan.astra.service.retrieval.StructuralQueryPlanner.plan(
                     "Who calls Foo.bar()?", qIntent);
             var decision = defaults.resolveGraphActivation(callersPlan, RetrievalStrategy.HYBRID);
             switch (qIntent) {
@@ -346,7 +346,7 @@ class RetrievalConfigTest {
         defaults.setUnknownGraphWeight(0.0);
         for (com.shravan.astra.model.QueryIntent qIntent :
                 com.shravan.astra.model.QueryIntent.values()) {
-            var callersPlan = com.shravan.astra.service.StructuralQueryPlanner.plan(
+            var callersPlan = com.shravan.astra.service.retrieval.StructuralQueryPlanner.plan(
                     "Who calls Foo.bar()?", qIntent);
             assertEquals(RetrievalConfig.GraphActivation.OFF,
                     defaults.resolveGraphActivation(callersPlan, RetrievalStrategy.HYBRID).activation(),

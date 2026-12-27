@@ -5,7 +5,7 @@ import com.shravan.astra.dto.response.BenchmarkResponse;
 import com.shravan.astra.dto.response.BenchmarkSummaryDTO;
 import com.shravan.astra.dto.response.QueryBenchmarkResultDTO;
 import com.shravan.astra.exception.BenchmarkConflictException;
-import com.shravan.astra.service.RetrievalBenchmark;
+import com.shravan.astra.service.evaluation.RetrievalBenchmark;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;

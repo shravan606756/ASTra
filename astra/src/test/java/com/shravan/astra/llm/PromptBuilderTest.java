@@ -2,8 +2,8 @@ package com.shravan.astra.llm;
 
 import com.shravan.astra.dto.request.ChatMode;
 import com.shravan.astra.model.QueryIntent;
-import com.shravan.astra.service.ArchitectureAnalyzer;
-import com.shravan.astra.service.ArchitectureContextBuilder;
+import com.shravan.astra.service.architecture.ArchitectureAnalyzer;
+import com.shravan.astra.service.architecture.ArchitectureContextBuilder;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -256,8 +256,8 @@ class PromptBuilderTest {
         assertFalse(standardResult.promptText().contains("(Lines 1-1)"));
 
         Map<String, Object> graphPkgMeta = new HashMap<>(pkgMeta);
-        graphPkgMeta.put(com.shravan.astra.service.RetrievalConstants.METADATA_RETRIEVAL_ROUTES,
-                List.of(com.shravan.astra.service.RetrievalConstants.ROUTE_GRAPH));
+        graphPkgMeta.put(com.shravan.astra.service.retrieval.RetrievalConstants.METADATA_RETRIEVAL_ROUTES,
+                List.of(com.shravan.astra.service.retrieval.RetrievalConstants.ROUTE_GRAPH));
         Document graphPkgDoc = new Document("Package: com.example.backup", graphPkgMeta);
 
         PromptContextResult graphResult = promptBuilder.buildPromptContext(

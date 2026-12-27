@@ -1,6 +1,6 @@
 package com.shravan.astra.repository;
 
-import com.shravan.astra.service.EmbeddingQueue;
+import com.shravan.astra.service.embedding.EmbeddingQueue;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;

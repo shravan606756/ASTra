@@ -18,7 +18,7 @@ public class ActualFileParseTest {
         System.out.println("=== ACTUAL FILE PARSE TEST ===");
 
         Path metadataExtractorPath = Path.of("src/main/java/com/shravan/astra/parser/MetadataExtractor.java");
-        Path symbolExtractorPath = Path.of("src/main/java/com/shravan/astra/service/SymbolExtractor.java");
+        Path symbolExtractorPath = Path.of("src/main/java/com/shravan/astra/service/retrieval/SymbolExtractor.java");
 
         assertTrue(new File(metadataExtractorPath.toUri()).exists());
         assertTrue(new File(symbolExtractorPath.toUri()).exists());

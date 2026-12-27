@@ -7,7 +7,7 @@ import ai.onnxruntime.OnnxValue;
 import ai.onnxruntime.OrtEnvironment;
 import ai.onnxruntime.OrtSession;
 import com.shravan.astra.model.QueryIntent;
-import com.shravan.astra.service.RetrievalReranker;
+import com.shravan.astra.service.retrieval.RetrievalReranker;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.ai.document.Document;

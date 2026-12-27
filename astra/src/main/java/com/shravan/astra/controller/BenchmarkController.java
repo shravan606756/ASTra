@@ -9,7 +9,7 @@ import io.swagger.v3.oas.annotations.media.Schema;
 import com.shravan.astra.dto.request.AblationRequest;
 import com.shravan.astra.dto.request.BenchmarkRequest;
 import com.shravan.astra.dto.response.BenchmarkResponse;
-import com.shravan.astra.service.RetrievalBenchmark;
+import com.shravan.astra.service.evaluation.RetrievalBenchmark;
 import com.shravan.astra.service.evaluation.ablation.AblationExperimentService;
 import jakarta.validation.Valid;
 import org.springframework.http.ResponseEntity;
@@ -17,7 +17,7 @@ import org.springframework.web.bind.annotation.*;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.shravan.astra.service.BenchmarkDatasetProvider;
+import com.shravan.astra.service.evaluation.BenchmarkDatasetProvider;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;

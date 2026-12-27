@@ -354,14 +354,14 @@ class CodeGraphTraversalTest {
                 org.springframework.ai.document.Document.builder().id("c1").text("class Node dup").metadata(Map.of("type", "CLASS")).build()
         );
         assertEquals(List.of("c1", "m1"),
-                com.shravan.astra.service.RetrievalStrategySelector.extractSeedIds(mixedDocs));
+                com.shravan.astra.service.retrieval.RetrievalStrategySelector.extractSeedIds(mixedDocs));
 
         // Falls back to FIELD IDs only when zero non-FIELD documents exist
         List<org.springframework.ai.document.Document> fieldOnlyDocs = List.of(
                 org.springframework.ai.document.Document.builder().id("f1").text("int x;").metadata(Map.of("type", "FIELD")).build()
         );
         assertEquals(List.of("f1"),
-                com.shravan.astra.service.RetrievalStrategySelector.extractSeedIds(fieldOnlyDocs));
+                com.shravan.astra.service.retrieval.RetrievalStrategySelector.extractSeedIds(fieldOnlyDocs));
     }
 
     @Test

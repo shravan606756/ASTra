@@ -1,5 +1,14 @@
 package com.shravan.astra.service;
 
+import com.shravan.astra.service.architecture.ArchitectureContextBuilder;
+import com.shravan.astra.service.evaluation.BenchmarkDatasetProvider;
+import com.shravan.astra.service.evaluation.RetrievalBenchmark;
+import com.shravan.astra.service.evaluation.RetrievalEvaluator;
+import com.shravan.astra.service.retrieval.QueryIntentClassifier;
+import com.shravan.astra.service.retrieval.RetrievalReranker;
+import com.shravan.astra.service.retrieval.RetrievalStrategySelector;
+import com.shravan.astra.service.retrieval.SymbolExtractor;
+
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.shravan.astra.config.IntentRetrievalConfig;
 import com.shravan.astra.config.RetrievalConfig;
@@ -12,10 +21,10 @@ import com.shravan.astra.model.benchmark.BenchmarkQueryDefinition;
 import com.shravan.astra.model.benchmark.BenchmarkSuite;
 import com.shravan.astra.model.benchmark.RelevantChunkDefinition;
 import com.shravan.astra.service.impl.RetrievalServiceImpl;
+import com.shravan.astra.sparse.fusion.ReciprocalRankFusion;
 import com.shravan.astra.sparse.mapper.LuceneDocumentMapper;
 import com.shravan.astra.sparse.query.LuceneQueryBuilder;
 import com.shravan.astra.sparse.store.LuceneGenerationStore;
-import com.shravan.astra.sparse.fusion.ReciprocalRankFusion;
 import com.shravan.astra.util.DocumentIdGenerator;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;

@@ -10,10 +10,10 @@ import com.shravan.astra.model.EmbeddedRecord;
 import com.shravan.astra.parser.EmbeddingBudgetValidator;
 import com.shravan.astra.parser.JavaProjectParser;
 import com.shravan.astra.parser.PackageSummaryGenerator;
-import com.shravan.astra.service.BatchEmbeddingHelper;
-import com.shravan.astra.service.EmbeddingBatchContext;
-import com.shravan.astra.service.EmbeddingQueue;
 import com.shravan.astra.service.RepositoryManagementService;
+import com.shravan.astra.service.embedding.BatchEmbeddingHelper;
+import com.shravan.astra.service.embedding.EmbeddingBatchContext;
+import com.shravan.astra.service.embedding.EmbeddingQueue;
 import com.shravan.astra.sparse.mapper.LuceneDocumentMapper;
 import com.shravan.astra.sparse.query.LuceneQueryBuilder;
 import com.shravan.astra.sparse.store.LuceneGenerationStore;
@@ -853,7 +853,7 @@ class StreamingIndexingServiceSparseTest {
             var hydrator = new com.shravan.astra.repository.Stage1ChunkHydrator(
                     store, null, new EmbeddingQueueConfig(), mapper, new RetrievalConfig());
             var enrichmentService = new com.shravan.astra.service.enrichment.StructuralEnrichmentService(
-                    new com.shravan.astra.service.RepositoryConcurrencyManager(),
+                    new com.shravan.astra.service.indexing.RepositoryConcurrencyManager(),
                     mockStateStore,
                     store,
                     hydrator,
@@ -946,7 +946,7 @@ class StreamingIndexingServiceSparseTest {
             var hydrator = new com.shravan.astra.repository.Stage1ChunkHydrator(
                     spyStore, null, new EmbeddingQueueConfig(), mapper, new RetrievalConfig());
             var enrichmentService = new com.shravan.astra.service.enrichment.StructuralEnrichmentService(
-                    new com.shravan.astra.service.RepositoryConcurrencyManager(),
+                    new com.shravan.astra.service.indexing.RepositoryConcurrencyManager(),
                     mockStateStore,
                     spyStore,
                     hydrator,

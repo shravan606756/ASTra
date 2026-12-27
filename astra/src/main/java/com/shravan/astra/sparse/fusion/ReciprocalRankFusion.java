@@ -1,10 +1,9 @@
 package com.shravan.astra.sparse.fusion;
 
-import com.shravan.astra.service.evaluation.ablation.EvaluationScope;
-
 import com.shravan.astra.config.RetrievalConfig;
 import com.shravan.astra.model.QueryIntent;
-import com.shravan.astra.service.RetrievalConstants;
+import com.shravan.astra.service.evaluation.ablation.EvaluationScope;
+import com.shravan.astra.service.retrieval.RetrievalConstants;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.ai.document.Document;
@@ -275,15 +274,15 @@ public class ReciprocalRankFusion {
                 }
             }
             if (cand.denseDocument != null && cand.denseDocument != canonical) {
-                com.shravan.astra.service.GraphEvidenceMerger.mergeEvidence(
+                com.shravan.astra.service.retrieval.GraphEvidenceMerger.mergeEvidence(
                         metadata, cand.denseDocument.getMetadata());
             }
             if (cand.sparseDocument != null && cand.sparseDocument != canonical) {
-                com.shravan.astra.service.GraphEvidenceMerger.mergeEvidence(
+                com.shravan.astra.service.retrieval.GraphEvidenceMerger.mergeEvidence(
                         metadata, cand.sparseDocument.getMetadata());
             }
             if (cand.graphDocument != null) {
-                com.shravan.astra.service.GraphEvidenceMerger.mergeEvidence(
+                com.shravan.astra.service.retrieval.GraphEvidenceMerger.mergeEvidence(
                         metadata, cand.graphDocument.getMetadata());
                 Double gs = extractCandidateGraphScore(cand.graphDocument);
                 if (gs != null) {
@@ -458,8 +457,8 @@ public class ReciprocalRankFusion {
             }
 
             if (cand.sparseDocument != null && cand.sparseDocument != canonical
-                    && com.shravan.astra.service.GraphEvidenceMerger.sameLogicalEntity(canonical, cand.sparseDocument)) {
-                com.shravan.astra.service.GraphEvidenceMerger.mergeEvidence(metadata, cand.sparseDocument.getMetadata());
+                    && com.shravan.astra.service.retrieval.GraphEvidenceMerger.sameLogicalEntity(canonical, cand.sparseDocument)) {
+                com.shravan.astra.service.retrieval.GraphEvidenceMerger.mergeEvidence(metadata, cand.sparseDocument.getMetadata());
             }
             Set<String> routes = new LinkedHashSet<>();
             Object existingRoutes = metadata.get(RetrievalConstants.METADATA_RETRIEVAL_ROUTES);
@@ -585,7 +584,7 @@ public class ReciprocalRankFusion {
             FusionCandidate existing = candidates.get(candidateKey);
             boolean compatible = java.util.stream.Stream.of(existing.denseDocument, existing.sparseDocument, existing.graphDocument)
                     .filter(Objects::nonNull)
-                    .allMatch(member -> com.shravan.astra.service.GraphEvidenceMerger.sameLogicalEntity(member, doc));
+                    .allMatch(member -> com.shravan.astra.service.retrieval.GraphEvidenceMerger.sameLogicalEntity(member, doc));
             if (compatible) return existing;
             candidateKey = key + "|" + (++suffix);
         }
@@ -596,7 +595,7 @@ public class ReciprocalRankFusion {
 
     private static Document mergeAliasEvidence(Document first, Document second) {
         Map<String, Object> meta = new LinkedHashMap<>(first.getMetadata());
-        com.shravan.astra.service.GraphEvidenceMerger.mergeEvidence(meta, second.getMetadata());
+        com.shravan.astra.service.retrieval.GraphEvidenceMerger.mergeEvidence(meta, second.getMetadata());
         for (String field : List.of("repositoryId", "generationId", "chunkId", "filePath", "startLine",
                 "endLine", "type", "identityKey", "signature", "className", "elementName", "fragmentIndex")) {
             if (Objects.toString(meta.get(field), "").isBlank() && second.getMetadata().containsKey(field)) {
@@ -608,7 +607,7 @@ public class ReciprocalRankFusion {
 
     private String getDocumentKey(Document doc) {
         if (doc.getId() != null && !doc.getId().isBlank()) {
-            return com.shravan.astra.service.GraphEvidenceMerger.fusionIdentity(doc);
+            return com.shravan.astra.service.retrieval.GraphEvidenceMerger.fusionIdentity(doc);
         }
         Map<String, Object> meta = doc.getMetadata();
         if (meta != null) {

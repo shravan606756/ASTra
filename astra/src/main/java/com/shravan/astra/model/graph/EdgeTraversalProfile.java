@@ -219,7 +219,7 @@ public enum EdgeTraversalProfile {
     public static EdgeTraversalProfile resolve(String query,
                                                QueryIntent intent,
                                                boolean seedsInterfaceOrAbstractType) {
-        return resolve(com.shravan.astra.service.StructuralQueryPlanner.plan(query, intent),
+        return resolve(com.shravan.astra.service.retrieval.StructuralQueryPlanner.plan(query, intent),
                 seedsInterfaceOrAbstractType);
     }
 

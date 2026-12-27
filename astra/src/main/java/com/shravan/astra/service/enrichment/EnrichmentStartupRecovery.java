@@ -2,8 +2,8 @@ package com.shravan.astra.service.enrichment;
 
 import com.shravan.astra.repository.CodeGraphStore;
 import com.shravan.astra.repository.RepositoryEnrichmentStateStore;
-import com.shravan.astra.service.RepositoryConcurrencyManager;
 import com.shravan.astra.service.RepositoryManagementService;
+import com.shravan.astra.service.indexing.RepositoryConcurrencyManager;
 import com.shravan.astra.sparse.store.CallSiteIndexStore;
 import com.shravan.astra.sparse.store.LuceneGenerationStore;
 import org.slf4j.Logger;

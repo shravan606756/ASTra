@@ -70,7 +70,7 @@ Backed by a vector-native persistence layer (PostgreSQL + pgvector).
 | Embeddings | Ollama with `nomic-embed-text` (local) |
 | LLM Completion | Groq API (via OpenAI-compatible endpoint, `openai/gpt-oss-120b`) |
 | Git Integration | JGit (Eclipse) |
-| CLI | Windows Terminal native (`astra.bat`) |
+| CLI | Windows Terminal native (`bin/astra.bat`) |
 
 ### Relationship Between Core Mechanisms
 
@@ -1780,7 +1780,7 @@ Following initial branch integration, five coordinated upgrades hardened AST ext
 
 ### 26.5 Two-Stage Verification & Regression Suites
 
-- Covered across migrated integration suites ([RepositoryEnrichmentStateStoreTest.java](astra/src/test/java/com/shravan/astra/enrichment/RepositoryEnrichmentStateStoreTest.java), [StreamingIndexingServiceSparseTest.java](astra/src/test/java/com/shravan/astra/service/streaming/StreamingIndexingServiceSparseTest.java), [CallsFeatureIntegrationTest.java](astra/src/test/java/com/shravan/astra/service/calls/CallsFeatureIntegrationTest.java), [CodeGraphPgVectorIntegrationTest.java](astra/src/test/java/com/shravan/astra/graph/CodeGraphPgVectorIntegrationTest.java)) and dedicated Step 1–4 regression/integration suites (`EnrichmentControllerTest`, `Stage1ChunkHydratorTest`, `TypeSolverSupportStreamingTest`, `CodeGraphStreamingScaleAndParityTest`, `EnrichmentGenerationFenceTest`, `Stage1IsolationRegressionTest`, `Stage2ParityRegressionTest`, `UnenrichedGuardrailRegressionTest`, `TwoStageLifecycleIntegrationTest`), achieving `888 run, 0 failures, 0 errors, 15 pre-existing env/PG16-gated skipped` offline (`-Dtest=!CloneInstrumentTest`).
+- Covered across migrated integration suites ([RepositoryEnrichmentStateStoreTest.java](../astra/src/test/java/com/shravan/astra/enrichment/RepositoryEnrichmentStateStoreTest.java), [StreamingIndexingServiceSparseTest.java](../astra/src/test/java/com/shravan/astra/service/streaming/StreamingIndexingServiceSparseTest.java), [CallsFeatureIntegrationTest.java](../astra/src/test/java/com/shravan/astra/service/calls/CallsFeatureIntegrationTest.java), [CodeGraphPgVectorIntegrationTest.java](../astra/src/test/java/com/shravan/astra/graph/CodeGraphPgVectorIntegrationTest.java)) and dedicated Step 1–4 regression/integration suites (`EnrichmentControllerTest`, `Stage1ChunkHydratorTest`, `TypeSolverSupportStreamingTest`, `CodeGraphStreamingScaleAndParityTest`, `EnrichmentGenerationFenceTest`, `Stage1IsolationRegressionTest`, `Stage2ParityRegressionTest`, `UnenrichedGuardrailRegressionTest`, `TwoStageLifecycleIntegrationTest`), achieving `888 run, 0 failures, 0 errors, 15 pre-existing env/PG16-gated skipped` offline (`-Dtest=!CloneInstrumentTest`).
 
 ---
 
@@ -1885,12 +1885,12 @@ Following initial branch integration, five coordinated upgrades hardened AST ext
 
 ### 32.1 Duration-Balanced Surefire Sharding & Exact Class Matching (`SurefireTestShardGenerator`, `pom.xml`, `.github/workflows/ci.yml`)
 
-- **Duration-Balanced Shard Generator (`SurefireTestShardGenerator`)**: Discovers compiled top-level test classes under `target/test-classes`, pairs each with historical execution timings from [test-durations.csv](astra/src/test/resources/test-durations.csv) (`DEFAULT_DURATION_MILLIS = 1000` fallback), balances longest-first across `shardCount` buckets, and writes `shard-<N>.includes`.
+- **Duration-Balanced Shard Generator (`SurefireTestShardGenerator`)**: Discovers compiled top-level test classes under `target/test-classes`, pairs each with historical execution timings from [test-durations.csv](../astra/src/test/resources/test-durations.csv) (`DEFAULT_DURATION_MILLIS = 1000` fallback), balances longest-first across `shardCount` buckets, and writes `shard-<N>.includes`.
   - Emits `%regex[^<escaped-package>[/\\]<Class>\.(?:class|java)$]` patterns anchored at start/end across Linux `/` and Windows `\` separators so package-prefix variants never match inadvertently.
   - Writes `EMPTY_SHARD_INCLUDE_PATTERN` (`%regex[^__EMPTY_SHARD_NO_MATCH__$]`) when a shard receives zero tests so Surefire never falls back to running the full suite.
 - **Maven Profiles & Multi-OS CI Workflow (`pom.xml`, `.github/workflows/ci.yml`)**:
   - `pom.xml` adds `test-shard-generation` (`exec-maven-plugin` `3.5.0`) and `sharded-surefire-tests` (`<includesFile>${surefire.includesFile}</includesFile>`).
-  - `.github/workflows/ci.yml` derives both `SHARD_COUNT` and the `shards` JSON matrix array from a single `plan` job, generates includes once in `clean test-compile`, executes `"$MVN" -B verify` without a redundant second `clean`, runs guarded `python-eval-tests` across `[ubuntu-latest, windows-latest]` (`hashFiles('scripts/benchmark_eval/**/test_*.py') != ''` with `actions/setup-python@v7` `3.13`), and gates `aggregate` (`CI Status`) on both `test` and `python-eval-tests`.
+  - `.github/workflows/ci.yml` derives both `SHARD_COUNT` and the `shards` JSON matrix array from a single `plan` job, generates includes once in `clean test-compile`, executes `"$MVN" -B verify` without a redundant second `clean`, runs guarded `python-eval-tests` across `[ubuntu-latest, windows-latest]` (`hashFiles('eval/**/test_*.py') != ''` with `actions/setup-python@v7` `3.13`), and gates `aggregate` (`CI Status`) on both `test` and `python-eval-tests`.
 
 ### 32.2 Synchronized Call-Site `CURRENT` Inspection & Lease Acquisition (`CallSiteIndexStore`, `CallSiteIndexStoreTest`)
 
@@ -1913,15 +1913,15 @@ Following initial branch integration, five coordinated upgrades hardened AST ext
   - `javaparser-graph-rag.json` (`204` judgments, pinned revision `6b7c17ec4b97509f36a88e651f6c95272164227c`)
   - `resilience4j-graph-rag.json` (`209` judgments, pinned revision `2671d78c7b9852f9947199a932b26e050c0c6d65`)
   - `ghidra-graph-rag.json` (`213` judgments, pinned revision `5cf2bde4c2de5dcbd386e259a25d49e812e56846`)
-  - Documented with SHA-256 digests and tracked Java exclusions in [dataset-spec-v1.md](docs/benchmarks/graph-rag-validation/dataset-spec-v1.md) and [ghidra-inventory-exclusions.txt](docs/benchmarks/graph-rag-validation/ghidra-inventory-exclusions.txt).
+  - Documented with SHA-256 digests and tracked Java exclusions in [dataset-spec-v1.md](benchmarks/graph-rag-validation/dataset-spec-v1.md) and [ghidra-inventory-exclusions.txt](benchmarks/graph-rag-validation/ghidra-inventory-exclusions.txt).
 - **Large-Graph Traversal & Stats Caching**:
   - `CodeGraphStore` rewrites paginated `edge_page` and `degrees` SQL queries to split `source_node_id = ANY(?)` and `target_node_id = ANY(?)` into index-backed `UNION ALL` branches (`idx_code_graph_edges_source`, `idx_code_graph_edges_target`) deduplicated with `SELECT DISTINCT ON (edge_id)`, eliminating slow `OR` primary-key scans on 1.5M-edge Ghidra graphs.
   - `ArchitectureContextBuilder` adds a synchronized bounded 64-entry LRU chunk-type statistics cache keyed by `(repositoryId, activeSparseGenerationId)` with a 30s unpinned TTL fallback, bypasses cache reads/writes whenever `repository_dense_promotion_pending` has an active marker for the repository/generation, and invalidates entries via `invalidateChunkTypeStatsCache(...)` after staged vector promotion in `RepositoryManagementServiceImpl` and `StreamingIndexingService`.
 
-### 33.3 Terminal-First CLI & Statistical Evaluation Scripts (`BenchmarkCommand`, `BenchmarkController`, `ApiClient`, `scripts/benchmark_eval/*.py`)
+### 33.3 Terminal-First CLI & Statistical Evaluation Scripts (`BenchmarkCommand`, `BenchmarkController`, `ApiClient`, `eval/*.py`)
 
 - **CLI & Client Integration**: `BenchmarkCommand` adds `benchmark ablation` plus terminal-first local subcommands (`benchmark verify [--multi-repo]`, `benchmark analyze`, `benchmark power`) executing Python scripts with `python3 -B` without mutating the working tree unless `--output` is passed, while `ApiClient` separates configurable `ablationTimeout` (default `30` minutes) from standard `benchmarkTimeout`.
-- **Offline Python Evaluation Toolkit (`scripts/benchmark_eval/`)**:
+- **Offline Python Evaluation Toolkit (`eval/`)**:
   - `verify_manifests.py`: Validates SHA-256 report integrity, balanced execution ordering, reconstructed per-cutoff/summary metrics, provenance equality, and retains measured `queryLatencyMs` on `FAILED` query rows while zeroing quality scores.
   - `analyze_ablation.py`: Implements pooled pairing (enforcing cross-repo parity on `scoringMode`, `fixedTraversal`, and `productionDepth`), paired sign-flip permutation tests, Holm-Bonferroni adjustment across full prespecified families (preserving family size when displaying subsets in terminal or Markdown output and excluding cost metrics from default non-inferiority testing in both modes), 95% paired percentile bootstrap CIs, incremental cost ratios, and leave-one-query-out sensitivity.
   - `power_analysis.py` & `tests/test_analysis.py`: Provides Student-t paired sample-size estimation and offline Python unit tests (`__pycache__/`, `*.pyc`, and generated `pilot/`/`power-analysis.*` outputs excluded in `.gitignore`).

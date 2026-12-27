@@ -48,80 +48,13 @@ curl -X POST http://localhost:8080/api/index \
 
 ## Getting Started
 
-### Prerequisites
-- **Java 21+** SDK
-- **Docker & Docker Compose** (for PostgreSQL + `pgvector`)
-- **Ollama** installed locally (for local text embeddings)
-- **Groq API Key** (or OpenAI key for LLM chat completion)
+For prerequisites, PostgreSQL (`pgvector`), Ollama embeddings, API key configuration, running the backend, and launching or installing the CLI, follow the <a href="docs/local-setup.md">Local Setup Guide</a>.
 
-### 1. Start the Database
-From the `astra` directory, start PostgreSQL with `pgvector`:
-
-```bash
-cd astra
-docker compose -f docker-compose.yaml up -d
-```
-*Maps to port `5432` and configures database `jcode_db` with default credentials.*
-
-### 2. Set Up Local Embeddings
-Pull the embedding model using Ollama:
-
-```bash
-ollama pull nomic-embed-text
-```
-
-### 3. Configure API Keys
-Copy `astra/src/main/resources/application-example.properties` to `astra/src/main/resources/application.properties` and set your LLM API key (or export `SPRING_AI_OPENAI_API_KEY` as an environment variable):
-
-```properties
-spring.ai.openai.api-key=your_groq_api_key_here
-```
-
-### 4. Build and Run
-From the `astra` directory, build the project and start the backend server:
-
-**Linux:**
-```bash
-./mvnw clean install
-./mvnw spring-boot:run
-```
-
-**Windows:**
-```cmd
-.\mvnw.cmd clean install
-.\mvnw.cmd spring-boot:run
-```
-
-### 5. Launch or Install the CLI Companion
-In a new terminal window, start the ASTra interactive shell directly:
-
-**Linux** (from the repository root or `astra/`):
-```bash
-./astra.sh
-```
-
-**Windows** (from the repository root or `astra/`):
-```cmd
-.\astra.bat
-```
-
-#### Optional: Install Global `astra` Command
-To run `astra` from any directory, run the platform installer inside `astra/`:
-
-**Linux:**
-```bash
-cd astra
-./install.sh
-```
-*Symlinks `astra.sh` to `/usr/local/bin/astra` (or falls back to `~/.local/bin/astra`). Run `./uninstall.sh` to remove it.*
-
-**Windows:**
-```cmd
-cd astra
-install.bat
-```
-*Adds `astra` to your User `PATH` (restart your terminal afterward). Run `uninstall.bat` to remove it.*
-
+### Documentation & Evaluation
+- Local setup guide: [docs/local-setup.md](docs/local-setup.md)
+- Implementation details: [docs/implementation.md](docs/implementation.md)
+- OpenAPI specification: [docs/openapi.yaml](docs/openapi.yaml)
+- Offline Python evaluation scripts and tests: `eval/`
 
 ### OpenAPI
 

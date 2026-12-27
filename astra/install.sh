@@ -42,8 +42,8 @@ if [ ! -f "$SCRIPT_DIR/astra.sh" ]; then
 fi
 
 chmod +x "$SCRIPT_DIR/mvnw" "$SCRIPT_DIR/astra.sh"
-if [ -f "$SCRIPT_DIR/../astra.sh" ]; then
-    chmod +x "$SCRIPT_DIR/../astra.sh"
+if [ -f "$SCRIPT_DIR/../bin/astra.sh" ]; then
+    chmod +x "$SCRIPT_DIR/../bin/astra.sh"
 fi
 echo "[OK] Maven Wrapper and astra.sh are ready and executable."
 echo

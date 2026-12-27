@@ -1,4 +1,4 @@
 @echo off
-pushd "%~dp0astra"
+pushd "%~dp0..\astra"
 call astra.bat %*
 popd

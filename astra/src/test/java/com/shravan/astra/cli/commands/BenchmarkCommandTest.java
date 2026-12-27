@@ -72,7 +72,7 @@ class BenchmarkCommandTest {
         Path exportSource = Files.createDirectory(root.resolve("server-export"));
         Files.writeString(exportSource.resolve("experiment-manifest.json"), "{\"comparisons\":[]}", StandardCharsets.UTF_8);
         Files.writeString(exportSource.resolve("queries-0.json"), "{}", StandardCharsets.UTF_8);
-        Path scriptsDir = Files.createDirectories(root.resolve("scripts/benchmark_eval"));
+        Path scriptsDir = Files.createDirectories(root.resolve("eval"));
         Files.createFile(scriptsDir.resolve("verify_manifests.py"));
         Files.createFile(scriptsDir.resolve("analyze_ablation.py"));
         Files.createFile(scriptsDir.resolve("power_analysis.py"));
@@ -168,7 +168,7 @@ class BenchmarkCommandTest {
     void statelessVerificationFailureSkipsAnalysisDeletesTempDirAndReturnsError(@TempDir Path root) throws Exception {
         Path exportSource = Files.createDirectory(root.resolve("server-export-fail"));
         Files.writeString(exportSource.resolve("experiment-manifest.json"), "{}", StandardCharsets.UTF_8);
-        Path scriptsDir = Files.createDirectories(root.resolve("scripts/benchmark_eval"));
+        Path scriptsDir = Files.createDirectories(root.resolve("eval"));
         Files.createFile(scriptsDir.resolve("verify_manifests.py"));
         Files.createFile(scriptsDir.resolve("analyze_ablation.py"));
 
@@ -231,7 +231,7 @@ class BenchmarkCommandTest {
         Path exportSource = Files.createDirectory(root.resolve("server-export-save"));
         Files.writeString(exportSource.resolve("experiment-manifest.json"), "{\"comparisons\":[]}", StandardCharsets.UTF_8);
         Files.writeString(exportSource.resolve("queries-0.json"), "{}", StandardCharsets.UTF_8);
-        Path scriptsDir = Files.createDirectories(root.resolve("scripts/benchmark_eval"));
+        Path scriptsDir = Files.createDirectories(root.resolve("eval"));
         Files.createFile(scriptsDir.resolve("verify_manifests.py"));
         Files.createFile(scriptsDir.resolve("analyze_ablation.py"));
         Files.createFile(scriptsDir.resolve("power_analysis.py"));
@@ -270,7 +270,7 @@ class BenchmarkCommandTest {
     @Test
     @DisplayName("Ablation presets and non-interactive CLI flags map cleanly and reject invalid/conflicting combinations")
     void ablationPresetsAndNonInteractiveFlagParity(@TempDir Path root) throws Exception {
-        Path scriptsDir = Files.createDirectories(root.resolve("scripts/benchmark_eval"));
+        Path scriptsDir = Files.createDirectories(root.resolve("eval"));
         Files.createFile(scriptsDir.resolve("verify_manifests.py"));
         Files.createFile(scriptsDir.resolve("analyze_ablation.py"));
 
@@ -388,7 +388,7 @@ class BenchmarkCommandTest {
             ch.qos.logback.classic.Level prevLevel = cmdLogger.getLevel();
             cmdLogger.setLevel(ch.qos.logback.classic.Level.DEBUG);
             try {
-                Path scriptsDir = Files.createDirectories(root.resolve("scripts/benchmark_eval"));
+                Path scriptsDir = Files.createDirectories(root.resolve("eval"));
                 Files.createFile(scriptsDir.resolve("verify_manifests.py"));
                 Files.createFile(scriptsDir.resolve("analyze_ablation.py"));
                 ApiClient client = new ApiClient("http://localhost:8080") {
@@ -505,7 +505,7 @@ class BenchmarkCommandTest {
     @Test
     @DisplayName("Python stderr INFO lines stay hidden by default, surface with --verbose or non-zero exit, and non-JSON stdout falls back cleanly")
     void ablationStderrSuppressionVerboseAndFallback(@TempDir Path root) throws Exception {
-        Path scriptsDir = Files.createDirectories(root.resolve("scripts/benchmark_eval"));
+        Path scriptsDir = Files.createDirectories(root.resolve("eval"));
         Files.createFile(scriptsDir.resolve("verify_manifests.py"));
         Files.createFile(scriptsDir.resolve("analyze_ablation.py"));
         ApiClient client = new ApiClient("http://localhost:8080") {
@@ -656,7 +656,7 @@ class BenchmarkCommandTest {
         assertFalse(Files.exists(lastBackendExport.get()), "Unpersisted backend export must be cleaned on success");
 
         // 2. Failing stateless run also removes backend export
-        Path scriptsDir = Files.createDirectories(root.resolve("scripts/benchmark_eval"));
+        Path scriptsDir = Files.createDirectories(root.resolve("eval"));
         Files.createFile(scriptsDir.resolve("verify_manifests.py"));
         BenchmarkCommand failCmd = new BenchmarkCommand(client, context, consoleUI, new Scanner(""), c -> 2);
         assertEquals(CommandResult.ERROR, failCmd.execute(List.of(
@@ -798,7 +798,7 @@ class BenchmarkCommandTest {
     @Test
     void resolveScriptLocatesScriptsOrFailsCleanly(@TempDir Path root) throws Exception {
         Path module = Files.createDirectory(root.resolve("module"));
-        Path scripts = Files.createDirectories(root.resolve("scripts/benchmark_eval"));
+        Path scripts = Files.createDirectories(root.resolve("eval"));
         Path file = Files.createFile(scripts.resolve("verify_manifests.py"));
         assertEquals(file, BenchmarkCommand.resolveScript(root, null, null, "verify_manifests.py"));
         assertEquals(file, BenchmarkCommand.resolveScript(module, null, null, "verify_manifests.py"));

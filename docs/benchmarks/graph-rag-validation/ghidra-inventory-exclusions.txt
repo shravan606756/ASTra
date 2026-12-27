@@ -1,3 +1,12 @@
+# Ghidra tracked Java paths absent from the published Stage 1 chunk inventory (293 entries).
+# Reason for exclusion: a subset of these files could not be parsed by the currently pinned
+# JavaParser version (com.github.javaparser:javaparser-symbol-solver-core 3.29.0 in astra/pom.xml)
+# due to newer/specific Java syntax and language features (see "Explicit parser failures" in
+# dataset-spec-v1.md). Other excluded paths had no published declarations; absence alone does not
+# establish a parser failure, and parser messages alone cannot determine a required Java release
+# for every file. Once JavaParser is bumped to a version supporting those language features, the
+# parser-failing files can be re-parsed and re-evaluated for inclusion.
+# Lines starting with '#' are comments; each non-comment line is one repository-relative path.
 Ghidra/Debug/Debugger-api/src/main/java/ghidra/debug/api/control/TraceControlMode.java
 Ghidra/Debug/Debugger-api/src/main/java/ghidra/debug/api/target/ActionName.java
 Ghidra/Debug/Debugger-api/src/main/java/ghidra/debug/api/target/Target.java

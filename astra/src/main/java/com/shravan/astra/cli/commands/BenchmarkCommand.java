@@ -1022,7 +1022,7 @@ public class BenchmarkCommand implements Command {
                       --power                        Include paired pilot power analysis (requires analysis)
                       --verbose                      Echo captured Python stderr telemetry during evaluation
                       --output-dir <path>            Save exported JSON/CSV artifacts to disk (omit for stateless temp run)
-                      --scripts-dir <path>           Override evaluation script directory (default: scripts/benchmark_eval)
+                      --scripts-dir <path>           Override evaluation script directory (default: eval)
 
                   Examples:
                     benchmark
@@ -2456,8 +2456,8 @@ public class BenchmarkCommand implements Command {
         if (directory != null && !directory.isBlank()) {
             roots.add(cwd.resolve(directory));
         } else {
-            roots.add(cwd.resolve("scripts/benchmark_eval"));
-            if (cwd.getParent() != null) roots.add(cwd.getParent().resolve("scripts/benchmark_eval"));
+            roots.add(cwd.resolve("eval"));
+            if (cwd.getParent() != null) roots.add(cwd.getParent().resolve("eval"));
         }
         for (Path root : roots) {
             var file = root.resolve(script).normalize();

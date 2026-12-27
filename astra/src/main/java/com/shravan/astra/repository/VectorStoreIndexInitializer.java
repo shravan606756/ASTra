@@ -1,4 +1,4 @@
-package com.shravan.astra.config;
+package com.shravan.astra.repository;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;

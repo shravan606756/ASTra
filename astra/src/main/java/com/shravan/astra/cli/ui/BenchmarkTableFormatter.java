@@ -4,8 +4,7 @@ import com.shravan.astra.cli.util.TerminalUtils;
 import com.shravan.astra.dto.response.QueryBenchmarkResultDTO.RetrievedChunkDTO;
 
 import java.util.List;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
+import com.shravan.astra.util.RepoPathUtils;
 
 /**
  * Utility for formatting and aligning benchmark result tables in the CLI.
@@ -14,10 +13,6 @@ import java.util.regex.Pattern;
  */
 public class BenchmarkTableFormatter {
 
-    private static final Pattern TEMP_REPO_PATTERN = Pattern
-            .compile("(?i)(?:astra-repo-[^/\\\\]+|Temp[/\\\\]astra-[^/\\\\]+)[/\\\\](.*)");
-    private static final Pattern GENERIC_TEMP_PATTERN = Pattern
-            .compile("(?i)(?:AppData[/\\\\]Local[/\\\\]Temp|/tmp)[/\\\\][^/\\\\]+[/\\\\](.*)");
 
     public static final int DEFAULT_MAX_FILE_WIDTH = 46;
     public static final int DEFAULT_MAX_SYMBOL_WIDTH = 22;
@@ -29,30 +24,7 @@ public class BenchmarkTableFormatter {
      * slashes. Returns {@code "-"} for a null or blank input.
      */
     public static String cleanRepoPath(String rawPath) {
-        if (rawPath == null || rawPath.isBlank()) {
-            return "-";
-        }
-
-        String path = rawPath.replace('\\', '/').trim();
-
-        // 1. Strip temporary repository extraction directories like
-        // .../astra-repo-12345/...
-        Matcher matcher = TEMP_REPO_PATTERN.matcher(path);
-        if (matcher.find()) {
-            path = matcher.group(1);
-        } else {
-            Matcher genMatcher = GENERIC_TEMP_PATTERN.matcher(path);
-            if (genMatcher.find()) {
-                path = genMatcher.group(1);
-            }
-        }
-
-        // 2. Remove leading slashes if present
-        while (path.startsWith("/")) {
-            path = path.substring(1);
-        }
-
-        return path.isBlank() ? "-" : path;
+        return RepoPathUtils.cleanRepoPath(rawPath);
     }
 
     /**

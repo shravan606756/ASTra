@@ -1,8 +1,7 @@
-package com.shravan.astra;
+package com.shravan.astra.service.impl;
 
 import com.shravan.astra.config.ChunkingConfig;
 import com.shravan.astra.service.GitService;
-import com.shravan.astra.service.impl.IndexingServiceImpl;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 

@@ -1,7 +1,7 @@
-package com.shravan.astra.service;
+package com.shravan.astra.service.evaluation.citation;
 
 import com.shravan.astra.dto.response.ChunkResponse;
-import com.shravan.astra.service.SourceLocationValidator.LocationValidationResult;
+import com.shravan.astra.service.evaluation.citation.SourceLocationValidator.LocationValidationResult;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;

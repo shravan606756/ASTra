@@ -1,6 +1,5 @@
-package com.shravan.astra;
+package com.shravan.astra.converter;
 
-import com.shravan.astra.converter.DocumentConverter;
 import com.shravan.astra.model.CodeChunk;
 import com.shravan.astra.util.DocumentIdGenerator;
 import org.junit.jupiter.api.Test;

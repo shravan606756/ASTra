@@ -1,4 +1,4 @@
-package com.shravan.astra.config;
+package com.shravan.astra.repository;
 
 import com.shravan.astra.enrichment.EnrichmentStartupRecovery;
 import org.junit.jupiter.api.DisplayName;

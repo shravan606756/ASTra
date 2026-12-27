@@ -1,6 +1,5 @@
-package com.shravan.astra;
+package com.shravan.astra.controller;
 
-import com.shravan.astra.controller.IndexController;
 import com.shravan.astra.dto.request.IndexRequest;
 import com.shravan.astra.dto.response.IndexResponse;
 import com.shravan.astra.service.IndexingService;

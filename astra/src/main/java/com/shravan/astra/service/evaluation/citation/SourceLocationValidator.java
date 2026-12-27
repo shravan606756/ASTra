@@ -1,6 +1,6 @@
-package com.shravan.astra.service;
+package com.shravan.astra.service.evaluation.citation;
 
-import com.shravan.astra.cli.ui.BenchmarkTableFormatter;
+import com.shravan.astra.util.RepoPathUtils;
 import com.shravan.astra.dto.response.ChunkResponse;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -92,7 +92,7 @@ public class SourceLocationValidator {
         }
 
         // Clean temporary repository prefixes if present
-        String cleanedPath = BenchmarkTableFormatter.cleanRepoPath(normalizedPath);
+        String cleanedPath = RepoPathUtils.cleanRepoPath(normalizedPath);
         if (cleanedPath.equals("-")) {
             cleanedPath = normalizedPath;
         }

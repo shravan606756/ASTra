@@ -1,6 +1,5 @@
-package com.shravan.astra;
+package com.shravan.astra.dto.request;
 
-import com.shravan.astra.dto.request.IndexRequest;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;

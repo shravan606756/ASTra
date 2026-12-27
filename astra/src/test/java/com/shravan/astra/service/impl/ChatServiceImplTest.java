@@ -1,4 +1,6 @@
-package com.shravan.astra.service;
+package com.shravan.astra.service.impl;
+
+import com.shravan.astra.service.RetrievalService;
 
 import com.shravan.astra.config.IntentRetrievalConfig;
 import com.shravan.astra.dto.request.ChatMode;
@@ -14,8 +16,6 @@ import com.shravan.astra.llm.PromptTemplateLoader;
 import com.shravan.astra.llm.ResponseFormatter;
 import com.shravan.astra.model.QueryIntent;
 import com.shravan.astra.service.calls.CallsService;
-import com.shravan.astra.service.impl.ChatServiceImpl;
-import com.shravan.astra.service.impl.RetrievalServiceImpl;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;

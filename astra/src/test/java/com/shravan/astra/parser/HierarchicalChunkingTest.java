@@ -1,4 +1,4 @@
-package com.shravan.astra;
+package com.shravan.astra.parser;
 
 import com.github.javaparser.JavaParser;
 import com.github.javaparser.ParseResult;

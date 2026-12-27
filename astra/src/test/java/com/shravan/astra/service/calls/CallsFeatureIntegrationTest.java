@@ -33,14 +33,14 @@ import com.shravan.astra.parser.CharBasedBudgetEstimator;
 import com.shravan.astra.parser.ChunkGenerator;
 import com.shravan.astra.parser.ClassSummaryBuilder;
 import com.shravan.astra.parser.EmbeddingBudgetValidator;
-import com.shravan.astra.enrichment.RepositoryEnrichmentStateStore;
-import com.shravan.astra.enrichment.Stage1ChunkHydrator;
 import com.shravan.astra.parser.IndexingStatisticsCalculator;
 import com.shravan.astra.parser.JavaProjectParser;
 import com.shravan.astra.parser.JavaSourceDiscovery;
 import com.shravan.astra.parser.MetadataExtractor;
 import com.shravan.astra.parser.MethodFragmenter;
 import com.shravan.astra.parser.PackageSummaryGenerator;
+import com.shravan.astra.repository.RepositoryEnrichmentStateStore;
+import com.shravan.astra.repository.Stage1ChunkHydrator;
 import com.shravan.astra.service.ArchitectureContextBuilder;
 import com.shravan.astra.service.BatchEmbeddingHelper;
 import com.shravan.astra.service.EmbeddingQueue;
@@ -1839,8 +1839,8 @@ class CallsFeatureIntegrationTest {
         LuceneGenerationStore luceneStore = new LuceneGenerationStore(
                 rc, new LuceneDocumentMapper(), new LuceneQueryBuilder(rc));
         CallSiteIndexStore csStore = new CallSiteIndexStore(tempDir.resolve("calls-prov-cs"), luceneStore);
-        com.shravan.astra.enrichment.RepositoryEnrichmentStateStore stateStore =
-                mock(com.shravan.astra.enrichment.RepositoryEnrichmentStateStore.class);
+        com.shravan.astra.repository.RepositoryEnrichmentStateStore stateStore =
+                mock(com.shravan.astra.repository.RepositoryEnrichmentStateStore.class);
 
         try {
             // Live sparse index without call sites -> CallSiteIndexStore returns ENRICHMENT_REQUIRED

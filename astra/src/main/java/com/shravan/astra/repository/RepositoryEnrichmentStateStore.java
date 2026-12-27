@@ -1,4 +1,4 @@
-package com.shravan.astra.enrichment;
+package com.shravan.astra.repository;
 
 import com.shravan.astra.model.enrichment.EnrichmentAttemptStatus;
 import com.shravan.astra.model.enrichment.EnrichmentSourceType;

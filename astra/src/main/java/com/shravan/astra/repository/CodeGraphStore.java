@@ -1,5 +1,6 @@
-package com.shravan.astra.graph;
+package com.shravan.astra.repository;
 
+import com.shravan.astra.graph.GraphStagingSession;
 import com.shravan.astra.model.graph.EdgeTraversalProfile;
 import com.shravan.astra.model.graph.GraphCoherenceResult;
 import com.shravan.astra.model.graph.GraphEdgeKind;
@@ -12,7 +13,6 @@ import com.shravan.astra.model.graph.GraphPathStep;
 import com.shravan.astra.model.graph.GraphTraversalHit;
 import com.shravan.astra.model.graph.GraphTraversalOptions;
 import com.shravan.astra.model.graph.WeightedGraphSeed;
-
 import com.shravan.astra.service.evaluation.ablation.EvaluationScope;
 
 import jakarta.annotation.PostConstruct;
@@ -1487,7 +1487,7 @@ public class CodeGraphStore {
         return !activeRows.isEmpty();
     }
 
-    boolean hasCachedSnapshot(String repo, String gen) {
+    public boolean hasCachedSnapshot(String repo, String gen) {
         if (repo == null || repo.isBlank() || gen == null || gen.isBlank()) {
             return false;
         }
@@ -1630,7 +1630,7 @@ public class CodeGraphStore {
      * Triggers best-effort asynchronous snapshot warming for an active generation, coalescing concurrent callers
      * and never failing callers on SQL or supersession errors.
      */
-    CompletableFuture<Void> warmSnapshotAsync(String repo, String gen) {
+    public CompletableFuture<Void> warmSnapshotAsync(String repo, String gen) {
         if (repo == null || repo.isBlank() || gen == null || gen.isBlank()
                 || jdbcTemplate == null || warmerShutdown.get() || snapshotWarmExecutor.isShutdown()) {
             return CompletableFuture.completedFuture(null);
@@ -1661,7 +1661,7 @@ public class CodeGraphStore {
         }
     }
 
-    GenerationGraphSnapshot getOrLoadSnapshot(String repo, String gen) {
+    public GenerationGraphSnapshot getOrLoadSnapshot(String repo, String gen) {
         GenerationCacheKey key = new GenerationCacheKey(repo, gen);
         GenerationGraphSnapshot cached = snapshotCache.get(key);
         if (cached != null) {
@@ -3365,7 +3365,7 @@ public class CodeGraphStore {
     private record InFlightSnapshotLoad(long epoch, CompletableFuture<GenerationGraphSnapshot> future) {
     }
 
-    static final class GenerationGraphSnapshot {
+    public static final class GenerationGraphSnapshot {
         private final Map<String, GraphNodeRecord> nodesById;
         private final Map<String, List<IncidentEdge>> incidentEdgesByNode;
 
@@ -3516,12 +3516,12 @@ public class CodeGraphStore {
         return nodeType != null && "FIELD".equalsIgnoreCase(nodeType.trim());
     }
 
-    enum EdgeDirection {
+    public enum EdgeDirection {
         OUTGOING,
         INCOMING
     }
 
-    record IncidentEdge(String neighborNodeId, GraphEdgeRecord edge, EdgeDirection direction,
+    public record IncidentEdge(String neighborNodeId, GraphEdgeRecord edge, EdgeDirection direction,
                         double retentionWeight, int neighborDegree, boolean neighborTestPath) {
         IncidentEdge(String neighborNodeId, GraphEdgeRecord edge, EdgeDirection direction) {
             this(neighborNodeId, edge, direction, 0.0, 0, false);

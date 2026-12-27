@@ -33,7 +33,7 @@ Backed by a vector-native persistence layer (PostgreSQL + pgvector).
                │
 ┌──────────────▼──────────────────────────────────────────────────┐
 │                       Service Layer                             │
-│  IndexingService · ChatService · GitService · EmbeddingService  │
+│  IndexingService · ChatService · GitService · RetrievalService  │
 │  RetrievalService · SymbolExtractor · QueryIntentClassifier     │
 └──────────────┬──────────────────────────────────────────────────┘
                │
@@ -1780,7 +1780,7 @@ Following initial branch integration, five coordinated upgrades hardened AST ext
 
 ### 26.5 Two-Stage Verification & Regression Suites
 
-- Covered across migrated integration suites ([RepositoryEnrichmentStateStoreTest.java](../astra/src/test/java/com/shravan/astra/enrichment/RepositoryEnrichmentStateStoreTest.java), [StreamingIndexingServiceSparseTest.java](../astra/src/test/java/com/shravan/astra/service/streaming/StreamingIndexingServiceSparseTest.java), [CallsFeatureIntegrationTest.java](../astra/src/test/java/com/shravan/astra/service/calls/CallsFeatureIntegrationTest.java), [CodeGraphPgVectorIntegrationTest.java](../astra/src/test/java/com/shravan/astra/graph/CodeGraphPgVectorIntegrationTest.java)) and dedicated Step 1–4 regression/integration suites (`EnrichmentControllerTest`, `Stage1ChunkHydratorTest`, `TypeSolverSupportStreamingTest`, `CodeGraphStreamingScaleAndParityTest`, `EnrichmentGenerationFenceTest`, `Stage1IsolationRegressionTest`, `Stage2ParityRegressionTest`, `UnenrichedGuardrailRegressionTest`, `TwoStageLifecycleIntegrationTest`), achieving `888 run, 0 failures, 0 errors, 15 pre-existing env/PG16-gated skipped` offline (`-Dtest=!CloneInstrumentTest`).
+- Covered across migrated integration suites ([RepositoryEnrichmentStateStoreTest.java](../astra/src/test/java/com/shravan/astra/repository/RepositoryEnrichmentStateStoreTest.java), [StreamingIndexingServiceSparseTest.java](../astra/src/test/java/com/shravan/astra/service/streaming/StreamingIndexingServiceSparseTest.java), [CallsFeatureIntegrationTest.java](../astra/src/test/java/com/shravan/astra/service/calls/CallsFeatureIntegrationTest.java), [CodeGraphPgVectorIntegrationTest.java](../astra/src/test/java/com/shravan/astra/repository/CodeGraphPgVectorIntegrationTest.java)) and dedicated Step 1–4 regression/integration suites (`EnrichmentControllerTest`, `Stage1ChunkHydratorTest`, `TypeSolverSupportStreamingTest`, `CodeGraphStreamingScaleAndParityTest`, `EnrichmentGenerationFenceTest`, `Stage1IsolationRegressionTest`, `Stage2ParityRegressionTest`, `UnenrichedGuardrailRegressionTest`, `TwoStageLifecycleIntegrationTest`), achieving `888 run, 0 failures, 0 errors, 15 pre-existing env/PG16-gated skipped` offline (`-Dtest=!CloneInstrumentTest`).
 
 ---
 

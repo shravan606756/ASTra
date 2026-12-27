@@ -1,9 +1,8 @@
-package com.shravan.astra.enrichment;
-
-import com.shravan.astra.model.enrichment.ChunkMetadataView;
+package com.shravan.astra.repository;
 
 import com.shravan.astra.config.EmbeddingQueueConfig;
 import com.shravan.astra.config.RetrievalConfig;
+import com.shravan.astra.model.enrichment.ChunkMetadataView;
 import com.shravan.astra.sparse.mapper.LuceneDocumentMapper;
 import com.shravan.astra.sparse.store.LuceneGenerationStore;
 import org.slf4j.Logger;

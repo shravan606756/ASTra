@@ -1,4 +1,6 @@
-package com.shravan.astra.service;
+package com.shravan.astra.repository;
+
+import com.shravan.astra.service.EmbeddingQueue;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.shravan.astra.config.EmbeddingQueueConfig;

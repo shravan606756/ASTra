@@ -1,4 +1,4 @@
-package com.shravan.astra.enrichment;
+package com.shravan.astra.repository;
 
 import com.shravan.astra.model.enrichment.ChunkMetadataView;
 
@@ -7,8 +7,8 @@ import com.shravan.astra.config.EmbeddingQueueConfig;
 import com.shravan.astra.config.RetrievalConfig;
 import com.shravan.astra.converter.DocumentConverter;
 import com.shravan.astra.graph.CodeGraphExtractor;
-import com.shravan.astra.model.graph.GraphNodeRecord;
 import com.shravan.astra.model.CodeChunk;
+import com.shravan.astra.model.graph.GraphNodeRecord;
 import com.shravan.astra.sparse.mapper.LuceneDocumentMapper;
 import com.shravan.astra.sparse.query.LuceneQueryBuilder;
 import com.shravan.astra.sparse.store.LuceneGenerationStore;

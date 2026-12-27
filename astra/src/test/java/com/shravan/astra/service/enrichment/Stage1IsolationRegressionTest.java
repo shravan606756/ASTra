@@ -1,4 +1,6 @@
-package com.shravan.astra.enrichment;
+package com.shravan.astra.service.enrichment;
+
+import com.shravan.astra.repository.RepositoryEnrichmentStateStore;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.shravan.astra.config.ChunkingConfig;
@@ -23,8 +25,8 @@ import com.shravan.astra.parser.ClassSummaryBuilder;
 import com.shravan.astra.parser.EmbeddingBudgetValidator;
 import com.shravan.astra.parser.IndexingStatisticsCalculator;
 import com.shravan.astra.parser.JavaProjectParser;
-import com.shravan.astra.parser.MethodFragmenter;
 import com.shravan.astra.parser.MetadataExtractor;
+import com.shravan.astra.parser.MethodFragmenter;
 import com.shravan.astra.parser.PackageSummaryGenerator;
 import com.shravan.astra.service.ArchitectureContextBuilder;
 import com.shravan.astra.service.BatchEmbeddingHelper;
@@ -38,7 +40,6 @@ import com.shravan.astra.service.RetrievalReranker;
 import com.shravan.astra.service.RetrievalService;
 import com.shravan.astra.service.RetrievalStrategySelector;
 import com.shravan.astra.service.SymbolExtractor;
-import com.shravan.astra.service.enrichment.StructuralEnrichmentService;
 import com.shravan.astra.service.impl.IndexingServiceImpl;
 import com.shravan.astra.service.impl.RetrievalServiceImpl;
 import com.shravan.astra.service.streaming.StreamingIndexingService;

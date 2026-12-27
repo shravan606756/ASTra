@@ -67,11 +67,13 @@ public final class GraphStagingSession {
         return published.get() || discarded.get();
     }
 
-    void markPublished() {
+    /** Records successful publication by the graph store. */
+    public void markPublished() {
         published.set(true);
     }
 
-    void markDiscarded() {
+    /** Records completion of staging cleanup by the graph store. */
+    public void markDiscarded() {
         discarded.set(true);
     }
 }

@@ -1,20 +1,22 @@
 package com.shravan.astra.service.evaluation.ablation;
 
+import com.shravan.astra.dto.request.AblationRequest;
+
 import com.shravan.astra.service.*;
-import com.shravan.astra.service.evaluation.ablation.AblationReport.*;
+import com.shravan.astra.dto.response.AblationReport.*;
 import com.shravan.astra.config.*;
 import com.shravan.astra.llm.*;
 import com.shravan.astra.model.QueryIntent;
 import com.shravan.astra.model.benchmark.*;
-import com.shravan.astra.controller.BenchmarkController;
-import com.shravan.astra.cli.commands.BenchmarkCommand;
 import com.shravan.astra.cli.client.ApiClient;
+import com.shravan.astra.cli.commands.BenchmarkCommand;
 import com.shravan.astra.cli.ui.ConsoleUI;
+import com.shravan.astra.controller.BenchmarkController;
 import com.shravan.astra.dto.request.ChatMode;
 import com.shravan.astra.model.RetrievalStrategy;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.shravan.astra.enrichment.RepositoryEnrichmentStateStore;
-import com.shravan.astra.graph.CodeGraphStore;
+import com.shravan.astra.repository.CodeGraphStore;
+import com.shravan.astra.repository.RepositoryEnrichmentStateStore;
 import com.shravan.astra.sparse.store.CallSiteIndexStore;
 import com.shravan.astra.sparse.store.LuceneGenerationStore;
 import java.nio.file.*;

@@ -1,6 +1,6 @@
 package com.shravan.astra.repository;
 
-import com.shravan.astra.enrichment.EnrichmentStartupRecovery;
+import com.shravan.astra.service.enrichment.EnrichmentStartupRecovery;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.core.annotation.Order;

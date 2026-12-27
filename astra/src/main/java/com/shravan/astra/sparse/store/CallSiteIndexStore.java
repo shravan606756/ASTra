@@ -562,7 +562,7 @@ public class CallSiteIndexStore implements AutoCloseable {
                 String expectedSparseGen = (liveSparseGen != null) ? liveSparseGen.trim() : "";
                 boolean legacyPgVectorManifest = !sparseExists
                         && expectedSparseGen.isEmpty()
-                        && (manifestSparseGen.startsWith(com.shravan.astra.enrichment.Stage1ChunkHydrator.LEGACY_PGVECTOR_GEN_PREFIX)
+                        && (manifestSparseGen.startsWith(com.shravan.astra.repository.Stage1ChunkHydrator.LEGACY_PGVECTOR_GEN_PREFIX)
                                 || (!manifestSparseGen.isBlank() && Boolean.TRUE.equals(knownInVectorStore)));
                 boolean mismatchedSparseGen = luceneGenerationStore != null
                         && !legacyPgVectorManifest

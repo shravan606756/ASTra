@@ -1,6 +1,6 @@
-package com.shravan.astra.service.evaluation.ablation;
+package com.shravan.astra.dto.request;
 
-import com.shravan.astra.service.evaluation.ablation.AblationReport.WarmColdState;
+import com.shravan.astra.dto.response.AblationReport.WarmColdState;
 import java.util.List;
 
 public record AblationRequest(String repositoryId, String suiteName, String datasetPath, String arms,

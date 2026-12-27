@@ -1,4 +1,6 @@
-package com.shravan.astra.enrichment;
+package com.shravan.astra.service.enrichment;
+
+import com.shravan.astra.repository.RepositoryEnrichmentStateStore;
 
 import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
@@ -13,9 +15,9 @@ import com.shravan.astra.controller.BenchmarkController;
 import com.shravan.astra.dto.request.BenchmarkRequest;
 import com.shravan.astra.dto.request.ChatMode;
 import com.shravan.astra.dto.request.ChatRequest;
+import com.shravan.astra.dto.response.AblationReport;
 import com.shravan.astra.dto.response.CallLookupResponse;
 import com.shravan.astra.graph.CodeGraphService;
-import com.shravan.astra.graph.CodeGraphStore;
 import com.shravan.astra.llm.LLMClient;
 import com.shravan.astra.llm.PromptBuilder;
 import com.shravan.astra.llm.PromptRouter;
@@ -28,6 +30,7 @@ import com.shravan.astra.model.benchmark.RelevantChunkDefinition;
 import com.shravan.astra.model.enrichment.EnrichmentSourceType;
 import com.shravan.astra.model.enrichment.EnrichmentStatus;
 import com.shravan.astra.model.enrichment.RepositoryEnrichmentState;
+import com.shravan.astra.repository.CodeGraphStore;
 import com.shravan.astra.service.ArchitectureAnalyzer;
 import com.shravan.astra.service.ArchitectureContextBuilder;
 import com.shravan.astra.service.BenchmarkDatasetProvider;
@@ -43,7 +46,6 @@ import com.shravan.astra.service.SymbolExtractor;
 import com.shravan.astra.service.calls.CallsService;
 import com.shravan.astra.service.evaluation.ablation.AblationArm;
 import com.shravan.astra.service.evaluation.ablation.AblationBenchmarkRunner;
-import com.shravan.astra.service.evaluation.ablation.AblationReport;
 import com.shravan.astra.service.impl.RetrievalServiceImpl;
 import com.shravan.astra.sparse.fusion.ReciprocalRankFusion;
 import com.shravan.astra.sparse.mapper.LuceneDocumentMapper;

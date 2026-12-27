@@ -2941,8 +2941,8 @@ class RetrievalStrategySelectorTest {
         // 4. Empty/unindexed real CallSiteIndexStore + CodeGraphService in no-graph mode: DENSE, SPARSE, HYBRID succeed cleanly
         com.shravan.astra.sparse.store.CallSiteIndexStore emptyCallSites =
                 new com.shravan.astra.sparse.store.CallSiteIndexStore(tempDir.resolve("empty-call-sites"), ls);
-        com.shravan.astra.graph.CodeGraphStore emptyGraphStore =
-                mock(com.shravan.astra.graph.CodeGraphStore.class);
+        com.shravan.astra.repository.CodeGraphStore emptyGraphStore =
+                mock(com.shravan.astra.repository.CodeGraphStore.class);
         com.shravan.astra.graph.CodeGraphService emptyGraphService =
                 new com.shravan.astra.graph.CodeGraphService(
                         new com.shravan.astra.graph.CodeGraphExtractor(), emptyGraphStore, ls, rc);

@@ -1,6 +1,7 @@
-package com.shravan.astra.enrichment;
+package com.shravan.astra.service.enrichment;
 
-import com.shravan.astra.graph.CodeGraphStore;
+import com.shravan.astra.repository.CodeGraphStore;
+import com.shravan.astra.repository.RepositoryEnrichmentStateStore;
 import com.shravan.astra.service.RepositoryConcurrencyManager;
 import com.shravan.astra.service.RepositoryManagementService;
 import com.shravan.astra.sparse.store.CallSiteIndexStore;

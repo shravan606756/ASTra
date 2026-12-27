@@ -8,9 +8,9 @@ import com.shravan.astra.dto.response.BenchmarkResponse;
 import com.shravan.astra.dto.response.QueryBenchmarkResultDTO;
 import com.shravan.astra.exception.BenchmarkConflictException;
 import com.shravan.astra.model.QueryIntent;
+import com.shravan.astra.model.RetrievalStrategy;
 import com.shravan.astra.model.benchmark.BenchmarkQueryDefinition;
 import com.shravan.astra.model.benchmark.BenchmarkSuite;
-import com.shravan.astra.model.RetrievalStrategy;
 import com.shravan.astra.model.benchmark.RelevantChunkDefinition;
 import com.shravan.astra.service.RetrievalBenchmark.BenchmarkResult;
 import com.shravan.astra.service.impl.RetrievalServiceImpl;
@@ -862,8 +862,8 @@ class RetrievalBenchmarkTest {
         org.mockito.Mockito.clearInvocations(mockGraph);
         observedCallSites.clear();
         observedGraph.clear();
-        com.shravan.astra.enrichment.RepositoryEnrichmentStateStore absentStateStore =
-                org.mockito.Mockito.mock(com.shravan.astra.enrichment.RepositoryEnrichmentStateStore.class);
+        com.shravan.astra.repository.RepositoryEnrichmentStateStore absentStateStore =
+                org.mockito.Mockito.mock(com.shravan.astra.repository.RepositoryEnrichmentStateStore.class);
         org.mockito.Mockito.when(absentStateStore.getEffectiveStatus(org.mockito.ArgumentMatchers.eq("iso-repo"), org.mockito.ArgumentMatchers.isNull()))
                 .thenReturn(com.shravan.astra.model.enrichment.EnrichmentStatus.ABSENT);
         RetrievalBenchmark unenrichedCheckBenchmark = new RetrievalBenchmark(

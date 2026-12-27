@@ -1,11 +1,11 @@
 package com.shravan.astra.service;
 
 import com.shravan.astra.dto.response.RepositoryStatsDTO;
-import com.shravan.astra.enrichment.RepositoryEnrichmentStateStore;
 import com.shravan.astra.model.enrichment.EnrichmentSourceType;
 import com.shravan.astra.model.enrichment.EnrichmentStatus;
 import com.shravan.astra.model.enrichment.RepositoryEnrichmentState;
 import com.shravan.astra.model.enrichment.Stage1Provenance;
+import com.shravan.astra.repository.RepositoryEnrichmentStateStore;
 import com.shravan.astra.service.impl.RepositoryManagementServiceImpl;
 import com.shravan.astra.sparse.store.LuceneGenerationStore;
 import org.junit.jupiter.api.DisplayName;
@@ -478,8 +478,8 @@ class RepositoryManagementServiceTransactionTest {
         });
         when(jdbcTemplate.update(anyString(), eq("repo-no-ddl"))).thenReturn(1);
 
-        com.shravan.astra.graph.CodeGraphStore realStore =
-                new com.shravan.astra.graph.CodeGraphStore(jdbcTemplate);
+        com.shravan.astra.repository.CodeGraphStore realStore =
+                new com.shravan.astra.repository.CodeGraphStore(jdbcTemplate);
         com.shravan.astra.graph.CodeGraphService graphService =
                 new com.shravan.astra.graph.CodeGraphService(
                         new com.shravan.astra.graph.CodeGraphExtractor(), realStore);
@@ -624,8 +624,8 @@ class RepositoryManagementServiceTransactionTest {
         RepositoryEnrichmentStateStore stateStore = mock(RepositoryEnrichmentStateStore.class);
         com.shravan.astra.graph.CodeGraphService graphService =
                 mock(com.shravan.astra.graph.CodeGraphService.class);
-        com.shravan.astra.graph.CodeGraphStore graphStore =
-                mock(com.shravan.astra.graph.CodeGraphStore.class);
+        com.shravan.astra.repository.CodeGraphStore graphStore =
+                mock(com.shravan.astra.repository.CodeGraphStore.class);
         when(graphService.getStore()).thenReturn(graphStore);
 
         RepositoryManagementServiceImpl service = new RepositoryManagementServiceImpl(

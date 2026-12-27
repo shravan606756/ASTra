@@ -1,4 +1,4 @@
-package com.shravan.astra.graph;
+package com.shravan.astra.repository;
 
 import com.shravan.astra.model.graph.EdgeTraversalProfile;
 import com.shravan.astra.model.graph.GraphEdgeKind;

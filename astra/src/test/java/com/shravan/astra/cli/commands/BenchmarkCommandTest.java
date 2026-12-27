@@ -2,8 +2,8 @@ package com.shravan.astra.cli.commands;
 
 import com.shravan.astra.cli.client.ApiClient;
 import com.shravan.astra.cli.client.ApiException;
-import com.shravan.astra.cli.shell.CommandResult;
 import com.shravan.astra.cli.shell.CommandDispatcher;
+import com.shravan.astra.cli.shell.CommandResult;
 import com.shravan.astra.cli.shell.ShellContext;
 import com.shravan.astra.cli.ui.ConsoleUI;
 import com.shravan.astra.dto.request.BenchmarkRequest;
@@ -14,8 +14,8 @@ import com.shravan.astra.dto.response.BenchmarkSummaryDTO;
 import com.shravan.astra.dto.response.CitationValidationDTO;
 import com.shravan.astra.dto.response.CutoffMetricsDTO;
 import com.shravan.astra.dto.response.EnrichResponse;
-import com.shravan.astra.dto.response.QueryBenchmarkResultDTO;
 import com.shravan.astra.dto.response.QueryBenchmarkResultDTO.RetrievedChunkDTO;
+import com.shravan.astra.dto.response.QueryBenchmarkResultDTO;
 import com.shravan.astra.dto.response.QueryGenerationResultDTO;
 import com.shravan.astra.dto.response.RepositoryStatsDTO;
 import org.junit.jupiter.api.BeforeEach;
@@ -26,7 +26,7 @@ import org.junit.jupiter.params.provider.CsvSource;
 
 import com.shravan.astra.controller.BenchmarkController.AblationComparison;
 import com.shravan.astra.controller.BenchmarkController.ArmComparison;
-import com.shravan.astra.service.evaluation.ablation.AblationRequest;
+import com.shravan.astra.dto.request.AblationRequest;
 import com.shravan.astra.service.evaluation.ablation.AblationExperimentService.Export;
 import java.nio.file.Path;
 import java.nio.file.Files;
@@ -144,7 +144,7 @@ class BenchmarkCommandTest {
         assertEquals("A6,A9", capturedReq.get().arms());
         assertEquals("STRUCTURED", capturedReq.get().scoring());
         assertEquals(50, capturedReq.get().topK());
-        assertEquals(com.shravan.astra.service.evaluation.ablation.AblationReport.WarmColdState.WARM,
+        assertEquals(com.shravan.astra.dto.response.AblationReport.WarmColdState.WARM,
                 capturedReq.get().cacheMode());
         assertEquals(1, capturedReq.get().cycles());
 
@@ -312,7 +312,7 @@ class BenchmarkCommandTest {
                 "--arms", "core", "--cache-mode", "COLD", "--repeats", "3", "--top-k", "25",
                 "--no-verify", "--no-analyze")));
         assertEquals("A4,A5,A6,A9", captured.get().arms());
-        assertEquals(com.shravan.astra.service.evaluation.ablation.AblationReport.WarmColdState.COLD,
+        assertEquals(com.shravan.astra.dto.response.AblationReport.WarmColdState.COLD,
                 captured.get().cacheMode());
         assertEquals(3, captured.get().cycles());
         assertEquals(25, captured.get().topK());
@@ -2143,7 +2143,7 @@ class BenchmarkCommandTest {
             ApiException timeoutEx = assertThrows(ApiException.class, () -> client.runBenchmark(benchReq));
             assertTrue(timeoutEx.getMessage().contains("timed out"), timeoutEx.getMessage());
 
-            var ablationReq = new com.shravan.astra.service.evaluation.ablation.AblationRequest(
+            var ablationReq = new com.shravan.astra.dto.request.AblationRequest(
                     "repo", "unit", null, "A6,A9", null, 1, 1L, null, null, null, null, null, null, null, null);
             var ablationResp = client.compareAblation(ablationReq);
             assertNotNull(ablationResp);

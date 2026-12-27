@@ -1,7 +1,8 @@
-package com.shravan.astra.service.evaluation.ablation;
+package com.shravan.astra.dto.response;
 
-import com.shravan.astra.dto.response.QueryBenchmarkResultDTO;
-import com.shravan.astra.dto.response.CutoffMetricsDTO;
+import com.shravan.astra.service.evaluation.ablation.AblationArm;
+import com.shravan.astra.service.evaluation.ablation.QueryObservation;
+
 
 import java.util.ArrayList;
 import java.util.EnumMap;

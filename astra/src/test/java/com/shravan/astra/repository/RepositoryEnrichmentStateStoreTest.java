@@ -1,4 +1,4 @@
-package com.shravan.astra.enrichment;
+package com.shravan.astra.repository;
 
 import com.shravan.astra.config.ChunkingConfig;
 import com.shravan.astra.config.JavaParserConfig;
@@ -6,7 +6,6 @@ import com.shravan.astra.config.RetrievalConfig;
 import com.shravan.astra.converter.DocumentConverter;
 import com.shravan.astra.dto.response.EnrichResponse;
 import com.shravan.astra.graph.CodeGraphService;
-import com.shravan.astra.graph.CodeGraphStore;
 import com.shravan.astra.model.enrichment.EnrichmentAttemptStatus;
 import com.shravan.astra.model.enrichment.EnrichmentSourceType;
 import com.shravan.astra.model.enrichment.EnrichmentStatus;
@@ -23,6 +22,7 @@ import com.shravan.astra.parser.MethodFragmenter;
 import com.shravan.astra.parser.PackageSummaryGenerator;
 import com.shravan.astra.service.RepositoryConcurrencyManager;
 import com.shravan.astra.service.RepositoryManagementService;
+import com.shravan.astra.service.enrichment.EnrichmentStartupRecovery;
 import com.shravan.astra.service.enrichment.StructuralEnrichmentService;
 import com.shravan.astra.service.impl.GitServiceImpl;
 import com.shravan.astra.service.impl.IndexingServiceImpl;

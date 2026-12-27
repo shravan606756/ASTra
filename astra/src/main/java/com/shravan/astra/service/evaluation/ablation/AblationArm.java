@@ -2,6 +2,7 @@ package com.shravan.astra.service.evaluation.ablation;
 
 import com.shravan.astra.config.IntentRetrievalConfig;
 import com.shravan.astra.config.RetrievalConfig;
+import com.shravan.astra.dto.response.AblationReport;
 import com.shravan.astra.model.RetrievalStrategy;
 
 import java.nio.charset.StandardCharsets;

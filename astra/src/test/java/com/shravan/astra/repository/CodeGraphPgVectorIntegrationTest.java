@@ -1,5 +1,8 @@
-package com.shravan.astra.graph;
+package com.shravan.astra.repository;
 
+import com.shravan.astra.graph.CodeGraphExtractor;
+import com.shravan.astra.graph.CodeGraphService;
+import com.shravan.astra.graph.GraphStagingSession;
 import com.shravan.astra.model.graph.EdgeTraversalProfile;
 import com.shravan.astra.model.graph.GraphCoherenceResult;
 import com.shravan.astra.model.graph.GraphEdgeKind;
@@ -15,8 +18,6 @@ import com.github.javaparser.JavaParser;
 import com.shravan.astra.config.*;
 import com.shravan.astra.converter.DocumentConverter;
 import com.shravan.astra.dto.request.ChatMode;
-import com.shravan.astra.enrichment.RepositoryEnrichmentStateStore;
-import com.shravan.astra.enrichment.Stage1ChunkHydrator;
 import com.shravan.astra.model.IndexingStatistics;
 import com.shravan.astra.model.QueryIntent;
 import com.shravan.astra.model.RetrievalStrategy;

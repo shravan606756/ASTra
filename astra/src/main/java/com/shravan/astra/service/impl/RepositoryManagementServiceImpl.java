@@ -1,12 +1,12 @@
 package com.shravan.astra.service.impl;
 
 import com.shravan.astra.config.EmbeddingQueueConfig;
-import com.shravan.astra.enrichment.RepositoryEnrichmentStateStore;
 import com.shravan.astra.graph.CodeGraphService;
+import com.shravan.astra.repository.RepositoryEnrichmentStateStore;
 import com.shravan.astra.service.ArchitectureContextBuilder;
-import com.shravan.astra.sparse.store.CallSiteIndexStore;
 import com.shravan.astra.service.RepositoryConcurrencyManager;
 import com.shravan.astra.service.RepositoryManagementService;
+import com.shravan.astra.sparse.store.CallSiteIndexStore;
 import com.shravan.astra.sparse.store.LuceneGenerationStore;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;

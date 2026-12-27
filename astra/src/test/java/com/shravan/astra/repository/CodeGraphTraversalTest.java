@@ -577,31 +577,31 @@ class CodeGraphTraversalTest {
         // Verify query/intent/seed-type profile resolution
         assertEquals(EdgeTraversalProfile.HIERARCHY,
                 EdgeTraversalProfile.resolve("Which classes implement GenericVisitor?",
-                        com.shravan.astra.model.QueryIntent.RELATIONSHIP, false));
+                        com.shravan.astra.model.retrieval.QueryIntent.RELATIONSHIP, false));
         assertEquals(EdgeTraversalProfile.HIERARCHY,
                 EdgeTraversalProfile.resolve("What interfaces does BodyDeclaration implement?",
-                        com.shravan.astra.model.QueryIntent.RELATIONSHIP, false));
+                        com.shravan.astra.model.retrieval.QueryIntent.RELATIONSHIP, false));
         assertEquals(EdgeTraversalProfile.CALLERS,
                 EdgeTraversalProfile.resolve("Which classes use NodeList?",
-                        com.shravan.astra.model.QueryIntent.RELATIONSHIP, false));
+                        com.shravan.astra.model.retrieval.QueryIntent.RELATIONSHIP, false));
         assertEquals(EdgeTraversalProfile.CALLERS,
                 EdgeTraversalProfile.resolve("Which classes call ParserConfiguration?",
-                        com.shravan.astra.model.QueryIntent.RELATIONSHIP, false));
+                        com.shravan.astra.model.retrieval.QueryIntent.RELATIONSHIP, false));
         assertEquals(EdgeTraversalProfile.WORKFLOW_FLOW,
                 EdgeTraversalProfile.resolve("Trace the visitor traversal flow in VoidVisitorAdapter",
-                        com.shravan.astra.model.QueryIntent.WORKFLOW, true));
+                        com.shravan.astra.model.retrieval.QueryIntent.WORKFLOW, true));
         assertEquals(EdgeTraversalProfile.WORKFLOW_FLOW,
                 EdgeTraversalProfile.resolve("How does symbol solving resolve a method call expression?",
-                        com.shravan.astra.model.QueryIntent.WORKFLOW, false));
+                        com.shravan.astra.model.retrieval.QueryIntent.WORKFLOW, false));
         assertEquals(EdgeTraversalProfile.HIERARCHY,
                 EdgeTraversalProfile.resolve("Explain Visitable AST contract",
-                        com.shravan.astra.model.QueryIntent.DESIGN, true));
+                        com.shravan.astra.model.retrieval.QueryIntent.DESIGN, true));
         assertEquals(EdgeTraversalProfile.BALANCED,
                 EdgeTraversalProfile.resolve("Explain OrderService",
-                        com.shravan.astra.model.QueryIntent.CLASS, false));
+                        com.shravan.astra.model.retrieval.QueryIntent.CLASS, false));
         assertEquals(EdgeTraversalProfile.BALANCED,
                 EdgeTraversalProfile.resolve("Explain findAll() method implementation",
-                        com.shravan.astra.model.QueryIntent.METHOD, false));
+                        com.shravan.astra.model.retrieval.QueryIntent.METHOD, false));
     }
 
     @Test
@@ -686,10 +686,10 @@ class CodeGraphTraversalTest {
     void testCallerAndUsageInterfaceQueriesRetainCallsAndDispatchCandidates() {
         EdgeTraversalProfile useVisitorProfile = EdgeTraversalProfile.resolve(
                 "which classes use the Visitor interface",
-                com.shravan.astra.model.QueryIntent.RELATIONSHIP, true);
+                com.shravan.astra.model.retrieval.QueryIntent.RELATIONSHIP, true);
         EdgeTraversalProfile callImplProfile = EdgeTraversalProfile.resolve(
                 "who calls implementations of Foo",
-                com.shravan.astra.model.QueryIntent.RELATIONSHIP, true);
+                com.shravan.astra.model.retrieval.QueryIntent.RELATIONSHIP, true);
         assertEquals(EdgeTraversalProfile.CALLERS, useVisitorProfile);
         assertEquals(EdgeTraversalProfile.CALLERS, callImplProfile);
 

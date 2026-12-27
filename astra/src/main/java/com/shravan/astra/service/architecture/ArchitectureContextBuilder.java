@@ -1,9 +1,9 @@
 package com.shravan.astra.service.architecture;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.shravan.astra.model.ArchitectureContext.DependencyEdge;
-import com.shravan.astra.model.ArchitectureContext;
-import com.shravan.astra.model.ComponentRole;
+import com.shravan.astra.model.architecture.ArchitectureContext.DependencyEdge;
+import com.shravan.astra.model.architecture.ArchitectureContext;
+import com.shravan.astra.model.architecture.ComponentRole;
 import com.shravan.astra.sparse.store.LuceneGenerationStore;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;

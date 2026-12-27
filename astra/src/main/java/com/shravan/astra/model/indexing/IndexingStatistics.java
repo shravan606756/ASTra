@@ -1,4 +1,4 @@
-package com.shravan.astra.model;
+package com.shravan.astra.model.indexing;
 
 /**
  * Value object summarizing diagnostic metrics for an indexing run.

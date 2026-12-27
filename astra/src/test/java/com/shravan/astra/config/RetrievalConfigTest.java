@@ -1,6 +1,6 @@
 package com.shravan.astra.config;
 
-import com.shravan.astra.model.RetrievalStrategy;
+import com.shravan.astra.model.retrieval.RetrievalStrategy;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -149,38 +149,38 @@ class RetrievalConfigTest {
         assertDoesNotThrow(config::validate);
 
         // Single-entity intents disable graph expansion by default
-        assertEquals(0.0, config.getGraphWeight(com.shravan.astra.model.QueryIntent.CLASS), 1e-9);
-        assertEquals(0.0, config.getGraphWeight(com.shravan.astra.model.QueryIntent.METHOD), 1e-9);
-        assertEquals(0.0, config.getGraphWeight(com.shravan.astra.model.QueryIntent.SEARCH), 1e-9);
+        assertEquals(0.0, config.getGraphWeight(com.shravan.astra.model.retrieval.QueryIntent.CLASS), 1e-9);
+        assertEquals(0.0, config.getGraphWeight(com.shravan.astra.model.retrieval.QueryIntent.METHOD), 1e-9);
+        assertEquals(0.0, config.getGraphWeight(com.shravan.astra.model.retrieval.QueryIntent.SEARCH), 1e-9);
 
         // Multi-hop / structural intents retain calibrated positive weights;
         // WORKFLOW graph weight stays strictly below sparseWeight (0.40) so peripheral graph hubs do not outvote sparse matches
-        assertEquals(0.30, config.getGraphWeight(com.shravan.astra.model.QueryIntent.WORKFLOW), 1e-9);
-        assertTrue(config.getGraphWeight(com.shravan.astra.model.QueryIntent.WORKFLOW)
-                < config.getSparseWeight(com.shravan.astra.model.QueryIntent.WORKFLOW));
-        assertEquals(0.32, config.getGraphWeight(com.shravan.astra.model.QueryIntent.RELATIONSHIP), 1e-9);
-        assertTrue(config.getGraphWeight(com.shravan.astra.model.QueryIntent.RELATIONSHIP)
-                < config.getDenseWeight(com.shravan.astra.model.QueryIntent.RELATIONSHIP)
-                + config.getSparseWeight(com.shravan.astra.model.QueryIntent.RELATIONSHIP));
-        assertTrue(config.getGraphWeight(com.shravan.astra.model.QueryIntent.DESIGN) > 0.0);
-        assertTrue(config.getGraphWeight(com.shravan.astra.model.QueryIntent.ARCHITECTURE) > 0.0);
+        assertEquals(0.30, config.getGraphWeight(com.shravan.astra.model.retrieval.QueryIntent.WORKFLOW), 1e-9);
+        assertTrue(config.getGraphWeight(com.shravan.astra.model.retrieval.QueryIntent.WORKFLOW)
+                < config.getSparseWeight(com.shravan.astra.model.retrieval.QueryIntent.WORKFLOW));
+        assertEquals(0.32, config.getGraphWeight(com.shravan.astra.model.retrieval.QueryIntent.RELATIONSHIP), 1e-9);
+        assertTrue(config.getGraphWeight(com.shravan.astra.model.retrieval.QueryIntent.RELATIONSHIP)
+                < config.getDenseWeight(com.shravan.astra.model.retrieval.QueryIntent.RELATIONSHIP)
+                + config.getSparseWeight(com.shravan.astra.model.retrieval.QueryIntent.RELATIONSHIP));
+        assertTrue(config.getGraphWeight(com.shravan.astra.model.retrieval.QueryIntent.DESIGN) > 0.0);
+        assertTrue(config.getGraphWeight(com.shravan.astra.model.retrieval.QueryIntent.ARCHITECTURE) > 0.0);
 
         // Setter override + snapshot restoration work cleanly
         config.setMethodGraphWeight(0.35);
-        assertEquals(0.35, config.getGraphWeight(com.shravan.astra.model.QueryIntent.METHOD), 1e-9);
+        assertEquals(0.35, config.getGraphWeight(com.shravan.astra.model.retrieval.QueryIntent.METHOD), 1e-9);
         assertDoesNotThrow(config::validate);
 
         // Invalid per-intent graph weights (negative, NaN, Infinity) must fail validate()
-        config.setGraphWeight(com.shravan.astra.model.QueryIntent.CLASS, -0.05);
+        config.setGraphWeight(com.shravan.astra.model.retrieval.QueryIntent.CLASS, -0.05);
         IllegalArgumentException negEx = assertThrows(IllegalArgumentException.class, config::validate);
         assertTrue(negEx.getMessage().contains("class"));
 
         config = new RetrievalConfig();
-        config.setGraphWeight(com.shravan.astra.model.QueryIntent.WORKFLOW, Double.NaN);
+        config.setGraphWeight(com.shravan.astra.model.retrieval.QueryIntent.WORKFLOW, Double.NaN);
         assertThrows(IllegalArgumentException.class, config::validate);
 
         config = new RetrievalConfig();
-        config.setGraphWeight(com.shravan.astra.model.QueryIntent.RELATIONSHIP, Double.POSITIVE_INFINITY);
+        config.setGraphWeight(com.shravan.astra.model.retrieval.QueryIntent.RELATIONSHIP, Double.POSITIVE_INFINITY);
         assertThrows(IllegalArgumentException.class, config::validate);
 
         config = new RetrievalConfig();
@@ -224,50 +224,50 @@ class RetrievalConfigTest {
     void testGlobalGraphWeightFallbackOverrideAndSnapshot() {
         RetrievalConfig config = new RetrievalConfig();
         // Default constructor leaves defaultGraphWeight non-explicit -> per-intent calibrated defaults active
-        assertEquals(0.0, config.getGraphWeight(com.shravan.astra.model.QueryIntent.METHOD), 1e-9);
-        assertEquals(0.30, config.getGraphWeight(com.shravan.astra.model.QueryIntent.WORKFLOW), 1e-9);
+        assertEquals(0.0, config.getGraphWeight(com.shravan.astra.model.retrieval.QueryIntent.METHOD), 1e-9);
+        assertEquals(0.30, config.getGraphWeight(com.shravan.astra.model.retrieval.QueryIntent.WORKFLOW), 1e-9);
 
         // Setting explicit global graph weight applies to intents without explicit per-intent overrides
         config.setDefaultGraphWeight(0.22);
-        assertEquals(0.22, config.getGraphWeight(com.shravan.astra.model.QueryIntent.METHOD), 1e-9);
-        assertEquals(0.22, config.getGraphWeight(com.shravan.astra.model.QueryIntent.WORKFLOW), 1e-9);
-        assertEquals(0.22, config.getGraphWeight(com.shravan.astra.model.QueryIntent.RELATIONSHIP), 1e-9);
+        assertEquals(0.22, config.getGraphWeight(com.shravan.astra.model.retrieval.QueryIntent.METHOD), 1e-9);
+        assertEquals(0.22, config.getGraphWeight(com.shravan.astra.model.retrieval.QueryIntent.WORKFLOW), 1e-9);
+        assertEquals(0.22, config.getGraphWeight(com.shravan.astra.model.retrieval.QueryIntent.RELATIONSHIP), 1e-9);
 
         // Explicit per-intent override takes precedence over global defaultGraphWeight
         config.setWorkflowGraphWeight(0.35);
-        assertEquals(0.35, config.getGraphWeight(com.shravan.astra.model.QueryIntent.WORKFLOW), 1e-9);
-        assertEquals(0.22, config.getGraphWeight(com.shravan.astra.model.QueryIntent.METHOD), 1e-9);
+        assertEquals(0.35, config.getGraphWeight(com.shravan.astra.model.retrieval.QueryIntent.WORKFLOW), 1e-9);
+        assertEquals(0.22, config.getGraphWeight(com.shravan.astra.model.retrieval.QueryIntent.METHOD), 1e-9);
 
         // Snapshot capture & restore preserves explicit flags
         RetrievalConfig.GraphWeightSnapshot snapshot = config.captureGraphWeightSnapshot();
         config.setDefaultGraphWeight(0.0);
         config.setWorkflowGraphWeight(0.0);
-        assertEquals(0.0, config.getGraphWeight(com.shravan.astra.model.QueryIntent.METHOD), 1e-9);
-        assertEquals(0.0, config.getGraphWeight(com.shravan.astra.model.QueryIntent.WORKFLOW), 1e-9);
+        assertEquals(0.0, config.getGraphWeight(com.shravan.astra.model.retrieval.QueryIntent.METHOD), 1e-9);
+        assertEquals(0.0, config.getGraphWeight(com.shravan.astra.model.retrieval.QueryIntent.WORKFLOW), 1e-9);
 
         config.restoreGraphWeightSnapshot(snapshot);
-        assertEquals(0.22, config.getGraphWeight(com.shravan.astra.model.QueryIntent.METHOD), 1e-9);
-        assertEquals(0.35, config.getGraphWeight(com.shravan.astra.model.QueryIntent.WORKFLOW), 1e-9);
+        assertEquals(0.22, config.getGraphWeight(com.shravan.astra.model.retrieval.QueryIntent.METHOD), 1e-9);
+        assertEquals(0.35, config.getGraphWeight(com.shravan.astra.model.retrieval.QueryIntent.WORKFLOW), 1e-9);
 
         // Null @Value configuration does not mark global or per-intent weights explicit
         RetrievalConfig fresh = new RetrievalConfig();
         fresh.configureDefaultGraphWeight(null);
         fresh.configureWorkflowGraphWeight(null);
-        assertEquals(0.0, fresh.getGraphWeight(com.shravan.astra.model.QueryIntent.METHOD), 1e-9);
-        assertEquals(0.30, fresh.getGraphWeight(com.shravan.astra.model.QueryIntent.WORKFLOW), 1e-9);
+        assertEquals(0.0, fresh.getGraphWeight(com.shravan.astra.model.retrieval.QueryIntent.METHOD), 1e-9);
+        assertEquals(0.30, fresh.getGraphWeight(com.shravan.astra.model.retrieval.QueryIntent.WORKFLOW), 1e-9);
     }
 
     @Test
     @DisplayName("Resolves OFF / SELECTIVE / ON graph activation with strict explicit vs implicit zero precedence")
     void testResolveGraphActivationPrecedence() {
         var callerMethodPlan = com.shravan.astra.service.retrieval.StructuralQueryPlanner.plan(
-                "Who calls Foo.bar()?", com.shravan.astra.model.QueryIntent.METHOD);
+                "Who calls Foo.bar()?", com.shravan.astra.model.retrieval.QueryIntent.METHOD);
         var localizationClassPlan = com.shravan.astra.service.retrieval.StructuralQueryPlanner.plan(
-                "Where is Foo located?", com.shravan.astra.model.QueryIntent.CLASS);
+                "Where is Foo located?", com.shravan.astra.model.retrieval.QueryIntent.CLASS);
         var callerSearchPlan = com.shravan.astra.service.retrieval.StructuralQueryPlanner.plan(
-                "find references to Foo", com.shravan.astra.model.QueryIntent.SEARCH);
+                "find references to Foo", com.shravan.astra.model.retrieval.QueryIntent.SEARCH);
         var workflowPlan = com.shravan.astra.service.retrieval.StructuralQueryPlanner.plan(
-                "Trace workflow of Foo", com.shravan.astra.model.QueryIntent.WORKFLOW);
+                "Trace workflow of Foo", com.shravan.astra.model.retrieval.QueryIntent.WORKFLOW);
 
         // 1. Implicit zero (CLASS/METHOD default 0.0) + confident relationship -> SELECTIVE
         RetrievalConfig cfg = new RetrievalConfig();
@@ -314,8 +314,8 @@ class RetrievalConfigTest {
 
         // 7. Exhaustive check across every QueryIntent value for implicit default vs explicit 0.0
         RetrievalConfig defaults = new RetrievalConfig();
-        for (com.shravan.astra.model.QueryIntent qIntent :
-                com.shravan.astra.model.QueryIntent.values()) {
+        for (com.shravan.astra.model.retrieval.QueryIntent qIntent :
+                com.shravan.astra.model.retrieval.QueryIntent.values()) {
             var callersPlan = com.shravan.astra.service.retrieval.StructuralQueryPlanner.plan(
                     "Who calls Foo.bar()?", qIntent);
             var decision = defaults.resolveGraphActivation(callersPlan, RetrievalStrategy.HYBRID);
@@ -344,8 +344,8 @@ class RetrievalConfigTest {
         defaults.setWorkflowGraphWeight(0.0);
         defaults.setRelationshipGraphWeight(0.0);
         defaults.setUnknownGraphWeight(0.0);
-        for (com.shravan.astra.model.QueryIntent qIntent :
-                com.shravan.astra.model.QueryIntent.values()) {
+        for (com.shravan.astra.model.retrieval.QueryIntent qIntent :
+                com.shravan.astra.model.retrieval.QueryIntent.values()) {
             var callersPlan = com.shravan.astra.service.retrieval.StructuralQueryPlanner.plan(
                     "Who calls Foo.bar()?", qIntent);
             assertEquals(RetrievalConfig.GraphActivation.OFF,

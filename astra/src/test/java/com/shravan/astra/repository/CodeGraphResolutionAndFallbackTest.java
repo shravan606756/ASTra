@@ -30,8 +30,8 @@ import com.shravan.astra.config.RetrievalConfig;
 import com.shravan.astra.converter.DocumentConverter;
 import com.shravan.astra.dto.request.ChatMode;
 import com.shravan.astra.model.CodeChunk;
-import com.shravan.astra.model.QueryIntent;
-import com.shravan.astra.model.RetrievalStrategy;
+import com.shravan.astra.model.retrieval.QueryIntent;
+import com.shravan.astra.model.retrieval.RetrievalStrategy;
 import com.shravan.astra.parser.*;
 import com.shravan.astra.service.*;
 import com.shravan.astra.service.impl.RepositoryManagementServiceImpl;
@@ -1719,7 +1719,7 @@ class CodeGraphResolutionAndFallbackTest {
 
         CodeGraphService svc = new CodeGraphService(new CodeGraphExtractor(), store, lucene);
         var plan = com.shravan.astra.service.retrieval.StructuralQueryPlanner.plan(
-                "Who calls Svc.run()?", com.shravan.astra.model.QueryIntent.RELATIONSHIP);
+                "Who calls Svc.run()?", com.shravan.astra.model.retrieval.QueryIntent.RELATIONSHIP);
         List<WeightedGraphSeed> seeds = List.of(new WeightedGraphSeed("s1", 0.95));
 
         CodeGraphService.GraphRetrievalOutcome outcome = svc.expandConnectedNodesWithFrontier(

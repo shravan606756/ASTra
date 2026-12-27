@@ -1,7 +1,7 @@
 package com.shravan.astra.service.embedding;
 
 import com.shravan.astra.config.EmbeddingQueueConfig;
-import com.shravan.astra.model.EmbeddedRecord;
+import com.shravan.astra.model.indexing.EmbeddedRecord;
 import com.shravan.astra.repository.PgVectorBulkWriter;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;

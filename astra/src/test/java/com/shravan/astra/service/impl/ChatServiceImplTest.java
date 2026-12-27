@@ -14,7 +14,7 @@ import com.shravan.astra.llm.PromptContextResult;
 import com.shravan.astra.llm.PromptRouter;
 import com.shravan.astra.llm.PromptTemplateLoader;
 import com.shravan.astra.llm.ResponseFormatter;
-import com.shravan.astra.model.QueryIntent;
+import com.shravan.astra.model.retrieval.QueryIntent;
 import com.shravan.astra.service.calls.CallsService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;

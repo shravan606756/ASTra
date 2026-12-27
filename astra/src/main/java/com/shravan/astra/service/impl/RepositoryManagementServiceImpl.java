@@ -272,7 +272,7 @@ public class RepositoryManagementServiceImpl implements RepositoryManagementServ
 
     @Override
     public void saveRepositoryStats(String repositoryId,
-            com.shravan.astra.model.IndexingStatistics stats) {
+            com.shravan.astra.model.indexing.IndexingStatistics stats) {
         String sql = """
                     INSERT INTO repository_statistics (
                         repository_id, total_chunks, packages, classes, interfaces, enums, records, fields, constructors, methods, fragments,

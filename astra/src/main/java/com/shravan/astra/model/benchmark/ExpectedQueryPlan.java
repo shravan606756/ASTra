@@ -1,6 +1,6 @@
 package com.shravan.astra.model.benchmark;
 
-import com.shravan.astra.model.StructuralQueryPlan;
+import com.shravan.astra.model.retrieval.StructuralQueryPlan;
 import java.util.List;
 
 public record ExpectedQueryPlan(List<String> targets, List<Clause> clauses) {

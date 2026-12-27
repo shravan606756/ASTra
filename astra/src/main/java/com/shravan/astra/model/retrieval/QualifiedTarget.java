@@ -1,4 +1,4 @@
-package com.shravan.astra.model;
+package com.shravan.astra.model.retrieval;
 
 import java.util.List;
 import java.util.Map;

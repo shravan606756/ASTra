@@ -751,7 +751,7 @@ public class CodeGraphService {
      * traversal options.
      */
     public GraphRetrievalOutcome expandConnectedNodesWithFrontier(String repositoryId,
-                                                                 com.shravan.astra.model.StructuralQueryPlan plan,
+                                                                 com.shravan.astra.model.retrieval.StructuralQueryPlan plan,
                                                                  Collection<WeightedGraphSeed> seeds,
                                                                  GraphTraversalOptions options) {
         GraphTraversalOptions base = options != null ? options : defaultTraversalOptions();

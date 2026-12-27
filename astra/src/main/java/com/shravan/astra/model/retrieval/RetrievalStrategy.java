@@ -1,4 +1,4 @@
-package com.shravan.astra.model;
+package com.shravan.astra.model.retrieval;
 
 /**
  * Strategy for code retrieval:

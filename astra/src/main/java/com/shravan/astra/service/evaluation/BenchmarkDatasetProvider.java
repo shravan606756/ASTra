@@ -5,7 +5,7 @@ import com.fasterxml.jackson.databind.JsonMappingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.shravan.astra.model.ChunkType;
-import com.shravan.astra.model.QueryIntent;
+import com.shravan.astra.model.retrieval.QueryIntent;
 import com.shravan.astra.model.benchmark.BenchmarkQueryDefinition;
 import com.shravan.astra.model.benchmark.BenchmarkSuite;
 import com.shravan.astra.model.benchmark.EvidenceRole;

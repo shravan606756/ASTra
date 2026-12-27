@@ -7,7 +7,7 @@ import com.shravan.astra.config.MemoryClassificationConfig;
 import com.shravan.astra.converter.DocumentConverter;
 import com.shravan.astra.graph.CodeGraphService;
 import com.shravan.astra.model.CodeChunk;
-import com.shravan.astra.model.IndexingStatistics;
+import com.shravan.astra.model.indexing.IndexingStatistics;
 import com.shravan.astra.model.enrichment.EnrichmentSourceType;
 import com.shravan.astra.model.enrichment.Stage1Provenance;
 import com.shravan.astra.parser.CallSiteExtractor;
@@ -1158,7 +1158,7 @@ public class StreamingIndexingService {
                         String chunkId = d.getMetadata() != null ? (String) d.getMetadata().get("chunkId") : null;
                         String targetId = (d.getId() != null && !d.getId().isBlank())
                                 ? d.getId()
-                                : com.shravan.astra.model.EmbeddedRecord.generateDeterministicId(
+                                : com.shravan.astra.model.indexing.EmbeddedRecord.generateDeterministicId(
                                         repoId, chunkId, d.getText());
                         targetVectorIds.add(targetId);
                         String stagedId = java.util.UUID.nameUUIDFromBytes(

@@ -10,7 +10,7 @@ import com.shravan.astra.config.LargeRepoIndexingConfig;
 import com.shravan.astra.config.RetrievalConfig;
 import com.shravan.astra.converter.DocumentConverter;
 import com.shravan.astra.model.CodeChunk;
-import com.shravan.astra.model.EmbeddedRecord;
+import com.shravan.astra.model.indexing.EmbeddedRecord;
 import com.shravan.astra.parser.EmbeddingBudgetValidator;
 import com.shravan.astra.parser.JavaProjectParser;
 import com.shravan.astra.parser.PackageSummaryGenerator;

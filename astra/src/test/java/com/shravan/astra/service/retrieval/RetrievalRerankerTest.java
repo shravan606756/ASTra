@@ -2,8 +2,8 @@ package com.shravan.astra.service.retrieval;
 
 import com.shravan.astra.config.IntentRetrievalConfig;
 import com.shravan.astra.config.RetrievalConfig;
-import com.shravan.astra.model.QueryIntent;
-import com.shravan.astra.model.StructuralQueryPlan;
+import com.shravan.astra.model.retrieval.QueryIntent;
+import com.shravan.astra.model.retrieval.StructuralQueryPlan;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -1388,16 +1388,16 @@ class RetrievalRerankerTest {
                     RetrievalConstants.METADATA_RRF_SCORE, 0.019,
                     RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_VECTOR)));
 
-            var qualifiedPlan = new com.shravan.astra.model.StructuralQueryPlan(
+            var qualifiedPlan = new com.shravan.astra.model.retrieval.StructuralQueryPlan(
                     "How do LexicalPreservingPrinter setup and print work?",
                     QueryIntent.RELATIONSHIP,
                     List.of(
-                            new com.shravan.astra.model.QualifiedTarget(
+                            new com.shravan.astra.model.retrieval.QualifiedTarget(
                                     "LexicalPreservingPrinter", "setup",
-                                    com.shravan.astra.model.QualifiedTarget.EntityKind.METHOD, null),
-                            new com.shravan.astra.model.QualifiedTarget(
+                                    com.shravan.astra.model.retrieval.QualifiedTarget.EntityKind.METHOD, null),
+                            new com.shravan.astra.model.retrieval.QualifiedTarget(
                                     "LexicalPreservingPrinter", "print",
-                                    com.shravan.astra.model.QualifiedTarget.EntityKind.METHOD, null)),
+                                    com.shravan.astra.model.retrieval.QualifiedTarget.EntityKind.METHOD, null)),
                     List.of(), Map.of());
             List<Document> ranked = reranker.rerank(List.of(otherSetup, lppPrint, lppSetup), qualifiedPlan, 3);
             assertEquals("other-setup", ranked.get(2).getId(),
@@ -1428,12 +1428,12 @@ class RetrievalRerankerTest {
         Document higherDenseLookup = new Document("rel-lookup", "class CacheStore { void lookup() {} }", Map.of(
                 "type", "METHOD", "className", "CacheStore", "elementName", "lookup",
                 RetrievalConstants.METADATA_DENSE_SCORE, 0.95));
-        List<com.shravan.astra.model.QualifiedTarget> getOnlyTarget = List.of(
-                new com.shravan.astra.model.QualifiedTarget(
-                        null, "get", com.shravan.astra.model.QualifiedTarget.EntityKind.METHOD, null));
-        var rareGetPlan = new com.shravan.astra.model.StructuralQueryPlan(
+        List<com.shravan.astra.model.retrieval.QualifiedTarget> getOnlyTarget = List.of(
+                new com.shravan.astra.model.retrieval.QualifiedTarget(
+                        null, "get", com.shravan.astra.model.retrieval.QualifiedTarget.EntityKind.METHOD, null));
+        var rareGetPlan = new com.shravan.astra.model.retrieval.StructuralQueryPlan(
                 "How does get() work?", QueryIntent.METHOD, getOnlyTarget, List.of(), Map.of("get", 1));
-        var freqGetPlan = new com.shravan.astra.model.StructuralQueryPlan(
+        var freqGetPlan = new com.shravan.astra.model.retrieval.StructuralQueryPlan(
                 "How does get() work?", QueryIntent.METHOD, getOnlyTarget, List.of(), Map.of("get", 64));
         assertEquals("noisy-get", reranker.rerank(List.of(noisyGet, higherDenseLookup), rareGetPlan, 2).get(0).getId(),
                 "Rare unqualified 'get' (count=1) receives full exact symbol bonus and beats dense-only mismatch");
@@ -1493,11 +1493,11 @@ class RetrievalRerankerTest {
                 "type", "FIELD", "className", "Config", "elementName", "MAX_DEPTH"));
         Document unrelatedClass = new Document("cfg-cls", "class Config {}", Map.of(
                 "type", "CLASS", "className", "Config", "elementName", "Config"));
-        var fieldPlan = new com.shravan.astra.model.StructuralQueryPlan(
+        var fieldPlan = new com.shravan.astra.model.retrieval.StructuralQueryPlan(
                 "What is configuration field Config.MAX_DEPTH?",
                 QueryIntent.ARCHITECTURE,
-                List.of(new com.shravan.astra.model.QualifiedTarget(
-                        "Config", "MAX_DEPTH", com.shravan.astra.model.QualifiedTarget.EntityKind.FIELD, null)),
+                List.of(new com.shravan.astra.model.retrieval.QualifiedTarget(
+                        "Config", "MAX_DEPTH", com.shravan.astra.model.retrieval.QualifiedTarget.EntityKind.FIELD, null)),
                 List.of(), Map.of());
         List<Document> fieldRanked = reranker.rerank(List.of(unrelatedClass, explicitField), fieldPlan, 2);
         assertEquals("cfg-field", fieldRanked.get(0).getId(),

@@ -8,9 +8,9 @@ import com.shravan.astra.config.EmbeddingQueueConfig;
 import com.shravan.astra.config.IntentRetrievalConfig;
 import com.shravan.astra.config.RetrievalConfig;
 import com.shravan.astra.config.VectorStoreConfig;
-import com.shravan.astra.model.QueryIntent;
-import com.shravan.astra.model.RetrievalStrategy;
-import com.shravan.astra.model.StructuralQueryPlan;
+import com.shravan.astra.model.retrieval.QueryIntent;
+import com.shravan.astra.model.retrieval.RetrievalStrategy;
+import com.shravan.astra.model.retrieval.StructuralQueryPlan;
 import com.shravan.astra.sparse.fusion.ReciprocalRankFusion;
 import com.shravan.astra.sparse.mapper.LuceneDocumentMapper;
 import com.shravan.astra.sparse.query.LuceneQueryBuilder;
@@ -3137,14 +3137,14 @@ class RetrievalStrategySelectorTest {
     @Test
     @DisplayName("Pass 2: Weighted seed frontier orders origins, deduplicates before budgeting, reserves target coverage, and never seeds unresolved call sites")
     void testPass2WeightedSeedFrontierOrderingCapsAndUnresolvedRejection() {
-        var plan = new com.shravan.astra.model.StructuralQueryPlan(
+        var plan = new com.shravan.astra.model.retrieval.StructuralQueryPlan(
                 "How do LexicalPreservingPrinter.setup and ConcreteSyntaxModel.output interact?",
                 QueryIntent.WORKFLOW,
                 List.of(
-                        new com.shravan.astra.model.QualifiedTarget(
-                                "LexicalPreservingPrinter", "setup", com.shravan.astra.model.QualifiedTarget.EntityKind.METHOD, null),
-                        new com.shravan.astra.model.QualifiedTarget(
-                                "ConcreteSyntaxModel", "output", com.shravan.astra.model.QualifiedTarget.EntityKind.METHOD, null)),
+                        new com.shravan.astra.model.retrieval.QualifiedTarget(
+                                "LexicalPreservingPrinter", "setup", com.shravan.astra.model.retrieval.QualifiedTarget.EntityKind.METHOD, null),
+                        new com.shravan.astra.model.retrieval.QualifiedTarget(
+                                "ConcreteSyntaxModel", "output", com.shravan.astra.model.retrieval.QualifiedTarget.EntityKind.METHOD, null)),
                 List.of(),
                 Map.of());
 

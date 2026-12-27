@@ -1,7 +1,7 @@
 package com.shravan.astra.service.embedding;
 
 import com.shravan.astra.config.EmbeddingQueueConfig;
-import com.shravan.astra.model.EmbeddedRecord;
+import com.shravan.astra.model.indexing.EmbeddedRecord;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;

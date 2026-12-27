@@ -13,7 +13,7 @@ import com.shravan.astra.config.LargeRepoIndexingConfig;
 import com.shravan.astra.config.MemoryClassificationConfig;
 import com.shravan.astra.converter.DocumentConverter;
 import com.shravan.astra.model.CodeChunk;
-import com.shravan.astra.model.EmbeddedRecord;
+import com.shravan.astra.model.indexing.EmbeddedRecord;
 import com.shravan.astra.parser.*;
 import com.shravan.astra.parser.spi.ChunkBudgetEstimator;
 import com.shravan.astra.service.RepositoryManagementService;

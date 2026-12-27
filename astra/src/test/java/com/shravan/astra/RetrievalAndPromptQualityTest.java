@@ -76,8 +76,8 @@ public class RetrievalAndPromptQualityTest {
 
     private RetrievalServiceImpl createTestRetrievalService(MockVectorStore mockVectorStore, MockJdbcTemplate mockJdbcTemplate) {
         com.shravan.astra.config.IntentRetrievalConfig config = new com.shravan.astra.config.IntentRetrievalConfig() {
-            @Override public int getFinalTopK(com.shravan.astra.model.QueryIntent intent) { return 10; }
-            @Override public int getRawTopK(com.shravan.astra.model.QueryIntent intent) { return 20; }
+            @Override public int getFinalTopK(com.shravan.astra.model.retrieval.QueryIntent intent) { return 10; }
+            @Override public int getRawTopK(com.shravan.astra.model.retrieval.QueryIntent intent) { return 20; }
             @Override public double getSimilarityThreshold() { return 0.65; }
         };
         com.shravan.astra.service.architecture.ArchitectureContextBuilder archBuilder =
@@ -143,7 +143,7 @@ public class RetrievalAndPromptQualityTest {
         }
 
         PromptContextResult result =
-                promptBuilder.buildPromptContext("Explain methods", candidates, "test-repo", com.shravan.astra.model.QueryIntent.METHOD);
+                promptBuilder.buildPromptContext("Explain methods", candidates, "test-repo", com.shravan.astra.model.retrieval.QueryIntent.METHOD);
 
         assertNotNull(result);
         assertEquals(3, result.suppliedDocuments().size(), "Must admit exactly maxContextDocuments=3 into delivered context");

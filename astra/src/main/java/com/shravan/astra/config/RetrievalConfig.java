@@ -2,8 +2,8 @@ package com.shravan.astra.config;
 
 import com.shravan.astra.service.evaluation.ablation.EvaluationScope;
 
-import com.shravan.astra.model.QueryIntent;
-import com.shravan.astra.model.RetrievalStrategy;
+import com.shravan.astra.model.retrieval.QueryIntent;
+import com.shravan.astra.model.retrieval.RetrievalStrategy;
 import jakarta.annotation.PostConstruct;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Configuration;
@@ -666,7 +666,7 @@ public class RetrievalConfig {
     public record GraphActivationDecision(GraphActivation activation, double weight) {}
 
     public GraphActivationDecision resolveGraphActivation(
-            com.shravan.astra.model.StructuralQueryPlan plan, RetrievalStrategy strategy) {
+            com.shravan.astra.model.retrieval.StructuralQueryPlan plan, RetrievalStrategy strategy) {
         if (plan == null || !isGraphEnabled() || strategy != RetrievalStrategy.HYBRID) {
             return new GraphActivationDecision(GraphActivation.OFF, 0.0);
         }
@@ -927,7 +927,7 @@ public class RetrievalConfig {
     }
 
     public EffectiveRetrievalPolicy resolveEffectivePolicy(
-            com.shravan.astra.model.StructuralQueryPlan plan,
+            com.shravan.astra.model.retrieval.StructuralQueryPlan plan,
             RetrievalStrategy strategyOverride,
             int candidateInputCapacity,
             int requestedOutputDepth) {
@@ -961,7 +961,7 @@ public class RetrievalConfig {
 
     public static EffectiveRetrievalPolicy resolveEffectivePolicy(
             RetrievalConfig config,
-            com.shravan.astra.model.StructuralQueryPlan plan,
+            com.shravan.astra.model.retrieval.StructuralQueryPlan plan,
             RetrievalStrategy strategyOverride,
             int candidateInputCapacity,
             int requestedOutputDepth) {

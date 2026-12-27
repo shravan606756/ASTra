@@ -23,8 +23,8 @@ import com.shravan.astra.llm.PromptBuilder;
 import com.shravan.astra.llm.PromptContextResult;
 import com.shravan.astra.llm.PromptRouter;
 import com.shravan.astra.llm.PromptTemplateLoader;
-import com.shravan.astra.model.QueryIntent;
-import com.shravan.astra.model.RetrievalStrategy;
+import com.shravan.astra.model.retrieval.QueryIntent;
+import com.shravan.astra.model.retrieval.RetrievalStrategy;
 import com.shravan.astra.service.impl.RetrievalServiceImpl;
 import com.shravan.astra.service.reranking.CrossEncoderReranker;
 import com.shravan.astra.sparse.fusion.ReciprocalRankFusion;
@@ -509,7 +509,7 @@ class GraphRetrievalFusionAndPromptTest {
                 "endLine", 12,
                 "chunkId", "com.acme.Svc::METHOD::handle(java.lang.Integer)"
         ));
-        var archCtx = new com.shravan.astra.model.ArchitectureContext("repo-1");
+        var archCtx = new com.shravan.astra.model.architecture.ArchitectureContext("repo-1");
         archCtx.setOrchestrationMethods(List.of(ov1, ov2));
         assertEquals(2, archCtx.toFlatDocumentList().size());
 

@@ -2,7 +2,7 @@ package com.shravan.astra.config;
 
 import com.shravan.astra.service.evaluation.ablation.EvaluationScope;
 
-import com.shravan.astra.model.QueryIntent;
+import com.shravan.astra.model.retrieval.QueryIntent;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Configuration;
 

@@ -1,4 +1,4 @@
-package com.shravan.astra.model;
+package com.shravan.astra.model.retrieval;
 
 /**
  * Classifies the user's query intent to drive retrieval strategy selection.

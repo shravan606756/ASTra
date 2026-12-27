@@ -1,8 +1,8 @@
 package com.shravan.astra.llm;
 
 import com.shravan.astra.dto.request.ChatMode;
-import com.shravan.astra.model.ArchitectureContext;
-import com.shravan.astra.model.QueryIntent;
+import com.shravan.astra.model.architecture.ArchitectureContext;
+import com.shravan.astra.model.retrieval.QueryIntent;
 import com.shravan.astra.service.evaluation.ablation.EvaluationScope;
 import com.shravan.astra.service.retrieval.RetrievalConstants;
 import org.slf4j.Logger;

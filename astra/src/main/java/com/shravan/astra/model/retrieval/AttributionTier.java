@@ -1,4 +1,4 @@
-package com.shravan.astra.model;
+package com.shravan.astra.model.retrieval;
 
 /**
  * Formally distinguishes the four hierarchical tiers in ASTra's resource attribution lifecycle:

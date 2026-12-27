@@ -6,7 +6,7 @@ import com.shravan.astra.converter.DocumentConverter;
 import com.shravan.astra.dto.response.EnrichResponse;
 import com.shravan.astra.graph.CodeGraphService;
 import com.shravan.astra.model.CodeChunk;
-import com.shravan.astra.model.IndexingStatistics;
+import com.shravan.astra.model.indexing.IndexingStatistics;
 import com.shravan.astra.model.enrichment.EnrichmentSourceType;
 import com.shravan.astra.model.enrichment.EnrichmentStatus;
 import com.shravan.astra.model.enrichment.Stage1Provenance;

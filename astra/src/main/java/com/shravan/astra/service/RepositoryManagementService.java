@@ -25,7 +25,7 @@ public interface RepositoryManagementService {
     /**
      * Saves statistics for a repository after indexing completes.
      */
-    void saveRepositoryStats(String repositoryId, com.shravan.astra.model.IndexingStatistics stats);
+    void saveRepositoryStats(String repositoryId, com.shravan.astra.model.indexing.IndexingStatistics stats);
 
     /**
      * Returns statistics about the indexed chunks for a repository.

@@ -10,10 +10,10 @@ import com.shravan.astra.config.IntentRetrievalConfig;
 import com.shravan.astra.config.RetrievalConfig;
 import com.shravan.astra.config.VectorStoreConfig;
 import com.shravan.astra.graph.CodeGraphService;
-import com.shravan.astra.model.QualifiedTarget;
-import com.shravan.astra.model.QueryIntent;
-import com.shravan.astra.model.RetrievalStrategy;
-import com.shravan.astra.model.StructuralQueryPlan;
+import com.shravan.astra.model.retrieval.QualifiedTarget;
+import com.shravan.astra.model.retrieval.QueryIntent;
+import com.shravan.astra.model.retrieval.RetrievalStrategy;
+import com.shravan.astra.model.retrieval.StructuralQueryPlan;
 import com.shravan.astra.model.calls.CallSiteRecord;
 import com.shravan.astra.model.calls.CallTarget;
 import com.shravan.astra.model.enrichment.EnrichmentStatus;
@@ -1643,7 +1643,7 @@ public class RetrievalStrategySelector {
      */
     private List<Document> retrieveForArchitecture(String query, int rawTopK, String repositoryId, RetrievalStrategy strategy,
                                                    AtomicReference<CodeGraphService.GraphRetrievalOutcome> queryGraphOutcome, GraphRequest graphRequest) {
-        com.shravan.astra.model.ArchitectureContext context =
+        com.shravan.astra.model.architecture.ArchitectureContext context =
                 architectureContextBuilder.buildContext(repositoryId);
 
         List<Document> structuralDocs = context.toFlatDocumentList();

@@ -15,7 +15,7 @@ import com.shravan.astra.config.RetrievalConfig;
 import com.shravan.astra.dto.request.BenchmarkRequest;
 import com.shravan.astra.dto.response.BenchmarkResponse;
 import com.shravan.astra.dto.response.BenchmarkSummaryDTO;
-import com.shravan.astra.model.RetrievalStrategy;
+import com.shravan.astra.model.retrieval.RetrievalStrategy;
 import com.shravan.astra.model.benchmark.BenchmarkSuite;
 import com.shravan.astra.service.impl.RetrievalServiceImpl;
 import com.shravan.astra.service.reranking.CrossEncoderReranker;

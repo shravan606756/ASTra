@@ -14,8 +14,8 @@ import com.shravan.astra.dto.request.ChatMode;
 import com.shravan.astra.dto.response.BenchmarkResponse;
 import com.shravan.astra.dto.response.QueryBenchmarkResultDTO;
 import com.shravan.astra.exception.BenchmarkConflictException;
-import com.shravan.astra.model.QueryIntent;
-import com.shravan.astra.model.RetrievalStrategy;
+import com.shravan.astra.model.retrieval.QueryIntent;
+import com.shravan.astra.model.retrieval.RetrievalStrategy;
 import com.shravan.astra.model.benchmark.BenchmarkQueryDefinition;
 import com.shravan.astra.model.benchmark.BenchmarkSuite;
 import com.shravan.astra.model.benchmark.RelevantChunkDefinition;
@@ -201,7 +201,7 @@ class RetrievalBenchmarkTest {
         RepositoryManagementService mockRepoService = new RepositoryManagementService() {
             @Override public List<String> listRepositories() { return List.of("repo-alpha", "repo-beta"); }
             @Override public boolean removeRepository(String repositoryId) { return false; }
-            @Override public void saveRepositoryStats(String repositoryId, com.shravan.astra.model.IndexingStatistics stats) {}
+            @Override public void saveRepositoryStats(String repositoryId, com.shravan.astra.model.indexing.IndexingStatistics stats) {}
             @Override public com.shravan.astra.dto.response.RepositoryStatsDTO getRepositoryStats(String repositoryId) { return null; }
         };
 
@@ -339,7 +339,7 @@ class RetrievalBenchmarkTest {
         RepositoryManagementService mockRepoService = new RepositoryManagementService() {
             @Override public List<String> listRepositories() { return List.of("javaparser", "spring-boot", "spring-framework"); }
             @Override public boolean removeRepository(String repositoryId) { return false; }
-            @Override public void saveRepositoryStats(String repositoryId, com.shravan.astra.model.IndexingStatistics stats) {}
+            @Override public void saveRepositoryStats(String repositoryId, com.shravan.astra.model.indexing.IndexingStatistics stats) {}
             @Override public com.shravan.astra.dto.response.RepositoryStatsDTO getRepositoryStats(String repositoryId) { return null; }
         };
 
@@ -389,7 +389,7 @@ class RetrievalBenchmarkTest {
         RepositoryManagementService emptyRepoService = new RepositoryManagementService() {
             @Override public List<String> listRepositories() { return Collections.emptyList(); }
             @Override public boolean removeRepository(String repositoryId) { return false; }
-            @Override public void saveRepositoryStats(String repositoryId, com.shravan.astra.model.IndexingStatistics stats) {}
+            @Override public void saveRepositoryStats(String repositoryId, com.shravan.astra.model.indexing.IndexingStatistics stats) {}
             @Override public com.shravan.astra.dto.response.RepositoryStatsDTO getRepositoryStats(String repositoryId) { return null; }
         };
 
@@ -560,7 +560,7 @@ class RetrievalBenchmarkTest {
                     return input.subList(0, Math.min(output, input.size()));
                 });
         org.mockito.Mockito.when(reranker.rerank(org.mockito.ArgumentMatchers.anyList(),
-                        org.mockito.ArgumentMatchers.any(com.shravan.astra.model.StructuralQueryPlan.class),
+                        org.mockito.ArgumentMatchers.any(com.shravan.astra.model.retrieval.StructuralQueryPlan.class),
                         org.mockito.ArgumentMatchers.nullable(String.class), org.mockito.ArgumentMatchers.anyList(),
                         org.mockito.ArgumentMatchers.anyInt()))
                 .thenAnswer(invocation -> {

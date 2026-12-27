@@ -1,7 +1,7 @@
 package com.shravan.astra.llm;
 
 import com.shravan.astra.dto.request.ChatMode;
-import com.shravan.astra.model.QueryIntent;
+import com.shravan.astra.model.retrieval.QueryIntent;
 import com.shravan.astra.service.architecture.ArchitectureAnalyzer;
 import com.shravan.astra.service.architecture.ArchitectureContextBuilder;
 import org.junit.jupiter.api.BeforeEach;

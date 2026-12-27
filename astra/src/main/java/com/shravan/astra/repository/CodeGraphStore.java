@@ -3558,7 +3558,7 @@ public class CodeGraphStore {
         for (WeightedGraphSeed ws : options.weightedSeeds()) {
             if (ws != null && ws.nodeId() == null && ws.symbol() != null) {
                 symbolsToQuery.add(ws.symbol());
-                var target = com.shravan.astra.model.QualifiedTarget.parseTargetKey(ws.symbol());
+                var target = com.shravan.astra.model.retrieval.QualifiedTarget.parseTargetKey(ws.symbol());
                 if (target != null) {
                     if (target.member() != null) symbolsToQuery.add(target.member());
                     if (target.owner() != null) symbolsToQuery.add(target.owner().substring(target.owner().lastIndexOf('.') + 1));
@@ -3640,7 +3640,7 @@ public class CodeGraphStore {
 
     private static Set<String> resolveWeightedSymbol(Collection<GraphNodeRecord> nodes, WeightedGraphSeed seed) {
         if (seed.targetKey() == null) return selectSymbolSeedNodeIds(nodes, List.of(seed.symbol()));
-        var target = com.shravan.astra.model.QualifiedTarget.parseTargetKey(seed.targetKey());
+        var target = com.shravan.astra.model.retrieval.QualifiedTarget.parseTargetKey(seed.targetKey());
         if (target == null) {
             return Set.of();
         }

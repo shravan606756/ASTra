@@ -3,7 +3,7 @@ package com.shravan.astra.service.embedding;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
-import com.shravan.astra.model.EmbeddedRecord;
+import com.shravan.astra.model.indexing.EmbeddedRecord;
 import com.shravan.astra.util.DocumentIdGenerator;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;

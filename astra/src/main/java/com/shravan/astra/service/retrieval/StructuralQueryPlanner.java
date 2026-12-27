@@ -1,7 +1,9 @@
 package com.shravan.astra.service.retrieval;
 
-import com.shravan.astra.model.*;
-import com.shravan.astra.model.StructuralQueryPlan.*;
+import com.shravan.astra.model.retrieval.QualifiedTarget;
+import com.shravan.astra.model.retrieval.QueryIntent;
+import com.shravan.astra.model.retrieval.StructuralQueryPlan;
+import com.shravan.astra.model.retrieval.StructuralQueryPlan.*;
 
 import java.util.*;
 import java.util.regex.Pattern;

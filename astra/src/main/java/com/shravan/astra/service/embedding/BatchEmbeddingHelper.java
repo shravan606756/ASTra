@@ -1,6 +1,6 @@
 package com.shravan.astra.service.embedding;
 
-import com.shravan.astra.model.EmbeddedRecord;
+import com.shravan.astra.model.indexing.EmbeddedRecord;
 import com.shravan.astra.service.retrieval.RetrievalConstants;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;

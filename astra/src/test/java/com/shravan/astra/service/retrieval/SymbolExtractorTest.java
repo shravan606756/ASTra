@@ -299,7 +299,7 @@ class SymbolExtractorTest {
                 && "parse".equals(t.member()) && List.of("int").equals(t.erasedSignature())));
         assertTrue(multi.stream().anyMatch(t -> "BackupStrategy".equals(t.owner())
                 && "<init>".equals(t.member())
-                && t.kind() == com.shravan.astra.model.QualifiedTarget.EntityKind.CONSTRUCTOR));
+                && t.kind() == com.shravan.astra.model.retrieval.QualifiedTarget.EntityKind.CONSTRUCTOR));
 
         var standaloneSig = extractor.extractTargets("Who calls parse(String)?");
         assertEquals(1, standaloneSig.size());

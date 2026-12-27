@@ -1,4 +1,4 @@
-package com.shravan.astra.model;
+package com.shravan.astra.model.indexing;
 
 import com.shravan.astra.util.DocumentIdGenerator;
 

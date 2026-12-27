@@ -1,8 +1,8 @@
 package com.shravan.astra.service;
 
 import com.shravan.astra.dto.request.ChatMode;
-import com.shravan.astra.model.QueryIntent;
-import com.shravan.astra.model.RetrievalStrategy;
+import com.shravan.astra.model.retrieval.QueryIntent;
+import com.shravan.astra.model.retrieval.RetrievalStrategy;
 import org.springframework.ai.document.Document;
 
 import java.util.List;

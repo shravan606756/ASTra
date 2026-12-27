@@ -1,6 +1,6 @@
 package com.shravan.astra.service.retrieval;
 
-import com.shravan.astra.model.QualifiedTarget;
+import com.shravan.astra.model.retrieval.QualifiedTarget;
 import com.shravan.astra.service.calls.CallTargetParser;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;

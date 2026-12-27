@@ -1,4 +1,4 @@
-package com.shravan.astra.model;
+package com.shravan.astra.model.architecture;
 
 import java.util.Collection;
 import java.util.Locale;

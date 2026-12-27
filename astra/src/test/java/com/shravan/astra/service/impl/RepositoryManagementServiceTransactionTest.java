@@ -281,7 +281,7 @@ class RepositoryManagementServiceTransactionTest {
             }
 
             @Override
-            public void saveRepositoryStats(String repositoryId, com.shravan.astra.model.IndexingStatistics stats) {}
+            public void saveRepositoryStats(String repositoryId, com.shravan.astra.model.indexing.IndexingStatistics stats) {}
 
             @Override
             public com.shravan.astra.dto.response.RepositoryStatsDTO getRepositoryStats(String repositoryId) {

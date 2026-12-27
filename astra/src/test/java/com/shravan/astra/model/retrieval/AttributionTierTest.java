@@ -1,4 +1,4 @@
-package com.shravan.astra.model;
+package com.shravan.astra.model.retrieval;
 
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;

@@ -4,7 +4,7 @@ import com.shravan.astra.config.ChunkingConfig;
 import com.shravan.astra.config.RetrievalConfig;
 import com.shravan.astra.converter.DocumentConverter;
 import com.shravan.astra.model.CodeChunk;
-import com.shravan.astra.model.IndexingStatistics;
+import com.shravan.astra.model.indexing.IndexingStatistics;
 import com.shravan.astra.parser.EmbeddingBudgetValidator;
 import com.shravan.astra.parser.IndexingStatisticsCalculator;
 import com.shravan.astra.parser.JavaProjectParser;

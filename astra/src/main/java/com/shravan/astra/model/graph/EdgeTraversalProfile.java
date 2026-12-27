@@ -1,7 +1,7 @@
 package com.shravan.astra.model.graph;
 
-import com.shravan.astra.model.QueryIntent;
-import com.shravan.astra.model.StructuralQueryPlan;
+import com.shravan.astra.model.retrieval.QueryIntent;
+import com.shravan.astra.model.retrieval.StructuralQueryPlan;
 
 import java.util.Locale;
 import java.util.regex.Pattern;

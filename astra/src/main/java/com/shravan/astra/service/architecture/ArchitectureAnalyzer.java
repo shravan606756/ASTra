@@ -1,8 +1,8 @@
 package com.shravan.astra.service.architecture;
 
-import com.shravan.astra.model.ArchitectureContext.DependencyEdge;
-import com.shravan.astra.model.ArchitectureContext;
-import com.shravan.astra.model.ComponentRole;
+import com.shravan.astra.model.architecture.ArchitectureContext.DependencyEdge;
+import com.shravan.astra.model.architecture.ArchitectureContext;
+import com.shravan.astra.model.architecture.ComponentRole;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.ai.document.Document;

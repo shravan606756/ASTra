@@ -4,7 +4,7 @@ import com.shravan.astra.service.embedding.EmbeddingQueue;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.shravan.astra.config.EmbeddingQueueConfig;
-import com.shravan.astra.model.EmbeddedRecord;
+import com.shravan.astra.model.indexing.EmbeddedRecord;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;

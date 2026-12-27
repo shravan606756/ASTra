@@ -50,7 +50,7 @@ public class BatchingIndexingServiceTest {
         com.shravan.astra.service.RepositoryManagementService mockRepoService = new com.shravan.astra.service.RepositoryManagementService() {
             @Override public java.util.List<String> listRepositories() { return java.util.List.of(); }
             @Override public boolean removeRepository(String repositoryId) { return true; }
-            @Override public void saveRepositoryStats(String repositoryId, com.shravan.astra.model.IndexingStatistics stats) {}
+            @Override public void saveRepositoryStats(String repositoryId, com.shravan.astra.model.indexing.IndexingStatistics stats) {}
             @Override public com.shravan.astra.dto.response.RepositoryStatsDTO getRepositoryStats(String repositoryId) { return null; }
         };
 

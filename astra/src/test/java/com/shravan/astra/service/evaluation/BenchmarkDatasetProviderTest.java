@@ -1,7 +1,7 @@
 package com.shravan.astra.service.evaluation;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.shravan.astra.model.QueryIntent;
+import com.shravan.astra.model.retrieval.QueryIntent;
 import com.shravan.astra.model.benchmark.BenchmarkQueryDefinition;
 import com.shravan.astra.model.benchmark.BenchmarkSuite;
 import com.shravan.astra.model.benchmark.EvidenceRole;

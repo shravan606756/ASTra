@@ -1,7 +1,7 @@
 package com.shravan.astra.sparse.fusion;
 
 import com.shravan.astra.config.RetrievalConfig;
-import com.shravan.astra.model.QueryIntent;
+import com.shravan.astra.model.retrieval.QueryIntent;
 import com.shravan.astra.service.retrieval.RetrievalConstants;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;

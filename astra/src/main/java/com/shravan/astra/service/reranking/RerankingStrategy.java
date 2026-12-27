@@ -1,6 +1,6 @@
 package com.shravan.astra.service.reranking;
 
-import com.shravan.astra.model.QueryIntent;
+import com.shravan.astra.model.retrieval.QueryIntent;
 import org.springframework.ai.document.Document;
 
 import java.util.List;

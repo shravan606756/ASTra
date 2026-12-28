@@ -198,5 +198,35 @@ class StructuralQueryPlannerTest {
         var designLoc = StructuralQueryPlanner.plan("Where is InvoiceFactory defined?", QueryIntent.DESIGN);
         assertTrue(designLoc.isExplicitLocalization());
         assertFalse(designLoc.supportsSelectiveExpansion());
+
+        // Emphatic direct caller and first/second-person auxiliary subject must remain incoming CALLERS
+        var indirectHumanAux = StructuralQueryPlanner.plan(
+                "Which methods do I need to change because they call OrderService.submit?",
+                QueryIntent.RELATIONSHIP);
+        assertEquals(StructuralQueryPlan.Relation.CALLERS, indirectHumanAux.primaryRelation());
+        assertEquals(StructuralQueryPlan.Direction.INCOMING, indirectHumanAux.clauses().getFirst().direction());
+
+        var emphaticDoCall = StructuralQueryPlanner.plan(
+                "Which methods do call OrderService.submit?",
+                QueryIntent.RELATIONSHIP);
+        assertEquals(StructuralQueryPlan.Relation.CALLERS, emphaticDoCall.primaryRelation());
+        assertEquals(StructuralQueryPlan.Direction.INCOMING, emphaticDoCall.clauses().getFirst().direction());
+
+        var multiComponentInvoke = StructuralQueryPlanner.plan(
+                "Which components invoke PaymentProcessor.authorize and AccountingService.record?",
+                QueryIntent.CLASS);
+        assertEquals(StructuralQueryPlan.Relation.CALLERS, multiComponentInvoke.primaryRelation());
+        assertEquals(StructuralQueryPlan.Direction.INCOMING, multiComponentInvoke.clauses().getFirst().direction());
+        assertTrue(multiComponentInvoke.hasConfidentBoundStructuralClause());
+
+        // Adversarial long non-matching query must complete well under 200ms (no backtracking)
+        String adversarial = "which what does do ".repeat(600) + "target";
+        assertTrue(adversarial.length() > 10_000);
+        long startNanos = System.nanoTime();
+        StructuralQueryPlan advPlan = StructuralQueryPlanner.plan(adversarial, QueryIntent.CLASS);
+        long elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L;
+        System.out.println("Adversarial planner elapsed: " + elapsedMs + " ms (len=" + adversarial.length() + ")");
+        assertTrue(elapsedMs < 200L, "Adversarial query took too long: " + elapsedMs + " ms");
+        assertNotEquals(StructuralQueryPlan.Relation.CALLEES, advPlan.primaryRelation());
     }
 }

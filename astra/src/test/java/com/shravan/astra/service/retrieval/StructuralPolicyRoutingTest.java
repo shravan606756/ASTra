@@ -86,6 +86,50 @@ class StructuralPolicyRoutingTest {
     }
 
     @Test
+    void unqualifiedMethodAnchorStaysSelectiveWhileOwnedAnchorPromotesAndLocalizationStaysOff() {
+        RetrievalConfig rc = new RetrievalConfig();
+        RetrievalStrategySelector sel = selector(rc, mock(CodeGraphService.class));
+
+        // 1. Bare unqualified method anchor ("parse", owner == null) -> SELECTIVE (1 hop, Tier 1, 6 candidates)
+        StructuralQueryPlan bareMethod = StructuralQueryPlanner.plan("Who calls parse?", QueryIntent.METHOD);
+        assertFalse(bareMethod.hasConfidentBoundStructuralClause(),
+                "Unqualified bare-method anchor without owner must not promote to full ON");
+        assertTrue(bareMethod.hasAmbiguousOrUnboundStructuralClause());
+        var bareDecision = rc.resolveGraphActivation(bareMethod, RetrievalStrategy.HYBRID);
+        assertEquals(RetrievalConfig.GraphActivation.SELECTIVE, bareDecision.activation());
+        assertEquals(RetrievalConfig.SELECTIVE_CLASS_METHOD_GRAPH_WEIGHT, bareDecision.weight(), 1e-9);
+        GraphTraversalOptions bareOptions = sel.buildGraphTraversalOptions(
+                bareMethod, QueryIntent.METHOD, 12,
+                EdgeTraversalProfile.CALLERS,
+                EdgeTraversalProfile.TraversalRelationPolicy.CALLERS_INCOMING,
+                null, true);
+        assertEquals(1, bareOptions.maxHops());
+        assertEquals(1, bareOptions.maxTier());
+        assertEquals(6, bareOptions.maxCandidates());
+
+        // 2. Owned callable anchor ("A.one", owner == "A") -> ON (2 hops, Tier 2, 12 candidates)
+        StructuralQueryPlan ownedAnchor = StructuralQueryPlanner.plan("Who calls A.one?", QueryIntent.METHOD);
+        assertTrue(ownedAnchor.hasConfidentBoundStructuralClause());
+        var ownedDecision = rc.resolveGraphActivation(ownedAnchor, RetrievalStrategy.HYBRID);
+        assertEquals(RetrievalConfig.GraphActivation.ON, ownedDecision.activation());
+        assertEquals(RetrievalConfig.BASELINE_GRAPH_WEIGHT_RELATIONSHIP, ownedDecision.weight(), 1e-9);
+        GraphTraversalOptions ownedOptions = sel.buildGraphTraversalOptions(
+                ownedAnchor, QueryIntent.METHOD, 12,
+                EdgeTraversalProfile.CALLERS,
+                EdgeTraversalProfile.TraversalRelationPolicy.CALLERS_INCOMING,
+                null, false);
+        assertEquals(2, ownedOptions.maxHops());
+        assertEquals(2, ownedOptions.maxTier());
+        assertEquals(12, ownedOptions.maxCandidates());
+
+        // 3. Explicit localization ("Where is parse defined?") -> OFF (PURE_LOCALIZATION)
+        StructuralQueryPlan localization = StructuralQueryPlanner.plan("Where is parse defined?", QueryIntent.METHOD);
+        assertTrue(localization.isExplicitLocalization());
+        assertEquals(RetrievalConfig.GraphActivation.OFF,
+                rc.resolveGraphActivation(localization, RetrievalStrategy.HYBRID).activation());
+    }
+
+    @Test
     void multiClauseTraversalReallocatesUnusedBudgetAndMergesRoundRobin() {
         RetrievalConfig rc = new RetrievalConfig();
         CodeGraphService graphService = mock(CodeGraphService.class);

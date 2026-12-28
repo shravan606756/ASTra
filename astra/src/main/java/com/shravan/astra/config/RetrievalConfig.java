@@ -680,7 +680,10 @@ public class RetrievalConfig {
      *       suppress graph expansion ({@code OFF}) even when broad intent defaults are positive.</li>
      *   <li>Confident bound structural clauses promote to {@code ON} using structural policy defaults
      *       (or the configured positive weight) regardless of broad {@code CLASS}/{@code METHOD} intent.</li>
-     *   <li>Unbound or ambiguous structural clauses remain bounded at {@code SELECTIVE}.</li>
+     *   <li>Unbound or unqualified structural clauses on zero-default intents ({@code CLASS},
+     *       {@code METHOD}, {@code SEARCH}) and medium-confidence ambiguous structural clauses
+     *       remain bounded at {@code SELECTIVE}; high-confidence structural clauses on
+     *       positive-default intents keep their default weight.</li>
      *   <li>All remaining plans fall back to the intent's default weight.</li>
      * </ol>
      */
@@ -714,8 +717,12 @@ public class RetrievalConfig {
             return new GraphActivationDecision(GraphActivation.ON, promotedWeight);
         }
         if (plan.hasAmbiguousOrUnboundStructuralClause()) {
-            if (defaultGraphWeightExplicit && defaultGraphWeight > 0.0) {
-                return new GraphActivationDecision(GraphActivation.ON, defaultGraphWeight);
+            boolean hasMediumConfidenceAmbiguity = plan.clauses().stream()
+                    .anyMatch(c -> c.relation() != com.shravan.astra.model.retrieval.StructuralQueryPlan.Relation.LOCALIZATION
+                            && c.relation() != com.shravan.astra.model.retrieval.StructuralQueryPlan.Relation.UNCERTAIN
+                            && c.confidence() >= 0.5 && c.confidence() < 0.8);
+            if (!hasMediumConfidenceAmbiguity && weight > 0.0) {
+                return new GraphActivationDecision(GraphActivation.ON, weight);
             }
             return new GraphActivationDecision(GraphActivation.SELECTIVE, SELECTIVE_CLASS_METHOD_GRAPH_WEIGHT);
         }

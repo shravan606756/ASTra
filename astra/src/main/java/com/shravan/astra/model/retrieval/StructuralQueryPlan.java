@@ -58,20 +58,22 @@ public record StructuralQueryPlan(String query, QueryIntent intent, List<Qualifi
     /**
      * Returns {@code true} when this plan contains at least one non-localization,
      * non-uncertain structural clause with high confidence ({@code >= 0.8}) and at least
-     * one bound anchor/target.
+     * one anchor carrying a non-null {@link QualifiedTarget#owner()} (qualified callables
+     * or type anchors). Unqualified bare-method anchors fall through to
+     * {@link #hasAmbiguousOrUnboundStructuralClause()} ({@code SELECTIVE}).
      */
     public boolean hasConfidentBoundStructuralClause() {
         return clauses.stream().anyMatch(c -> c.confidence() >= 0.8
                 && c.relation() != Relation.LOCALIZATION
                 && c.relation() != Relation.UNCERTAIN
-                && !c.anchors().isEmpty());
+                && c.anchors().stream().anyMatch(a -> a.owner() != null));
     }
 
     /**
      * Returns {@code true} when this plan expresses structural intent that should remain
-     * bounded ({@code SELECTIVE}) rather than fully promoted: either a high-confidence
-     * structural clause with no bound anchors, or a medium-confidence ({@code >= 0.5 && < 0.8})
-     * ambiguous structural clause.
+     * bounded ({@code SELECTIVE}) rather than fully promoted: a high-confidence structural
+     * clause lacking any owned anchor (unbound or unqualified method only), or a
+     * medium-confidence ({@code >= 0.5 && < 0.8}) ambiguous structural clause.
      */
     public boolean hasAmbiguousOrUnboundStructuralClause() {
         return !hasConfidentBoundStructuralClause()

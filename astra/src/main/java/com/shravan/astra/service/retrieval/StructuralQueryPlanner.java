@@ -28,17 +28,30 @@ public final class StructuralQueryPlanner {
             Pattern.CASE_INSENSITIVE
     );
 
-    private static final Pattern CALLEES_PATTERN = Pattern.compile(
-            "\\bcallees?\\b"
-                    + "|\\b(?:what|which)\\b[^?]*\\b(?:does|do)\\b(?!\\s+not\\b)[^?]*\\b(?:call|invoke|use|reference|depend\\s+on)\\b"
-                    + "|\\b(?:dependencies|collaborators)\\s+of\\b",
-            Pattern.CASE_INSENSITIVE
-    );
-
-    private static final Pattern CALLERS_PATTERN = Pattern.compile(
-            "\\b(callers?|who\\s+calls?|what\\s+calls?|which\\b[^?]*\\bcalls?|calls?\\s+to|(?:which|who|where|what|when)\\b[^?]*\\b(?:uses?|used|throws?|thrown|invokes?|references?))\\b",
-            Pattern.CASE_INSENSITIVE
-    );
+    private static final Set<String> QUESTION_WORDS = Set.of("what", "which", "who", "where", "when");
+    private static final Set<String> OUTGOING_VERBS = Set.of("call", "invoke", "use", "reference");
+    private static final Set<String> OUTGOING_AUX_REJECT_NEXT = Set.of(
+            "not", "i", "we", "you", "they", "one", "someone",
+            "call", "calls", "invoke", "invokes", "use", "uses",
+            "reference", "references", "depend", "depends");
+    private static final Set<String> CLAUSE_BREAKS = Set.of(
+            "because", "if", "when", "where", "while", "that", "who", "which", "and", "or");
+    private static final Set<String> CALLER_VERBS = Set.of(
+            "calls", "use", "uses", "used",
+            "throw", "throws", "thrown",
+            "invoke", "invokes",
+            "reference", "references");
+    private static final Set<String> CALL_NOUN_MODIFIERS = Set.of(
+            "a", "an", "the", "method", "static", "constructor", "function",
+            "interface", "recursive", "virtual", "direct", "indirect", "nested", "chained");
+    private static final Set<String> WORKFLOW_EXACT_TOKENS = Set.of(
+            "workflow", "pipeline", "trace", "delegate", "delegates", "delegated", "delegation");
+    private static final Set<String> WORKFLOW_HOW_VERBS = Set.of(
+            "compute", "computes", "computed",
+            "resolve", "resolves", "resolved",
+            "execute", "executes", "executed");
+    private static final int MAX_CLAUSE_LOOKAHEAD = 12;
+    private static final int MAX_CALLER_WINDOW = 16;
 
     private static final Pattern IMPLEMENTATIONS_PATTERN = Pattern.compile(
             "\\b(implements?|implementations|implementing)\\b",
@@ -50,10 +63,13 @@ public final class StructuralQueryPlanner {
             Pattern.CASE_INSENSITIVE
     );
 
-    private static final Pattern WORKFLOW_PATTERN = Pattern.compile(
-            "\\b(?:workflow|pipeline|trace|delegat(?:e|es|ed|ion)|relat(?:e|es|ed)\\s+to)\\b"
-                    + "|\\bexpand\\b[^?]*\\busing\\b"
-                    + "|\\bhow\\b[^?]*\\b(?:comput(?:e|es|ed)|resolv(?:e|es|ed)|execut(?:e|es|ed))\\b",
+    private static final Pattern RESOLUTION_LOGIC_PATTERN = Pattern.compile(
+            "\\bexplain\\b",
+            Pattern.CASE_INSENSITIVE
+    );
+
+    private static final Pattern RESOLUTION_LOGIC_TARGET_PATTERN = Pattern.compile(
+            "\\bresolution\\s+logic\\s+in\\s+[A-Z][\\w$]*",
             Pattern.CASE_INSENSITIVE
     );
 
@@ -150,9 +166,10 @@ public final class StructuralQueryPlanner {
 
     private static List<Relation> detectRelations(String text, QueryIntent intent, boolean allowIntentWorkflowFallback) {
         List<Relation> found = new ArrayList<>();
-        if (CALLEES_PATTERN.matcher(text).find()) {
+        List<String> tokens = tokenizeLowerWords(text);
+        if (matchesOutgoingCallee(tokens)) {
             found.add(Relation.CALLEES);
-        } else if (CALLERS_PATTERN.matcher(text).find()) {
+        } else if (matchesIncomingCaller(tokens)) {
             found.add(Relation.CALLERS);
         }
         if (IMPLEMENTATIONS_PATTERN.matcher(text).find()) {
@@ -162,12 +179,146 @@ public final class StructuralQueryPlanner {
             found.add(Relation.INHERITANCE);
         }
         boolean namedResolutionExplanation = (intent == QueryIntent.CLASS || intent == QueryIntent.METHOD)
-                && text.matches("(?i).*\\bexplain\\b[^?]*\\bresolution logic\\s+in\\s+[A-Z][\\w$]*.*");
+                && RESOLUTION_LOGIC_PATTERN.matcher(text).find()
+                && RESOLUTION_LOGIC_TARGET_PATTERN.matcher(text).find();
         if ((found.isEmpty() && allowIntentWorkflowFallback && intent == QueryIntent.WORKFLOW)
-                || namedResolutionExplanation || WORKFLOW_PATTERN.matcher(text).find()) {
+                || namedResolutionExplanation || matchesWorkflow(tokens)) {
             found.add(Relation.WORKFLOW);
         }
         return found;
+    }
+
+    /** Linear-time word tokenizer over ASCII letters, digits, underscores, and {@code $}. */
+    private static List<String> tokenizeLowerWords(String text) {
+        List<String> tokens = new ArrayList<>();
+        int n = text.length();
+        int i = 0;
+        while (i < n) {
+            while (i < n && !isWordChar(text.charAt(i))) {
+                i++;
+            }
+            int start = i;
+            while (i < n && isWordChar(text.charAt(i))) {
+                i++;
+            }
+            if (start < i) {
+                tokens.add(text.substring(start, i).toLowerCase(Locale.ROOT));
+            }
+        }
+        return tokens;
+    }
+
+    private static boolean isWordChar(char c) {
+        return Character.isLetterOrDigit(c) || c == '_' || c == '$';
+    }
+
+    /**
+     * Linear-time check for genuine subject-driven outgoing callee queries such as
+     * {@code "Which dependencies does OrderService.submit use?"} or {@code "dependencies of X"}.
+     * Rejects emphatic direct caller forms ({@code "Which methods do call X?"}) and
+     * first/second-person auxiliary subjects ({@code "Which methods do I need to change because they call X?"}).
+     */
+    private static boolean matchesOutgoingCallee(List<String> tokens) {
+        int size = tokens.size();
+        for (int i = 0; i < size; i++) {
+            String tok = tokens.get(i);
+            if ("callee".equals(tok) || "callees".equals(tok)) {
+                return true;
+            }
+            if (("dependencies".equals(tok) || "collaborators".equals(tok))
+                    && i + 1 < size && "of".equals(tokens.get(i + 1))) {
+                return true;
+            }
+        }
+        int lastQuestion = -1;
+        for (int i = 0; i < size; i++) {
+            String tok = tokens.get(i);
+            if ("what".equals(tok) || "which".equals(tok)) {
+                lastQuestion = i;
+                continue;
+            }
+            if (!"does".equals(tok) && !"do".equals(tok)) {
+                continue;
+            }
+            if (lastQuestion < 0 || i - lastQuestion > MAX_CLAUSE_LOOKAHEAD) {
+                continue;
+            }
+            if (i + 1 >= size) {
+                continue;
+            }
+            String next = tokens.get(i + 1);
+            if (OUTGOING_AUX_REJECT_NEXT.contains(next)) {
+                continue;
+            }
+            int limit = Math.min(size, i + 2 + MAX_CLAUSE_LOOKAHEAD);
+            for (int k = i + 2; k < limit; k++) {
+                String cand = tokens.get(k);
+                if (CLAUSE_BREAKS.contains(cand)) {
+                    break;
+                }
+                if (OUTGOING_VERBS.contains(cand)) {
+                    return true;
+                }
+                if ("depend".equals(cand) && k + 1 < size && "on".equals(tokens.get(k + 1))) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /** Linear-time check for incoming caller questions with zero regex backtracking. */
+    private static boolean matchesIncomingCaller(List<String> tokens) {
+        int size = tokens.size();
+        int lastQuestion = -1;
+        for (int i = 0; i < size; i++) {
+            String tok = tokens.get(i);
+            if ("caller".equals(tok) || "callers".equals(tok)) {
+                return true;
+            }
+            if (("call".equals(tok) || "calls".equals(tok))
+                    && i + 1 < size && "to".equals(tokens.get(i + 1))) {
+                return true;
+            }
+            if (QUESTION_WORDS.contains(tok)) {
+                lastQuestion = i;
+                continue;
+            }
+            boolean isCallerVerb = CALLER_VERBS.contains(tok)
+                    || ("call".equals(tok) && (i == 0 || !CALL_NOUN_MODIFIERS.contains(tokens.get(i - 1))));
+            if (lastQuestion >= 0 && i - lastQuestion <= MAX_CALLER_WINDOW && isCallerVerb) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Linear-time check for workflow/pipeline/delegation phrasing with zero regex backtracking. */
+    private static boolean matchesWorkflow(List<String> tokens) {
+        int size = tokens.size();
+        int lastExpand = -1;
+        int lastHow = -1;
+        for (int i = 0; i < size; i++) {
+            String tok = tokens.get(i);
+            if (WORKFLOW_EXACT_TOKENS.contains(tok)) {
+                return true;
+            }
+            if (("relate".equals(tok) || "relates".equals(tok) || "related".equals(tok))
+                    && i + 1 < size && "to".equals(tokens.get(i + 1))) {
+                return true;
+            }
+            if ("expand".equals(tok)) {
+                lastExpand = i;
+            } else if ("using".equals(tok) && lastExpand >= 0 && i - lastExpand <= MAX_CLAUSE_LOOKAHEAD) {
+                return true;
+            }
+            if ("how".equals(tok)) {
+                lastHow = i;
+            } else if (WORKFLOW_HOW_VERBS.contains(tok) && lastHow >= 0 && i - lastHow <= MAX_CLAUSE_LOOKAHEAD) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static String maskQualifiedSymbols(String text) {

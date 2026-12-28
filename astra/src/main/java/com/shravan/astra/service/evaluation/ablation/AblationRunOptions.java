@@ -4,9 +4,27 @@ import com.shravan.astra.config.RetrievalConfig.HeuristicRankingMode;
 import com.shravan.astra.model.graph.GraphEdgeKind;
 import java.util.List;
 
-/** A cycle runs every cyclic permutation once per query. Zero candidate cap uses configured depth. */
+/**
+ * Execution options controlling ablation repetition, candidate budget, traversal/depth modes,
+ * heuristic scoring mode, and optional isolated rank-only {@code LEGACY} scoring.
+ *
+ * <p>A cycle runs every cyclic permutation once per query. Zero candidate cap uses configured depth.
+ * When {@code legacyRankOnly} is {@code false} (default), {@code LEGACY} scoring matches live
+ * production behavior; when {@code true} and {@code scoringMode} is {@code LEGACY}, graph-only
+ * score extraction, consensus nudges, strong discovery slots, and selective 1-hop slots are disabled.
+ */
 public record AblationRunOptions(int cycles, long seed, int candidateCap, boolean fixedTraversal,
-                                 boolean productionDepth, HeuristicRankingMode scoringMode) {
+                                 boolean productionDepth, HeuristicRankingMode scoringMode,
+                                 boolean legacyRankOnly) {
+    /**
+     * Creates run options defaulting {@code legacyRankOnly} to {@code false} (production-faithful
+     * {@code LEGACY} reranking).
+     */
+    public AblationRunOptions(int cycles, long seed, int candidateCap, boolean fixedTraversal,
+                              boolean productionDepth, HeuristicRankingMode scoringMode) {
+        this(cycles, seed, candidateCap, fixedTraversal, productionDepth, scoringMode, false);
+    }
+
     public AblationRunOptions {
         if (cycles < 1 || candidateCap < 0) throw new IllegalArgumentException("Invalid cycles or candidate cap");
     }

@@ -2,6 +2,7 @@ package com.shravan.astra.dto.response;
 
 import com.shravan.astra.service.evaluation.ablation.AblationArm;
 import com.shravan.astra.service.evaluation.ablation.QueryObservation;
+import io.swagger.v3.oas.annotations.media.Schema;
 
 
 import java.util.ArrayList;
@@ -86,6 +87,11 @@ public final class AblationReport {
         }
     }
 
+    /**
+     * Pinned provenance and effective per-arm policy metadata emitted alongside each arm's results.
+     * {@code graphMinScoreThreshold} and {@code legacyRankOnly} record the arm's actual resolved
+     * threshold and rank-only {@code LEGACY} flag; older manifests may omit them ({@code null}).
+     */
     public record PinnedRunMetadata(
             String armId,
             String armDescription,
@@ -104,8 +110,41 @@ public final class AblationReport {
             HardwareFingerprint hardware,
             WarmColdState warmColdState,
             long indexTimeMs,
-            long peakHeapBytes
-    ) {}
+            long peakHeapBytes,
+            @Schema(types = {"number", "null"},
+                    description = "Effective graph minimum score threshold applied to this arm. Tier-3 relaxation applies only to arms with graphMaxTier >= 3.")
+            Double graphMinScoreThreshold,
+            @Schema(types = {"boolean", "null"},
+                    description = "Whether isolated rank-only LEGACY scoring was active for this arm.")
+            Boolean legacyRankOnly
+    ) {
+        /** Backward-compatible constructor omitting {@code graphMinScoreThreshold} and {@code legacyRankOnly}. */
+        public PinnedRunMetadata(
+                String armId,
+                String armDescription,
+                String policyChecksum,
+                String indexedContentDigest,
+                String rerankingStrategy,
+                int finalTopK,
+                int maxContextDocuments,
+                int maxContextSize,
+                int reservedResponseSize,
+                String embeddingModel,
+                String generationModel,
+                JudgeSettings judgeSettings,
+                String sourceRevision,
+                String revisionStatus,
+                HardwareFingerprint hardware,
+                WarmColdState warmColdState,
+                long indexTimeMs,
+                long peakHeapBytes
+        ) {
+            this(armId, armDescription, policyChecksum, indexedContentDigest, rerankingStrategy,
+                    finalTopK, maxContextDocuments, maxContextSize, reservedResponseSize,
+                    embeddingModel, generationModel, judgeSettings, sourceRevision, revisionStatus,
+                    hardware, warmColdState, indexTimeMs, peakHeapBytes, null, null);
+        }
+    }
 
     public record FailureAndFallbackCounts(
             int failedQueries,

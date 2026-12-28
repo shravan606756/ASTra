@@ -5,6 +5,8 @@ import org.springframework.ai.document.Document;
 
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
 /** Explicitly propagated only to retrieval tasks submitted by the evaluation thread. */
@@ -21,10 +23,18 @@ public final class EvaluationScope implements AutoCloseable {
     public double threshold;
     public Trace trace;
 
-    /** LEGACY is an evaluation-only request for rank-only graph fusion. */
+    /**
+     * Returns {@code true} only when an active evaluation scope explicitly opts into isolated
+     * rank-only {@code LEGACY} scoring ({@code options.legacyRankOnly() == true} and
+     * {@code options.scoringMode() == LEGACY}). Production-faithful {@code LEGACY} runs return
+     * {@code false}.
+     */
     public static boolean rankOnly() {
-        return current() != null && current().options.scoringMode()
-                == com.shravan.astra.config.RetrievalConfig.HeuristicRankingMode.LEGACY;
+        EvaluationScope scope = current();
+        return scope != null
+                && scope.options.legacyRankOnly()
+                && scope.options.scoringMode()
+                        == com.shravan.astra.config.RetrievalConfig.HeuristicRankingMode.LEGACY;
     }
 
     public static final class Trace {
@@ -50,10 +60,108 @@ public final class EvaluationScope implements AutoCloseable {
         public boolean degradedDenseFallback;
         public boolean degradedSparseFallback;
         public boolean rerankerFallback;
+        public final GraphTraceCounters graphCounters = new GraphTraceCounters();
 
         public void sampleHeap() {
             Runtime jvm = Runtime.getRuntime();
             heapHighWater = Math.max(heapHighWater, jvm.totalMemory() - jvm.freeMemory());
+        }
+    }
+
+    /**
+     * Thread-safe, strictly bounded per-query counters covering graph execution path, seed
+     * resolution, traversal pruning, hydration misses, and structured admission rejections.
+     * Each query owns a fresh instance inside its {@link Trace}; no mutable state is shared
+     * across concurrent queries.
+     */
+    public static final class GraphTraceCounters {
+        private final AtomicReference<QueryObservation.GraphExecutionPath> executionPath =
+                new AtomicReference<>(QueryObservation.GraphExecutionPath.NONE);
+        private final AtomicInteger intendedSeeds = new AtomicInteger();
+        private final AtomicInteger resolvedSeeds = new AtomicInteger();
+        private final AtomicInteger ambiguousSeeds = new AtomicInteger();
+        private final AtomicInteger missingSeeds = new AtomicInteger();
+        private final AtomicInteger prunedByThreshold = new AtomicInteger();
+        private final AtomicInteger prunedByFanOut = new AtomicInteger();
+        private final AtomicInteger prunedByVisitCap = new AtomicInteger();
+        private final AtomicInteger prunedByCandidateCap = new AtomicInteger();
+        private final AtomicInteger missingUuid = new AtomicInteger();
+        private final AtomicInteger missingDocument = new AtomicInteger();
+        private final AtomicInteger generationMismatch = new AtomicInteger();
+        private final AtomicInteger testProdFiltered = new AtomicInteger();
+        private final AtomicInteger rejectedUnverifiedMode = new AtomicInteger();
+        private final AtomicInteger rejectedMethodRef = new AtomicInteger();
+        private final AtomicInteger rejectedUncorroboratedTier2 = new AtomicInteger();
+        private final AtomicInteger rejectedAnchorMismatch = new AtomicInteger();
+        private final AtomicInteger rejectedUncertainPlan = new AtomicInteger();
+        private final AtomicInteger rejectedAdmissionCap = new AtomicInteger();
+
+        /**
+         * Records an execution path using deterministic precedence so multi-policy queries
+         * surface the most degraded path actually executed:
+         * {@code SQL_FALLBACK > SNAPSHOT > TRAVERSAL_CACHE > NONE}.
+         */
+        public void recordExecutionPath(QueryObservation.GraphExecutionPath path) {
+            if (path == null) {
+                return;
+            }
+            executionPath.accumulateAndGet(path, (current, incoming) ->
+                    pathPrecedence(incoming) > pathPrecedence(current) ? incoming : current);
+        }
+
+        private static int pathPrecedence(QueryObservation.GraphExecutionPath path) {
+            return switch (path) {
+                case NONE -> 0;
+                case TRAVERSAL_CACHE -> 1;
+                case SNAPSHOT -> 2;
+                case SQL_FALLBACK -> 3;
+            };
+        }
+
+        public void addIntendedSeeds(int delta) { addNonNegative(intendedSeeds, delta); }
+        public void addResolvedSeeds(int delta) { addNonNegative(resolvedSeeds, delta); }
+        public void addAmbiguousSeeds(int delta) { addNonNegative(ambiguousSeeds, delta); }
+        public void addMissingSeeds(int delta) { addNonNegative(missingSeeds, delta); }
+        public void addPrunedByThreshold(int delta) { addNonNegative(prunedByThreshold, delta); }
+        public void addPrunedByFanOut(int delta) { addNonNegative(prunedByFanOut, delta); }
+        public void addPrunedByVisitCap(int delta) { addNonNegative(prunedByVisitCap, delta); }
+        public void addPrunedByCandidateCap(int delta) { addNonNegative(prunedByCandidateCap, delta); }
+        public void addMissingUuid(int delta) { addNonNegative(missingUuid, delta); }
+        public void addMissingDocument(int delta) { addNonNegative(missingDocument, delta); }
+        public void addGenerationMismatch(int delta) { addNonNegative(generationMismatch, delta); }
+        public void addTestProdFiltered(int delta) { addNonNegative(testProdFiltered, delta); }
+        public void addRejectedUnverifiedMode(int delta) { addNonNegative(rejectedUnverifiedMode, delta); }
+        public void addRejectedMethodRef(int delta) { addNonNegative(rejectedMethodRef, delta); }
+        public void addRejectedUncorroboratedTier2(int delta) { addNonNegative(rejectedUncorroboratedTier2, delta); }
+        public void addRejectedAnchorMismatch(int delta) { addNonNegative(rejectedAnchorMismatch, delta); }
+        public void addRejectedUncertainPlan(int delta) { addNonNegative(rejectedUncertainPlan, delta); }
+        public void addRejectedAdmissionCap(int delta) { addNonNegative(rejectedAdmissionCap, delta); }
+
+        public QueryObservation.GraphExecutionPath executionPath() {
+            return executionPath.get();
+        }
+
+        public QueryObservation.GraphTraversalCounters snapshotTraversal() {
+            return new QueryObservation.GraphTraversalCounters(
+                    intendedSeeds.get(), resolvedSeeds.get(), ambiguousSeeds.get(), missingSeeds.get(),
+                    prunedByThreshold.get(), prunedByFanOut.get(), prunedByVisitCap.get(), prunedByCandidateCap.get());
+        }
+
+        public QueryObservation.HydrationMissCounters snapshotHydration() {
+            return new QueryObservation.HydrationMissCounters(
+                    missingUuid.get(), missingDocument.get(), generationMismatch.get(), testProdFiltered.get());
+        }
+
+        public QueryObservation.StructuralAdmissionCounters snapshotAdmission() {
+            return new QueryObservation.StructuralAdmissionCounters(
+                    rejectedUnverifiedMode.get(), rejectedMethodRef.get(), rejectedUncorroboratedTier2.get(),
+                    rejectedAnchorMismatch.get(), rejectedUncertainPlan.get(), rejectedAdmissionCap.get());
+        }
+
+        private static void addNonNegative(AtomicInteger target, int delta) {
+            if (delta > 0) {
+                target.addAndGet(delta);
+            }
         }
     }
 

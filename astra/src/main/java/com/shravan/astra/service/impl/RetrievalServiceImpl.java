@@ -163,13 +163,18 @@ public class RetrievalServiceImpl implements RetrievalService {
 
         var trace = EvaluationScope.trace();
         if (trace != null) trace.plan = com.shravan.astra.model.benchmark.ExpectedQueryPlan.from(plan);
+        boolean productionDepth = trace != null && EvaluationScope.current().options.productionDepth();
+        int finalTopK = resolveFinalTopK(intent, plan, productionDepth ? 0 : topK);
         // Step 2: Execute intent-specific retrieval strategy
         long candidateStartTime = System.currentTimeMillis();
         List<Document> rawDocuments;
         com.shravan.astra.graph.CodeGraphService.GraphRetrievalOutcome graphOutcome = null;
         if (strategySelector != null) {
-            int selectorTopK = trace != null && EvaluationScope.current().options.productionDepth()
-                    ? resolveFinalTopK(intent, plan, 0) : (candidateInputCap > 0 ? candidateInputCap : topK);
+            int selectorTopK = productionDepth ? finalTopK : (candidateInputCap > 0 ? candidateInputCap : topK);
+            // Preserve intent-specific raw pools unless structural routing raised the default.
+            if (selectorTopK <= 0 && config != null && finalTopK > config.getFinalTopK(intent)) {
+                selectorTopK = finalTopK;
+            }
             if (trace != null) trace.requestedDepth = selectorTopK;
             strategySelector.clearLastGraphOutcome();
             strategySelector.setRequestedTopKOverride(selectorTopK);
@@ -210,8 +215,6 @@ public class RetrievalServiceImpl implements RetrievalService {
                 : new SymbolExtractor.ExtractedSymbols(Optional.empty(), List.of(), List.of(), List.of());
         String targetSymbol = detailedSymbols.primarySymbol().orElse(null);
         List<String> targetSymbols = detailedSymbols.allSymbols();
-        int finalTopK = trace != null && EvaluationScope.current().options.productionDepth()
-                ? resolveFinalTopK(intent, plan, 0) : resolveFinalTopK(intent, plan, topK);
         long rerankStartTime = System.currentTimeMillis();
         List<Document> ranked;
         String actualRerankerName = (selectedReranker != null) ? selectedReranker.name() : "heuristic";

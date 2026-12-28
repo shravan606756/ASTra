@@ -15,23 +15,21 @@ import java.util.regex.Pattern;
  */
 public final class StructuralQueryPlanner {
 
-    private static final Pattern PURE_DEFINITION_OR_LOCATION_PATTERN = Pattern.compile(
-            "^\\s*(?:"
-                    + "where\\s+is\\s+.+?\\s+(?:located|implemented|defined)\\??"
-                    + "|what\\s+is\\s+.+?\\??"
-                    + "|explain\\s+.+?\\s+class\\s+responsibilities\\??"
-                    + "|which\\s+class\\s+represents\\s+.+?\\??"
-                    + "|explain\\s+.+?\\s+method\\s+implementation\\??"
-                    + "|how\\s+is\\s+.+?\\s+implemented\\??"
-                    + "|find\\s+where\\s+.+?\\s+(?:is\\s+)?(?:defined|located)\\??"
-                    + ")\\s*$",
-            Pattern.CASE_INSENSITIVE
-    );
+    private static final Pattern OUTGOING_IMPLEMENTATION = Pattern.compile(
+            "\\b(?:(?:what|which)\\s+(?:interfaces?\\s+)?does|does\\s+[a-z_$][\\w$.]*+)\\s+"
+                    + "(?:[a-z_$][\\w$.]*+\\s+)?implement\\b|\\binterfaces?\\s+(?:are\\s+)?implemented\\s+by\\b");
+    private static final Pattern INCOMING_INHERITANCE = Pattern.compile(
+            "\\b(?:subclasses?|subtypes?|extending|classes\\s+(?:that\\s+)?(?:extend|inherit\\s+from))\\b");
+    private static final Pattern OUTGOING_INHERITANCE = Pattern.compile(
+            "\\b(?:superclasses?|supertypes?|parent class)\\b");
+    private static final Pattern EXTENSION_QUESTION = Pattern.compile("\\b(?:what|which)\\s+does");
 
+    private static final List<Relation> RELATION_PRIORITY = List.of(Relation.CALLERS, Relation.CALLEES,
+            Relation.IMPLEMENTATIONS, Relation.INHERITANCE, Relation.WORKFLOW, Relation.LOCALIZATION, Relation.UNCERTAIN);
     private static final Set<String> QUESTION_WORDS = Set.of("what", "which", "who", "where", "when");
     private static final Set<String> OUTGOING_VERBS = Set.of("call", "invoke", "use", "reference");
     private static final Set<String> OUTGOING_AUX_REJECT_NEXT = Set.of(
-            "not", "i", "we", "you", "they", "one", "someone",
+            "not", "i", "we", "you", "he", "she", "it", "they", "one", "someone",
             "call", "calls", "invoke", "invokes", "use", "uses",
             "reference", "references", "depend", "depends");
     private static final Set<String> CLAUSE_BREAKS = Set.of(
@@ -50,8 +48,10 @@ public final class StructuralQueryPlanner {
             "compute", "computes", "computed",
             "resolve", "resolves", "resolved",
             "execute", "executes", "executed");
-    private static final int MAX_CLAUSE_LOOKAHEAD = 12;
-    private static final int MAX_CALLER_WINDOW = 16;
+    private static final Pattern SENTENCE_END = Pattern.compile("[?!;]|\\.(?=\\s|$)");
+    private static final Set<String> STRUCTURAL_WORDS = Set.of(
+            "dependency", "dependencies", "relationship", "relationships",
+            "thrown", "throws", "used", "uses", "invoke", "invokes", "reference", "references");
 
     private static final Pattern IMPLEMENTATIONS_PATTERN = Pattern.compile(
             "\\b(implements?|implementations|implementing)\\b",
@@ -76,20 +76,46 @@ public final class StructuralQueryPlanner {
     private StructuralQueryPlanner() {
     }
 
+    /** Returns true for definition or location requests that contain no structural question. */
     public static boolean isPureDefinitionOrLocation(String query) {
         if (query == null || query.isBlank()) {
             return false;
         }
         String normalized = query.trim();
-        if (!PURE_DEFINITION_OR_LOCATION_PATTERN.matcher(normalized).matches()) {
+        String phrase = normalized.toLowerCase(Locale.ROOT).replaceAll("\\s++", " ");
+        if (phrase.endsWith("?")) {
+            phrase = phrase.substring(0, phrase.length() - 1);
+        }
+        if (!isDefinitionPhrase(phrase)) {
             return false;
         }
-        // Guard against "where is X defined and when is it thrown?" matching greedy "where is .+ defined"
         String masked = maskQualifiedSymbols(normalized);
-        return detectRelations(masked, QueryIntent.UNKNOWN, false).isEmpty()
-                && !masked.matches("(?i).*\\b(?:thrown|throws|used|uses|invokes?|references?)\\b.*");
+        for (String sentence : SENTENCE_END.split(masked)) {
+            String previous = "";
+            for (String word : tokenizeLowerWords(sentence)) {
+                if (STRUCTURAL_WORDS.contains(word) || ("call".equals(previous) && "graph".equals(word))) {
+                    return false;
+                }
+                previous = word;
+            }
+            if (!detectRelations(sentence, QueryIntent.UNKNOWN, false).isEmpty()) {
+                return false;
+            }
+        }
+        return true;
     }
 
+    private static boolean isDefinitionPhrase(String phrase) {
+        return phrase.startsWith("what is ") || phrase.startsWith("which class represents ")
+                || (phrase.startsWith("where is ") && (phrase.endsWith(" located")
+                        || phrase.endsWith(" implemented") || phrase.endsWith(" defined")))
+                || (phrase.startsWith("explain ") && (phrase.endsWith(" class responsibilities")
+                        || phrase.endsWith(" method implementation")))
+                || (phrase.startsWith("how is ") && phrase.endsWith(" implemented"))
+                || (phrase.startsWith("find where ") && (phrase.endsWith(" defined") || phrase.endsWith(" located")));
+    }
+
+    /** Builds ordered clauses with sentence-local relation matching and immutable target lists. */
     public static StructuralQueryPlan plan(String query, QueryIntent intent) {
         String text = query == null ? "" : query.trim();
         QueryIntent effectiveIntent = intent != null ? intent : QueryIntent.UNKNOWN;
@@ -120,37 +146,39 @@ public final class StructuralQueryPlanner {
                                                             QueryIntent intent,
                                                             List<QualifiedTarget> allTargets,
                                                             SymbolExtractor extractor) {
-        String[] segments = text.split("\\s*(?:;|\\band\\b|\\bthen\\b)\\s*");
         List<RelationshipClause> rawClauses = new ArrayList<>();
-        int previousSegmentStart = 0;
-
-        for (String segment : segments) {
-            if (segment.isBlank()) {
-                continue;
-            }
-            List<QualifiedTarget> segmentTargets = extractor.extractTargets(segment);
-            List<QualifiedTarget> anchors = !segmentTargets.isEmpty() ? segmentTargets : allTargets;
-            List<Relation> matched = detectRelations(maskQualifiedSymbols(segment), intent, segments.length == 1);
-            if (matched.isEmpty() && !segmentTargets.isEmpty() && !rawClauses.isEmpty()) {
-                // Coordinated targets inherit each relation expressed in the preceding segment.
-                for (int i = previousSegmentStart; i < rawClauses.size(); i++) {
-                    RelationshipClause previous = rawClauses.get(i);
-                    Set<QualifiedTarget> combined = new LinkedHashSet<>(previous.anchors());
-                    combined.addAll(segmentTargets);
-                    rawClauses.set(i, new RelationshipClause(List.copyOf(combined), previous.relation(),
-                            previous.direction(), previous.answerKinds(), previous.confidence(), previous.reason()));
+        String[] sentences = SENTENCE_END.split(text);
+        for (String sentence : sentences) {
+            List<QualifiedTarget> sentenceTargets = sentences.length == 1 ? allTargets : extractor.extractTargets(sentence);
+            String[] segments = sentence.split("\\band\\b|\\bthen\\b");
+            Set<QualifiedTarget> anchors = new LinkedHashSet<>();
+            List<Relation> pending = List.of();
+            String reason = sentence;
+            int start = rawClauses.size();
+            for (String part : segments) {
+                String segment = part.strip();
+                if (segment.isEmpty()) {
+                    continue;
+                }
+                List<Relation> matched = detectRelations(maskQualifiedSymbols(segment), intent, segments.length == 1);
+                if (!matched.isEmpty()) {
+                    appendClauses(rawClauses, pending, anchors, reason);
+                    anchors.clear();
+                    pending = matched;
+                    reason = segment;
+                }
+                if (!pending.isEmpty()) {
+                    List<QualifiedTarget> local = segments.length == 1
+                            ? sentenceTargets : extractor.extractTargets(segment);
+                    // Only a targetless relation inherits the complete sentence.
+                    anchors.addAll(!matched.isEmpty() && local.isEmpty() ? sentenceTargets : local);
                 }
             }
-            if (!matched.isEmpty()) {
-                previousSegmentStart = rawClauses.size();
-            }
-            for (Relation relation : matched) {
-                rawClauses.add(buildClause(anchors, relation, 0.9, segment));
-            }
-        }
-        if (rawClauses.isEmpty() && segments.length > 1) {
-            for (Relation relation : detectRelations(maskQualifiedSymbols(text), intent, true)) {
-                rawClauses.add(buildClause(allTargets, relation, 0.9, text));
+            appendClauses(rawClauses, pending, anchors, reason);
+            if (rawClauses.size() == start && segments.length > 1) {
+                for (Relation relation : detectRelations(maskQualifiedSymbols(sentence), intent, true)) {
+                    rawClauses.add(buildClause(sentenceTargets, relation, 0.9, sentence));
+                }
             }
         }
         if (rawClauses.stream().anyMatch(c -> c.relation() == Relation.WORKFLOW)
@@ -159,9 +187,26 @@ public final class StructuralQueryPlanner {
             return List.of(buildClause(allTargets, Relation.WORKFLOW, 0.9, text));
         }
         if (rawClauses.size() > 1) {
-            rawClauses.sort(Comparator.comparingInt(c -> priorityOrder(c.relation())));
+            // A fixed number of stable passes preserves query order within each priority.
+            List<RelationshipClause> ordered = new ArrayList<>(rawClauses.size());
+            for (Relation relation : RELATION_PRIORITY) {
+                for (RelationshipClause clause : rawClauses) {
+                    if (clause.relation() == relation) {
+                        ordered.add(clause);
+                    }
+                }
+            }
+            return ordered;
         }
         return rawClauses;
+    }
+
+    private static void appendClauses(List<RelationshipClause> clauses, List<Relation> relations,
+                                      Set<QualifiedTarget> anchors, String reason) {
+        List<QualifiedTarget> bound = List.copyOf(anchors);
+        for (Relation relation : relations) {
+            clauses.add(buildClause(bound, relation, 0.9, reason));
+        }
     }
 
     private static List<Relation> detectRelations(String text, QueryIntent intent, boolean allowIntentWorkflowFallback) {
@@ -188,13 +233,16 @@ public final class StructuralQueryPlanner {
         return found;
     }
 
-    /** Linear-time word tokenizer over ASCII letters, digits, underscores, and {@code $}. */
+    /** Linear-time word tokenizer preserving commas for relative clauses. */
     private static List<String> tokenizeLowerWords(String text) {
         List<String> tokens = new ArrayList<>();
         int n = text.length();
         int i = 0;
         while (i < n) {
             while (i < n && !isWordChar(text.charAt(i))) {
+                if (text.charAt(i) == ',') {
+                    tokens.add(",");
+                }
                 i++;
             }
             int start = i;
@@ -230,38 +278,29 @@ public final class StructuralQueryPlanner {
                 return true;
             }
         }
-        int lastQuestion = -1;
+        boolean question = false;
+        boolean subject = false;
+        boolean relative = false;
         for (int i = 0; i < size; i++) {
-            String tok = tokens.get(i);
-            if ("what".equals(tok) || "which".equals(tok)) {
-                lastQuestion = i;
+            String word = tokens.get(i);
+            if (",".equals(word)) {
+                relative = subject && !relative && i + 1 < size
+                        && Set.of("which", "who", "that").contains(tokens.get(i + 1));
                 continue;
             }
-            if (!"does".equals(tok) && !"do".equals(tok)) {
+            if (relative) {
                 continue;
             }
-            if (lastQuestion < 0 || i - lastQuestion > MAX_CLAUSE_LOOKAHEAD) {
-                continue;
+            if (CLAUSE_BREAKS.contains(word)) {
+                subject = false;
             }
-            if (i + 1 >= size) {
-                continue;
-            }
-            String next = tokens.get(i + 1);
-            if (OUTGOING_AUX_REJECT_NEXT.contains(next)) {
-                continue;
-            }
-            int limit = Math.min(size, i + 2 + MAX_CLAUSE_LOOKAHEAD);
-            for (int k = i + 2; k < limit; k++) {
-                String cand = tokens.get(k);
-                if (CLAUSE_BREAKS.contains(cand)) {
-                    break;
-                }
-                if (OUTGOING_VERBS.contains(cand)) {
-                    return true;
-                }
-                if ("depend".equals(cand) && k + 1 < size && "on".equals(tokens.get(k + 1))) {
-                    return true;
-                }
+            if ("what".equals(word) || "which".equals(word)) {
+                question = true;
+            } else if (question && ("do".equals(word) || "does".equals(word))) {
+                subject = i + 1 < size && !OUTGOING_AUX_REJECT_NEXT.contains(tokens.get(i + 1));
+            } else if (subject && (OUTGOING_VERBS.contains(word)
+                    || ("depend".equals(word) && i + 1 < size && "on".equals(tokens.get(i + 1))))) {
+                return true;
             }
         }
         return false;
@@ -286,7 +325,7 @@ public final class StructuralQueryPlanner {
             }
             boolean isCallerVerb = CALLER_VERBS.contains(tok)
                     || ("call".equals(tok) && (i == 0 || !CALL_NOUN_MODIFIERS.contains(tokens.get(i - 1))));
-            if (lastQuestion >= 0 && i - lastQuestion <= MAX_CALLER_WINDOW && isCallerVerb) {
+            if (lastQuestion >= 0 && isCallerVerb) {
                 return true;
             }
         }
@@ -309,12 +348,12 @@ public final class StructuralQueryPlanner {
             }
             if ("expand".equals(tok)) {
                 lastExpand = i;
-            } else if ("using".equals(tok) && lastExpand >= 0 && i - lastExpand <= MAX_CLAUSE_LOOKAHEAD) {
+            } else if ("using".equals(tok) && lastExpand >= 0) {
                 return true;
             }
             if ("how".equals(tok)) {
                 lastHow = i;
-            } else if (WORKFLOW_HOW_VERBS.contains(tok) && lastHow >= 0 && i - lastHow <= MAX_CLAUSE_LOOKAHEAD) {
+            } else if (WORKFLOW_HOW_VERBS.contains(tok) && lastHow >= 0) {
                 return true;
             }
         }
@@ -326,18 +365,6 @@ public final class StructuralQueryPlanner {
                 .replaceAll("\\b[a-z_$][\\w$]*\\([^)]*\\)", "TARGET");
     }
 
-    private static int priorityOrder(Relation r) {
-        return switch (r) {
-            case CALLERS -> 0;
-            case CALLEES -> 1;
-            case IMPLEMENTATIONS -> 2;
-            case INHERITANCE -> 3;
-            case WORKFLOW -> 4;
-            case LOCALIZATION -> 5;
-            case UNCERTAIN -> 6;
-        };
-    }
-
     private static RelationshipClause buildClause(List<QualifiedTarget> anchors,
                                                     Relation relation,
                                                     double confidence,
@@ -346,8 +373,7 @@ public final class StructuralQueryPlanner {
             case CALLERS -> Direction.INCOMING;
             case IMPLEMENTATIONS -> {
                 String lower = reason.toLowerCase(Locale.ROOT);
-                if (lower.matches(".*\\b(?:(?:what|which)\\s+(?:interfaces?\\s+)?does|does\\s+[A-Za-z_$][\\w$.]*)\\s+(?:[A-Za-z_$][\\w$.]*\\s+)?implement\\b.*")
-                        || lower.matches(".*\\binterfaces?\\s+(?:are\\s+)?implemented\\s+by\\b.*")) {
+                if (OUTGOING_IMPLEMENTATION.matcher(lower).find()) {
                     yield Direction.OUTGOING;
                 }
                 yield Direction.INCOMING;
@@ -355,8 +381,14 @@ public final class StructuralQueryPlanner {
             case CALLEES, WORKFLOW -> Direction.OUTGOING;
             case INHERITANCE -> {
                 String lower = reason.toLowerCase(Locale.ROOT);
-                if (lower.matches(".*\\b(?:subclasses?|subtypes?|extending|classes\\s+(?:that\\s+)?(?:extend|inherit\\s+from))\\b.*")) yield Direction.INCOMING;
-                if (lower.matches(".*\\b(?:superclasses?|supertypes?|parent class|(?:what|which)\\s+does.*extend)\\b.*")) yield Direction.OUTGOING;
+                if (INCOMING_INHERITANCE.matcher(lower).find()) {
+                    yield Direction.INCOMING;
+                }
+                var question = EXTENSION_QUESTION.matcher(lower);
+                if (OUTGOING_INHERITANCE.matcher(lower).find()
+                        || (question.find() && lower.indexOf("extend", question.end()) >= 0)) {
+                    yield Direction.OUTGOING;
+                }
                 yield Direction.BOTH;
             }
             default -> Direction.NONE;

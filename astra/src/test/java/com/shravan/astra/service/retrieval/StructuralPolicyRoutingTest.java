@@ -13,6 +13,9 @@ import com.shravan.astra.model.retrieval.StructuralQueryPlan;
 import com.shravan.astra.service.evaluation.ablation.AblationArm;
 import com.shravan.astra.service.evaluation.ablation.AblationRunOptions;
 import com.shravan.astra.service.evaluation.ablation.EvaluationScope;
+import com.shravan.astra.service.impl.RetrievalServiceImpl;
+import com.shravan.astra.dto.request.ChatMode;
+import org.springframework.ai.document.Document;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
@@ -207,5 +210,36 @@ class StructuralPolicyRoutingTest {
                     EdgeTraversalProfile.TraversalRelationPolicy.CALLERS_INCOMING,
                     null, false).maxTier());
         }
+    }
+
+    @Test
+    void promotedMethodDepthReachesDenseSelectionInProductionAndEvaluation() {
+        var config = new IntentRetrievalConfig();
+        var rc = new RetrievalConfig();
+        var vectors = mock(org.springframework.ai.vectorstore.VectorStore.class);
+        List<Integer> depths = new ArrayList<>();
+        when(vectors.similaritySearch(any(org.springframework.ai.vectorstore.SearchRequest.class))).thenAnswer(inv -> {
+            int depth = inv.<org.springframework.ai.vectorstore.SearchRequest>getArgument(0).getTopK();
+            depths.add(depth);
+            return java.util.stream.IntStream.range(0, depth).mapToObj(i -> new Document("doc" + i,
+                    "void submit() {}", java.util.Map.of("chunkId", "doc" + i, "repositoryId", "repo",
+                    "type", "METHOD", "className", "OrderService", "elementName", "submit" + i))).toList();
+        });
+        var symbols = new SymbolExtractor();
+        var selector = new RetrievalStrategySelector(vectors, mock(org.springframework.jdbc.core.JdbcTemplate.class),
+                symbols, config, null, new com.fasterxml.jackson.databind.ObjectMapper(), null, null, null,
+                rc, null, null, null, null);
+        var service = new RetrievalServiceImpl(mock(QueryIntentClassifier.class), selector,
+                new RetrievalReranker(config, rc), symbols, config, rc);
+        String query = "Who calls OrderService.submit?";
+        assertEquals(12, service.retrieve(query, 0, "repo", ChatMode.EXPLAIN_METHOD, RetrievalStrategy.DENSE).size());
+        assertEquals(5, service.retrieve("Where is parse defined?", 0, "repo",
+                ChatMode.EXPLAIN_METHOD, RetrievalStrategy.DENSE).size());
+        var options = new AblationRunOptions(1, 1, 0, false, true, RetrievalConfig.HeuristicRankingMode.STRUCTURED);
+        try (var scope = new EvaluationScope(options, 10, 10000, 0)) {
+            scope.select(AblationArm.A9, 0.25);
+            assertEquals(12, service.retrieve(query, 0, "repo", ChatMode.EXPLAIN_METHOD, RetrievalStrategy.DENSE).size());
+        }
+        assertEquals(List.of(12, config.getRawTopK(QueryIntent.METHOD), 12), depths);
     }
 }

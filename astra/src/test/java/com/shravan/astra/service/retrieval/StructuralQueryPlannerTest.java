@@ -5,6 +5,8 @@ import com.shravan.astra.model.retrieval.QueryIntent;
 import com.shravan.astra.model.retrieval.StructuralQueryPlan;
 import com.shravan.astra.model.graph.EdgeTraversalProfile;
 import org.junit.jupiter.api.DisplayName;
+import com.shravan.astra.config.RetrievalConfig;
+import com.shravan.astra.model.retrieval.RetrievalStrategy;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
@@ -228,5 +230,59 @@ class StructuralQueryPlannerTest {
         System.out.println("Adversarial planner elapsed: " + elapsedMs + " ms (len=" + adversarial.length() + ")");
         assertTrue(elapsedMs < 200L, "Adversarial query took too long: " + elapsedMs + " ms");
         assertNotEquals(StructuralQueryPlan.Relation.CALLEES, advPlan.primaryRelation());
+    }
+
+    @Test
+    void graphTermsAndSentenceBoundariesControlRouting() {
+        var config = new RetrievalConfig();
+        for (String query : List.of("What is the call graph of OrderService.submit?",
+                "What is the dependency graph of OrderService?", "What is the relationship between Foo and Bar?")) {
+            var plan = StructuralQueryPlanner.plan(query, QueryIntent.RELATIONSHIP);
+            assertFalse(plan.isExplicitLocalization());
+            assertEquals(RetrievalConfig.GraphActivation.ON,
+                    config.resolveGraphActivation(plan, RetrievalStrategy.HYBRID).activation());
+        }
+        for (String name : List.of("DependencyInjector", "InvoiceFactory", "parse")) {
+            var plan = StructuralQueryPlanner.plan("Where is " + name + " defined?", QueryIntent.CLASS);
+            assertTrue(plan.isExplicitLocalization());
+            assertEquals(RetrievalConfig.GraphActivation.OFF,
+                    config.resolveGraphActivation(plan, RetrievalStrategy.HYBRID).activation());
+        }
+        for (String end : List.of("?", "!", ";", ".")) {
+            var plan = StructuralQueryPlanner.plan("What does OrderService.submit do" + end
+                    + " Explain the use of LoggingService", QueryIntent.CLASS);
+            assertEquals("DEFAULT_LOCALIZATION", plan.clauses().getFirst().reason());
+            assertNotEquals(RetrievalConfig.GraphActivation.ON,
+                    config.resolveGraphActivation(plan, RetrievalStrategy.HYBRID).activation());
+        }
+    }
+
+    @Test
+    void longQuestionsAndEmbeddedSubjectsRetainDirection() {
+        for (String query : List.of("Which methods in the payment processing module for transaction validation, "
+                + "retry handling, auditing, reconciliation and error recovery call OrderService.submit?",
+                "Which methods do I need to change because they call OrderService.submit?",
+                "Which methods do call OrderService.submit?")) {
+            assertEquals(StructuralQueryPlan.Relation.CALLERS,
+                    StructuralQueryPlanner.plan(query, QueryIntent.CLASS).primaryRelation());
+        }
+        assertEquals(StructuralQueryPlan.Relation.WORKFLOW, StructuralQueryPlanner.plan(
+                "How does the payment processing service inside our billing module handle concurrent transactions "
+                        + "to resolve invoice conflicts in PaymentService?", QueryIntent.CLASS).primaryRelation());
+        assertEquals(StructuralQueryPlan.Relation.CALLEES, StructuralQueryPlanner.plan(
+                "Which methods does OrderService.submit, which handles payments, call?", QueryIntent.CLASS).primaryRelation());
+    }
+
+    @Test
+    void coordinatedTargetsKeepFirstOccurrenceOrder() {
+        var symbols = java.util.stream.IntStream.range(0, 150).mapToObj(i -> "Service" + i + ".submit").toList();
+        String query = "Who calls " + String.join(" and ", symbols) + " and Service0.submit?";
+        long start = System.nanoTime();
+        var plan = StructuralQueryPlanner.plan(query, QueryIntent.CLASS);
+        long millis = (System.nanoTime() - start) / 1_000_000;
+        System.out.println("Coordinated targets elapsed: " + millis + " ms");
+        assertTrue(millis < 200);
+        assertEquals(symbols, plan.clauses().getFirst().anchors().stream().map(QualifiedTarget::symbol).toList());
+        assertEquals(plan, StructuralQueryPlanner.plan(query, QueryIntent.CLASS));
     }
 }

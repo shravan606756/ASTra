@@ -2287,7 +2287,7 @@ public class RetrievalStrategySelector {
      * SEARCH: Metadata-first strategy.
      * 1. Exact match on className, methodName, elementName, signature
      * 2. Signature partial match (ILIKE)
-     * 3. Strategy-aware candidate search as fallback
+     * 3. Fetch candidates for active graph requests or when both lookups miss
      */
     private List<Document> retrieveForSearch(String query, int rawTopK, String repositoryId, RetrievalStrategy strategy,
                                              AtomicReference<CodeGraphService.GraphRetrievalOutcome> queryGraphOutcome, GraphRequest graphRequest) {
@@ -2308,8 +2308,8 @@ public class RetrievalStrategySelector {
             log.info("SEARCH strategy: symbol '{}' — exact={}, signature={}", sym, exact.size(), sigMatches.size());
         }
 
-        // 3. Candidate fallback
-        if (results.isEmpty()) {
+        // Active graph requests also need candidate expansion on exact hits.
+        if (results.isEmpty() || graphRequest.activation().activation() != RetrievalConfig.GraphActivation.OFF) {
             List<Document> candidateDocs = fetchCandidates(query, rawTopK, repositoryId, strategy, QueryIntent.SEARCH, queryGraphOutcome, graphRequest);
             results.addAll(candidateDocs);
         }

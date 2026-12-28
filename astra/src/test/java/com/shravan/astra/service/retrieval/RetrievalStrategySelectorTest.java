@@ -35,6 +35,8 @@ import java.util.concurrent.ThreadPoolExecutor;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -4185,5 +4187,30 @@ class RetrievalStrategySelectorTest {
             return results;
         }
     }
-}
 
+    @Test
+    void searchMetadataHitsStillExpandPromotedPlans() {
+        RetrievalConfig rc = new RetrievalConfig();
+        rc.setGraphEnabled(true);
+        TestLuceneStore sparse = new TestLuceneStore(rc);
+        sparse.throwError = true;
+        var graph = org.mockito.Mockito.mock(com.shravan.astra.graph.CodeGraphService.class);
+        when(graph.expandConnectedNodes(anyString(), anyList(), anyList(), any()))
+                .thenReturn(new com.shravan.astra.graph.CodeGraphService.GraphRetrievalOutcome(
+                        com.shravan.astra.model.graph.GraphCoherenceResult.coherent("g1", "s1"), List.of(), List.of()));
+        Document anchor = new Document("anchor", "void submit() {}", Map.of("chunkId", "anchor",
+                "repositoryId", "repo-1", "type", "METHOD", "className", "OrderService", "elementName", "submit"));
+        testJdbcTemplate.defaultClassResponse = List.of(anchor);
+        testJdbcTemplate.defaultMethodResponse = List.of(anchor);
+        testVectorStore.defaultSearchResults = List.of(anchor);
+        var selector = new RetrievalStrategySelector(testVectorStore, testJdbcTemplate, symbolExtractor,
+                new IntentRetrievalConfig(), archBuilder, new ObjectMapper(), null, sparse,
+                new ReciprocalRankFusion(rc), rc, null, null, null, graph);
+        for (String query : List.of("Where is OrderService.submit defined?", "What does OrderService.submit use?")) {
+            var docs = selector.retrieve(query, QueryIntent.SEARCH, "repo-1", RetrievalStrategy.HYBRID);
+            assertEquals(List.of("anchor"), docs.stream().map(Document::getId).toList());
+            org.mockito.Mockito.verify(graph, org.mockito.Mockito.times(query.startsWith("Where") ? 0 : 1))
+                    .expandConnectedNodes(anyString(), anyList(), anyList(), any());
+        }
+    }
+}

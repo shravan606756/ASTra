@@ -1409,6 +1409,15 @@ public class RetrievalStrategySelector {
     }
 
     private List<Document> filterStaleRevisions(List<Document> docs, String repositoryId) {
+        return filterStaleRevisions(docs, repositoryId, null);
+    }
+
+    /**
+     * Removes documents belonging to superseded sparse generations. When {@code staleRemovedIds}
+     * is non-null, records each removed document's ID (and canonical UUID when valid) so callers
+     * can classify stale-generation drops separately from missing documents.
+     */
+    private List<Document> filterStaleRevisions(List<Document> docs, String repositoryId, Set<String> staleRemovedIds) {
         if (docs == null || docs.isEmpty() || luceneStore == null || repositoryId == null || repositoryId.isBlank()) {
             return docs != null ? docs : List.of();
         }
@@ -1425,6 +1434,13 @@ public class RetrievalStrategySelector {
                 if (luceneStore.isStaleGeneration(repositoryId, genStr)) {
                     log.debug("Filtering stale candidate {} from prior generation {} (active generation: {})",
                             d.getId(), genStr, activeGen);
+                    if (staleRemovedIds != null && d.getId() != null) {
+                        staleRemovedIds.add(d.getId());
+                        String canonical = parseUuidString(d.getId());
+                        if (canonical != null) {
+                            staleRemovedIds.add(canonical);
+                        }
+                    }
                     continue;
                 }
             }
@@ -2766,7 +2782,15 @@ public class RetrievalStrategySelector {
      */
     @SuppressWarnings("unchecked")
     private List<Document> executeQuery(String sql, Object[] params, String route) {
-        List<Document> docs = jdbcTemplate.query(sql, params, (rs, rowNum) -> {
+        return filterStaleRevisions(executeQueryUnfiltered(sql, params, route), extractRepoIdFromParams(params));
+    }
+
+    private List<Document> executeQuery(String sql, Object[] params, String route, Set<String> staleRemovedIds) {
+        return filterStaleRevisions(executeQueryUnfiltered(sql, params, route), extractRepoIdFromParams(params), staleRemovedIds);
+    }
+
+    private List<Document> executeQueryUnfiltered(String sql, Object[] params, String route) {
+        return jdbcTemplate.query(sql, params, (rs, rowNum) -> {
             String id = rs.getString("id");
             String content = rs.getString("content");
             String metadataJson = rs.getString("metadata");
@@ -2780,7 +2804,6 @@ public class RetrievalStrategySelector {
                     ? new Document(id, content, metadata)
                     : new Document(content, metadata);
         });
-        return filterStaleRevisions(docs, extractRepoIdFromParams(params));
     }
 
     private String extractRepoIdFromParams(Object[] params) {
@@ -3614,12 +3637,12 @@ public class RetrievalStrategySelector {
         return EvaluationScope.timed("graphHydration", () -> executeHydrateGraphHits(repositoryId, generationId, expectedGenerationId, hits, excludeIds, queryGraphOutcome));
     }
 
-    private List<Document> executeHydrateGraphHits(String repositoryId,
-                                            String generationId,
-                                            String expectedGenerationId,
-                                            List<GraphTraversalHit> hits,
-                                            Set<String> excludeIds,
-                                            AtomicReference<CodeGraphService.GraphRetrievalOutcome> queryGraphOutcome) {
+    List<Document> executeHydrateGraphHits(String repositoryId,
+                                           String generationId,
+                                           String expectedGenerationId,
+                                           List<GraphTraversalHit> hits,
+                                           Set<String> excludeIds,
+                                           AtomicReference<CodeGraphService.GraphRetrievalOutcome> queryGraphOutcome) {
         if (hits == null || hits.isEmpty() || jdbcTemplate == null) {
             return List.of();
         }
@@ -3639,6 +3662,7 @@ public class RetrievalStrategySelector {
         List<Document> fetched;
         int queriedHitCount = 0;
         Set<String> missingUuidIds = counters != null ? new HashSet<>() : null;
+        Set<String> genMismatchIds = counters != null ? new HashSet<>() : null;
         try {
             String repo = repositoryId.trim();
             List<String> validUuidIds = new ArrayList<>(hitById.size());
@@ -3662,11 +3686,11 @@ public class RetrievalStrategySelector {
                             + " WHERE id = ANY (?::uuid[]) AND metadata->>'repositoryId' = ?"
                             + " AND EXISTS (SELECT 1 FROM code_graph_nodes n WHERE n.repository_id = ?"
                             + " AND n.generation_id = ? AND n.node_id = " + targetTableName + ".id::text)";
-                    fetched = executeQuery(sql, new Object[]{uuidArray, repo, repo, generationId.trim()}, RetrievalConstants.ROUTE_GRAPH);
+                    fetched = executeQuery(sql, new Object[]{uuidArray, repo, repo, generationId.trim()}, RetrievalConstants.ROUTE_GRAPH, genMismatchIds);
                 } else {
                     String sql = "SELECT id::text AS id, content, metadata FROM " + targetTableName
                             + " WHERE id = ANY (?::uuid[]) AND metadata->>'repositoryId' = ?";
-                    fetched = executeQuery(sql, new Object[]{uuidArray, repo}, RetrievalConstants.ROUTE_GRAPH);
+                    fetched = executeQuery(sql, new Object[]{uuidArray, repo}, RetrievalConstants.ROUTE_GRAPH, genMismatchIds);
                 }
             } else if (isMockJdbcWithoutDataSource()) {
                 queriedHitCount = hitById.size();
@@ -3677,11 +3701,11 @@ public class RetrievalStrategySelector {
                             + " WHERE id::text = ANY (?) AND metadata->>'repositoryId' = ?"
                             + " AND EXISTS (SELECT 1 FROM code_graph_nodes n WHERE n.repository_id = ?"
                             + " AND n.generation_id = ? AND n.node_id = " + targetTableName + ".id::text)";
-                    fetched = executeQuery(sql, new Object[]{idArray, repo, repo, generationId.trim()}, RetrievalConstants.ROUTE_GRAPH);
+                    fetched = executeQuery(sql, new Object[]{idArray, repo, repo, generationId.trim()}, RetrievalConstants.ROUTE_GRAPH, genMismatchIds);
                 } else {
                     String sql = "SELECT id::text AS id, content, metadata FROM " + targetTableName
                             + " WHERE id::text = ANY (?) AND metadata->>'repositoryId' = ?";
-                    fetched = executeQuery(sql, new Object[]{idArray, repo}, RetrievalConstants.ROUTE_GRAPH);
+                    fetched = executeQuery(sql, new Object[]{idArray, repo}, RetrievalConstants.ROUTE_GRAPH, genMismatchIds);
                 }
             } else {
                 if (counters != null) {
@@ -3702,7 +3726,7 @@ public class RetrievalStrategySelector {
             recordGraphOutcome(queryGraphOutcome, failed);
             return List.of();
         }
-        if (fetched == null || fetched.isEmpty()) {
+        if ((fetched == null || fetched.isEmpty()) && (genMismatchIds == null || genMismatchIds.isEmpty())) {
             if (counters != null) {
                 counters.addMissingDocument(queriedHitCount);
             }
@@ -3712,24 +3736,24 @@ public class RetrievalStrategySelector {
                 ? expectedGenerationId.trim()
                 : (generationId != null && !generationId.isBlank() ? generationId.trim() : null);
         Map<String, Document> docById = new HashMap<>();
-        Set<String> genMismatchIds = counters != null ? new HashSet<>() : null;
-        for (Document doc : fetched) {
-            if (doc == null || doc.getId() == null) {
-                continue;
-            }
-            Object docGenObj = doc.getMetadata() != null
-                    ? doc.getMetadata().get(RetrievalConstants.METADATA_GENERATION_ID) : null;
-            if (requiredGen != null && docGenObj != null && !docGenObj.toString().isBlank()
-                    && !requiredGen.equals(docGenObj.toString().trim())) {
-                if (counters != null) {
-                    counters.addGenerationMismatch(1);
-                    genMismatchIds.add(doc.getId());
-                    String canonical = parseUuidString(doc.getId());
-                    if (canonical != null) genMismatchIds.add(canonical);
+        if (fetched != null) {
+            for (Document doc : fetched) {
+                if (doc == null || doc.getId() == null) {
+                    continue;
                 }
-                continue;
+                Object docGenObj = doc.getMetadata() != null
+                        ? doc.getMetadata().get(RetrievalConstants.METADATA_GENERATION_ID) : null;
+                if (requiredGen != null && docGenObj != null && !docGenObj.toString().isBlank()
+                        && !requiredGen.equals(docGenObj.toString().trim())) {
+                    if (counters != null) {
+                        genMismatchIds.add(doc.getId());
+                        String canonical = parseUuidString(doc.getId());
+                        if (canonical != null) genMismatchIds.add(canonical);
+                    }
+                    continue;
+                }
+                docById.putIfAbsent(doc.getId(), doc);
             }
-            docById.putIfAbsent(doc.getId(), doc);
         }
         List<Document> ordered = new ArrayList<>(hitById.size());
         for (GraphTraversalHit hit : hitById.values()) {
@@ -3742,11 +3766,13 @@ public class RetrievalStrategySelector {
                 }
             }
             if (doc == null) {
-                if (counters != null
-                        && !missingUuidIds.contains(hit.nodeId())
-                        && !genMismatchIds.contains(hit.nodeId())
-                        && (canonicalUuid == null || !genMismatchIds.contains(canonicalUuid))) {
-                    counters.addMissingDocument(1);
+                if (counters != null && !missingUuidIds.contains(hit.nodeId())) {
+                    if (genMismatchIds.contains(hit.nodeId())
+                            || (canonicalUuid != null && genMismatchIds.contains(canonicalUuid))) {
+                        counters.addGenerationMismatch(1);
+                    } else {
+                        counters.addMissingDocument(1);
+                    }
                 }
                 continue;
             }

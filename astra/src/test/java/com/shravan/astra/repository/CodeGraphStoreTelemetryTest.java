@@ -94,6 +94,50 @@ class CodeGraphStoreTelemetryTest {
         assertEquals(1, seedSnap.missingSeeds());
     }
 
+    @Test
+    void preliminaryNeighborCapCountsEligibleNonSeedDropsWithoutDoubleCounting() {
+        GraphNodeRecord seed = node("n0", "Alpha", "entry");
+        GraphNodeRecord otherSeed = node("s1", "OtherSeed", "start");
+        Map<String, GraphNodeRecord> nodes = new java.util.HashMap<>();
+        nodes.put("n0", seed);
+        nodes.put("s1", otherSeed);
+        List<CodeGraphStore.IncidentEdge> outgoing = new java.util.ArrayList<>();
+        // Add 1 non-origin seed neighbor (must NOT be counted as fanout drop) plus 515 eligible non-seed neighbors.
+        // With maxFanoutPerNode=2, preliminary cap is max(2*64, 512) = 512:
+        //   - preliminary pass keeps 512 (including s1 if high weight -> 511 eligible + 1 seed)
+        //   - wait: keep s1 lowest weight so preliminary drops s1 (excluded) + 3 eligible non-seed neighbors,
+        //     leaving exactly 512 eligible non-seed neighbors; fanoutCap=2 then drops 510 -> total 513.
+        for (int i = 1; i <= 515; i++) {
+            String id = "m" + i;
+            nodes.put(id, node(id, "Callee" + i, "call" + i));
+            double weight = 0.99 - (i * 0.0001);
+            outgoing.add(edge("e" + i, "n0", id, weight));
+        }
+        outgoing.add(edge("es", "n0", "s1", 0.50));
+        Map<String, List<CodeGraphStore.IncidentEdge>> adj = new java.util.HashMap<>();
+        adj.put("n0", outgoing);
+        adj.put("s1", List.of());
+        for (int i = 1; i <= 515; i++) {
+            adj.put("m" + i, List.of());
+        }
+        GraphTraversalOptions opts = new GraphTraversalOptions(
+                1, 0.9, 0.1, 2, 2, 10, 10,
+                EdgeTraversalProfile.BALANCED, EdgeTraversalProfile.TraversalRelationPolicy.PROFILE_DEFAULT,
+                List.of(), Set.of());
+        Map<String, CodeGraphStore.WeightedSeedState> frontier = Map.of(
+                "n0", new CodeGraphStore.WeightedSeedState("n0", 1.0, "EXACT_QUALIFIED_DECLARATION", true),
+                "s1", new CodeGraphStore.WeightedSeedState("s1", 1.0, "EXACT_QUALIFIED_DECLARATION", true));
+
+        List<GraphTraversalHit> withoutCounters = CodeGraphStore.runBoundedTraversal(
+                "g1", nodes, adj, frontier, opts, null, null);
+        var counters = new EvaluationScope.GraphTraceCounters();
+        List<GraphTraversalHit> withCounters = CodeGraphStore.runBoundedTraversal(
+                "g1", nodes, adj, frontier, opts, null, null, counters);
+
+        assertEquals(withoutCounters, withCounters, "Preliminary cap telemetry must not alter traversal output");
+        assertEquals(513, counters.snapshotTraversal().prunedByFanOut());
+    }
+
     private static GraphNodeRecord node(String id, String cls, String elem) {
         return new GraphNodeRecord(
                 "repo", "g1", id, "repo::METHOD::" + cls + "#" + elem, "repo::METHOD::" + cls + "#" + elem,

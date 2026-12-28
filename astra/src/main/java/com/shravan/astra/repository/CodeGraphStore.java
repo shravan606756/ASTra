@@ -2551,13 +2551,13 @@ public class CodeGraphStore {
                     Math.max(options.maxFanoutPerNode() * 64, 512), options, Set.of(), Set.of(),
                     nid -> resolveNodeDegree(nid, incidentEdgesByNode, degreeCache, options),
                     filterTestNeighbors ? nid -> isNodeTestPath(nid, nodesById, precomputedTestPaths) : null,
-                    null);
+                    counters, resolvedSeeds, current.pathNodeIds());
             int fanoutCap = computePreferentialFanout(current.originSeedWeight(), maxSeedWeight, options.maxFanoutPerNode(), current.hops());
             List<IncidentEdge> topFanout = selectTopFanoutEdges(
                     rawNodeEdges, sourceDegree, sourceIsExplicitAnchor, fanoutCap, options, resolvedSeeds, current.pathNodeIds(),
                     nid -> resolveNodeDegree(nid, incidentEdgesByNode, degreeCache, options),
                     filterTestNeighbors ? nid -> isNodeTestPath(nid, nodesById, precomputedTestPaths) : null,
-                    counters);
+                    counters, null, null);
             for (IncidentEdge incident : topFanout) {
                 String neighborId = incident.neighborNodeId();
                 int neighborDegree = resolveNodeDegree(neighborId, incidentEdgesByNode, degreeCache, options);
@@ -2796,9 +2796,16 @@ public class CodeGraphStore {
                                                             java.util.function.ToIntFunction<String> neighborDegreeLookup,
                                                             java.util.function.Predicate<String> excludeTestNeighbor) {
         return selectTopFanoutEdges(rawEdges, sourceDegree, sourceIsExplicitAnchor, fanoutCap, options,
-                resolvedSeeds, pathNodeIds, neighborDegreeLookup, excludeTestNeighbor, null);
+                resolvedSeeds, pathNodeIds, neighborDegreeLookup, excludeTestNeighbor, null, null, null);
     }
 
+    /**
+     * Selects up to {@code fanoutCap} distinct neighbors in deterministic edge order.
+     * When {@code counters} is non-null, counts distinct neighbors dropped by {@code fanoutCap}
+     * into {@code prunedByFanOut}, optionally skipping {@code countExcludeSeeds} and
+     * {@code countExcludePath} so preliminary-cap telemetry matches eligible non-seed expansion
+     * without changing selection order or results.
+     */
     private static List<IncidentEdge> selectTopFanoutEdges(List<IncidentEdge> rawEdges,
                                                             int sourceDegree,
                                                             boolean sourceIsExplicitAnchor,
@@ -2808,7 +2815,9 @@ public class CodeGraphStore {
                                                             Set<String> pathNodeIds,
                                                             java.util.function.ToIntFunction<String> neighborDegreeLookup,
                                                             java.util.function.Predicate<String> excludeTestNeighbor,
-                                                            EvaluationScope.GraphTraceCounters counters) {
+                                                            EvaluationScope.GraphTraceCounters counters,
+                                                            Set<String> countExcludeSeeds,
+                                                            Set<String> countExcludePath) {
         if (rawEdges == null || rawEdges.isEmpty() || fanoutCap <= 0) {
             return List.of();
         }
@@ -2863,7 +2872,9 @@ public class CodeGraphStore {
                 bestPerNeighbor.putIfAbsent(neighborId, ie);
             } else if (counters == null) {
                 break;
-            } else if (!bestPerNeighbor.containsKey(neighborId)) {
+            } else if (!bestPerNeighbor.containsKey(neighborId)
+                    && (countExcludeSeeds == null || !countExcludeSeeds.contains(neighborId))
+                    && (countExcludePath == null || !countExcludePath.contains(neighborId))) {
                 droppedNeighbors.add(neighborId);
             }
         }

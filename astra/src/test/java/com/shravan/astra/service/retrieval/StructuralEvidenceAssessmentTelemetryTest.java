@@ -107,5 +107,18 @@ class StructuralEvidenceAssessmentTelemetryTest {
         var okCounters = new EvaluationScope.GraphTraceCounters();
         assertTrue(StructuralEvidenceAssessment.assess(validDoc, plan, tierCeiling, true, true, okCounters).verified());
         assertEquals(QueryObservation.StructuralAdmissionCounters.ZERO, okCounters.snapshotAdmission());
+
+        // 7. Short-circuit in RetrievalReranker.assessStructuralEvidence records rejectedUncertainPlan once
+        var rerankerUncertainCounters = new EvaluationScope.GraphTraceCounters();
+        assertFalse(RetrievalReranker.assessStructuralEvidence(
+                validDoc, lowPlan, List.of("Target"), tierCeiling, true, true, rerankerUncertainCounters).verified());
+        assertEquals(1, rerankerUncertainCounters.snapshotAdmission().rejectedUncertainPlan());
+        assertEquals(0, rerankerUncertainCounters.snapshotAdmission().rejectedUnverifiedMode());
+
+        // Null document does not increment rejectedUncertainPlan
+        var nullDocCounters = new EvaluationScope.GraphTraceCounters();
+        assertFalse(RetrievalReranker.assessStructuralEvidence(
+                null, lowPlan, List.of("Target"), tierCeiling, true, true, nullDocCounters).verified());
+        assertEquals(QueryObservation.StructuralAdmissionCounters.ZERO, nullDocCounters.snapshotAdmission());
     }
 }

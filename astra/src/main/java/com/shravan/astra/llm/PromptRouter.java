@@ -1,7 +1,7 @@
 package com.shravan.astra.llm;
 
 import com.shravan.astra.dto.request.ChatMode;
-import com.shravan.astra.model.QueryIntent;
+import com.shravan.astra.model.retrieval.QueryIntent;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;

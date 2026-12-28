@@ -16,20 +16,20 @@ import com.shravan.astra.dto.response.BenchmarkResponse;
 import com.shravan.astra.dto.response.BenchmarkSummaryDTO;
 import com.shravan.astra.dto.response.CitationValidationDTO;
 import com.shravan.astra.dto.response.CutoffMetricsDTO;
-import com.shravan.astra.dto.response.QueryBenchmarkResultDTO;
 import com.shravan.astra.dto.response.QueryBenchmarkResultDTO.RetrievedChunkDTO;
+import com.shravan.astra.dto.response.QueryBenchmarkResultDTO;
 import com.shravan.astra.dto.response.QueryGenerationResultDTO;
 import com.shravan.astra.dto.response.RepositoryStatsDTO;
-import com.shravan.astra.model.benchmark.OfficialBenchmarkRegistry;
 import com.shravan.astra.model.benchmark.OfficialBenchmarkRegistry.MatchedLocalIndex;
 import com.shravan.astra.model.benchmark.OfficialBenchmarkRegistry.OfficialBenchmarkSuite;
+import com.shravan.astra.model.benchmark.OfficialBenchmarkRegistry;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.shravan.astra.service.BenchmarkDatasetProvider;
+import com.shravan.astra.dto.request.AblationRequest;
+import com.shravan.astra.dto.response.AblationReport.WarmColdState;
+import com.shravan.astra.service.evaluation.BenchmarkDatasetProvider;
 import com.shravan.astra.service.evaluation.ablation.AblationArm;
-import com.shravan.astra.service.evaluation.ablation.AblationRequest;
-import com.shravan.astra.service.evaluation.ablation.AblationReport.WarmColdState;
 import com.shravan.astra.service.evaluation.ablation.AblationRunOptions;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -1022,7 +1022,7 @@ public class BenchmarkCommand implements Command {
                       --power                        Include paired pilot power analysis (requires analysis)
                       --verbose                      Echo captured Python stderr telemetry during evaluation
                       --output-dir <path>            Save exported JSON/CSV artifacts to disk (omit for stateless temp run)
-                      --scripts-dir <path>           Override evaluation script directory (default: scripts/benchmark_eval)
+                      --scripts-dir <path>           Override evaluation script directory (default: eval)
 
                   Examples:
                     benchmark
@@ -2456,8 +2456,8 @@ public class BenchmarkCommand implements Command {
         if (directory != null && !directory.isBlank()) {
             roots.add(cwd.resolve(directory));
         } else {
-            roots.add(cwd.resolve("scripts/benchmark_eval"));
-            if (cwd.getParent() != null) roots.add(cwd.getParent().resolve("scripts/benchmark_eval"));
+            roots.add(cwd.resolve("eval"));
+            if (cwd.getParent() != null) roots.add(cwd.getParent().resolve("eval"));
         }
         for (Path root : roots) {
             var file = root.resolve(script).normalize();

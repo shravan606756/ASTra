@@ -9,18 +9,18 @@ import com.shravan.astra.llm.LLMResponse;
 import com.shravan.astra.llm.PromptBuilder;
 import com.shravan.astra.llm.PromptRouter;
 import com.shravan.astra.llm.PromptTemplateLoader;
-import com.shravan.astra.model.QueryIntent;
-import com.shravan.astra.model.RetrievalStrategy;
+import com.shravan.astra.model.retrieval.QueryIntent;
+import com.shravan.astra.model.retrieval.RetrievalStrategy;
 import com.shravan.astra.model.benchmark.BenchmarkQueryDefinition;
 import com.shravan.astra.model.benchmark.BenchmarkSuite;
 import com.shravan.astra.model.benchmark.ExpectedEdgeDefinition;
 import com.shravan.astra.model.benchmark.RelevantChunkDefinition;
-import com.shravan.astra.service.ArchitectureAnalyzer;
-import com.shravan.astra.service.ArchitectureContextBuilder;
-import com.shravan.astra.service.RetrievalConstants;
-import com.shravan.astra.service.RetrievalEvaluator;
 import com.shravan.astra.service.RetrievalService;
-import com.shravan.astra.service.evaluation.ablation.AblationReport.*;
+import com.shravan.astra.service.architecture.ArchitectureAnalyzer;
+import com.shravan.astra.service.architecture.ArchitectureContextBuilder;
+import com.shravan.astra.service.evaluation.RetrievalEvaluator;
+import com.shravan.astra.service.retrieval.RetrievalConstants;
+import com.shravan.astra.dto.response.AblationReport.*;
 import com.shravan.astra.service.evaluation.citation.CitationMetricsCalculator;
 import com.shravan.astra.service.evaluation.citation.CitationParser;
 import com.shravan.astra.service.evaluation.citation.CitationValidator;
@@ -962,12 +962,12 @@ class AblationBenchmarkRunnerTest {
                 "Policy checksum must include active STRUCTURED rerank weights");
 
         // 3. Alternating/rotated execution order across samples preserves A2..A10 report order + unavailable Tier 3 status when 0 Tier 3 edges
-        com.shravan.astra.graph.CodeGraphStore mockStore =
-                org.mockito.Mockito.mock(com.shravan.astra.graph.CodeGraphStore.class);
+        com.shravan.astra.repository.CodeGraphStore mockStore =
+                org.mockito.Mockito.mock(com.shravan.astra.repository.CodeGraphStore.class);
         org.mockito.Mockito.when(mockStore.getActiveGeneration("ablation-repo")).thenReturn(Optional.of(
-                new com.shravan.astra.graph.GraphGenerationRecord(
+                new com.shravan.astra.model.graph.GraphGenerationRecord(
                         "ablation-repo", "g1", "j1", "s1", "rev", 1L,
-                        com.shravan.astra.graph.GraphGenerationStatus.ACTIVE,
+                        com.shravan.astra.model.graph.GraphGenerationStatus.ACTIVE,
                         true, null, true, 5, 5)));
         org.mockito.Mockito.when(mockStore.countEdgesByTier("ablation-repo", "g1", 3)).thenReturn(0);
 
@@ -988,9 +988,9 @@ class AblationBenchmarkRunnerTest {
         assertTrue(report.tier3ComparisonStatus().contains("UNAVAILABLE"));
 
         // 4. Default-weight (0.25) Tier 3 WEAK edge constructed via GraphEdgeRecord passes A10 shared decay threshold while excluded by A9
-        var weakEdge = new com.shravan.astra.graph.GraphEdgeRecord(
+        var weakEdge = new com.shravan.astra.model.graph.GraphEdgeRecord(
                 "repo", "g1", "e-weak", "S", "T",
-                com.shravan.astra.graph.GraphEdgeKind.CALLS,
+                com.shravan.astra.model.graph.GraphEdgeKind.CALLS,
                 "WEAK", "cS", "cT", "F.java", 1, 1, "C", "m()", "");
         assertEquals(3, weakEdge.edgeTier());
         assertEquals(0.25, weakEdge.edgeWeight(), 1e-9);
@@ -1002,8 +1002,8 @@ class AblationBenchmarkRunnerTest {
 
         // 5. No-graph-only runs skip CodeGraphStore completely (succeed cleanly without UNAVAILABLE),
         //    whereas graph-enabled runs still mark failing graph store as UNAVAILABLE while letting zero-recall arms proceed; mixed generations fail fast.
-        com.shravan.astra.graph.CodeGraphStore failingGraphStore =
-                org.mockito.Mockito.mock(com.shravan.astra.graph.CodeGraphStore.class);
+        com.shravan.astra.repository.CodeGraphStore failingGraphStore =
+                org.mockito.Mockito.mock(com.shravan.astra.repository.CodeGraphStore.class);
         org.mockito.Mockito.when(failingGraphStore.getActiveGeneration("ablation-repo"))
                 .thenThrow(new RuntimeException("graph db unavailable"));
         RetrievalService zeroDocForA3 = new RetrievalService() {
@@ -1079,12 +1079,12 @@ class AblationBenchmarkRunnerTest {
         rcTier3.setGraphMaxHops(2);
         rcTier3.setGraphHopDecay(0.45);
         rcTier3.setGraphMinScoreThreshold(0.25);
-        com.shravan.astra.graph.CodeGraphStore tier3Store =
-                org.mockito.Mockito.mock(com.shravan.astra.graph.CodeGraphStore.class);
+        com.shravan.astra.repository.CodeGraphStore tier3Store =
+                org.mockito.Mockito.mock(com.shravan.astra.repository.CodeGraphStore.class);
         org.mockito.Mockito.when(tier3Store.getActiveGeneration("ablation-repo")).thenReturn(Optional.of(
-                new com.shravan.astra.graph.GraphGenerationRecord(
+                new com.shravan.astra.model.graph.GraphGenerationRecord(
                         "ablation-repo", "g1", "j1", "s1", "rev", 1L,
-                        com.shravan.astra.graph.GraphGenerationStatus.ACTIVE,
+                        com.shravan.astra.model.graph.GraphGenerationStatus.ACTIVE,
                         true, null, true, 5, 5)));
         org.mockito.Mockito.when(tier3Store.countEdgesByTier("ablation-repo", "g1", 3)).thenReturn(4);
         double[] observedMinThresholdDuringRun = new double[] { -1.0 };
@@ -1119,12 +1119,12 @@ class AblationBenchmarkRunnerTest {
         com.shravan.astra.sparse.store.LuceneGenerationStore stableLucene =
                 org.mockito.Mockito.mock(com.shravan.astra.sparse.store.LuceneGenerationStore.class);
         org.mockito.Mockito.when(stableLucene.getCurrentGeneration("ablation-repo")).thenReturn(Optional.of("s1"));
-        com.shravan.astra.graph.CodeGraphStore flakyMidRunGraphStore =
-                org.mockito.Mockito.mock(com.shravan.astra.graph.CodeGraphStore.class);
+        com.shravan.astra.repository.CodeGraphStore flakyMidRunGraphStore =
+                org.mockito.Mockito.mock(com.shravan.astra.repository.CodeGraphStore.class);
         org.mockito.Mockito.when(flakyMidRunGraphStore.getActiveGeneration("ablation-repo"))
-                .thenReturn(Optional.of(new com.shravan.astra.graph.GraphGenerationRecord(
+                .thenReturn(Optional.of(new com.shravan.astra.model.graph.GraphGenerationRecord(
                         "ablation-repo", "g1", "j1", "s1", "rev", 1L,
-                        com.shravan.astra.graph.GraphGenerationStatus.ACTIVE,
+                        com.shravan.astra.model.graph.GraphGenerationStatus.ACTIVE,
                         true, null, true, 5, 5)))
                 .thenThrow(new RuntimeException("transient graph pool failure"));
         AblationBenchmarkRunner sparsePinnedRunner = new AblationBenchmarkRunner(

@@ -1,11 +1,10 @@
 package com.shravan.astra.llm;
 
-import com.shravan.astra.service.evaluation.ablation.EvaluationScope;
-
 import com.shravan.astra.dto.request.ChatMode;
-import com.shravan.astra.model.ArchitectureContext;
-import com.shravan.astra.model.QueryIntent;
-import com.shravan.astra.service.RetrievalConstants;
+import com.shravan.astra.model.architecture.ArchitectureContext;
+import com.shravan.astra.model.retrieval.QueryIntent;
+import com.shravan.astra.service.evaluation.ablation.EvaluationScope;
+import com.shravan.astra.service.retrieval.RetrievalConstants;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.ai.document.Document;
@@ -54,8 +53,8 @@ public class PromptBuilder {
 
     private final PromptRouter router;
     private final PromptTemplateLoader templateLoader;
-    private final com.shravan.astra.service.ArchitectureContextBuilder architectureContextBuilder;
-    private final com.shravan.astra.service.ArchitectureAnalyzer architectureAnalyzer;
+    private final com.shravan.astra.service.architecture.ArchitectureContextBuilder architectureContextBuilder;
+    private final com.shravan.astra.service.architecture.ArchitectureAnalyzer architectureAnalyzer;
 
     @Value("${astra.prompt.max-context-documents:20}")
     private int maxContextDocuments = 20;
@@ -68,8 +67,8 @@ public class PromptBuilder {
 
     public PromptBuilder(PromptRouter router,
                          PromptTemplateLoader templateLoader,
-                         com.shravan.astra.service.ArchitectureContextBuilder architectureContextBuilder,
-                         com.shravan.astra.service.ArchitectureAnalyzer architectureAnalyzer) {
+                         com.shravan.astra.service.architecture.ArchitectureContextBuilder architectureContextBuilder,
+                         com.shravan.astra.service.architecture.ArchitectureAnalyzer architectureAnalyzer) {
         this.router = router;
         this.templateLoader = templateLoader;
         this.architectureContextBuilder = architectureContextBuilder;

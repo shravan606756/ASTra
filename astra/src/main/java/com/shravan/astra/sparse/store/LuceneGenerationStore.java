@@ -7,7 +7,7 @@ import com.google.gson.stream.JsonReader;
 import com.google.gson.stream.JsonToken;
 import com.google.gson.stream.JsonWriter;
 import com.shravan.astra.config.RetrievalConfig;
-import com.shravan.astra.enrichment.ChunkMetadataView;
+import com.shravan.astra.model.enrichment.ChunkMetadataView;
 import com.shravan.astra.model.enrichment.EnrichmentSourceType;
 import com.shravan.astra.model.enrichment.Stage1Provenance;
 import com.shravan.astra.sparse.analyzer.JavaSourceAnalyzer;

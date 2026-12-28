@@ -1,5 +1,9 @@
 package com.shravan.astra.graph;
 
+import com.shravan.astra.model.graph.GraphEdgeKind;
+import com.shravan.astra.model.graph.GraphEdgeRecord;
+import com.shravan.astra.model.graph.GraphNodeRecord;
+
 import com.github.javaparser.JavaParser;
 import com.github.javaparser.ParseResult;
 import com.github.javaparser.ast.CompilationUnit;
@@ -13,7 +17,7 @@ import com.github.javaparser.resolution.TypeSolver;
 import com.github.javaparser.resolution.declarations.*;
 import com.github.javaparser.resolution.types.ResolvedReferenceType;
 import com.github.javaparser.resolution.types.ResolvedType;
-import com.shravan.astra.enrichment.ChunkMetadataView;
+import com.shravan.astra.model.enrichment.ChunkMetadataView;
 import com.shravan.astra.model.ChunkType;
 import com.shravan.astra.parser.MetadataExtractor;
 import com.shravan.astra.parser.TypeSolverSupport;

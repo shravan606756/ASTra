@@ -25,36 +25,36 @@ import com.shravan.astra.llm.LLMClient;
 import com.shravan.astra.llm.LLMResponse;
 import com.shravan.astra.llm.PromptBuilder;
 import com.shravan.astra.llm.ResponseFormatter;
-import com.shravan.astra.model.QueryIntent;
-import com.shravan.astra.model.RetrievalStrategy;
+import com.shravan.astra.model.retrieval.QueryIntent;
+import com.shravan.astra.model.retrieval.RetrievalStrategy;
 import com.shravan.astra.parser.AstVisitor;
 import com.shravan.astra.parser.CallSiteExtractor;
 import com.shravan.astra.parser.CharBasedBudgetEstimator;
 import com.shravan.astra.parser.ChunkGenerator;
 import com.shravan.astra.parser.ClassSummaryBuilder;
 import com.shravan.astra.parser.EmbeddingBudgetValidator;
-import com.shravan.astra.enrichment.RepositoryEnrichmentStateStore;
-import com.shravan.astra.enrichment.Stage1ChunkHydrator;
 import com.shravan.astra.parser.IndexingStatisticsCalculator;
 import com.shravan.astra.parser.JavaProjectParser;
 import com.shravan.astra.parser.JavaSourceDiscovery;
 import com.shravan.astra.parser.MetadataExtractor;
 import com.shravan.astra.parser.MethodFragmenter;
 import com.shravan.astra.parser.PackageSummaryGenerator;
-import com.shravan.astra.service.ArchitectureContextBuilder;
-import com.shravan.astra.service.BatchEmbeddingHelper;
-import com.shravan.astra.service.EmbeddingQueue;
+import com.shravan.astra.repository.RepositoryEnrichmentStateStore;
+import com.shravan.astra.repository.Stage1ChunkHydrator;
 import com.shravan.astra.service.GitService;
-import com.shravan.astra.service.RepositoryConcurrencyManager;
 import com.shravan.astra.service.RepositoryManagementService;
-import com.shravan.astra.service.RetrievalReranker;
-import com.shravan.astra.service.RetrievalStrategySelector;
-import com.shravan.astra.service.SymbolExtractor;
+import com.shravan.astra.service.architecture.ArchitectureContextBuilder;
+import com.shravan.astra.service.embedding.BatchEmbeddingHelper;
+import com.shravan.astra.service.embedding.EmbeddingQueue;
 import com.shravan.astra.service.enrichment.StructuralEnrichmentService;
 import com.shravan.astra.service.impl.ChatServiceImpl;
 import com.shravan.astra.service.impl.IndexingServiceImpl;
 import com.shravan.astra.service.impl.RepositoryManagementServiceImpl;
 import com.shravan.astra.service.impl.RetrievalServiceImpl;
+import com.shravan.astra.service.indexing.RepositoryConcurrencyManager;
+import com.shravan.astra.service.retrieval.RetrievalReranker;
+import com.shravan.astra.service.retrieval.RetrievalStrategySelector;
+import com.shravan.astra.service.retrieval.SymbolExtractor;
 import com.shravan.astra.service.streaming.StreamingIndexingService;
 import com.shravan.astra.sparse.mapper.LuceneDocumentMapper;
 import com.shravan.astra.sparse.query.LuceneQueryBuilder;
@@ -1839,8 +1839,8 @@ class CallsFeatureIntegrationTest {
         LuceneGenerationStore luceneStore = new LuceneGenerationStore(
                 rc, new LuceneDocumentMapper(), new LuceneQueryBuilder(rc));
         CallSiteIndexStore csStore = new CallSiteIndexStore(tempDir.resolve("calls-prov-cs"), luceneStore);
-        com.shravan.astra.enrichment.RepositoryEnrichmentStateStore stateStore =
-                mock(com.shravan.astra.enrichment.RepositoryEnrichmentStateStore.class);
+        com.shravan.astra.repository.RepositoryEnrichmentStateStore stateStore =
+                mock(com.shravan.astra.repository.RepositoryEnrichmentStateStore.class);
 
         try {
             // Live sparse index without call sites -> CallSiteIndexStore returns ENRICHMENT_REQUIRED

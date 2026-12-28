@@ -7,26 +7,26 @@ import com.shravan.astra.dto.request.ChatMode;
 import com.shravan.astra.dto.response.BenchmarkGenerationSummaryDTO;
 import com.shravan.astra.dto.response.BenchmarkSummaryDTO;
 import com.shravan.astra.dto.response.CitationValidationDTO;
-import com.shravan.astra.dto.response.QueryBenchmarkResultDTO;
 import com.shravan.astra.dto.response.QueryBenchmarkResultDTO.QueryOperationalMetricsDTO;
 import com.shravan.astra.dto.response.QueryBenchmarkResultDTO.QueryQualityMetricsDTO;
 import com.shravan.astra.dto.response.QueryBenchmarkResultDTO.RetrievedChunkDTO;
-import com.shravan.astra.enrichment.RepositoryEnrichmentStateStore;
-import com.shravan.astra.graph.CodeGraphStore;
-import com.shravan.astra.graph.GraphGenerationRecord;
+import com.shravan.astra.dto.response.QueryBenchmarkResultDTO;
 import com.shravan.astra.llm.LLMClient;
 import com.shravan.astra.llm.PromptBuilder;
 import com.shravan.astra.llm.PromptContextResult;
-import com.shravan.astra.model.QueryIntent;
-import com.shravan.astra.model.RetrievalStrategy;
-import com.shravan.astra.model.enrichment.EnrichmentStatus;
+import com.shravan.astra.model.retrieval.QueryIntent;
+import com.shravan.astra.model.retrieval.RetrievalStrategy;
 import com.shravan.astra.model.benchmark.BenchmarkQueryDefinition;
 import com.shravan.astra.model.benchmark.BenchmarkSuite;
 import com.shravan.astra.model.benchmark.RelevantChunkDefinition;
-import com.shravan.astra.service.RetrievalConstants;
-import com.shravan.astra.service.RetrievalEvaluator;
+import com.shravan.astra.model.enrichment.EnrichmentStatus;
+import com.shravan.astra.model.graph.GraphGenerationRecord;
+import com.shravan.astra.repository.CodeGraphStore;
+import com.shravan.astra.repository.RepositoryEnrichmentStateStore;
 import com.shravan.astra.service.RetrievalService;
-import com.shravan.astra.service.evaluation.ablation.AblationReport.*;
+import com.shravan.astra.service.evaluation.RetrievalEvaluator;
+import com.shravan.astra.service.retrieval.RetrievalConstants;
+import com.shravan.astra.dto.response.AblationReport.*;
 import com.shravan.astra.service.evaluation.generation.GenerationBenchmarkRunner;
 import com.shravan.astra.service.evaluation.generation.GenerationEvaluator;
 import com.shravan.astra.sparse.store.LuceneGenerationStore;
@@ -452,8 +452,8 @@ public class AblationBenchmarkRunner {
                 .max()
                 .orElse(retrievalConfig.getGraphMaxHops());
         double hopDecay = Math.max(0.0, Math.min(1.0, retrievalConfig.getGraphHopDecay()));
-        double tier3BaseWeight = com.shravan.astra.graph.GraphEdgeRecord.defaultWeight(
-                com.shravan.astra.graph.GraphEdgeKind.CALLS, "HEURISTIC");
+        double tier3BaseWeight = com.shravan.astra.model.graph.GraphEdgeRecord.defaultWeight(
+                com.shravan.astra.model.graph.GraphEdgeKind.CALLS, "HEURISTIC");
         return tier3BaseWeight * Math.pow(hopDecay, Math.min(2, Math.max(1, effectiveGraphMaxHops)));
     }
 

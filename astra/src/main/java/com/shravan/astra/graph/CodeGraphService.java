@@ -1,7 +1,16 @@
 package com.shravan.astra.graph;
 
 import com.shravan.astra.config.RetrievalConfig;
-import com.shravan.astra.enrichment.ChunkMetadataView;
+import com.shravan.astra.model.enrichment.ChunkMetadataView;
+import com.shravan.astra.model.graph.EdgeTraversalProfile;
+import com.shravan.astra.model.graph.GraphCoherenceResult;
+import com.shravan.astra.model.graph.GraphEdgeKind;
+import com.shravan.astra.model.graph.GraphEdgeRecord;
+import com.shravan.astra.model.graph.GraphNodeRecord;
+import com.shravan.astra.model.graph.GraphTraversalHit;
+import com.shravan.astra.model.graph.GraphTraversalOptions;
+import com.shravan.astra.model.graph.WeightedGraphSeed;
+import com.shravan.astra.repository.CodeGraphStore;
 import com.shravan.astra.sparse.store.LuceneGenerationStore;
 import com.shravan.astra.util.DocumentIdGenerator;
 import org.slf4j.Logger;
@@ -742,7 +751,7 @@ public class CodeGraphService {
      * traversal options.
      */
     public GraphRetrievalOutcome expandConnectedNodesWithFrontier(String repositoryId,
-                                                                 com.shravan.astra.model.StructuralQueryPlan plan,
+                                                                 com.shravan.astra.model.retrieval.StructuralQueryPlan plan,
                                                                  Collection<WeightedGraphSeed> seeds,
                                                                  GraphTraversalOptions options) {
         GraphTraversalOptions base = options != null ? options : defaultTraversalOptions();

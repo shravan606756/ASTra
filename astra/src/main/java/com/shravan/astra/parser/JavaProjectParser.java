@@ -3,7 +3,7 @@ package com.shravan.astra.parser;
 import com.github.javaparser.JavaParser;
 import com.github.javaparser.ParseResult;
 import com.github.javaparser.ast.CompilationUnit;
-import com.shravan.astra.enrichment.WorkspaceFingerprint;
+import com.shravan.astra.parser.WorkspaceFingerprint;
 import com.shravan.astra.model.CodeChunk;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;

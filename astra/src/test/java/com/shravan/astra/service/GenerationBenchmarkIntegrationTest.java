@@ -1,5 +1,10 @@
 package com.shravan.astra.service;
 
+import com.shravan.astra.service.evaluation.BenchmarkDatasetProvider;
+import com.shravan.astra.service.evaluation.RetrievalBenchmark;
+import com.shravan.astra.service.evaluation.RetrievalEvaluator;
+import com.shravan.astra.service.retrieval.QueryIntentClassifier;
+
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.shravan.astra.dto.request.BenchmarkRequest;
 import com.shravan.astra.dto.request.ChatMode;
@@ -11,8 +16,8 @@ import com.shravan.astra.llm.LLMResponse;
 import com.shravan.astra.llm.PromptBuilder;
 import com.shravan.astra.llm.PromptRouter;
 import com.shravan.astra.llm.PromptTemplateLoader;
-import com.shravan.astra.model.QueryIntent;
-import com.shravan.astra.model.RetrievalStrategy;
+import com.shravan.astra.model.retrieval.QueryIntent;
+import com.shravan.astra.model.retrieval.RetrievalStrategy;
 import com.shravan.astra.service.evaluation.citation.CitationMetricsCalculator;
 import com.shravan.astra.service.evaluation.citation.CitationParser;
 import com.shravan.astra.service.evaluation.citation.CitationValidator;

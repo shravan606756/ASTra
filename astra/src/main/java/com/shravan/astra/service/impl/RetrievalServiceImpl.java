@@ -1,22 +1,21 @@
 package com.shravan.astra.service.impl;
 
-import com.shravan.astra.service.evaluation.ablation.EvaluationScope;
-
 import com.shravan.astra.config.IntentRetrievalConfig;
 import com.shravan.astra.config.RetrievalConfig;
 import com.shravan.astra.dto.request.ChatMode;
-import com.shravan.astra.model.QueryIntent;
-import com.shravan.astra.model.RetrievalStrategy;
-import com.shravan.astra.model.StructuralQueryPlan;
-import com.shravan.astra.service.QueryIntentClassifier;
-import com.shravan.astra.service.RetrievalConstants;
-import com.shravan.astra.service.RetrievalReranker;
+import com.shravan.astra.model.retrieval.QueryIntent;
+import com.shravan.astra.model.retrieval.RetrievalStrategy;
+import com.shravan.astra.model.retrieval.StructuralQueryPlan;
 import com.shravan.astra.service.RetrievalService;
-import com.shravan.astra.service.RetrievalStrategySelector;
-import com.shravan.astra.service.StructuralQueryPlanner;
-import com.shravan.astra.service.SymbolExtractor;
+import com.shravan.astra.service.evaluation.ablation.EvaluationScope;
 import com.shravan.astra.service.reranking.CrossEncoderReranker;
 import com.shravan.astra.service.reranking.RerankingStrategy;
+import com.shravan.astra.service.retrieval.QueryIntentClassifier;
+import com.shravan.astra.service.retrieval.RetrievalConstants;
+import com.shravan.astra.service.retrieval.RetrievalReranker;
+import com.shravan.astra.service.retrieval.RetrievalStrategySelector;
+import com.shravan.astra.service.retrieval.StructuralQueryPlanner;
+import com.shravan.astra.service.retrieval.SymbolExtractor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.ai.document.Document;

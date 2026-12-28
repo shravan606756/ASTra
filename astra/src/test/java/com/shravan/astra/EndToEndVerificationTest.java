@@ -5,9 +5,9 @@ import com.shravan.astra.converter.DocumentConverter;
 import com.shravan.astra.dto.request.ChatMode;
 import com.shravan.astra.model.CodeChunk;
 import com.shravan.astra.parser.*;
-import com.shravan.astra.service.SymbolExtractor;
 import com.shravan.astra.service.impl.IndexingServiceImpl;
 import com.shravan.astra.service.impl.RetrievalServiceImpl;
+import com.shravan.astra.service.retrieval.SymbolExtractor;
 import org.junit.jupiter.api.Test;
 import org.springframework.ai.document.Document;
 import org.springframework.ai.vectorstore.SearchRequest;
@@ -57,7 +57,7 @@ public class EndToEndVerificationTest {
         com.shravan.astra.service.RepositoryManagementService mockRepoService = new com.shravan.astra.service.RepositoryManagementService() {
             @Override public java.util.List<String> listRepositories() { return java.util.List.of(); }
             @Override public boolean removeRepository(String repositoryId) { return true; }
-            @Override public void saveRepositoryStats(String repositoryId, com.shravan.astra.model.IndexingStatistics stats) {}
+            @Override public void saveRepositoryStats(String repositoryId, com.shravan.astra.model.indexing.IndexingStatistics stats) {}
             @Override public com.shravan.astra.dto.response.RepositoryStatsDTO getRepositoryStats(String repositoryId) { return null; }
         };
 
@@ -113,18 +113,18 @@ public class EndToEndVerificationTest {
 
     private RetrievalServiceImpl createTestRetrievalService(TrackingVectorStore vectorStore, TrackingJdbcTemplate jdbcTemplate) {
         com.shravan.astra.config.IntentRetrievalConfig config = new com.shravan.astra.config.IntentRetrievalConfig() {
-            @Override public int getFinalTopK(com.shravan.astra.model.QueryIntent intent) { return 10; }
-            @Override public int getRawTopK(com.shravan.astra.model.QueryIntent intent) { return 20; }
+            @Override public int getFinalTopK(com.shravan.astra.model.retrieval.QueryIntent intent) { return 10; }
+            @Override public int getRawTopK(com.shravan.astra.model.retrieval.QueryIntent intent) { return 20; }
             @Override public double getSimilarityThreshold() { return 0.65; }
         };
-        com.shravan.astra.service.SymbolExtractor symbolExtractor = new com.shravan.astra.service.SymbolExtractor();
-        com.shravan.astra.service.ArchitectureContextBuilder archBuilder = 
-            new com.shravan.astra.service.ArchitectureContextBuilder(jdbcTemplate);
-        com.shravan.astra.service.RetrievalStrategySelector selector = 
-            new com.shravan.astra.service.RetrievalStrategySelector(
+        com.shravan.astra.service.retrieval.SymbolExtractor symbolExtractor = new com.shravan.astra.service.retrieval.SymbolExtractor();
+        com.shravan.astra.service.architecture.ArchitectureContextBuilder archBuilder =
+            new com.shravan.astra.service.architecture.ArchitectureContextBuilder(jdbcTemplate);
+        com.shravan.astra.service.retrieval.RetrievalStrategySelector selector =
+            new com.shravan.astra.service.retrieval.RetrievalStrategySelector(
                 vectorStore, jdbcTemplate, symbolExtractor, config, archBuilder);
-        com.shravan.astra.service.RetrievalReranker reranker = 
-            new com.shravan.astra.service.RetrievalReranker(config);
+        com.shravan.astra.service.retrieval.RetrievalReranker reranker =
+            new com.shravan.astra.service.retrieval.RetrievalReranker(config);
         return new RetrievalServiceImpl(null, selector, reranker, symbolExtractor, config);
     }
 

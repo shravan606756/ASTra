@@ -1,20 +1,25 @@
 package com.shravan.astra.service.evaluation.ablation;
 
+import com.shravan.astra.dto.request.AblationRequest;
+import com.shravan.astra.service.evaluation.BenchmarkDatasetProvider;
+import com.shravan.astra.service.evaluation.RetrievalBenchmark;
+import com.shravan.astra.service.evaluation.RetrievalEvaluator;
+
 import com.shravan.astra.service.*;
-import com.shravan.astra.service.evaluation.ablation.AblationReport.*;
+import com.shravan.astra.dto.response.AblationReport.*;
 import com.shravan.astra.config.*;
 import com.shravan.astra.llm.*;
-import com.shravan.astra.model.QueryIntent;
+import com.shravan.astra.model.retrieval.QueryIntent;
 import com.shravan.astra.model.benchmark.*;
-import com.shravan.astra.controller.BenchmarkController;
-import com.shravan.astra.cli.commands.BenchmarkCommand;
 import com.shravan.astra.cli.client.ApiClient;
+import com.shravan.astra.cli.commands.BenchmarkCommand;
 import com.shravan.astra.cli.ui.ConsoleUI;
+import com.shravan.astra.controller.BenchmarkController;
 import com.shravan.astra.dto.request.ChatMode;
-import com.shravan.astra.model.RetrievalStrategy;
+import com.shravan.astra.model.retrieval.RetrievalStrategy;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.shravan.astra.enrichment.RepositoryEnrichmentStateStore;
-import com.shravan.astra.graph.CodeGraphStore;
+import com.shravan.astra.repository.CodeGraphStore;
+import com.shravan.astra.repository.RepositoryEnrichmentStateStore;
 import com.shravan.astra.sparse.store.CallSiteIndexStore;
 import com.shravan.astra.sparse.store.LuceneGenerationStore;
 import java.nio.file.*;
@@ -110,7 +115,7 @@ class AblationExperimentTest {
             assertTrue(EvaluationScope.rankOnly());
             assertFalse(rc.isGraphEnabled());
             assertTrue(rc.isCallSitesEnabled());
-            var plan = new com.shravan.astra.model.StructuralQueryPlan("q", QueryIntent.RELATIONSHIP, List.of(), List.of());
+            var plan = new com.shravan.astra.model.retrieval.StructuralQueryPlan("q", QueryIntent.RELATIONSHIP, List.of(), List.of());
             assertTrue(rc.resolveEffectivePolicy(plan, RetrievalStrategy.HYBRID, 75, 50).callSitesPermitted());
             scope.select(AblationArm.A9, 0.5);
             assertEquals(2, rc.getGraphMaxTier());
@@ -335,7 +340,7 @@ class AblationExperimentTest {
         when(call.sparseGenerationId()).thenReturn("s1");
         when(call.revision()).thenReturn("a".repeat(40));
 
-        var graphRecord = mock(com.shravan.astra.graph.GraphGenerationRecord.class);
+        var graphRecord = mock(com.shravan.astra.model.graph.GraphGenerationRecord.class);
         when(graphRecord.coherent()).thenReturn(true);
         when(graphRecord.generationId()).thenReturn("g1");
         when(graphRecord.sparseGenerationId()).thenReturn("s1");

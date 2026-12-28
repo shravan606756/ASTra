@@ -9,7 +9,7 @@ import com.shravan.astra.llm.LLMResponse;
 import com.shravan.astra.llm.PromptBuilder;
 import com.shravan.astra.llm.PromptRouter;
 import com.shravan.astra.llm.PromptTemplateLoader;
-import com.shravan.astra.model.QueryIntent;
+import com.shravan.astra.model.retrieval.QueryIntent;
 import com.shravan.astra.model.benchmark.BenchmarkQueryDefinition;
 import com.shravan.astra.service.evaluation.citation.CitationMetricsCalculator;
 import com.shravan.astra.service.evaluation.citation.CitationParser;

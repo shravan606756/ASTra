@@ -2,7 +2,8 @@ package com.shravan.astra.service.evaluation.ablation;
 
 import com.shravan.astra.config.IntentRetrievalConfig;
 import com.shravan.astra.config.RetrievalConfig;
-import com.shravan.astra.model.RetrievalStrategy;
+import com.shravan.astra.dto.response.AblationReport;
+import com.shravan.astra.model.retrieval.RetrievalStrategy;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -137,7 +138,7 @@ public enum AblationArm {
                 canonical.put("structuredMaxGraphOnlySlots", retrievalConfig.getStructuredMaxGraphOnlySlots());
                 canonical.put("structuredVerifiedTierCeiling", retrievalConfig.getStructuredVerifiedTierCeiling());
             }
-            for (com.shravan.astra.model.QueryIntent intent : com.shravan.astra.model.QueryIntent.values()) {
+            for (com.shravan.astra.model.retrieval.QueryIntent intent : com.shravan.astra.model.retrieval.QueryIntent.values()) {
                 canonical.put("intentDense." + intent.name(), retrievalConfig.getDenseWeight(intent));
                 canonical.put("intentSparse." + intent.name(), retrievalConfig.getSparseWeight(intent));
                 canonical.put("intentGraph." + intent.name(), retrievalConfig.getGraphWeight(intent));
@@ -175,7 +176,7 @@ public enum AblationArm {
             canonical.put("retrievalWeight", intentConfig.getWRetrieval());
             canonical.put("symbolWeight", intentConfig.getWSymbol());
             canonical.put("completenessWeight", intentConfig.getWCompleteness());
-            for (var intent : com.shravan.astra.model.QueryIntent.values()) {
+            for (var intent : com.shravan.astra.model.retrieval.QueryIntent.values()) {
                 canonical.put("productionK." + intent, intentConfig.getFinalTopK(intent));
                 canonical.put("threshold." + intent, intentConfig.getEffectiveThreshold(intent));
                 canonical.put("rawK." + intent, intentConfig.getRawTopK(intent));

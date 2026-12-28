@@ -7,7 +7,7 @@ import com.github.javaparser.Range;
 import com.github.javaparser.ast.CompilationUnit;
 import com.github.javaparser.ast.Node;
 import com.github.javaparser.ast.body.*;
-import com.shravan.astra.cli.ui.BenchmarkTableFormatter;
+import com.shravan.astra.util.RepoPathUtils;
 import org.eclipse.jgit.api.Git;
 import org.eclipse.jgit.api.Status;
 import org.eclipse.jgit.lib.ObjectId;
@@ -190,7 +190,7 @@ public class CitationValidator {
         }
 
         // Clean temporary repository prefixes if present
-        String cleanedPath = BenchmarkTableFormatter.cleanRepoPath(normalizedPath);
+        String cleanedPath = RepoPathUtils.cleanRepoPath(normalizedPath);
         if (cleanedPath.equals("-")) {
             cleanedPath = normalizedPath;
         }

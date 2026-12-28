@@ -6,14 +6,14 @@ import com.shravan.astra.config.LargeRepoIndexingConfig;
 import com.shravan.astra.config.RetrievalConfig;
 import com.shravan.astra.converter.DocumentConverter;
 import com.shravan.astra.model.CodeChunk;
-import com.shravan.astra.model.EmbeddedRecord;
+import com.shravan.astra.model.indexing.EmbeddedRecord;
 import com.shravan.astra.parser.EmbeddingBudgetValidator;
 import com.shravan.astra.parser.JavaProjectParser;
 import com.shravan.astra.parser.PackageSummaryGenerator;
-import com.shravan.astra.service.BatchEmbeddingHelper;
-import com.shravan.astra.service.EmbeddingBatchContext;
-import com.shravan.astra.service.EmbeddingQueue;
 import com.shravan.astra.service.RepositoryManagementService;
+import com.shravan.astra.service.embedding.BatchEmbeddingHelper;
+import com.shravan.astra.service.embedding.EmbeddingBatchContext;
+import com.shravan.astra.service.embedding.EmbeddingQueue;
 import com.shravan.astra.sparse.mapper.LuceneDocumentMapper;
 import com.shravan.astra.sparse.query.LuceneQueryBuilder;
 import com.shravan.astra.sparse.store.LuceneGenerationStore;
@@ -846,14 +846,14 @@ class StreamingIndexingServiceSparseTest {
             verifyNoInteractions(mockGraphService);
 
             // Stage 2 StructuralEnrichmentService aligns CallSite and Graph to liveSparseGen
-            var mockStateStore = mock(com.shravan.astra.enrichment.RepositoryEnrichmentStateStore.class);
+            var mockStateStore = mock(com.shravan.astra.repository.RepositoryEnrichmentStateStore.class);
             when(mockStateStore.tryMarkBuilding(anyString(), anyString())).thenReturn(true);
             when(mockStateStore.markCompleted(anyString(), anyString(), any(), any(), any(), any())).thenReturn(true);
             var mapper = new LuceneDocumentMapper();
-            var hydrator = new com.shravan.astra.enrichment.Stage1ChunkHydrator(
+            var hydrator = new com.shravan.astra.repository.Stage1ChunkHydrator(
                     store, null, new EmbeddingQueueConfig(), mapper, new RetrievalConfig());
             var enrichmentService = new com.shravan.astra.service.enrichment.StructuralEnrichmentService(
-                    new com.shravan.astra.service.RepositoryConcurrencyManager(),
+                    new com.shravan.astra.service.indexing.RepositoryConcurrencyManager(),
                     mockStateStore,
                     store,
                     hydrator,
@@ -939,14 +939,14 @@ class StreamingIndexingServiceSparseTest {
 
             // Stage 1 v1 + Stage 2 v1 succeed cleanly
             service.index(repoId, tempDir.resolve("rollback-src"), List.of(file1), "rev-1");
-            var mockStateStore = mock(com.shravan.astra.enrichment.RepositoryEnrichmentStateStore.class);
+            var mockStateStore = mock(com.shravan.astra.repository.RepositoryEnrichmentStateStore.class);
             when(mockStateStore.tryMarkBuilding(anyString(), anyString())).thenReturn(true);
             when(mockStateStore.markCompleted(anyString(), anyString(), any(), any(), any(), any())).thenReturn(true);
             var mapper = new LuceneDocumentMapper();
-            var hydrator = new com.shravan.astra.enrichment.Stage1ChunkHydrator(
+            var hydrator = new com.shravan.astra.repository.Stage1ChunkHydrator(
                     spyStore, null, new EmbeddingQueueConfig(), mapper, new RetrievalConfig());
             var enrichmentService = new com.shravan.astra.service.enrichment.StructuralEnrichmentService(
-                    new com.shravan.astra.service.RepositoryConcurrencyManager(),
+                    new com.shravan.astra.service.indexing.RepositoryConcurrencyManager(),
                     mockStateStore,
                     spyStore,
                     hydrator,

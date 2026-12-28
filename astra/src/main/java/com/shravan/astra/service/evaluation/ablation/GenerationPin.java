@@ -1,10 +1,10 @@
 package com.shravan.astra.service.evaluation.ablation;
 
-import com.shravan.astra.enrichment.RepositoryEnrichmentStateStore;
-import com.shravan.astra.graph.CodeGraphStore;
+import com.shravan.astra.repository.CodeGraphStore;
+import com.shravan.astra.repository.RepositoryEnrichmentStateStore;
 import com.shravan.astra.sparse.store.CallSiteIndexStore;
-import com.shravan.astra.sparse.store.LuceneGenerationStore;
 import com.shravan.astra.sparse.store.LuceneGenerationStore.GenerationIdentity;
+import com.shravan.astra.sparse.store.LuceneGenerationStore;
 import org.springframework.stereotype.Component;
 import java.util.Objects;
 

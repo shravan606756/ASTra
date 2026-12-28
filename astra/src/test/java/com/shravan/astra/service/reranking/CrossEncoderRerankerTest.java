@@ -1,8 +1,8 @@
 package com.shravan.astra.service.reranking;
 
 import com.shravan.astra.config.IntentRetrievalConfig;
-import com.shravan.astra.model.QueryIntent;
-import com.shravan.astra.service.RetrievalReranker;
+import com.shravan.astra.model.retrieval.QueryIntent;
+import com.shravan.astra.service.retrieval.RetrievalReranker;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.ai.document.Document;

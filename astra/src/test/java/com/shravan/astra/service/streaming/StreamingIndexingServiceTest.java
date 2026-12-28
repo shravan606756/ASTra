@@ -8,13 +8,13 @@ import com.shravan.astra.config.LargeRepoIndexingConfig;
 import com.shravan.astra.converter.DocumentConverter;
 import com.shravan.astra.exception.EmbeddingException;
 import com.shravan.astra.model.CodeChunk;
-import com.shravan.astra.model.EmbeddedRecord;
-import com.shravan.astra.model.IndexingStatistics;
+import com.shravan.astra.model.indexing.EmbeddedRecord;
+import com.shravan.astra.model.indexing.IndexingStatistics;
 import com.shravan.astra.parser.*;
 import com.shravan.astra.parser.spi.ChunkBudgetEstimator;
-import com.shravan.astra.service.BatchEmbeddingHelper;
-import com.shravan.astra.service.EmbeddingQueue;
 import com.shravan.astra.service.RepositoryManagementService;
+import com.shravan.astra.service.embedding.BatchEmbeddingHelper;
+import com.shravan.astra.service.embedding.EmbeddingQueue;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -729,16 +729,16 @@ class StreamingIndexingServiceTest {
             assertFalse(allBatches.isEmpty());
             for (List<Document> batch : allBatches) {
                 for (Document doc : batch) {
-                    assertEquals("gen-test-123", doc.getMetadata().get(com.shravan.astra.service.RetrievalConstants.METADATA_GENERATION_ID));
-                    assertEquals("rev-abc", doc.getMetadata().get(com.shravan.astra.service.RetrievalConstants.METADATA_REVISION));
+                    assertEquals("gen-test-123", doc.getMetadata().get(com.shravan.astra.service.retrieval.RetrievalConstants.METADATA_GENERATION_ID));
+                    assertEquals("rev-abc", doc.getMetadata().get(com.shravan.astra.service.retrieval.RetrievalConstants.METADATA_REVISION));
                 }
             }
 
             // Verify dense embedded records also received the same generationId and revision
             assertFalse(stagedRecords.isEmpty());
             for (EmbeddedRecord r : stagedRecords) {
-                assertEquals("gen-test-123", r.metadata().get(com.shravan.astra.service.RetrievalConstants.METADATA_GENERATION_ID));
-                assertEquals("rev-abc", r.metadata().get(com.shravan.astra.service.RetrievalConstants.METADATA_REVISION));
+                assertEquals("gen-test-123", r.metadata().get(com.shravan.astra.service.retrieval.RetrievalConstants.METADATA_GENERATION_ID));
+                assertEquals("rev-abc", r.metadata().get(com.shravan.astra.service.retrieval.RetrievalConstants.METADATA_REVISION));
             }
 
             verify(mockLuceneStore).publishGeneration(mockSession);

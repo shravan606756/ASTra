@@ -1,10 +1,10 @@
 package com.shravan.astra.service.evaluation.ablation;
 
 import com.shravan.astra.model.benchmark.*;
-import com.shravan.astra.service.RetrievalEvaluator;
-import com.shravan.astra.service.RetrievalEvaluator.EvidenceScore;
-import com.shravan.astra.service.RetrievalService.RetrievalDiagnostics;
 import com.shravan.astra.llm.PromptContextResult;
+import com.shravan.astra.service.RetrievalService.RetrievalDiagnostics;
+import com.shravan.astra.service.evaluation.RetrievalEvaluator.EvidenceScore;
+import com.shravan.astra.service.evaluation.RetrievalEvaluator;
 import org.springframework.ai.document.Document;
 import java.util.*;
 
@@ -107,7 +107,7 @@ public record QueryObservation(
                 trace.degradedDenseFallback, trace.degradedSparseFallback, trace.rerankerFallback);
     }
 
-    private static boolean matchesPreHydrationNode(com.shravan.astra.graph.GraphNodeRecord node,
+    private static boolean matchesPreHydrationNode(com.shravan.astra.model.graph.GraphNodeRecord node,
                                                    RelevantChunkDefinition chunk) {
         if (node == null || node.chunkId() == null || !node.chunkId().startsWith(chunk.getOwner() + "::")) {
             return false;

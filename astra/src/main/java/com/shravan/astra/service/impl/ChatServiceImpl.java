@@ -11,7 +11,7 @@ import com.shravan.astra.llm.LiveCitationResolver;
 import com.shravan.astra.llm.PromptBuilder;
 import com.shravan.astra.llm.PromptContextResult;
 import com.shravan.astra.llm.ResponseFormatter;
-import com.shravan.astra.model.QueryIntent;
+import com.shravan.astra.model.retrieval.QueryIntent;
 import com.shravan.astra.service.ChatService;
 import com.shravan.astra.service.calls.CallsService;
 import org.slf4j.Logger;

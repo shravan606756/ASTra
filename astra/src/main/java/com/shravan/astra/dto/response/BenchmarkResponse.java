@@ -1,7 +1,7 @@
 package com.shravan.astra.dto.response;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
-import com.shravan.astra.model.RetrievalStrategy;
+import com.shravan.astra.model.retrieval.RetrievalStrategy;
 
 import java.time.Instant;
 import java.util.ArrayList;

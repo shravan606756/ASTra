@@ -2,7 +2,7 @@ package com.shravan.astra.parser;
 
 import com.shravan.astra.model.ChunkType;
 import com.shravan.astra.model.CodeChunk;
-import com.shravan.astra.model.IndexingStatistics;
+import com.shravan.astra.model.indexing.IndexingStatistics;
 
 import java.util.HashSet;
 import java.util.List;

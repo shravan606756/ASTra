@@ -5,8 +5,8 @@ import com.shravan.astra.llm.PromptBuilder;
 import com.shravan.astra.llm.PromptContextResult;
 import com.shravan.astra.llm.PromptRouter;
 import com.shravan.astra.llm.PromptTemplateLoader;
-import com.shravan.astra.service.SymbolExtractor;
 import com.shravan.astra.service.impl.RetrievalServiceImpl;
+import com.shravan.astra.service.retrieval.SymbolExtractor;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.ai.document.Document;
@@ -76,17 +76,17 @@ public class RetrievalAndPromptQualityTest {
 
     private RetrievalServiceImpl createTestRetrievalService(MockVectorStore mockVectorStore, MockJdbcTemplate mockJdbcTemplate) {
         com.shravan.astra.config.IntentRetrievalConfig config = new com.shravan.astra.config.IntentRetrievalConfig() {
-            @Override public int getFinalTopK(com.shravan.astra.model.QueryIntent intent) { return 10; }
-            @Override public int getRawTopK(com.shravan.astra.model.QueryIntent intent) { return 20; }
+            @Override public int getFinalTopK(com.shravan.astra.model.retrieval.QueryIntent intent) { return 10; }
+            @Override public int getRawTopK(com.shravan.astra.model.retrieval.QueryIntent intent) { return 20; }
             @Override public double getSimilarityThreshold() { return 0.65; }
         };
-        com.shravan.astra.service.ArchitectureContextBuilder archBuilder = 
-            new com.shravan.astra.service.ArchitectureContextBuilder(mockJdbcTemplate);
-        com.shravan.astra.service.RetrievalStrategySelector selector = 
-            new com.shravan.astra.service.RetrievalStrategySelector(
+        com.shravan.astra.service.architecture.ArchitectureContextBuilder archBuilder =
+            new com.shravan.astra.service.architecture.ArchitectureContextBuilder(mockJdbcTemplate);
+        com.shravan.astra.service.retrieval.RetrievalStrategySelector selector =
+            new com.shravan.astra.service.retrieval.RetrievalStrategySelector(
                 mockVectorStore, mockJdbcTemplate, symbolExtractor, config, archBuilder);
-        com.shravan.astra.service.RetrievalReranker reranker = 
-            new com.shravan.astra.service.RetrievalReranker(config);
+        com.shravan.astra.service.retrieval.RetrievalReranker reranker =
+            new com.shravan.astra.service.retrieval.RetrievalReranker(config);
         return new RetrievalServiceImpl(null, selector, reranker, symbolExtractor, config);
     }
 
@@ -143,7 +143,7 @@ public class RetrievalAndPromptQualityTest {
         }
 
         PromptContextResult result =
-                promptBuilder.buildPromptContext("Explain methods", candidates, "test-repo", com.shravan.astra.model.QueryIntent.METHOD);
+                promptBuilder.buildPromptContext("Explain methods", candidates, "test-repo", com.shravan.astra.model.retrieval.QueryIntent.METHOD);
 
         assertNotNull(result);
         assertEquals(3, result.suppliedDocuments().size(), "Must admit exactly maxContextDocuments=3 into delivered context");

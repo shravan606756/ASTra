@@ -29,7 +29,9 @@ public final class StructuralQueryPlanner {
     );
 
     private static final Pattern CALLEES_PATTERN = Pattern.compile(
-            "\\bcallees?\\b|\\bwhat\\s+does\\b[^?]*\\bcall\\b|\\bwhich\\b[^?]*\\bdoes\\b[^?]*\\bcall\\b",
+            "\\bcallees?\\b"
+                    + "|\\b(?:what|which)\\b[^?]*\\b(?:does|do)\\b(?!\\s+not\\b)[^?]*\\b(?:call|invoke|use|reference|depend\\s+on)\\b"
+                    + "|\\b(?:dependencies|collaborators)\\s+of\\b",
             Pattern.CASE_INSENSITIVE
     );
 

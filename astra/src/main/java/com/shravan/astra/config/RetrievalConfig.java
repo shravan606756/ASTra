@@ -665,21 +665,62 @@ public class RetrievalConfig {
 
     public record GraphActivationDecision(GraphActivation activation, double weight) {}
 
+    /**
+     * Resolves effective graph activation ({@code OFF}, {@code SELECTIVE}, or {@code ON}) and
+     * fusion weight primarily from {@code plan}, while strictly honoring explicit graph-disable,
+     * strategy, global-weight, and per-intent weight overrides.
+     *
+     * <p>Rules in precedence order:
+     * <ol>
+     *   <li>{@code null} plan, disabled graph, or non-{@code HYBRID} strategy returns {@code OFF}.</li>
+     *   <li>Explicit per-intent weight overrides always win ({@code > 0} -> {@code ON}, {@code 0} -> {@code OFF}).</li>
+     *   <li>Explicit global weight override ({@code defaultGraphWeightExplicit}) wins next
+     *       ({@code > 0} -> {@code ON}, {@code 0} -> {@code OFF}).</li>
+     *   <li>Explicit localization plans ({@link com.shravan.astra.model.retrieval.StructuralQueryPlan#isExplicitLocalization()})
+     *       suppress graph expansion ({@code OFF}) even when broad intent defaults are positive.</li>
+     *   <li>Confident bound structural clauses promote to {@code ON} using structural policy defaults
+     *       (or the configured positive weight) regardless of broad {@code CLASS}/{@code METHOD} intent.</li>
+     *   <li>Unbound or ambiguous structural clauses remain bounded at {@code SELECTIVE}.</li>
+     *   <li>All remaining plans fall back to the intent's default weight.</li>
+     * </ol>
+     */
     public GraphActivationDecision resolveGraphActivation(
             com.shravan.astra.model.retrieval.StructuralQueryPlan plan, RetrievalStrategy strategy) {
         if (plan == null || !isGraphEnabled() || strategy != RetrievalStrategy.HYBRID) {
             return new GraphActivationDecision(GraphActivation.OFF, 0.0);
         }
-        double weight = getGraphWeight(plan.intent());
+        QueryIntent intent = plan.intent();
+        if (intent != null && explicitGraphIntentWeights.contains(intent)) {
+            double explicitWeight = graphIntentWeights.getOrDefault(intent, 0.0);
+            return explicitWeight > 0.0
+                    ? new GraphActivationDecision(GraphActivation.ON, explicitWeight)
+                    : new GraphActivationDecision(GraphActivation.OFF, 0.0);
+        }
+        if (defaultGraphWeightExplicit) {
+            return defaultGraphWeight > 0.0
+                    ? new GraphActivationDecision(GraphActivation.ON, defaultGraphWeight)
+                    : new GraphActivationDecision(GraphActivation.OFF, 0.0);
+        }
+        if (plan.isExplicitLocalization()) {
+            return new GraphActivationDecision(GraphActivation.OFF, 0.0);
+        }
+        double weight = getGraphWeight(intent);
+        if (plan.hasConfidentBoundStructuralClause()) {
+            double promotedWeight = weight > 0.0
+                    ? weight
+                    : (plan.isWorkflowOnly()
+                            ? BASELINE_GRAPH_WEIGHT_WORKFLOW
+                            : BASELINE_GRAPH_WEIGHT_RELATIONSHIP);
+            return new GraphActivationDecision(GraphActivation.ON, promotedWeight);
+        }
+        if (plan.hasAmbiguousOrUnboundStructuralClause()) {
+            if (defaultGraphWeightExplicit && defaultGraphWeight > 0.0) {
+                return new GraphActivationDecision(GraphActivation.ON, defaultGraphWeight);
+            }
+            return new GraphActivationDecision(GraphActivation.SELECTIVE, SELECTIVE_CLASS_METHOD_GRAPH_WEIGHT);
+        }
         if (weight > 0.0) {
             return new GraphActivationDecision(GraphActivation.ON, weight);
-        }
-        if (weight == 0.0
-                && (plan.intent() == QueryIntent.CLASS || plan.intent() == QueryIntent.METHOD)
-                && !isDefaultGraphWeightExplicit()
-                && !explicitGraphIntentWeights.contains(plan.intent())
-                && plan.supportsSelectiveExpansion()) {
-            return new GraphActivationDecision(GraphActivation.SELECTIVE, SELECTIVE_CLASS_METHOD_GRAPH_WEIGHT);
         }
         return new GraphActivationDecision(GraphActivation.OFF, 0.0);
     }

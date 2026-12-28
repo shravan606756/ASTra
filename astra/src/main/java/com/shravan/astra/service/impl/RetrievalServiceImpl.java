@@ -169,7 +169,7 @@ public class RetrievalServiceImpl implements RetrievalService {
         com.shravan.astra.graph.CodeGraphService.GraphRetrievalOutcome graphOutcome = null;
         if (strategySelector != null) {
             int selectorTopK = trace != null && EvaluationScope.current().options.productionDepth()
-                    ? resolveFinalTopK(intent, 0) : (candidateInputCap > 0 ? candidateInputCap : topK);
+                    ? resolveFinalTopK(intent, plan, 0) : (candidateInputCap > 0 ? candidateInputCap : topK);
             if (trace != null) trace.requestedDepth = selectorTopK;
             strategySelector.clearLastGraphOutcome();
             strategySelector.setRequestedTopKOverride(selectorTopK);
@@ -211,7 +211,7 @@ public class RetrievalServiceImpl implements RetrievalService {
         String targetSymbol = detailedSymbols.primarySymbol().orElse(null);
         List<String> targetSymbols = detailedSymbols.allSymbols();
         int finalTopK = trace != null && EvaluationScope.current().options.productionDepth()
-                ? resolveFinalTopK(intent, 0) : resolveFinalTopK(intent, topK);
+                ? resolveFinalTopK(intent, plan, 0) : resolveFinalTopK(intent, plan, topK);
         long rerankStartTime = System.currentTimeMillis();
         List<Document> ranked;
         String actualRerankerName = (selectedReranker != null) ? selectedReranker.name() : "heuristic";
@@ -425,14 +425,22 @@ public class RetrievalServiceImpl implements RetrievalService {
     }
 
     /**
-     * Resolves the final Top-K: user-specified value takes precedence,
-     * otherwise uses the intent-configured default.
+     * Resolves the final Top-K: explicit user/benchmark {@code userTopK > 0} always takes
+     * precedence. Under production default depth ({@code userTopK <= 0}), promotes broad
+     * {@code CLASS}/{@code METHOD} intents carrying a confident bound structural clause to the
+     * corresponding {@code WORKFLOW} or {@code RELATIONSHIP} output depth floor.
      */
-    private int resolveFinalTopK(QueryIntent intent, int userTopK) {
+    int resolveFinalTopK(QueryIntent intent, StructuralQueryPlan plan, int userTopK) {
         if (userTopK > 0) {
             return userTopK;
         }
-        return config != null ? config.getFinalTopK(intent) : 5;
+        int base = config != null ? config.getFinalTopK(intent) : 5;
+        if (plan != null && plan.hasConfidentBoundStructuralClause() && config != null) {
+            int structuralFloor = config.getFinalTopK(
+                    plan.isWorkflowOnly() ? QueryIntent.WORKFLOW : QueryIntent.RELATIONSHIP);
+            return Math.max(base, structuralFloor);
+        }
+        return base;
     }
 
     // ── Retrieval Analytics (Phase 10) ────────────────────────

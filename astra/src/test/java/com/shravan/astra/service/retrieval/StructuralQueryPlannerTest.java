@@ -171,5 +171,32 @@ class StructuralQueryPlannerTest {
         assertEquals(StructuralQueryPlan.Direction.INCOMING, incomingImpl.clauses().getFirst().direction());
         assertEquals(EdgeTraversalProfile.TraversalRelationPolicy.IMPLEMENTATIONS_INCOMING,
                 EdgeTraversalProfile.resolveRelationPolicy(incomingImpl));
+
+        // Direction disambiguation for outgoing subject-driven queries vs incoming queries
+        var outgoingUse = StructuralQueryPlanner.plan("Which dependencies does OrderService.submit use?", QueryIntent.RELATIONSHIP);
+        assertEquals(StructuralQueryPlan.Relation.CALLEES, outgoingUse.primaryRelation());
+        assertEquals(StructuralQueryPlan.Direction.OUTGOING, outgoingUse.clauses().getFirst().direction());
+        assertTrue(outgoingUse.hasConfidentBoundStructuralClause());
+
+        var outgoingInvoke = StructuralQueryPlanner.plan("What does Parser.parse invoke?", QueryIntent.WORKFLOW);
+        assertEquals(StructuralQueryPlan.Relation.CALLEES, outgoingInvoke.primaryRelation());
+        assertEquals(StructuralQueryPlan.Direction.OUTGOING, outgoingInvoke.clauses().getFirst().direction());
+
+        var incomingInvoke = StructuralQueryPlanner.plan("Which components invoke PaymentProcessor.authorize?", QueryIntent.CLASS);
+        assertEquals(StructuralQueryPlan.Relation.CALLERS, incomingInvoke.primaryRelation());
+        assertEquals(StructuralQueryPlan.Direction.INCOMING, incomingInvoke.clauses().getFirst().direction());
+        assertTrue(incomingInvoke.hasConfidentBoundStructuralClause());
+
+        var incomingWhatCalls = StructuralQueryPlanner.plan("What calls OrderService.submit?", QueryIntent.METHOD);
+        assertEquals(StructuralQueryPlan.Relation.CALLERS, incomingWhatCalls.primaryRelation());
+        assertEquals(StructuralQueryPlan.Direction.INCOMING, incomingWhatCalls.clauses().getFirst().direction());
+
+        var incomingWhoUses = StructuralQueryPlanner.plan("Who uses X?", QueryIntent.RELATIONSHIP);
+        assertEquals(StructuralQueryPlan.Relation.CALLERS, incomingWhoUses.primaryRelation());
+        assertEquals(StructuralQueryPlan.Direction.INCOMING, incomingWhoUses.clauses().getFirst().direction());
+
+        var designLoc = StructuralQueryPlanner.plan("Where is InvoiceFactory defined?", QueryIntent.DESIGN);
+        assertTrue(designLoc.isExplicitLocalization());
+        assertFalse(designLoc.supportsSelectiveExpansion());
     }
 }

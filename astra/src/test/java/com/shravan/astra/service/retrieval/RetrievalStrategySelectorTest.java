@@ -2709,16 +2709,20 @@ class RetrievalStrategySelectorTest {
         assertEquals("COHERENT", q39.graphOutcome().coherence().status());
 
         assertEquals(3, recordedOpts.size());
+        // Issue #106: confident bound structural queries on CLASS/METHOD promote to full 2-hop structural policy
+        // (workflow clauses stay Tier 1, relationship clauses allow Tier 2, candidates <= 12).
         for (var opts : recordedOpts) {
-            assertEquals(1, opts.maxHops(), "Selective CLASS/METHOD graph expansion must be 1-hop");
-            assertEquals(1, opts.maxTier(), "Selective CLASS/METHOD graph expansion must use edge_tier <= 1");
-            assertTrue(opts.maxCandidates() <= 6, "Selective CLASS/METHOD graph expansion must cap maxCandidates <= 6");
+            assertEquals(2, opts.maxHops(), "Promoted bound structural query must use 2-hop traversal");
+            assertTrue(opts.maxCandidates() <= 12, "Promoted bound structural query must cap maxCandidates <= 12");
         }
+        assertEquals(1, recordedOpts.get(0).maxTier(), "Workflow clause keeps maxTier <= 1");
+        assertEquals(2, recordedOpts.get(1).maxTier(), "CALLERS clause promotes to maxTier == 2");
+        assertEquals(1, recordedOpts.get(2).maxTier(), "Workflow clause keeps maxTier <= 1");
         assertEquals(com.shravan.astra.model.graph.EdgeTraversalProfile.HIERARCHY, recordedOpts.get(0).profile());
         assertEquals(com.shravan.astra.model.graph.EdgeTraversalProfile.CALLERS, recordedOpts.get(1).profile());
         assertEquals(com.shravan.astra.model.graph.EdgeTraversalProfile.WORKFLOW_FLOW, recordedOpts.get(2).profile());
         assertEquals(0.0, retConfig.getGraphWeight(QueryIntent.CLASS), 1e-9,
-                "Selective activation must not mutate shared RetrievalConfig graph weight");
+                "Plan-driven activation must not mutate shared RetrievalConfig graph weight");
 
         // (c) "method implementation" (Q09 style) must stay SKIPPED_BY_INTENT and FIELD/src/test seeds must be excluded
         RetrievalStrategySelector.RetrievalOutcome q09 = sel.retrieveWithOutcome(
@@ -3428,7 +3432,11 @@ class RetrievalStrategySelectorTest {
         assertEquals(Set.of(com.shravan.astra.model.graph.EdgeTraversalProfile.TraversalRelationPolicy.CALLERS_INCOMING,
                         com.shravan.astra.model.graph.EdgeTraversalProfile.TraversalRelationPolicy.IMPLEMENTATIONS_INCOMING),
                 options.stream().map(com.shravan.astra.model.graph.GraphTraversalOptions::relationPolicy).collect(java.util.stream.Collectors.toSet()));
-        assertTrue(options.stream().mapToInt(com.shravan.astra.model.graph.GraphTraversalOptions::maxCandidates).sum() <= singleCaptor.getValue().maxCandidates());
+        int singleMax = singleCaptor.getValue().maxCandidates();
+        assertTrue(options.get(0).maxCandidates() <= (singleMax + 1) / 2,
+                "First clause receives fair share of total candidate budget");
+        assertTrue(options.get(1).maxCandidates() <= singleMax,
+                "Second clause may consume reallocated unused budget up to total cap");
         assertTrue(options.stream().mapToInt(com.shravan.astra.model.graph.GraphTraversalOptions::maxVisitedNodes).sum() <= rc.getGraphMaxVisitedNodes());
     }
 

@@ -748,6 +748,69 @@ class Contract(unittest.TestCase):
         with self.assertRaises(ValueError):
             vm.verify([self.root / "slice2-bad-ctr"])
 
+        # Reject duplicate IDs in decomposed loss list (uniqueItems contract)
+        m_dup, r_dup = copy.deepcopy(m), copy.deepcopy(r)
+        r_dup["armResults"][1]["queryResults"][0]["observation"]["graphDeliveryLoss"] = [2, 2]
+        save(self.root / "slice2-dup-loss", m_dup, r_dup)
+        with self.assertRaisesRegex(ValueError, "Duplicate IDs"):
+            vm.verify([self.root / "slice2-dup-loss"])
+
+        # Reject bool entries inside decomposed loss list
+        m_bool, r_bool = copy.deepcopy(m), copy.deepcopy(r)
+        r_bool["armResults"][1]["queryResults"][0]["observation"]["graphAdmissionLoss"] = [True]
+        save(self.root / "slice2-bool-loss", m_bool, r_bool)
+        with self.assertRaises(ValueError):
+            vm.verify([self.root / "slice2-bool-loss"])
+
+    def test_pooled_runs_reject_incompatible_legacy_rank_only_and_thresholds(self):
+        def make_legacy_run(repo, rank_only, threshold):
+            m, r = fixture()
+            m["before"]["repositoryId"] = repo
+            m["after"]["repositoryId"] = repo
+            m["request"]["repositoryId"] = repo
+            r["repositoryId"] = repo
+            r["invariants"]["repositoryId"] = repo
+            m["comparisons"][0]["invariants"]["repositoryId"] = repo
+            m["comparisons"][0]["options"]["scoringMode"] = "LEGACY"
+            if rank_only is not None:
+                m["comparisons"][0]["options"]["legacyRankOnly"] = rank_only
+            for arm_res in r["armResults"]:
+                name = arm_res["arm"]
+                pol = m["comparisons"][0]["policies"][name]
+                pol["heuristicRankingMode"] = "LEGACY"
+                if rank_only is not None:
+                    pol["legacyRankOnly"] = rank_only
+                    arm_res["pinnedMetadata"]["legacyRankOnly"] = rank_only
+                if threshold is not None:
+                    pol["graphMinScoreThreshold"] = threshold
+                    arm_res["pinnedMetadata"]["graphMinScoreThreshold"] = threshold
+            return m, r
+
+        d1, d2 = self.root / "pool-ro-false", self.root / "pool-ro-true"
+        save(d1, *make_legacy_run("repo-a", False, 0.45))
+        save(d2, *make_legacy_run("repo-b", True, 0.45))
+        with self.assertRaisesRegex(ValueError, "legacyRankOnly"):
+            aa.paired(vm.verify([d1, d2], True), "A6,A9")
+
+        # Reject mixing explicit legacyRankOnly=True with unflagged legacy manifest
+        d3 = self.root / "pool-ro-none"
+        save(d3, *make_legacy_run("repo-c", None, 0.45))
+        with self.assertRaisesRegex(ValueError, "legacyRankOnly"):
+            aa.paired(vm.verify([d2, d3], True), "A6,A9")
+
+        # Reject pooling runs with differing non-Tier-3 graphMinScoreThreshold
+        d4 = self.root / "pool-th-diff"
+        save(d4, *make_legacy_run("repo-d", False, 0.25))
+        with self.assertRaisesRegex(ValueError, "graphMinScoreThreshold"):
+            aa.paired(vm.verify([d1, d4], True), "A6,A9")
+
+        # Legacy manifests omitting both fields remain poolable
+        d5, d6 = self.root / "pool-legacy-a", self.root / "pool-legacy-b"
+        save(d5, *make_legacy_run("repo-e", None, None))
+        save(d6, *make_legacy_run("repo-f", None, None))
+        pooled = aa.paired(vm.verify([d5, d6], True), "A6,A9")
+        self.assertEqual(set(pooled["provenance"]), {"repo-e", "repo-f"})
+
 
 if __name__ == "__main__":
     unittest.main()

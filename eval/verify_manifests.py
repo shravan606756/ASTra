@@ -222,7 +222,12 @@ def validate_projections(row):
         ("graphDeliveryLoss", (post_h & ranked) - delivered),
     ):
         if field in obs:
-            equal(set(obs[field]), expected_loss, field)
+            raw_loss = obs[field]
+            require(isinstance(raw_loss, list), f"Invalid {field}: expected list")
+            require(all(type(i) is int and i > 0 for i in raw_loss),
+                    f"Invalid {field}: entries must be positive integers")
+            require(len(raw_loss) == len(set(raw_loss)), f"Duplicate IDs in {field}: {raw_loss!r}")
+            equal(set(raw_loss), expected_loss, field)
     if "allEvidenceDepthCapped" in obs:
         capped = obs["allEvidenceDepthCapped"]
         require(type(capped) is bool, f"Invalid allEvidenceDepthCapped: {capped!r}")

@@ -15,7 +15,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from eval_logging import configure_cli_logging, parse_log_level
-from verify_manifests import (COSTS, STAGES, query_metrics, compatible,
+from verify_manifests import (COSTS, STAGES, _is_tier3_arm, query_metrics, compatible,
                               evidence, nearest, number, read_json, require, verify)
 
 logger = logging.getLogger("analyze_ablation")
@@ -197,6 +197,47 @@ def _depth_capped_summary(rows):
     return dict(capped=capped, total=total) if total else None
 
 
+def _resolved_legacy_rank_only(entry, arm_name):
+    """Return effective ``legacyRankOnly`` flag for ``arm_name`` in ``entry``, or None if omitted."""
+    policy = (entry.get("policies") or {}).get(arm_name) or {}
+    if policy.get("legacyRankOnly") is not None:
+        return bool(policy["legacyRankOnly"])
+    opts = entry.get("options") or {}
+    if opts.get("legacyRankOnly") is not None:
+        scoring = opts.get("scoringMode") if opts.get("scoringMode") is not None else policy.get("heuristicRankingMode")
+        return bool(opts["legacyRankOnly"]) and scoring == "LEGACY"
+    return None
+
+
+def _non_tier3_threshold(entry):
+    """Return the shared non-Tier-3 ``graphMinScoreThreshold`` recorded in ``entry``, or None if omitted."""
+    policies = entry.get("policies") or {}
+    for arm_name, policy in policies.items():
+        if _is_tier3_arm(arm_name, policy):
+            continue
+        threshold = policy.get("graphMinScoreThreshold")
+        if threshold is not None:
+            return float(threshold)
+    return None
+
+
+def _check_treatment_compatibility(left_entry, right_entry, arm_a, arm_b, context):
+    """Reject pooling runs with incompatible ``legacyRankOnly`` or non-Tier-3 thresholds.
+
+    Remains backward-compatible when legacy manifests omit both fields.
+    """
+    ro_left = (_resolved_legacy_rank_only(left_entry, arm_a), _resolved_legacy_rank_only(left_entry, arm_b))
+    ro_right = (_resolved_legacy_rank_only(right_entry, arm_a), _resolved_legacy_rank_only(right_entry, arm_b))
+    if ro_left != (None, None) or ro_right != (None, None):
+        require(ro_left == ro_right,
+                f"Mismatched legacyRankOnly {context}: {ro_left!r} vs {ro_right!r}")
+    th_left = _non_tier3_threshold(left_entry)
+    th_right = _non_tier3_threshold(right_entry)
+    if th_left is not None and th_right is not None:
+        require(abs(th_left - th_right) <= 1e-9,
+                f"Mismatched non-Tier-3 graphMinScoreThreshold {context}: {th_left!r} vs {th_right!r}")
+
+
 def paired(runs, arms, comparison=0, comparison_b=None):
     """Pair per-query metrics and costs across arms for one or more compatible repository runs."""
     a,b = [name.strip() for name in arms.split(",")]
@@ -213,6 +254,8 @@ def paired(runs, arms, comparison=0, comparison_b=None):
         for dimension in ("scoringMode","productionDepth","fixedTraversal"):
             if comparison_b is None:
                 require(first[0]["options"][dimension]==second[0]["options"][dimension], "Unmatched "+dimension)
+        if comparison_b is None and split:
+            _check_treatment_compatibility(first[0], second[0], a, b, "across split runs")
         run_options = tuple((d, (first[0]["options"].get(d), second[0]["options"].get(d)))
                             for d in ("scoringMode","productionDepth","fixedTraversal"))
         if pooled_anchor is None:
@@ -223,6 +266,7 @@ def paired(runs, arms, comparison=0, comparison_b=None):
             for dimension, pair_vals in run_options:
                 require(pooled_options[dimension] == pair_vals,
                         f"Mismatched {dimension} across pooled runs: {pooled_options[dimension]!r} vs {pair_vals!r}")
+            _check_treatment_compatibility(pooled_anchor[1], first[0], a, b, "across pooled runs")
         repo = left[0]["before"]["repositoryId"]
         require(repo not in output["provenance"], "Duplicate repo")
         x,y = first[1][a],second[1][b]

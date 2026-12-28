@@ -1,6 +1,14 @@
 package com.shravan.astra.service.evaluation.ablation;
 
+import com.shravan.astra.llm.PromptContextResult;
+import com.shravan.astra.model.benchmark.BenchmarkQueryDefinition;
+import com.shravan.astra.model.benchmark.EvidenceRole;
 import com.shravan.astra.model.benchmark.ExpectedQueryPlan;
+import com.shravan.astra.model.benchmark.RelevantChunkDefinition;
+import com.shravan.astra.model.retrieval.QueryIntent;
+import com.shravan.astra.model.retrieval.RetrievalStrategy;
+import com.shravan.astra.service.RetrievalService.RetrievalDiagnostics;
+import com.shravan.astra.service.evaluation.RetrievalEvaluator;
 import com.shravan.astra.service.evaluation.RetrievalEvaluator.EvidenceScore;
 import com.shravan.astra.service.evaluation.ablation.QueryObservation.GraphExecutionPath;
 import com.shravan.astra.service.evaluation.ablation.QueryObservation.GraphTraversalCounters;
@@ -8,6 +16,7 @@ import com.shravan.astra.service.evaluation.ablation.QueryObservation.HydrationM
 import com.shravan.astra.service.evaluation.ablation.QueryObservation.StageHistory;
 import com.shravan.astra.service.evaluation.ablation.QueryObservation.StructuralAdmissionCounters;
 import org.junit.jupiter.api.Test;
+import org.springframework.ai.document.Document;
 
 import java.util.List;
 import java.util.Map;
@@ -118,5 +127,61 @@ class QueryObservationTelemetryTest {
         assertEquals(GraphExecutionPath.SQL_FALLBACK, counters.executionPath());
         counters.recordExecutionPath(GraphExecutionPath.SNAPSHOT);
         assertEquals(GraphExecutionPath.SQL_FALLBACK, counters.executionPath());
+    }
+
+    @Test
+    void measureComputesAllEvidenceDepthCappedFromQualifyingJudgmentsOnly() {
+        RetrievalEvaluator evaluator = new RetrievalEvaluator();
+        int threshold = evaluator.getRelevanceThreshold();
+
+        RelevantChunkDefinition below = judgment("src/Irrelevant.java", "ignored", Math.max(0, threshold - 1));
+        RelevantChunkDefinition rel1 = judgment("src/A.java", "a", threshold);
+        RelevantChunkDefinition rel2 = judgment("src/B.java", "b", threshold);
+        RelevantChunkDefinition rel3 = judgment("src/C.java", "c", threshold + 1);
+
+        List<Document> twoRankedDocs = List.of(
+                new Document("d1", "void a() {}", Map.of("filePath", "src/A.java", "startLine", 1, "endLine", 5)),
+                new Document("d2", "void b() {}", Map.of("filePath", "src/B.java", "startLine", 1, "endLine", 5)));
+        RetrievalDiagnostics diag = new RetrievalDiagnostics(
+                twoRankedDocs, twoRankedDocs, Map.of(),
+                QueryIntent.WORKFLOW, RetrievalStrategy.HYBRID, "heuristic", 5L, 2L, 1L);
+        PromptContextResult prompt = new PromptContextResult("ctx", twoRankedDocs, List.of());
+
+        var opts = new AblationRunOptions(1, 1, 50, false, false, null);
+        try (var scope = new EvaluationScope(opts, 10, 10000, 0)) {
+            scope.select(AblationArm.A9, 0.4);
+            scope.trace = new EvaluationScope.Trace();
+
+            // 3 qualifying + 1 below-threshold vs returnedDepth=2 -> 3 > 2 -> true
+            BenchmarkQueryDefinition cappedQuery = new BenchmarkQueryDefinition();
+            cappedQuery.setQueryId("Q-cap");
+            cappedQuery.setRelevantChunks(List.of(rel1, rel2, rel3, below));
+            QueryObservation cappedObs = QueryObservation.measure(
+                    evaluator, cappedQuery, diag, twoRankedDocs, prompt, 10, scope.trace);
+            assertTrue(cappedObs.allEvidenceDepthCapped(),
+                    "3 qualifying relevant judgments exceed returnedDepth=2");
+            assertEquals(3, cappedObs.candidateVsRankedVsDelivered().size());
+
+            // 2 qualifying + 2 below-threshold vs returnedDepth=2 -> 2 <= 2 -> false
+            BenchmarkQueryDefinition uncappedQuery = new BenchmarkQueryDefinition();
+            uncappedQuery.setQueryId("Q-uncap");
+            uncappedQuery.setRelevantChunks(List.of(rel1, rel2, below, below));
+            QueryObservation uncappedObs = QueryObservation.measure(
+                    evaluator, uncappedQuery, diag, twoRankedDocs, prompt, 10, scope.trace);
+            assertFalse(uncappedObs.allEvidenceDepthCapped(),
+                    "Below-threshold judgments must not trigger allEvidenceDepthCapped");
+            assertEquals(2, uncappedObs.candidateVsRankedVsDelivered().size());
+        }
+    }
+
+    private static RelevantChunkDefinition judgment(String filePath, String symbol, int relevance) {
+        RelevantChunkDefinition def = new RelevantChunkDefinition();
+        def.setFilePath(filePath);
+        def.setSymbol(symbol);
+        def.setStartLine(1);
+        def.setEndLine(5);
+        def.setRelevance(relevance);
+        def.setRole(EvidenceRole.ANSWER);
+        return def;
     }
 }

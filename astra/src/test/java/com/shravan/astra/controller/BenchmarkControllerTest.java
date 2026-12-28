@@ -1,21 +1,37 @@
 package com.shravan.astra.controller;
 
+import com.shravan.astra.dto.request.AblationRequest;
 import com.shravan.astra.dto.request.BenchmarkRequest;
 import com.shravan.astra.dto.response.BenchmarkResponse;
 import com.shravan.astra.dto.response.BenchmarkSummaryDTO;
 import com.shravan.astra.dto.response.QueryBenchmarkResultDTO;
 import com.shravan.astra.exception.BenchmarkConflictException;
+import com.shravan.astra.service.evaluation.BenchmarkDatasetProvider;
 import com.shravan.astra.service.evaluation.RetrievalBenchmark;
+import com.shravan.astra.service.evaluation.ablation.AblationExperimentService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.mockito.ArgumentCaptor;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Base64;
 import java.util.List;
+import java.util.concurrent.Callable;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 class BenchmarkControllerTest {
 
@@ -125,6 +141,31 @@ class BenchmarkControllerTest {
         BenchmarkRequest snakeReq = mapper.readValue(
                 "{\"repositoryId\":\"jpAftGraphImpl\",\"ranking_mode\":\"legacy\"}", BenchmarkRequest.class);
         assertEquals("LEGACY", snakeReq.getHeuristicRankingMode());
+    }
+
+    @Test
+    @DisplayName("compare preserves legacyRankOnly when constructing an uploaded suite request")
+    void testComparePreservesLegacyRankOnlyForUploadedSuite(@TempDir Path directory) throws Exception {
+        var reqRankOnly = new AblationRequest("repo", "unit", null, "A6,A9", null, 1, 7L,
+                75, 50, null, null, null, "LEGACY", "fixed", "fixed", false, true);
+        var service = mock(AblationExperimentService.class);
+        var datasets = mock(BenchmarkDatasetProvider.class);
+        when(datasets.withUploadedSuite(anyString(), any(), any())).thenAnswer(inv -> {
+            Callable<?> call = inv.getArgument(2);
+            return call.call();
+        });
+        var expDir = directory.resolve("compare-exp");
+        Files.createDirectories(expDir);
+        Files.writeString(expDir.resolve("experiment-manifest.json"), "{\"comparisons\":[]}");
+        when(service.run(any())).thenReturn(new AblationExperimentService.Export(expDir.toString(), 0, 0));
+
+        var ablationController = new BenchmarkController(mock(RetrievalBenchmark.class), service, datasets);
+        var encoded = Base64.getEncoder().encodeToString("{}".getBytes(StandardCharsets.UTF_8));
+        ablationController.compare(new BenchmarkController.ComparisonRequest(reqRankOnly, encoded));
+
+        var uploadedCapture = ArgumentCaptor.forClass(AblationRequest.class);
+        verify(service, times(1)).run(uploadedCapture.capture());
+        assertEquals(Boolean.TRUE, uploadedCapture.getValue().legacyRankOnly());
     }
 }
 

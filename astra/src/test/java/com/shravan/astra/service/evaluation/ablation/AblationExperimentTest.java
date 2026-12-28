@@ -356,25 +356,6 @@ class AblationExperimentTest {
         when(service.run(req)).thenReturn(response);
         assertEquals(response, new BenchmarkController(mock(RetrievalBenchmark.class), service).runAblation(req));
         verify(service).run(req);
-
-        // Verify /ablation/compare preserves legacyRankOnly when constructing an uploaded suite request
-        var reqRankOnly = new AblationRequest("repo", "unit", null, "A6,A9", null, 1, 7L,
-                75, 50, null, null, null, "LEGACY", "fixed", "fixed", false, true);
-        var datasets = mock(BenchmarkDatasetProvider.class);
-        when(datasets.withUploadedSuite(anyString(), any(), any())).thenAnswer(inv -> {
-            java.util.concurrent.Callable<?> call = inv.getArgument(2);
-            return call.call();
-        });
-        var expDir = directory.resolve("compare-exp");
-        Files.createDirectories(expDir);
-        Files.writeString(expDir.resolve("experiment-manifest.json"), "{\"comparisons\":[]}");
-        when(service.run(any())).thenReturn(new AblationExperimentService.Export(expDir.toString(), 0, 0));
-        var controller = new BenchmarkController(mock(RetrievalBenchmark.class), service, datasets);
-        var encoded = Base64.getEncoder().encodeToString("{}".getBytes(java.nio.charset.StandardCharsets.UTF_8));
-        controller.compare(new BenchmarkController.ComparisonRequest(reqRankOnly, encoded));
-        var uploadedCapture = org.mockito.ArgumentCaptor.forClass(AblationRequest.class);
-        verify(service, times(2)).run(uploadedCapture.capture());
-        assertEquals(Boolean.TRUE, uploadedCapture.getAllValues().get(1).legacyRankOnly());
     }
 
     @Test void exportPinsInputsAndIncludesMachineReadableResults() throws Exception {

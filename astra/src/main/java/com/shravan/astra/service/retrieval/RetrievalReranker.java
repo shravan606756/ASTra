@@ -408,8 +408,16 @@ public class RetrievalReranker implements RerankingStrategy {
     static StructuralEvidenceAssessment assessStructuralEvidence(Document doc, StructuralQueryPlan plan,
                                                                  List<String> symbols, int tierCeiling,
                                                                  boolean graphPermitted, boolean callSitesPermitted) {
+        return assessStructuralEvidence(doc, plan, symbols, tierCeiling, graphPermitted, callSitesPermitted, null);
+    }
+
+    static StructuralEvidenceAssessment assessStructuralEvidence(Document doc, StructuralQueryPlan plan,
+                                                                 List<String> symbols, int tierCeiling,
+                                                                 boolean graphPermitted, boolean callSitesPermitted,
+                                                                 EvaluationScope.GraphTraceCounters counters) {
         return permitsStructuralPromotion(doc, plan, symbols)
-                ? StructuralEvidenceAssessment.assess(doc, plan, tierCeiling, graphPermitted, callSitesPermitted) : StructuralEvidenceAssessment.EMPTY;
+                ? StructuralEvidenceAssessment.assess(doc, plan, tierCeiling, graphPermitted, callSitesPermitted, counters)
+                : StructuralEvidenceAssessment.EMPTY;
     }
 
     private static boolean permitsStructuralPromotion(Document doc, StructuralQueryPlan plan, List<String> symbols) {

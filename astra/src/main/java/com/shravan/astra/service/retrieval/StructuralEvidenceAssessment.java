@@ -32,13 +32,32 @@ record StructuralEvidenceAssessment(double relation, double confidence, double s
 
     private record Witness(GraphPath path, String seed, String binding, double compatibility) {}
 
+    private enum RejectionReason {
+        UNVERIFIED_MODE,
+        METHOD_REF,
+        UNCORROBORATED_TIER2,
+        ANCHOR_MISMATCH,
+        UNCERTAIN_PLAN
+    }
+
     static StructuralEvidenceAssessment assess(Document doc, StructuralQueryPlan plan, int tierCeiling) {
-        return assess(doc, plan, tierCeiling, true, true);
+        return assess(doc, plan, tierCeiling, true, true, null);
     }
 
     static StructuralEvidenceAssessment assess(Document doc, StructuralQueryPlan plan, int tierCeiling,
                                                 boolean graphPermitted, boolean callSitesPermitted) {
-        if (doc == null || plan == null || !plan.supportsSelectiveExpansion()) return EMPTY;
+        return assess(doc, plan, tierCeiling, graphPermitted, callSitesPermitted, null);
+    }
+
+    static StructuralEvidenceAssessment assess(Document doc, StructuralQueryPlan plan, int tierCeiling,
+                                                boolean graphPermitted, boolean callSitesPermitted,
+                                                EvaluationScope.GraphTraceCounters counters) {
+        if (doc == null || plan == null) return EMPTY;
+        if (!plan.supportsSelectiveExpansion()) {
+            if (counters != null) counters.addRejectedUncertainPlan(1);
+            return EMPTY;
+        }
+        EnumSet<RejectionReason> reasons = counters != null ? EnumSet.noneOf(RejectionReason.class) : null;
         Map<String, Object> meta = doc.getMetadata();
         String type = String.valueOf(meta.getOrDefault("type", ""));
         Map<String, String> seeds = new HashMap<>();
@@ -50,7 +69,11 @@ record StructuralEvidenceAssessment(double relation, double confidence, double s
         double bestRole = 0;
         Set<String> coveredClauses = new HashSet<>();
         for (var clause : plan.clauses()) {
-            if (clause.confidence() < 0.8 || !eligibleForClause(type, clause)) continue;
+            if (clause.confidence() < 0.8) {
+                if (reasons != null) reasons.add(RejectionReason.UNCERTAIN_PLAN);
+                continue;
+            }
+            if (!eligibleForClause(type, clause)) continue;
             var policy = EdgeTraversalProfile.resolveRelationPolicy(plan, clause);
             if (policy == EdgeTraversalProfile.TraversalRelationPolicy.PROFILE_DEFAULT) continue;
             List<CallSiteEvidence> calls = callSitesPermitted ? GraphEvidenceMerger.extractCallSiteEvidence(meta).stream()
@@ -58,7 +81,8 @@ record StructuralEvidenceAssessment(double relation, double confidence, double s
             List<Witness> compatible = new ArrayList<>();
             List<GraphPath> paths = graphPermitted ? GraphEvidenceMerger.extractPaths(meta) : List.of();
             for (GraphPath path : paths) {
-                if (path.pathTier() == null || path.pathTier() > tierCeiling || path.pathConfidence() <= 0 || !validPath(path, doc)) continue;
+                if (path.pathTier() == null || path.pathTier() > tierCeiling || path.pathConfidence() <= 0) continue;
+                if (!validPath(path, doc, reasons)) continue;
                 GraphPathStep first = path.steps().get(0);
                 String seedBinding = incoming(first) ? first.targetBinding() : first.sourceBinding();
                 String binding = boundTarget(seedBinding, clause.anchors());
@@ -67,8 +91,12 @@ record StructuralEvidenceAssessment(double relation, double confidence, double s
                         && "DENSE_SPARSE_CONSENSUS".equals(path.seedOrigin())) {
                     binding = seedBinding;
                 }
-                double compatibility = pathCompatibility(path, policy);
-                if (binding != null && compatibility > 0) {
+                if (binding == null) {
+                    if (reasons != null) reasons.add(RejectionReason.ANCHOR_MISMATCH);
+                    continue;
+                }
+                double compatibility = pathCompatibility(path, policy, reasons);
+                if (compatibility > 0) {
                     compatible.add(new Witness(path, path.canonicalSeedKey(), binding, compatibility));
                 }
             }
@@ -83,7 +111,10 @@ record StructuralEvidenceAssessment(double relation, double confidence, double s
                             && !other.path().seedNodeId().equals(path.seedNodeId()));
                     boolean callCorroboration = calls.stream().anyMatch(call ->
                             Objects.equals(witness.binding(), boundTarget(call.targetDisplay(), clause.anchors())));
-                    if (!independent && !callCorroboration && !textCorroborates(doc, witness.binding())) continue;
+                    if (!independent && !callCorroboration && !textCorroborates(doc, witness.binding())) {
+                        if (reasons != null) reasons.add(RejectionReason.UNCORROBORATED_TIER2);
+                        continue;
+                    }
                 }
                 covered = true;
                 bestRole = Math.max(bestRole, pathRole(path, clause.relation()));
@@ -119,10 +150,29 @@ record StructuralEvidenceAssessment(double relation, double confidence, double s
             if (covered) coveredClauses.add(clause.relation() + "|" + clause.direction() + "|"
                     + clause.anchors().stream().map(QualifiedTarget::symbol).sorted().toList());
         }
-        if (coveredClauses.isEmpty()) return EMPTY;
+        if (coveredClauses.isEmpty()) {
+            recordRejections(counters, reasons);
+            return EMPTY;
+        }
         double role = coveredClauses.size() > 1 && coverage.size() > 1 ? 1.0 : bestRole;
         return new StructuralEvidenceAssessment(relation, confidence, seedSupport(new HashSet<>(seeds.values()).size()), role,
                 Set.copyOf(keys), Set.copyOf(coverage));
+    }
+
+    private static void recordRejections(EvaluationScope.GraphTraceCounters counters,
+                                         EnumSet<RejectionReason> reasons) {
+        if (counters == null || reasons == null || reasons.isEmpty()) {
+            return;
+        }
+        for (RejectionReason reason : reasons) {
+            switch (reason) {
+                case UNVERIFIED_MODE -> counters.addRejectedUnverifiedMode(1);
+                case METHOD_REF -> counters.addRejectedMethodRef(1);
+                case UNCORROBORATED_TIER2 -> counters.addRejectedUncorroboratedTier2(1);
+                case ANCHOR_MISMATCH -> counters.addRejectedAnchorMismatch(1);
+                case UNCERTAIN_PLAN -> counters.addRejectedUncertainPlan(1);
+            }
+        }
     }
 
     private static double pathRole(GraphPath path, StructuralQueryPlan.Relation relation) {
@@ -160,10 +210,18 @@ record StructuralEvidenceAssessment(double relation, double confidence, double s
 
     /** Weakest directional transition determines compatibility of the whole path. */
     static double pathCompatibility(GraphPath path, EdgeTraversalProfile.TraversalRelationPolicy policy) {
+        return pathCompatibility(path, policy, null);
+    }
+
+    private static double pathCompatibility(GraphPath path, EdgeTraversalProfile.TraversalRelationPolicy policy,
+                                            EnumSet<RejectionReason> reasons) {
         if (path.steps().isEmpty()) return 0;
         double minimum = 1;
         for (GraphPathStep step : path.steps()) {
-            if (step.edgeKind() == com.shravan.astra.model.graph.GraphEdgeKind.METHOD_REF) return 0;
+            if (step.edgeKind() == com.shravan.astra.model.graph.GraphEdgeKind.METHOD_REF) {
+                if (reasons != null) reasons.add(RejectionReason.METHOD_REF);
+                return 0;
+            }
             if (step.edgeKind() == null || (!incoming(step) && !"OUTGOING".equalsIgnoreCase(step.direction()))) return 0;
             minimum = Math.min(minimum, EdgeTraversalProfile.BALANCED.directionalMultiplier(step.edgeKind(), incoming(step), policy));
         }
@@ -183,7 +241,7 @@ record StructuralEvidenceAssessment(double relation, double confidence, double s
         return minimum;
     }
 
-    private static boolean validPath(GraphPath path, Document doc) {
+    private static boolean validPath(GraphPath path, Document doc, EnumSet<RejectionReason> reasons) {
         Map<String, Object> meta = doc.getMetadata();
         Object generation = meta.getOrDefault(RetrievalConstants.METADATA_GRAPH_GENERATION_ID,
                 meta.get(RetrievalConstants.METADATA_GENERATION_ID));
@@ -195,8 +253,14 @@ record StructuralEvidenceAssessment(double relation, double confidence, double s
         String cursor = path.seedNodeId();
         for (GraphPathStep step : path.steps()) {
             String mode = step.resolutionMode().toUpperCase(Locale.ROOT);
-            if (step.edgeId().isBlank() || !VERIFIED_RESOLUTION_MODES.contains(mode)) return false;
-            if (CORROBORATION_MODES.contains(mode) && step.edgeTier() < 2) return false;
+            if (step.edgeId().isBlank() || !VERIFIED_RESOLUTION_MODES.contains(mode)) {
+                if (reasons != null) reasons.add(RejectionReason.UNVERIFIED_MODE);
+                return false;
+            }
+            if (CORROBORATION_MODES.contains(mode) && step.edgeTier() < 2) {
+                if (reasons != null) reasons.add(RejectionReason.UNVERIFIED_MODE);
+                return false;
+            }
             String start = incoming(step) ? step.targetNodeId() : step.sourceNodeId();
             if (start.isBlank() || (!cursor.isBlank() && !cursor.equals(start))) return false;
             cursor = incoming(step) ? step.sourceNodeId() : step.targetNodeId();

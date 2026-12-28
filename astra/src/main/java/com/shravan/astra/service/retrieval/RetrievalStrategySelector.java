@@ -3633,8 +3633,12 @@ public class RetrievalStrategySelector {
         if (hitById.isEmpty()) {
             return List.of();
         }
+        EvaluationScope.Trace hydrationTrace = EvaluationScope.trace();
+        EvaluationScope.GraphTraceCounters counters = hydrationTrace != null ? hydrationTrace.graphCounters : null;
         String liveBefore = resolveLiveSparseGeneration(repositoryId);
         List<Document> fetched;
+        int queriedHitCount = 0;
+        Set<String> missingUuidIds = counters != null ? new HashSet<>() : null;
         try {
             String repo = repositoryId.trim();
             List<String> validUuidIds = new ArrayList<>(hitById.size());
@@ -3642,10 +3646,16 @@ public class RetrievalStrategySelector {
                 String canonicalUuid = parseUuidString(rawId);
                 if (canonicalUuid != null) {
                     validUuidIds.add(canonicalUuid);
+                } else if (missingUuidIds != null) {
+                    missingUuidIds.add(rawId);
                 }
             }
 
             if (!validUuidIds.isEmpty()) {
+                queriedHitCount = validUuidIds.size();
+                if (counters != null && !missingUuidIds.isEmpty()) {
+                    counters.addMissingUuid(missingUuidIds.size());
+                }
                 String[] uuidArray = validUuidIds.toArray(new String[0]);
                 if (generationId != null && !generationId.isBlank()) {
                     String sql = "SELECT id::text AS id, content, metadata FROM " + targetTableName
@@ -3659,6 +3669,7 @@ public class RetrievalStrategySelector {
                     fetched = executeQuery(sql, new Object[]{uuidArray, repo}, RetrievalConstants.ROUTE_GRAPH);
                 }
             } else if (isMockJdbcWithoutDataSource()) {
+                queriedHitCount = hitById.size();
                 // Non-UUID synthetic IDs are only supported for unit-test/mock JdbcTemplates without a relational DataSource.
                 String[] idArray = hitById.keySet().toArray(new String[0]);
                 if (generationId != null && !generationId.isBlank()) {
@@ -3673,6 +3684,9 @@ public class RetrievalStrategySelector {
                     fetched = executeQuery(sql, new Object[]{idArray, repo}, RetrievalConstants.ROUTE_GRAPH);
                 }
             } else {
+                if (counters != null) {
+                    counters.addMissingUuid(hitById.size());
+                }
                 log.debug("Skipping {} non-UUID graph neighbor ID(s) on PostgreSQL lookup for repository '{}'",
                         hitById.size(), repositoryId);
                 return List.of();
@@ -3689,12 +3703,16 @@ public class RetrievalStrategySelector {
             return List.of();
         }
         if (fetched == null || fetched.isEmpty()) {
+            if (counters != null) {
+                counters.addMissingDocument(queriedHitCount);
+            }
             return List.of();
         }
         String requiredGen = (expectedGenerationId != null && !expectedGenerationId.isBlank())
                 ? expectedGenerationId.trim()
                 : (generationId != null && !generationId.isBlank() ? generationId.trim() : null);
         Map<String, Document> docById = new HashMap<>();
+        Set<String> genMismatchIds = counters != null ? new HashSet<>() : null;
         for (Document doc : fetched) {
             if (doc == null || doc.getId() == null) {
                 continue;
@@ -3703,6 +3721,12 @@ public class RetrievalStrategySelector {
                     ? doc.getMetadata().get(RetrievalConstants.METADATA_GENERATION_ID) : null;
             if (requiredGen != null && docGenObj != null && !docGenObj.toString().isBlank()
                     && !requiredGen.equals(docGenObj.toString().trim())) {
+                if (counters != null) {
+                    counters.addGenerationMismatch(1);
+                    genMismatchIds.add(doc.getId());
+                    String canonical = parseUuidString(doc.getId());
+                    if (canonical != null) genMismatchIds.add(canonical);
+                }
                 continue;
             }
             docById.putIfAbsent(doc.getId(), doc);
@@ -3710,24 +3734,40 @@ public class RetrievalStrategySelector {
         List<Document> ordered = new ArrayList<>(hitById.size());
         for (GraphTraversalHit hit : hitById.values()) {
             Document doc = docById.get(hit.nodeId());
+            String canonicalUuid = null;
             if (doc == null) {
-                String canonicalUuid = parseUuidString(hit.nodeId());
+                canonicalUuid = parseUuidString(hit.nodeId());
                 if (canonicalUuid != null) {
                     doc = docById.get(canonicalUuid);
                 }
             }
             if (doc == null) {
+                if (counters != null
+                        && !missingUuidIds.contains(hit.nodeId())
+                        && !genMismatchIds.contains(hit.nodeId())
+                        && (canonicalUuid == null || !genMismatchIds.contains(canonicalUuid))) {
+                    counters.addMissingDocument(1);
+                }
                 continue;
             }
             Map<String, Object> meta = new LinkedHashMap<>(doc.getMetadata() != null ? doc.getMetadata() : Map.of());
-            if (hit.node() != null && !repositoryId.equals(hit.node().repositoryId())) continue;
-            if (generationId != null && hit.generationId() != null && !generationId.equals(hit.generationId())) continue;
+            if (hit.node() != null && !repositoryId.equals(hit.node().repositoryId())) {
+                if (counters != null) counters.addGenerationMismatch(1);
+                continue;
+            }
+            if (generationId != null && hit.generationId() != null && !generationId.equals(hit.generationId())) {
+                if (counters != null) counters.addGenerationMismatch(1);
+                continue;
+            }
             GraphEvidenceMerger.applyTraversalHit(meta, hit);
             ordered.add(doc.mutate().metadata(meta).score(null).build());
         }
         if (queryGraphOutcome != null && queryGraphOutcome.get() != null && queryGraphOutcome.get().isUsable()) {
             String liveAfter = resolveLiveSparseGeneration(repositoryId);
             if (liveBefore != null && liveAfter != null && !liveBefore.equals(liveAfter)) {
+                if (counters != null) {
+                    counters.addGenerationMismatch(ordered.size());
+                }
                 GraphCoherenceResult mismatch = GraphCoherenceResult.mismatch(
                         generationId, liveAfter,
                         "Sparse generation changed during graph hydration (was='" + liveBefore
@@ -3741,6 +3781,9 @@ public class RetrievalStrategySelector {
             if (!isTestDocumentPath(d)) {
                 prodOnly.add(d);
             }
+        }
+        if (!prodOnly.isEmpty() && counters != null) {
+            counters.addTestProdFiltered(ordered.size() - prodOnly.size());
         }
         return prodOnly.isEmpty() ? ordered : prodOnly;
     }
@@ -4265,6 +4308,9 @@ public class RetrievalStrategySelector {
                 callsByEntity.put(GraphEvidenceMerger.canonicalEntityId(callDoc), callDoc);
             }
         }
+        EvaluationScope.Trace admissionTrace = EvaluationScope.trace();
+        EvaluationScope.GraphTraceCounters admissionCounters =
+                admissionTrace != null ? admissionTrace.graphCounters : null;
         List<Document> rawVerifiedGraphOnly = new ArrayList<>();
         if (graphDocs != null && !graphDocs.isEmpty()) {
             List<Document> dedupGraph = deduplicate(graphDocs);
@@ -4294,7 +4340,7 @@ public class RetrievalStrategySelector {
                 Document matchingCall = callsByEntity.get(ent);
                 if (matchingCall != null) taggedG = mergeDuplicate(taggedG, matchingCall);
                 if (RetrievalReranker.assessStructuralEvidence(taggedG, plan, referenceSymbols.allSymbols(), verifiedTierCeiling,
-                        policy.graphTraversalPermitted(), policy.callSitesPermitted()).verified()) {
+                        policy.graphTraversalPermitted(), policy.callSitesPermitted(), admissionCounters).verified()) {
                     Map<String, Object> discoveryMeta = new LinkedHashMap<>(taggedG.getMetadata());
                     discoveryMeta.put(RetrievalConstants.METADATA_CANDIDATE_ORIGIN, RetrievalConstants.ORIGIN_UNIQUE_GRAPH_DISCOVERY);
                     rawVerifiedGraphOnly.add(taggedG.mutate().metadata(discoveryMeta).build());
@@ -4343,7 +4389,7 @@ public class RetrievalStrategySelector {
                     continue; // Do not let unresolved-only candidates consume discovery slots
                 }
                 boolean directAnswer = RetrievalReranker.assessStructuralEvidence(csDoc, plan, referenceSymbols.allSymbols(), verifiedTierCeiling,
-                        policy.graphTraversalPermitted(), policy.callSitesPermitted()).verified();
+                        policy.graphTraversalPermitted(), policy.callSitesPermitted(), admissionCounters).verified();
                 if (directAnswer) {
                     cMeta.put(RetrievalConstants.METADATA_CANDIDATE_ORIGIN, RetrievalConstants.ORIGIN_DIRECT_CALL_SITE_DISCOVERY);
                     directCallSiteOnly.add(csDoc.mutate().metadata(cMeta).build());
@@ -4418,6 +4464,13 @@ public class RetrievalStrategySelector {
                 ? Math.min(supportingCallSiteOnly.size(),
                         Math.min(Math.max(0, hardMaxCallSite - totalDirectCallSiteAdmitted), remainingFreeSlots))
                 : 0;
+        if (admissionCounters != null) {
+            int droppedGraph = Math.max(0, eligibleGraphOnly.size() - totalGraphAdmitted);
+            int droppedDirectCalls = policy.callSitesPermitted()
+                    ? Math.max(0, directCallSiteOnly.size() - totalDirectCallSiteAdmitted)
+                    : 0;
+            admissionCounters.addRejectedAdmissionCap(droppedGraph + droppedDirectCalls);
+        }
 
         List<Document> baselineCoreSlice = new ArrayList<>(nonParentBaseline.subList(0, baselineCoreTake));
         List<Document> graphAdmittedSlice = new ArrayList<>(eligibleGraphOnly.subList(0, totalGraphAdmitted));

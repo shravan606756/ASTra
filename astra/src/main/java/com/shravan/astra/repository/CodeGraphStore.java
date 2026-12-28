@@ -1395,6 +1395,8 @@ public class CodeGraphStore {
             return List.of();
         }
 
+        EvaluationScope.Trace trace = EvaluationScope.trace();
+        EvaluationScope.GraphTraceCounters counters = trace != null ? trace.graphCounters : null;
         if (useCache) {
             GenerationCacheKey key = new GenerationCacheKey(repo, gen);
             TraversalCacheKey travKey = TraversalCacheKey.of(repo, gen, explicitSeeds, syms, effective);
@@ -1410,15 +1412,23 @@ public class CodeGraphStore {
                 }
             }
             if (cachedHits != null) {
+                if (counters != null) {
+                    counters.recordExecutionPath(
+                            com.shravan.astra.service.evaluation.ablation.QueryObservation.GraphExecutionPath.TRAVERSAL_CACHE);
+                }
                 return cachedHits;
             }
             if (snapshot != null) {
-                Map<String, WeightedSeedState> frontier = resolveSnapshotFrontier(snapshot, explicitSeeds, syms, effective);
+                if (counters != null) {
+                    counters.recordExecutionPath(
+                            com.shravan.astra.service.evaluation.ablation.QueryObservation.GraphExecutionPath.SNAPSHOT);
+                }
+                Map<String, WeightedSeedState> frontier = resolveSnapshotFrontier(snapshot, explicitSeeds, syms, effective, counters);
                 if (frontier.isEmpty()) {
                     return List.of();
                 }
                 List<GraphTraversalHit> computed = runBoundedTraversal(
-                        gen, snapshot.nodesById(), snapshot.incidentEdgesByNode(), frontier, effective, null, null);
+                        gen, snapshot.nodesById(), snapshot.incidentEdgesByNode(), frontier, effective, null, null, counters);
                 synchronized (repoCacheLock(repo)) {
                     if (!evaluationTraversal() && cacheEpochCounter(repo).get() == startEpoch && snapshotCache.containsKey(key)) {
                         traversalCache.put(travKey, computed);
@@ -1430,10 +1440,18 @@ public class CodeGraphStore {
             if (!oversizedGenerations.contains(key)) {
                 warmSnapshotAsync(repo, gen);
             }
-            return traverseGenerationUncachedSql(repo, gen, explicitSeeds, syms, effective);
+            if (counters != null) {
+                counters.recordExecutionPath(
+                        com.shravan.astra.service.evaluation.ablation.QueryObservation.GraphExecutionPath.SQL_FALLBACK);
+            }
+            return traverseGenerationUncachedSql(repo, gen, explicitSeeds, syms, effective, counters);
         }
 
-        return traverseGenerationUncachedSql(repo, gen, explicitSeeds, syms, effective);
+        if (counters != null) {
+            counters.recordExecutionPath(
+                    com.shravan.astra.service.evaluation.ablation.QueryObservation.GraphExecutionPath.SQL_FALLBACK);
+        }
+        return traverseGenerationUncachedSql(repo, gen, explicitSeeds, syms, effective, counters);
     }
 
     public void evictCache(String repositoryId) {
@@ -1909,13 +1927,14 @@ public class CodeGraphStore {
                                                                   String gen,
                                                                   Set<String> explicitSeeds,
                                                                   List<String> syms,
-                                                                  GraphTraversalOptions options) {
+                                                                  GraphTraversalOptions options,
+                                                                  EvaluationScope.GraphTraceCounters counters) {
         ensureSchema();
         if (!isGenerationCurrentlyActive(repo, gen)) {
             throw new GenerationUnavailableException(
                     "Code graph generation '" + gen + "' for repository '" + repo + "' is no longer active");
         }
-        Map<String, WeightedSeedState> resolvedFrontier = resolveSqlFrontier(repo, gen, explicitSeeds, syms, options);
+        Map<String, WeightedSeedState> resolvedFrontier = resolveSqlFrontier(repo, gen, explicitSeeds, syms, options, counters);
         if (resolvedFrontier.isEmpty()) {
             return List.of();
         }
@@ -2066,7 +2085,7 @@ public class CodeGraphStore {
                 }
             }
         }
-        return runBoundedTraversal(gen, nodesById, incidentEdges, resolvedFrontier, options, nodeDegrees, testPathByNode);
+        return runBoundedTraversal(gen, nodesById, incidentEdges, resolvedFrontier, options, nodeDegrees, testPathByNode, counters);
     }
 
     private void loadAdjacencyBatch(String repo,
@@ -2462,6 +2481,18 @@ public class CodeGraphStore {
                                                          GraphTraversalOptions options,
                                                          Map<String, Integer> precomputedNodeDegrees,
                                                          Map<String, Boolean> precomputedTestPaths) {
+        return runBoundedTraversal(generationId, nodesById, incidentEdgesByNode, resolvedFrontier,
+                options, precomputedNodeDegrees, precomputedTestPaths, null);
+    }
+
+    static List<GraphTraversalHit> runBoundedTraversal(String generationId,
+                                                         Map<String, GraphNodeRecord> nodesById,
+                                                         Map<String, List<IncidentEdge>> incidentEdgesByNode,
+                                                         Map<String, WeightedSeedState> resolvedFrontier,
+                                                         GraphTraversalOptions options,
+                                                         Map<String, Integer> precomputedNodeDegrees,
+                                                         Map<String, Boolean> precomputedTestPaths,
+                                                         EvaluationScope.GraphTraceCounters counters) {
         if (resolvedFrontier == null || resolvedFrontier.isEmpty()) {
             return List.of();
         }
@@ -2502,6 +2533,7 @@ public class CodeGraphStore {
                     }
                 } else {
                     if (settledNonSeeds.size() >= options.maxVisitedNodes()) {
+                        if (counters != null) counters.addPrunedByVisitCap(1);
                         break;
                     }
                     settledNonSeeds.put(current.nodeId(), current);
@@ -2518,12 +2550,14 @@ public class CodeGraphStore {
             rawNodeEdges = selectTopFanoutEdges(rawNodeEdges, sourceDegree, sourceIsExplicitAnchor,
                     Math.max(options.maxFanoutPerNode() * 64, 512), options, Set.of(), Set.of(),
                     nid -> resolveNodeDegree(nid, incidentEdgesByNode, degreeCache, options),
-                    filterTestNeighbors ? nid -> isNodeTestPath(nid, nodesById, precomputedTestPaths) : null);
+                    filterTestNeighbors ? nid -> isNodeTestPath(nid, nodesById, precomputedTestPaths) : null,
+                    null);
             int fanoutCap = computePreferentialFanout(current.originSeedWeight(), maxSeedWeight, options.maxFanoutPerNode(), current.hops());
             List<IncidentEdge> topFanout = selectTopFanoutEdges(
                     rawNodeEdges, sourceDegree, sourceIsExplicitAnchor, fanoutCap, options, resolvedSeeds, current.pathNodeIds(),
                     nid -> resolveNodeDegree(nid, incidentEdgesByNode, degreeCache, options),
-                    filterTestNeighbors ? nid -> isNodeTestPath(nid, nodesById, precomputedTestPaths) : null);
+                    filterTestNeighbors ? nid -> isNodeTestPath(nid, nodesById, precomputedTestPaths) : null,
+                    counters);
             for (IncidentEdge incident : topFanout) {
                 String neighborId = incident.neighborNodeId();
                 int neighborDegree = resolveNodeDegree(neighborId, incidentEdgesByNode, degreeCache, options);
@@ -2531,6 +2565,7 @@ public class CodeGraphStore {
                         incident, sourceDegree, neighborDegree, options.profile(), options.relationPolicy(), sourceIsExplicitAnchor);
                 double nextScore = current.score() * effectiveWeight * options.hopDecay();
                 if (nextScore + 1e-12 < options.minScoreThreshold()) {
+                    if (counters != null) counters.addPrunedByThreshold(1);
                     continue;
                 }
                 int nextHops = current.hops() + 1;
@@ -2549,6 +2584,7 @@ public class CodeGraphStore {
                 recordRetainedPath(retainedPathsByNode, candidate);
                 if (!isDominated(bestStatesByNode, candidate, resolvedSeeds, options)) {
                     if (!settledNonSeeds.containsKey(neighborId) && settledNonSeeds.size() >= options.maxVisitedNodes()) {
+                        if (counters != null) counters.addPrunedByVisitCap(1);
                         continue;
                     }
                     recordNonDominatedState(bestStatesByNode, candidate, resolvedSeeds, options);
@@ -2586,6 +2622,7 @@ public class CodeGraphStore {
                     }
                     double nextScore = current.score() * effectiveWeight * options.hopDecay();
                     if (nextScore + 1e-12 < options.minScoreThreshold()) {
+                        if (counters != null) counters.addPrunedByThreshold(1);
                         continue;
                     }
                     List<GraphEdgeRecord> nextEdges = new ArrayList<>(current.pathEdges().size() + 1);
@@ -2648,6 +2685,9 @@ public class CodeGraphStore {
                 .thenComparing(h -> h.paths().isEmpty() ? "" : h.paths().get(0).canonicalPathKey());
         hits.sort(hitOrder);
         if (hits.size() > options.maxCandidates()) {
+            if (counters != null) {
+                counters.addPrunedByCandidateCap(hits.size() - options.maxCandidates());
+            }
             return List.copyOf(hits.subList(0, options.maxCandidates()));
         }
         return List.copyOf(hits);
@@ -2755,6 +2795,20 @@ public class CodeGraphStore {
                                                             Set<String> pathNodeIds,
                                                             java.util.function.ToIntFunction<String> neighborDegreeLookup,
                                                             java.util.function.Predicate<String> excludeTestNeighbor) {
+        return selectTopFanoutEdges(rawEdges, sourceDegree, sourceIsExplicitAnchor, fanoutCap, options,
+                resolvedSeeds, pathNodeIds, neighborDegreeLookup, excludeTestNeighbor, null);
+    }
+
+    private static List<IncidentEdge> selectTopFanoutEdges(List<IncidentEdge> rawEdges,
+                                                            int sourceDegree,
+                                                            boolean sourceIsExplicitAnchor,
+                                                            int fanoutCap,
+                                                            GraphTraversalOptions options,
+                                                            Set<String> resolvedSeeds,
+                                                            Set<String> pathNodeIds,
+                                                            java.util.function.ToIntFunction<String> neighborDegreeLookup,
+                                                            java.util.function.Predicate<String> excludeTestNeighbor,
+                                                            EvaluationScope.GraphTraceCounters counters) {
         if (rawEdges == null || rawEdges.isEmpty() || fanoutCap <= 0) {
             return List.of();
         }
@@ -2802,11 +2856,19 @@ public class CodeGraphStore {
 
         // Keep the highest-priority edge per distinct neighbor, preserving deterministic order
         Map<String, IncidentEdge> bestPerNeighbor = new LinkedHashMap<>();
+        Set<String> droppedNeighbors = (counters != null) ? new HashSet<>() : null;
         for (IncidentEdge ie : filtered) {
-            bestPerNeighbor.putIfAbsent(ie.neighborNodeId(), ie);
-            if (bestPerNeighbor.size() >= fanoutCap) {
+            String neighborId = ie.neighborNodeId();
+            if (bestPerNeighbor.size() < fanoutCap) {
+                bestPerNeighbor.putIfAbsent(neighborId, ie);
+            } else if (counters == null) {
                 break;
+            } else if (!bestPerNeighbor.containsKey(neighborId)) {
+                droppedNeighbors.add(neighborId);
             }
+        }
+        if (counters != null && !droppedNeighbors.isEmpty()) {
+            counters.addPrunedByFanOut(droppedNeighbors.size());
         }
         return List.copyOf(bestPerNeighbor.values());
     }
@@ -3543,16 +3605,18 @@ public class CodeGraphStore {
     private Map<String, WeightedSeedState> resolveSnapshotFrontier(GenerationGraphSnapshot snapshot,
                                                                    Set<String> explicitSeeds,
                                                                    List<String> syms,
-                                                                   GraphTraversalOptions options) {
+                                                                   GraphTraversalOptions options,
+                                                                   EvaluationScope.GraphTraceCounters counters) {
         Collection<GraphNodeRecord> allNodes = snapshot.nodesById().values();
-        return assembleFrontierFromCandidateNodes(explicitSeeds, syms, allNodes, options);
+        return assembleFrontierFromCandidateNodes(explicitSeeds, syms, allNodes, options, counters);
     }
 
     private Map<String, WeightedSeedState> resolveSqlFrontier(String repo,
                                                               String gen,
                                                               Set<String> explicitSeeds,
                                                               List<String> syms,
-                                                              GraphTraversalOptions options) {
+                                                              GraphTraversalOptions options,
+                                                              EvaluationScope.GraphTraceCounters counters) {
         Set<String> symbolsToQuery = new LinkedHashSet<>();
         if (options.weightedSeeds().isEmpty()) symbolsToQuery.addAll(syms);
         for (WeightedGraphSeed ws : options.weightedSeeds()) {
@@ -3586,15 +3650,26 @@ public class CodeGraphStore {
                     this::mapNodeRow
             );
         }
-        return assembleFrontierFromCandidateNodes(explicitSeeds, syms, matchedNodes, options);
+        return assembleFrontierFromCandidateNodes(explicitSeeds, syms, matchedNodes, options, counters);
     }
 
     static Map<String, WeightedSeedState> assembleFrontierFromCandidateNodes(Set<String> explicitSeeds,
                                                                                     List<String> syms,
                                                                                     Collection<GraphNodeRecord> candidateNodes,
                                                                                     GraphTraversalOptions options) {
+        return assembleFrontierFromCandidateNodes(explicitSeeds, syms, candidateNodes, options, null);
+    }
+
+    static Map<String, WeightedSeedState> assembleFrontierFromCandidateNodes(Set<String> explicitSeeds,
+                                                                                    List<String> syms,
+                                                                                    Collection<GraphNodeRecord> candidateNodes,
+                                                                                    GraphTraversalOptions options,
+                                                                                    EvaluationScope.GraphTraceCounters counters) {
         Map<String, WeightedSeedState> byNode = new LinkedHashMap<>();
         boolean hasWeightedSeeds = options != null && !options.weightedSeeds().isEmpty();
+        int intended = 0;
+        int ambiguous = 0;
+        int missing = 0;
         if (hasWeightedSeeds) {
             // The selector allocates one bounded slot per weighted entry, including named
             // targets that require symbol resolution. Raw aliases must not bypass that allocation.
@@ -3608,12 +3683,20 @@ public class CodeGraphStore {
                 if (ws.weight() <= 0.0 || byNode.size() >= DEFAULT_FRONTIER_MAX_SEEDS) continue;
                 if (ws.ownerKey() != null && owners.getOrDefault(ws.ownerKey(), 0) >= 4) continue;
                 if (ws.targetKey() != null && targets.getOrDefault(ws.targetKey(), 0) >= 4) continue;
+                intended++;
                 String nodeId = ws.nodeId();
                 double weight = ws.weight();
                 if (nodeId == null && ws.symbol() != null) {
                     Set<String> resolved = resolveWeightedSymbol(candidateNodes, ws);
+                    if (resolved.size() > 1) {
+                        ambiguous++;
+                    } else if (resolved.isEmpty()) {
+                        missing++;
+                    }
                     weight = attenuateSymbolWeight(weight, resolved.size());
                     nodeId = resolved.stream().filter(nid -> !byNode.containsKey(nid)).findFirst().orElse(null);
+                } else if (nodeId == null) {
+                    missing++;
                 }
                 if (nodeId == null) continue;
                 boolean newNode = !byNode.containsKey(nodeId);
@@ -3624,15 +3707,35 @@ public class CodeGraphStore {
             }
         } else {
             for (String nid : explicitSeeds) {
+                intended++;
                 if (nid != null && !nid.isBlank()) {
                     mergeSeedState(byNode, new WeightedSeedState(nid, 1.0,
                             WeightedGraphSeed.SeedOrigin.EXACT_QUALIFIED_DECLARATION.name(), options.explicitAnchorIds().contains(nid)));
+                } else {
+                    missing++;
+                }
+            }
+            if (counters != null && syms != null) {
+                for (String sym : syms) {
+                    intended++;
+                    Set<String> matched = selectSymbolSeedNodeIds(candidateNodes, List.of(sym));
+                    if (matched.size() > 1) {
+                        ambiguous++;
+                    } else if (matched.isEmpty()) {
+                        missing++;
+                    }
                 }
             }
             for (String nid : selectSymbolSeedNodeIds(candidateNodes, syms)) {
                 mergeSeedState(byNode, new WeightedSeedState(nid, 1.0,
                         WeightedGraphSeed.SeedOrigin.SYMBOL_FALLBACK.name(), options.explicitAnchorIds().contains(nid)));
             }
+        }
+        if (counters != null) {
+            counters.addIntendedSeeds(intended);
+            counters.addResolvedSeeds(byNode.size());
+            counters.addAmbiguousSeeds(ambiguous);
+            counters.addMissingSeeds(missing);
         }
 
         return byNode;

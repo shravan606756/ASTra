@@ -26,6 +26,39 @@ ALIASES = {"mrr": "reciprocalRank", "map": "averagePrecision", "allEvidenceHitRa
            "suppliedAllEvidenceHitRate": "suppliedAllEvidenceHit", "contextPrecision": "contextPrecision",
            "suppliedSpanFraction": "suppliedSpanFraction", "edgePrecision": "edgePrecision", "edgeRecall": "edgeRecall"}
 GATES = ("NOT_APPLICABLE_FOR_INTENT", "SKIPPED_BY_INTENT", "COHERENT", "DISABLED")
+EXECUTION_PATHS = ("NONE", "SNAPSHOT", "TRAVERSAL_CACHE", "SQL_FALLBACK")
+DECOMPOSED_LOSS_FIELDS = (
+    "graphHydrationLoss",
+    "graphAdmissionLoss",
+    "graphRerankingLoss",
+    "graphDeliveryLoss",
+)
+COUNTER_SPECS = {
+    "graphTraversalCounters": (
+        "intendedSeeds",
+        "resolvedSeeds",
+        "ambiguousSeeds",
+        "missingSeeds",
+        "prunedByThreshold",
+        "prunedByFanOut",
+        "prunedByVisitCap",
+        "prunedByCandidateCap",
+    ),
+    "hydrationMissCounters": (
+        "missingUuid",
+        "missingDocument",
+        "generationMismatch",
+        "testProdFiltered",
+    ),
+    "structuralAdmissionCounters": (
+        "rejectedUnverifiedMode",
+        "rejectedMethodRef",
+        "rejectedUncorroboratedTier2",
+        "rejectedAnchorMismatch",
+        "rejectedUncertainPlan",
+        "rejectedAdmissionCap",
+    ),
+}
 
 
 def require(ok, message):
@@ -158,6 +191,7 @@ def evidence(row):
 
 
 def validate_projections(row):
+    """Cross-check projected quality aliases, decomposed loss sets, depth-cap flag, and counters."""
     quality = row.get("qualityMetrics") or {}
     for k, cut in quality.get("cutoffMetrics", {}).items():
         for field in FIELDS:
@@ -176,6 +210,35 @@ def validate_projections(row):
                               ("graphToRankingLoss", obs["postHydrationAnswerIds"])):
         if field in obs:
             equal(set(obs[field]), set(answer_ids)-set(obs["ranked"]["answerIds"]), field)
+    pre_h = set(obs["preHydrationAnswerIds"])
+    post_h = set(obs["postHydrationAnswerIds"])
+    cand = set(obs["candidates"]["answerIds"])
+    ranked = set(obs["ranked"]["answerIds"])
+    delivered = set(obs["delivered"]["answerIds"])
+    for field, expected_loss in (
+        ("graphHydrationLoss", pre_h - post_h),
+        ("graphAdmissionLoss", post_h - cand),
+        ("graphRerankingLoss", (post_h & cand) - ranked),
+        ("graphDeliveryLoss", (post_h & ranked) - delivered),
+    ):
+        if field in obs:
+            equal(set(obs[field]), expected_loss, field)
+    if "allEvidenceDepthCapped" in obs:
+        capped = obs["allEvidenceDepthCapped"]
+        require(type(capped) is bool, f"Invalid allEvidenceDepthCapped: {capped!r}")
+        expected_capped = len(obs["candidateVsRankedVsDelivered"]) > obs["returnedDepth"]
+        equal(capped, expected_capped, "allEvidenceDepthCapped")
+    if "executionPath" in obs and obs["executionPath"] is not None:
+        require(obs["executionPath"] in EXECUTION_PATHS, f"Invalid executionPath: {obs['executionPath']!r}")
+    for group_name, keys in COUNTER_SPECS.items():
+        group = obs.get(group_name)
+        if group is None:
+            continue
+        require(isinstance(group, dict), f"Invalid {group_name}: expected object")
+        for key in keys:
+            if key in group:
+                val = group[key]
+                require(type(val) is int and val >= 0, f"Invalid {group_name}.{key}: {val!r}")
 
 
 def query_metrics(row):
@@ -208,9 +271,12 @@ def query_metrics(row):
         prediction = o.get("predictedPlan") or {}
         for field in ("targets","clauses"):
             values["plan."+field] = float(o["expectedPlan"][field] == prediction.get(field))
-    for key in ("preHydrationAnswerIds", "postHydrationAnswerIds", "candidateToRankingLoss", "graphToRankingLoss"):
+    for key in ("preHydrationAnswerIds", "postHydrationAnswerIds", "candidateToRankingLoss", "graphToRankingLoss",
+                *DECOMPOSED_LOSS_FIELDS):
         if key in o:
             values[key + ".count"] = len(o[key])
+    if "allEvidenceDepthCapped" in o and o["allEvidenceDepthCapped"] is not None:
+        values["allEvidenceDepthCapped"] = float(bool(o["allEvidenceDepthCapped"]))
     values["intentCorrect"] = float(row.get("intentMatch",False))
     for src,dest in (("candidates","ranked"),("ranked","delivered"),("candidates","delivered")):
         ids = set(o[src]["evidenceIds"])
@@ -232,7 +298,12 @@ def observation_means(rows):
     return {key: math.fsum(values) / len(values) for key, values in samples.items()}
 
 
-def verify_arm(arm, policy, inv, cap):
+def verify_arm(arm, policy, inv, cap, opts=None):
+    """Validate one arm's metrics, provenance, failure counts, and optional threshold/rank-only fields.
+
+    Preserves backward compatibility with older manifests that omit ``graphMinScoreThreshold``
+    or ``legacyRankOnly`` in ``pinnedMetadata``, ``policies``, or ``options``.
+    """
     name = arm["arm"]
     pinned = arm["pinnedMetadata"]
     equal(pinned["armId"], name, "armId")
@@ -242,6 +313,36 @@ def verify_arm(arm, policy, inv, cap):
         equal(policy[key], inv[key], key)
     equal(policy["arm"], name, "policy arm")
     equal(policy["candidateCap"], cap, "candidateCap")
+    pinned_threshold = pinned.get("graphMinScoreThreshold")
+    policy_threshold = policy.get("graphMinScoreThreshold")
+    if pinned_threshold is not None:
+        number(pinned_threshold)
+    if policy_threshold is not None:
+        number(policy_threshold)
+    if pinned_threshold is not None and policy_threshold is not None:
+        equal(pinned_threshold, policy_threshold, f"{name}.graphMinScoreThreshold")
+    pinned_rank_only = pinned.get("legacyRankOnly")
+    policy_rank_only = policy.get("legacyRankOnly")
+    if pinned_rank_only is not None:
+        require(type(pinned_rank_only) is bool, f"Invalid {name}.pinnedMetadata.legacyRankOnly: {pinned_rank_only!r}")
+    if policy_rank_only is not None:
+        require(type(policy_rank_only) is bool, f"Invalid {name}.policies.legacyRankOnly: {policy_rank_only!r}")
+    if pinned_rank_only is not None and policy_rank_only is not None:
+        equal(pinned_rank_only, policy_rank_only, f"{name}.legacyRankOnly")
+    if opts is not None:
+        scoring_mode = opts.get("scoringMode") if opts.get("scoringMode") is not None else policy.get("heuristicRankingMode")
+        if scoring_mode == "STRUCTURED":
+            if pinned_rank_only is not None:
+                equal(pinned_rank_only, False, f"{name}.pinnedMetadata.legacyRankOnly")
+            if policy_rank_only is not None:
+                equal(policy_rank_only, False, f"{name}.policies.legacyRankOnly")
+        if opts.get("legacyRankOnly") is not None:
+            require(type(opts["legacyRankOnly"]) is bool, f"Invalid options.legacyRankOnly: {opts['legacyRankOnly']!r}")
+            expected_rank_only = bool(opts["legacyRankOnly"]) and scoring_mode == "LEGACY"
+            if pinned_rank_only is not None:
+                equal(pinned_rank_only, expected_rank_only, f"{name}.pinnedMetadata.legacyRankOnly")
+            if policy_rank_only is not None:
+                equal(policy_rank_only, expected_rank_only, f"{name}.policies.legacyRankOnly")
     rows = arm["queryResults"]
     require(rows, "No query rows")
     for row in rows:
@@ -309,7 +410,15 @@ def publication(m):
     return pin
 
 
+def _is_tier3_arm(arm_name, policy):
+    tier = policy.get("graphMaxTier")
+    if tier is not None:
+        return number(tier) >= 3
+    return arm_name == "A10"
+
+
 def read_run(path):
+    """Load and validate an ablation export directory and every comparison report it references."""
     path = Path(path)
     root = path if path.is_dir() else path.parent
     m = read_json((root / "experiment-manifest.json").read_bytes())
@@ -344,12 +453,30 @@ def read_run(path):
         require(not inv["evaluateGeneration"], "Expected retrieval-only export")
         require(type(opts["cycles"]) is int and opts["cycles"] > 0, "Invalid cycles")
         arms = {}
+        non_tier3_thresholds = {}
+        tier3_thresholds = {}
         for result in report["armResults"]:
             name = result["arm"]
             require(name not in arms, "Duplicate arm")
-            arms[name] = verify_arm(result, entry["policies"][name], inv, cap)
+            policy = entry["policies"][name]
+            arms[name] = verify_arm(result, policy, inv, cap, opts)
+            eff_threshold = result["pinnedMetadata"].get("graphMinScoreThreshold")
+            if eff_threshold is None:
+                eff_threshold = policy.get("graphMinScoreThreshold")
+            if eff_threshold is not None:
+                if _is_tier3_arm(name, policy):
+                    tier3_thresholds[name] = eff_threshold
+                else:
+                    non_tier3_thresholds[name] = eff_threshold
         equal(set(arms), set(entry["policies"]), "policy arms")
         require(arms, "Empty report")
+        if non_tier3_thresholds:
+            baseline_threshold = next(iter(non_tier3_thresholds.values()))
+            for name, threshold in non_tier3_thresholds.items():
+                equal(threshold, baseline_threshold, f"non-Tier-3 graphMinScoreThreshold parity ({name})")
+            for name, threshold in tier3_thresholds.items():
+                require(threshold <= baseline_threshold + 1e-9,
+                        f"Tier-3 arm {name} graphMinScoreThreshold ({threshold}) exceeds non-Tier-3 threshold ({baseline_threshold})")
         for name in arms:
             mode = opts.get("scoringMode")
             if mode is not None:

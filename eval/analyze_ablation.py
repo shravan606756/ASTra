@@ -181,12 +181,29 @@ def exclusive(left,right):
     return dict(totals=dict(counts), pairs=details, missing=len(left)-len(details))
 
 
+def _depth_capped_summary(rows):
+    """Return ``{'capped': int, 'total': int}`` when rows include ``allEvidenceDepthCapped``, else None."""
+    capped = 0
+    total = 0
+    for row in rows:
+        obs = row.get("observation")
+        if row.get("status") != "SUCCESS" or not obs or "allEvidenceDepthCapped" not in obs:
+            continue
+        if obs["allEvidenceDepthCapped"] is None:
+            continue
+        total += 1
+        if obs["allEvidenceDepthCapped"]:
+            capped += 1
+    return dict(capped=capped, total=total) if total else None
+
+
 def paired(runs, arms, comparison=0, comparison_b=None):
     """Pair per-query metrics and costs across arms for one or more compatible repository runs."""
     a,b = [name.strip() for name in arms.split(",")]
     require(comparison>=0 and (comparison_b is None or comparison_b>=0),"Negative comparison index")
     split = len(runs)==2 and runs[0][0]["before"]["repositoryId"] == runs[1][0]["before"]["repositoryId"]
     output = dict(pairs=defaultdict(dict), costs={}, exclusive={}, provenance={}, missing={})
+    depth_capped = {}
     pooled_anchor = None
     pooled_options = None
     for left,right in ([runs] if split else [(run,run) for run in runs]):
@@ -217,6 +234,10 @@ def paired(runs, arms, comparison=0, comparison_b=None):
         require([(q["queryId"],q["query"]) for q in x]==[(q["queryId"],q["query"]) for q in y], "Mispaired queries")
         output["costs"][repo] = {"A":performance(x),"B":performance(y)}
         output["exclusive"][repo] = exclusive(x,y)
+        cap_a = _depth_capped_summary(x)
+        cap_b = _depth_capped_summary(y)
+        if cap_a is not None or cap_b is not None:
+            depth_capped[repo] = {"A": cap_a, "B": cap_b}
         observations = defaultdict(list)
         for l,r in zip(x,y,strict=True):
             key = repo+"/"+l["queryId"]
@@ -228,6 +249,8 @@ def paired(runs, arms, comparison=0, comparison_b=None):
                     output["pairs"][metric][key] = tuple(map(st.fmean,zip(*vals)))
                 else:
                     output["missing"].setdefault(metric,[]).append(key)
+    if depth_capped:
+        output["depthCapped"] = depth_capped
     return output
 
 
@@ -342,6 +365,12 @@ def markdown(result, displayed=None):
     for repo,obs in result["exclusive"].items():
         for s in STAGES:
             lines.append(f"|{repo}|{s}|{obs['totals'].get(s+'.BOnly',0)}|{obs['totals'].get(s+'.AOnly',0)}|")
+    if result.get("depthCapped"):
+        lines += ["","## Depth-capped queries","","|Repository|A capped|B capped|","|---|---|---|"]
+        for repo,caps in result["depthCapped"].items():
+            def fmt_cap(entry):
+                return "—" if entry is None else f"{entry['capped']}/{entry['total']}"
+            lines.append(f"|{repo}|{fmt_cap(caps.get('A'))}|{fmt_cap(caps.get('B'))}|")
     lines += ["","## Incremental cost per unit quality","","|Metric|Scope|Cost|Change|Per unit|","|---|---|---|---:|---:|"]
     for metric in displayed_keys:
         table = result["metrics"][metric]
@@ -397,13 +426,32 @@ def terminal(result, displayed):
                 return f"{costs[metric]['peak']/2**20:.3g}" if metric in costs else "-"
             print(f"{repo} {label}: {times} ms | heap {mib('sampledPeakHeapBytes')} MiB "
                   f"| graph cache {mib('estimatedGraphCacheBytes')} MiB")
+    if result.get("depthCapped"):
+        print("\nDepth-capped queries (distinct relevant judgments > returnedDepth)")
+        for repo, caps in result["depthCapped"].items():
+            parts = []
+            for arm_key, label in (("A", baseline), ("B", candidate)):
+                entry = caps.get(arm_key)
+                if entry is not None:
+                    parts.append(f"{label} {entry['capped']}/{entry['total']}")
+            if parts:
+                print(f"{repo}: " + " | ".join(parts))
+
+
+LOSS_COUNT_METRICS = (
+    "fusionRerankLossCount",
+    "candidateToRankingLoss.count",
+    "graphToRankingLoss.count",
+    "graphHydrationLoss.count",
+    "graphAdmissionLoss.count",
+    "graphRerankingLoss.count",
+    "graphDeliveryLoss.count",
+)
 
 
 def is_lower_is_better_metric(name):
     """Return True when lower numeric values represent better performance or lower cost."""
-    return (name.startswith("ms.") or name in COSTS
-            or name in ("fusionRerankLossCount", "queryLatencyMs",
-                        "candidateToRankingLoss.count", "graphToRankingLoss.count"))
+    return name.startswith("ms.") or name in COSTS or name == "queryLatencyMs" or name in LOSS_COUNT_METRICS
 
 
 def terminal_json_payload(result, displayed):
@@ -460,7 +508,7 @@ def terminal_json_payload(result, displayed):
     mode_a = (first_prov.get("optionsA") or {}).get("scoringMode")
     mode_b = (first_prov.get("optionsB") or {}).get("scoringMode")
     scoring_label = mode_a if mode_a == mode_b else f"{mode_a}->{mode_b}"
-    return dict(
+    payload = dict(
         armA=f"{baseline} ({mode_a})" if (baseline == candidate and mode_a and mode_a != mode_b) else baseline,
         armB=f"{candidate} ({mode_b})" if (baseline == candidate and mode_b and mode_a != mode_b) else candidate,
         seed=result["seed"],
@@ -471,6 +519,9 @@ def terminal_json_payload(result, displayed):
         metrics=metrics_rows,
         resources=resources,
     )
+    if result.get("depthCapped"):
+        payload["depthCapped"] = result["depthCapped"]
+    return payload
 
 
 def main(argv=None):
@@ -521,7 +572,8 @@ def main(argv=None):
             families = {"displayed": tested}
         if localization is None:
             localization = [k for k in tested if not k.startswith("ms.") and k not in COSTS
-                            and k not in ("fusionRerankLossCount", "queryLatencyMs")]
+                            and k != "queryLatencyMs" and k not in LOSS_COUNT_METRICS
+                            and k != "allEvidenceDepthCapped"]
         result = analyze(data, args.seed, families, args.nim, args.tol, tested, localization)
         result["settings"] = vars(args)
         for metric_name in selected[:4]:

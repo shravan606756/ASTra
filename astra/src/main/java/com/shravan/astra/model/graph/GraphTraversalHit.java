@@ -8,7 +8,7 @@ import java.util.Set;
  * Ranked candidate node reached during bounded multi-hop graph traversal, carrying
  * its best traversal score, hop distance, formatted path triplets, bounded immutable
  * {@link GraphPath} provenance records, separate path confidence, effective path tier,
- * and source graph generation identity.
+ * and source graph generation identity. Dispatch counts belong exclusively to path steps.
  */
 public record GraphTraversalHit(
         String nodeId,
@@ -23,7 +23,7 @@ public record GraphTraversalHit(
 ) {
     /**
      * Backward-compatible 5-argument constructor. Missing path records leave {@code edgeTier}
-     * unknown ({@code null}) without injecting fake defaults.
+     * and step provenance unknown ({@code null}) without injecting fake defaults.
      */
     public GraphTraversalHit(String nodeId, double score, int hops, GraphNodeRecord node, List<String> triplets) {
         this(nodeId, score, hops, node, triplets, List.of(), clamp01(score), null, null);
@@ -84,7 +84,8 @@ public record GraphTraversalHit(
                         : p)
                 .toList();
         String effGen = this.generationId != null ? this.generationId : cleanGen;
-        return new GraphTraversalHit(nodeId, score, hops, node, triplets, updatedPaths, pathConfidence, edgeTier, effGen);
+        return new GraphTraversalHit(nodeId, score, hops, node, triplets, updatedPaths, pathConfidence,
+                edgeTier, effGen);
     }
 
     private static double clamp01(double value) {

@@ -27,8 +27,10 @@ record StructuralEvidenceAssessment(double relation, double confidence, double s
     private static final Set<String> VERIFIED_RESOLUTION_MODES = Set.of(
             "SYMBOL", "DIRECT", "STATIC", "SUPER_CALL", "CHAIN", "VAR", "INTERFACE_DISPATCH",
             "INHERITED", "OVERLOAD", "HIERARCHY", "OVERRIDE", "FAN_OUT", "OVERRIDE_FAN_OUT",
-            "CONSTRUCTOR", "METHOD_REF");
+            "CONSTRUCTOR", "THIS_CONSTRUCTOR", "SUPER_CONSTRUCTOR", "METHOD_REF");
     private static final Set<String> CORROBORATION_MODES = Set.of("FAN_OUT", "OVERRIDE_FAN_OUT", "INHERITED");
+    static final double METHOD_REF_COMPATIBILITY = 0.80;
+    static final int CONSTRAINED_DISPATCH_MAX_FANOUT = 2;
 
     private record Witness(GraphPath path, String seed, String binding, double compatibility) {}
 
@@ -111,7 +113,8 @@ record StructuralEvidenceAssessment(double relation, double confidence, double s
                             && !other.path().seedNodeId().equals(path.seedNodeId()));
                     boolean callCorroboration = calls.stream().anyMatch(call ->
                             Objects.equals(witness.binding(), boundTarget(call.targetDisplay(), clause.anchors())));
-                    if (!independent && !callCorroboration && !textCorroborates(doc, witness.binding())) {
+                    boolean constrainedDispatch = isConstrainedTier2Dispatch(path);
+                    if (!independent && !callCorroboration && !constrainedDispatch && !textCorroborates(doc, witness.binding())) {
                         if (reasons != null) reasons.add(RejectionReason.UNCORROBORATED_TIER2);
                         continue;
                     }
@@ -179,12 +182,36 @@ record StructuralEvidenceAssessment(double relation, double confidence, double s
         if (relation == StructuralQueryPlan.Relation.WORKFLOW) return 0.75;
         if (relation == StructuralQueryPlan.Relation.CALLERS || relation == StructuralQueryPlan.Relation.CALLEES) {
             long calls = path.steps().stream().filter(step -> switch (step.edgeKind()) {
-                case CALLS, STATIC_CALL, CONSTRUCTOR_CALL, INTERFACE_DISPATCH -> true;
+                case CALLS, STATIC_CALL, CONSTRUCTOR_CALL, INTERFACE_DISPATCH, METHOD_REF -> true;
                 default -> false;
             }).count();
             if (calls > 1) return 0.55; // transitive caller/callee is contextual evidence
         }
         return 0.85;
+    }
+
+    /**
+     * Returns {@code true} when a Tier-2 dispatch path is established by every Tier-2 step as uniquely or
+     * tightly constrained ({@code dispatchFanOutCount} in {@code [1, CONSTRAINED_DISPATCH_MAX_FANOUT]}).
+     * Broad or unknown fan-out continues to require independent, call-site, or lexical corroboration.
+     */
+    private static boolean isConstrainedTier2Dispatch(GraphPath path) {
+        if (path == null || path.pathTier() == null || path.pathTier() != 2) {
+            return false;
+        }
+        boolean hasCorroborationStep = false;
+        for (GraphPathStep step : path.steps()) {
+            if (step.edgeTier() != null && step.edgeTier() == 2) {
+                String mode = step.resolutionMode().toUpperCase(Locale.ROOT);
+                Integer count = step.dispatchFanOutCount();
+                if (!CORROBORATION_MODES.contains(mode) || count == null || count < 1
+                        || count > CONSTRAINED_DISPATCH_MAX_FANOUT) {
+                    return false;
+                }
+                hasCorroborationStep = true;
+            }
+        }
+        return hasCorroborationStep;
     }
 
     static StructuralEvidenceAssessment workflowDeclaration(Document doc, StructuralQueryPlan plan) {
@@ -218,17 +245,30 @@ record StructuralEvidenceAssessment(double relation, double confidence, double s
         if (path.steps().isEmpty()) return 0;
         double minimum = 1;
         for (GraphPathStep step : path.steps()) {
-            if (step.edgeKind() == com.shravan.astra.model.graph.GraphEdgeKind.METHOD_REF) {
-                if (reasons != null) reasons.add(RejectionReason.METHOD_REF);
-                return 0;
-            }
             if (step.edgeKind() == null || (!incoming(step) && !"OUTGOING".equalsIgnoreCase(step.direction()))) return 0;
+            if (step.edgeKind() == com.shravan.astra.model.graph.GraphEdgeKind.METHOD_REF) {
+                boolean callOrWorkflowPolicy = policy == EdgeTraversalProfile.TraversalRelationPolicy.CALLERS_INCOMING
+                        || policy == EdgeTraversalProfile.TraversalRelationPolicy.CALLEES_OUTGOING
+                        || policy == EdgeTraversalProfile.TraversalRelationPolicy.WORKFLOW_MIXED
+                        || policy == EdgeTraversalProfile.TraversalRelationPolicy.PROFILE_DEFAULT;
+                if (!callOrWorkflowPolicy) {
+                    if (reasons != null) reasons.add(RejectionReason.METHOD_REF);
+                    return 0;
+                }
+                double refDirMult = EdgeTraversalProfile.BALANCED.directionalMultiplier(step.edgeKind(), incoming(step), policy);
+                if (refDirMult <= 0) {
+                    if (reasons != null) reasons.add(RejectionReason.METHOD_REF);
+                    return 0;
+                }
+                minimum = Math.min(minimum, Math.min(refDirMult, METHOD_REF_COMPATIBILITY));
+                continue;
+            }
             minimum = Math.min(minimum, EdgeTraversalProfile.BALANCED.directionalMultiplier(step.edgeKind(), incoming(step), policy));
         }
         if (policy == EdgeTraversalProfile.TraversalRelationPolicy.CALLERS_INCOMING
                 || policy == EdgeTraversalProfile.TraversalRelationPolicy.CALLEES_OUTGOING) {
             boolean containsCall = path.steps().stream().anyMatch(step -> switch (step.edgeKind()) {
-                case CALLS, STATIC_CALL, CONSTRUCTOR_CALL, INTERFACE_DISPATCH -> true;
+                case CALLS, STATIC_CALL, CONSTRUCTOR_CALL, INTERFACE_DISPATCH, METHOD_REF -> true;
                 default -> false;
             });
             if (!containsCall) return 0;
@@ -243,9 +283,10 @@ record StructuralEvidenceAssessment(double relation, double confidence, double s
 
     private static boolean validPath(GraphPath path, Document doc, EnumSet<RejectionReason> reasons) {
         Map<String, Object> meta = doc.getMetadata();
-        Object generation = meta.getOrDefault(RetrievalConstants.METADATA_GRAPH_GENERATION_ID,
-                meta.get(RetrievalConstants.METADATA_GENERATION_ID));
-        if (generation != null && !Objects.equals(generation.toString(), path.generationId())) return false;
+        Object documentGeneration = meta.get(RetrievalConstants.METADATA_GENERATION_ID);
+        Object graphGeneration = meta.get(RetrievalConstants.METADATA_GRAPH_GENERATION_ID);
+        if (documentGeneration != null && !documentGeneration.toString().equals(path.generationId())) return false;
+        if (graphGeneration != null && !graphGeneration.toString().equals(path.generationId())) return false;
         if (path.repositoryId() != null && meta.get("repositoryId") != null
                 && !path.repositoryId().equals(meta.get("repositoryId").toString())) return false;
         Object status = meta.get(RetrievalConstants.METADATA_GRAPH_STATUS);

@@ -3618,7 +3618,8 @@ public class RetrievalStrategySelector {
                     GraphTraversalHit best = left.score() >= right.score() ? left : right;
                     List<GraphPath> paths = GraphEvidenceMerger.mergePaths(left.paths(), right.paths());
                     return new GraphTraversalHit(best.nodeId(), best.score(), best.hops(), best.node(), best.triplets(),
-                            paths, Math.max(left.pathConfidence(), right.pathConfidence()), best.edgeTier(), best.generationId());
+                            paths, Math.max(left.pathConfidence(), right.pathConfidence()), best.edgeTier(),
+                            best.generationId());
                 });
             }
         }

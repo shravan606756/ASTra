@@ -4,7 +4,8 @@ package com.shravan.astra.model.graph;
  * Single edge transition within a bounded graph traversal path.
  *
  * <p>Stores the edge identity, kind, traversal direction, resolution mode, stored confidence tier
- * ({@code null} when unknown/missing), bounded stored edge weight reliability, endpoints, and
+ * ({@code null} when unknown/missing), bounded stored edge weight reliability, endpoints,
+ * per-site distinct outgoing target count (null for incomplete adjacency or unknown sites), and
  * human-readable source/target labels used to derive triplet lines directly.
  */
 public record GraphPathStep(
@@ -19,8 +20,17 @@ public record GraphPathStep(
         String sourceLabel,
         String targetLabel,
         String sourceBinding,
-        String targetBinding
+        String targetBinding,
+        Integer dispatchFanOutCount
 ) {
+    /** Builds a step without a verified dispatch count. */
+    public GraphPathStep(String edgeId, GraphEdgeKind edgeKind, String direction, String resolutionMode,
+                         Integer edgeTier, double edgeWeight, String sourceNodeId, String targetNodeId,
+                         String sourceLabel, String targetLabel, String sourceBinding, String targetBinding) {
+        this(edgeId, edgeKind, direction, resolutionMode, edgeTier, edgeWeight, sourceNodeId, targetNodeId,
+                sourceLabel, targetLabel, sourceBinding, targetBinding, null);
+    }
+
     public GraphPathStep(String edgeId, GraphEdgeKind edgeKind, String direction, String resolutionMode,
                          Integer edgeTier, double edgeWeight, String sourceNodeId, String targetNodeId,
                          String sourceLabel, String targetLabel) {
@@ -29,6 +39,9 @@ public record GraphPathStep(
     }
 
     public GraphPathStep {
+        if (!Integer.valueOf(2).equals(edgeTier) || dispatchFanOutCount != null && dispatchFanOutCount <= 0) {
+            dispatchFanOutCount = null;
+        }
         edgeId = edgeId != null ? edgeId : "";
         direction = direction != null ? direction : "";
         resolutionMode = resolutionMode != null ? resolutionMode : "";

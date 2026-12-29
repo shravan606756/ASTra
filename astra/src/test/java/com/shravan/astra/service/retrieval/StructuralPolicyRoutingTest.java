@@ -3,8 +3,12 @@ package com.shravan.astra.service.retrieval;
 import com.shravan.astra.config.IntentRetrievalConfig;
 import com.shravan.astra.config.RetrievalConfig;
 import com.shravan.astra.graph.CodeGraphService;
+import com.shravan.astra.model.calls.CallSiteEvidence;
 import com.shravan.astra.model.graph.EdgeTraversalProfile;
 import com.shravan.astra.model.graph.GraphCoherenceResult;
+import com.shravan.astra.model.graph.GraphEdgeKind;
+import com.shravan.astra.model.graph.GraphPath;
+import com.shravan.astra.model.graph.GraphPathStep;
 import com.shravan.astra.model.graph.GraphTraversalHit;
 import com.shravan.astra.model.graph.GraphTraversalOptions;
 import com.shravan.astra.model.retrieval.QueryIntent;
@@ -241,5 +245,84 @@ class StructuralPolicyRoutingTest {
             assertEquals(12, service.retrieve(query, 0, "repo", ChatMode.EXPLAIN_METHOD, RetrievalStrategy.DENSE).size());
         }
         assertEquals(List.of(12, config.getRawTopK(QueryIntent.METHOD), 12), depths);
+    }
+
+    @Test
+    void structuredAdmissionProtectsDirectCallSitesAlongsideGraphDiscoveriesAndTracksCap() {
+        var config = new IntentRetrievalConfig();
+        var rc = new RetrievalConfig();
+        rc.setHeuristicRankingMode(RetrievalConfig.HeuristicRankingMode.STRUCTURED);
+        rc.setStructuredProtectedBaselineShare(0.5);
+        rc.setStructuredReservedGraphShare(0.5);
+        rc.setStructuredMaxGraphOnlySlots(4);
+        rc.setCallSitesEnabled(true);
+
+        var selector = new RetrievalStrategySelector(
+                mock(org.springframework.ai.vectorstore.VectorStore.class),
+                mock(org.springframework.jdbc.core.JdbcTemplate.class),
+                new SymbolExtractor(), config, null, new com.fasterxml.jackson.databind.ObjectMapper(),
+                null, null, null, rc, null, null, null, null);
+
+        StructuralQueryPlan plan = StructuralQueryPlanner.plan("Who calls OrderService.submit?", QueryIntent.RELATIONSHIP);
+        // poolCap = 8, protectedBaseline = 4, discoveryCap = 4 -> 2 call-sites protected + 2 graph discoveries
+        RetrievalConfig.EffectiveRetrievalPolicy policy =
+                RetrievalConfig.resolveEffectivePolicy(rc, plan, null, 8, 8);
+
+        List<Document> baseline = new ArrayList<>();
+        for (int i = 0; i < 8; i++) {
+            baseline.add(new Document("base-" + i, "void m" + i + "() {}", java.util.Map.of(
+                    "chunkId", "base-" + i, "repositoryId", "repo", "generationId", "gen",
+                    "type", "METHOD", "className", "Owner" + i, "elementName", "m" + i,
+                    RetrievalConstants.METADATA_RRF_SCORE, 0.05 - i * 0.002,
+                    RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_VECTOR))));
+        }
+
+        List<Document> graphDocs = new ArrayList<>();
+        for (int i = 0; i < 4; i++) {
+            String gid = "graph-" + i;
+            GraphPath p = new GraphPath("seed", "EXPLICIT", 1.0, "gen",
+                    List.of(new GraphPathStep("e-" + i, GraphEdgeKind.CALLS, "INCOMING", "DIRECT", 1, 0.9,
+                            gid, "seed", "Caller" + i + ".go", "OrderService.submit",
+                            "com.acme.Caller" + i + ".go()", "com.acme.OrderService.submit()")),
+                    1, 0.9 - i * 0.05, 0.9 - i * 0.05, 1, "repo");
+            graphDocs.add(new Document(gid, "void go() {}", java.util.Map.of(
+                    "chunkId", gid, "repositoryId", "repo", "generationId", "gen",
+                    "type", "METHOD", "className", "Caller" + i, "elementName", "go",
+                    RetrievalConstants.METADATA_GRAPH_STATUS, "coherent",
+                    RetrievalConstants.METADATA_GRAPH_GENERATION_ID, "gen",
+                    RetrievalConstants.METADATA_GRAPH_PATHS, List.of(p),
+                    RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_GRAPH))));
+        }
+
+        List<Document> callSites = new ArrayList<>();
+        for (int i = 0; i < 3; i++) {
+            String cid = "call-" + i;
+            java.util.Map<String, Object> cMeta = new java.util.LinkedHashMap<>(java.util.Map.of(
+                    "chunkId", cid, "repositoryId", "repo", "generationId", "gen",
+                    "type", "METHOD", "className", "CallOwner" + i, "elementName", "invoke",
+                    RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_CALL_SITE)));
+            GraphEvidenceMerger.applyCallSiteEvidence(cMeta, List.of(new CallSiteEvidence(
+                    CallSiteEvidence.CallSiteCategory.CONFIRMED_CALL,
+                    CallSiteEvidence.AnswerClassification.DIRECT_ANSWER,
+                    "OrderService.submit", "OrderService", "submit", cid,
+                    "CallOwner" + i, "invoke", "CallOwner" + i + ".java", 10 + i, true, true, "DIRECT")));
+            callSites.add(new Document(cid, "void invoke() {}", cMeta));
+        }
+
+        var options = new AblationRunOptions(1, 1, 0, false, true, RetrievalConfig.HeuristicRankingMode.STRUCTURED);
+        try (var scope = new EvaluationScope(options, 8, 10000, 0)) {
+            scope.select(AblationArm.A9, 0.25);
+            scope.trace = new EvaluationScope.Trace();
+            List<Document> admitted = selector.admitStructuredEvidenceOnce(
+                    baseline, graphDocs, callSites, List.of(), plan, policy, "repo");
+            assertEquals(8, admitted.size(), "Admission must respect unchanged poolCap=8");
+            List<String> ids = admitted.stream().map(Document::getId).toList();
+            assertTrue(ids.contains("call-0") && ids.contains("call-1"),
+                    "Verified direct call-site answers must not be displaced by weaker graph hits: " + ids);
+            assertTrue(ids.contains("graph-0") && ids.contains("graph-1"),
+                    "Complementary graph discoveries must retain reserved slots: " + ids);
+            // 4 graph candidates (2 admitted, 2 dropped) + 3 direct call-sites (2 admitted, 1 dropped) = 3 dropped
+            assertEquals(3, scope.trace.graphCounters.snapshotAdmission().rejectedAdmissionCap());
+        }
     }
 }

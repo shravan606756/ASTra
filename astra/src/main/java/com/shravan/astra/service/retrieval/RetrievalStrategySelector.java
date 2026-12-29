@@ -4241,7 +4241,7 @@ public class RetrievalStrategySelector {
      * baseline parents) with usable graph discoveries and categorized call-site discoveries under
      * strict candidate-pool budgets.
      */
-    private List<Document> admitStructuredEvidenceOnce(List<Document> referenceDocs,
+    List<Document> admitStructuredEvidenceOnce(List<Document> referenceDocs,
                                                      List<Document> graphDocs,
                                                      List<Document> callSiteDocs,
                                                      List<Document> qualifiedDocs,
@@ -4494,13 +4494,17 @@ public class RetrievalStrategySelector {
                 : Math.min(maxGraphOnlySlots, Math.max(1, (int) Math.round(poolCap * reservedShare)));
         int maxDisplaceableByDiscovery = Math.max(0, poolCap - protectedBaselineCount);
 
-        int reservedGraphCap = Math.min(Math.min(shareDiscoveryBudget, hardMaxGraphOnly), maxDisplaceableByDiscovery);
-        int reservedGraphCount = Math.min(reservedGraphCap, eligibleGraphOnly.size());
-
-        int remainingReservedDiscoveryBudget = Math.max(0, Math.min(shareDiscoveryBudget, maxDisplaceableByDiscovery) - reservedGraphCount);
-        int reservedCallSiteCount = (policy.callSitesPermitted() && !zeroDiscoveryCap)
-                ? Math.min(remainingReservedDiscoveryBudget, directCallSiteOnly.size())
+        int discoveryCap = Math.min(Math.min(shareDiscoveryBudget, hardMaxGraphOnly), maxDisplaceableByDiscovery);
+        int callSiteFirstReserve = (policy.callSitesPermitted() && !zeroDiscoveryCap)
+                ? Math.min(directCallSiteOnly.size(),
+                        eligibleGraphOnly.isEmpty() ? discoveryCap : Math.max(1, (discoveryCap + 1) / 2))
                 : 0;
+        int reservedGraphCount = Math.min(eligibleGraphOnly.size(), Math.max(0, discoveryCap - callSiteFirstReserve));
+        int remainingReserved = Math.max(0, discoveryCap - reservedGraphCount - callSiteFirstReserve);
+        int extraCallSiteReserve = (policy.callSitesPermitted() && !zeroDiscoveryCap)
+                ? Math.min(remainingReserved, Math.max(0, directCallSiteOnly.size() - callSiteFirstReserve))
+                : 0;
+        int reservedCallSiteCount = callSiteFirstReserve + extraCallSiteReserve;
         int totalReservedDiscoveries = reservedGraphCount + reservedCallSiteCount;
 
         // Baseline core takes up to remaining capacity after only the ACTUALLY USED reserved discoveries
@@ -4508,13 +4512,8 @@ public class RetrievalStrategySelector {
                 Math.max(protectedBaselineCount, poolCap - totalReservedDiscoveries));
         int remainingFreeSlots = Math.max(0, poolCap - baselineCoreTake - totalReservedDiscoveries);
 
-        // Optional backfill strictly bounded by hardMaxGraphOnly (zero when disabled!)
-        int extraGraphBackfill = Math.min(
-                Math.max(0, eligibleGraphOnly.size() - reservedGraphCount),
-                Math.min(Math.max(0, hardMaxGraphOnly - reservedGraphCount), remainingFreeSlots));
-        int totalGraphAdmitted = reservedGraphCount + extraGraphBackfill;
-        remainingFreeSlots -= extraGraphBackfill;
-
+        // Optional backfill strictly bounded by hardMaxCallSite / hardMaxGraphOnly (zero when disabled!)
+        // Protect verified direct call-site answers ahead of extra graph backfill when free slots remain.
         int hardMaxCallSite = Math.max(maxGraphOnlySlots, shareDiscoveryBudget);
         int extraCallSiteBackfill = policy.callSitesPermitted()
                 ? Math.min(Math.max(0, directCallSiteOnly.size() - reservedCallSiteCount),
@@ -4522,6 +4521,12 @@ public class RetrievalStrategySelector {
                 : 0;
         int totalDirectCallSiteAdmitted = reservedCallSiteCount + extraCallSiteBackfill;
         remainingFreeSlots -= extraCallSiteBackfill;
+
+        int extraGraphBackfill = Math.min(
+                Math.max(0, eligibleGraphOnly.size() - reservedGraphCount),
+                Math.min(Math.max(0, hardMaxGraphOnly - reservedGraphCount), remainingFreeSlots));
+        int totalGraphAdmitted = reservedGraphCount + extraGraphBackfill;
+        remainingFreeSlots -= extraGraphBackfill;
 
         boolean parentEnrichmentActive = config == null
                 || (config.isParentEnrichmentEnabled() && !"DISABLED".equalsIgnoreCase(config.getParentSlotStrategy()));

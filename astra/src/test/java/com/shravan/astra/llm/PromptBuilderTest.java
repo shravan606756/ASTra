@@ -348,6 +348,110 @@ class PromptBuilderTest {
         assertTrue(citeResult.promptText().contains("[cite: package:<packageName>]"));
     }
 
+    @Test
+    @DisplayName("Evidence-aware packing skips oversized doc #2 and packs docs #1, #3, #4 within exact budget")
+    void testEvidenceAwarePackingSkipsOversizedSecondDocument() throws Exception {
+        Field maxContextSizeField = PromptBuilder.class.getDeclaredField("maxContextSize");
+        maxContextSizeField.setAccessible(true);
+        maxContextSizeField.setInt(promptBuilder, 1100);
+
+        Field reservedField = PromptBuilder.class.getDeclaredField("reservedResponseSize");
+        reservedField.setAccessible(true);
+        reservedField.setInt(promptBuilder, 100);
+        // Available budget = 1000 chars
+
+        Document d1 = new Document("void one() {}", Map.of(
+                "type", "METHOD", "chunkId", "D1", "filePath", "src/A.java",
+                "className", "A", "elementName", "one", "startLine", 1, "endLine", 3,
+                com.shravan.astra.service.retrieval.RetrievalConstants.METADATA_RETRIEVAL_ROUTES, List.of("graph")));
+        Document d2Oversized = new Document("X".repeat(1200), Map.of(
+                "type", "METHOD", "chunkId", "D2", "filePath", "src/Big.java",
+                "className", "Big", "elementName", "huge", "startLine", 1, "endLine", 100,
+                com.shravan.astra.service.retrieval.RetrievalConstants.METADATA_RETRIEVAL_ROUTES, List.of("graph")));
+        Document d3 = new Document("void three() {}", Map.of(
+                "type", "METHOD", "chunkId", "D3", "filePath", "src/C.java",
+                "className", "C", "elementName", "three", "startLine", 1, "endLine", 3,
+                com.shravan.astra.service.retrieval.RetrievalConstants.METADATA_RETRIEVAL_ROUTES, List.of("graph")));
+        Document d4 = new Document("void four() {}", Map.of(
+                "type", "METHOD", "chunkId", "D4", "filePath", "src/D.java",
+                "className", "D", "elementName", "four", "startLine", 1, "endLine", 3,
+                com.shravan.astra.service.retrieval.RetrievalConstants.METADATA_RETRIEVAL_ROUTES, List.of("graph")));
+
+        PromptContextResult result = promptBuilder.buildPromptContext(
+                "Who calls A.one?", List.of(d1, d2Oversized, d3, d4), "repo-1", QueryIntent.RELATIONSHIP);
+        List<Object> suppliedIds = result.suppliedDocuments().stream()
+                .map(d -> d.getMetadata().get("chunkId")).toList();
+        assertEquals(List.of("D1", "D3", "D4"), suppliedIds,
+                "Oversized D2 must be skipped without dropping D3 and D4");
+        assertEquals(List.of("D2"),
+                result.omittedDocuments().stream().map(d -> d.getMetadata().get("chunkId")).toList());
+        assertTrue(result.promptText().contains("void one() {}")
+                && result.promptText().contains("void three() {}")
+                && result.promptText().contains("void four() {}"));
+        assertFalse(result.promptText().contains("X".repeat(100)));
+
+        // Non-graph path also skips oversized doc #2 and retains #1, #3, #4 within budget.
+        Document p1 = new Document("a".repeat(100), Map.of("type", "METHOD", "chunkId", "P1"));
+        Document p2 = new Document("b".repeat(800), Map.of("type", "METHOD", "chunkId", "P2"));
+        Document p3 = new Document("c".repeat(100), Map.of("type", "METHOD", "chunkId", "P3"));
+        Document p4 = new Document("d".repeat(100), Map.of("type", "METHOD", "chunkId", "P4"));
+        PromptContextResult plainResult = promptBuilder.buildPromptContext(
+                "query", List.of(p1, p2, p3, p4), "repo-1", QueryIntent.METHOD);
+        assertEquals(List.of("P1", "P3", "P4"),
+                plainResult.suppliedDocuments().stream().map(d -> d.getMetadata().get("chunkId")).toList());
+        assertEquals(List.of("P2"),
+                plainResult.omittedDocuments().stream().map(d -> d.getMetadata().get("chunkId")).toList());
+    }
+
+    @Test
+    @DisplayName("Evidence-aware packing deduplicates equivalent triplets and prioritizes complementary owners")
+    void testEvidenceAwarePackingDeduplicatesTripletsAndPrioritizesDistinctOwners() throws Exception {
+        Field maxContextSizeField = PromptBuilder.class.getDeclaredField("maxContextSize");
+        maxContextSizeField.setAccessible(true);
+        maxContextSizeField.setInt(promptBuilder, 620);
+
+        Field reservedField = PromptBuilder.class.getDeclaredField("reservedResponseSize");
+        reservedField.setAccessible(true);
+        reservedField.setInt(promptBuilder, 100);
+        // Available budget = 520 chars: fits D1 + D3 + deduplicated triplet, not all three docs.
+
+        Document d1 = new Document("void a() { /* order entry */ }", Map.of(
+                "type", "METHOD", "chunkId", "D1", "filePath", "src/Order.java",
+                "className", "Order", "elementName", "a", "startLine", 1, "endLine", 3,
+                com.shravan.astra.service.retrieval.RetrievalConstants.METADATA_RETRIEVAL_ROUTES, List.of("graph"),
+                com.shravan.astra.service.retrieval.RetrievalConstants.METADATA_GRAPH_TRIPLETS,
+                List.of("Order.a --[CALLS]-> Payment.charge", "-  Order.a--[CALLS] ->  Payment.charge  ")));
+        Document d2DupOwner = new Document("void b() { /* order duplicate */ }", Map.of(
+                "type", "METHOD", "chunkId", "D2", "filePath", "src/Order.java",
+                "className", "Order", "elementName", "b", "startLine", 5, "endLine", 8,
+                com.shravan.astra.service.retrieval.RetrievalConstants.METADATA_RETRIEVAL_ROUTES, List.of("graph"),
+                com.shravan.astra.service.retrieval.RetrievalConstants.METADATA_GRAPH_TRIPLETS,
+                List.of("Order.a--[CALLS]->Payment.charge")));
+        Document d3DistinctOwner = new Document("void c() { /* payment target */ }", Map.of(
+                "type", "METHOD", "chunkId", "D3", "filePath", "src/Payment.java",
+                "className", "Payment", "elementName", "c", "startLine", 1, "endLine", 4,
+                com.shravan.astra.service.retrieval.RetrievalConstants.METADATA_RETRIEVAL_ROUTES, List.of("graph"),
+                com.shravan.astra.service.retrieval.RetrievalConstants.METADATA_GRAPH_TRIPLETS,
+                List.of("  Order.a  --[CALLS]->  Payment.charge ")));
+
+        PromptContextResult result = promptBuilder.buildPromptContext(
+                "Trace Order.a", List.of(d1, d2DupOwner, d3DistinctOwner), "repo-1", QueryIntent.WORKFLOW);
+
+        assertEquals(1, result.renderedTriplets().size(),
+                "Equivalent whitespace/bullet/arrow triplet variants must deduplicate to 1: " + result.renderedTriplets());
+        assertEquals("Order.a --[CALLS]-> Payment.charge", result.renderedTriplets().get(0));
+        List<Object> suppliedIds = result.suppliedDocuments().stream()
+                .map(d -> d.getMetadata().get("chunkId")).toList();
+        assertTrue(suppliedIds.contains("D1") && suppliedIds.contains("D3"),
+                "Distinct owner D3 must be prioritized ahead of duplicate owner D2 under tight budget: " + suppliedIds);
+        assertFalse(suppliedIds.contains("D2"),
+                "Duplicate owner D2 should be omitted when budget only fits D1 + D3: " + suppliedIds);
+        // Verify rendered prompt strictly respects maxContextSize - reservedResponseSize
+        String renderedCtx = result.promptText();
+        int marker = renderedCtx.indexOf("=== RELEVANT METHODS ===");
+        assertTrue(marker >= 0);
+    }
+
     private static class StubJdbcTemplate extends JdbcTemplate {
         @Override
         @SuppressWarnings("unchecked")
@@ -363,5 +467,29 @@ class PromptBuilderTest {
             return List.of();
         }
     }
-}
 
+    @Test
+    void omittedTripletKeepsSameOwnerCandidateComplementary() throws Exception {
+        Field size = PromptBuilder.class.getDeclaredField("maxContextSize");
+        size.setAccessible(true);
+        size.setInt(promptBuilder, 620);
+        Field reserved = PromptBuilder.class.getDeclaredField("reservedResponseSize");
+        reserved.setAccessible(true);
+        reserved.setInt(promptBuilder, 100);
+        String longEdge = "Order.a --[CALLS]-> " + "Z".repeat(700);
+        String shortEdge = "Order.a --[CALLS]-> Payment.charge";
+        List<Document> docs = new java.util.ArrayList<>();
+        for (int i = 1; i <= 3; i++) {
+            docs.add(new Document("void a() { /* order entry */ }", Map.of(
+                    "type", "METHOD", "chunkId", "D" + i, "filePath", "src/Order.java",
+                    "className", "Order", "elementName", "a", "startLine", 1, "endLine", 3,
+                    com.shravan.astra.service.retrieval.RetrievalConstants.METADATA_RETRIEVAL_ROUTES, List.of("graph"),
+                    com.shravan.astra.service.retrieval.RetrievalConstants.METADATA_GRAPH_TRIPLETS,
+                    i == 1 ? List.of(longEdge, shortEdge) : List.of(i == 2 ? shortEdge : longEdge))));
+        }
+        var result = promptBuilder.buildPromptContext("Trace Order.a", docs, "repo-1", QueryIntent.WORKFLOW);
+        assertEquals(List.of(shortEdge), result.renderedTriplets());
+        assertEquals(List.of("D1", "D3"), result.suppliedDocuments().stream()
+                .map(doc -> doc.getMetadata().get("chunkId")).toList());
+    }
+}

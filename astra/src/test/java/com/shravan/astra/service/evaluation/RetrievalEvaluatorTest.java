@@ -1056,5 +1056,14 @@ class RetrievalEvaluatorTest {
         meta.put("chunkId", filePath + ":" + elementName);
         return new Document("stub content for " + elementName, meta);
     }
-}
 
+    @Test
+    void renderedTripletsOverrideMetadataForAnySupplySize() {
+        var docs = List.of(new Document("first", Map.of(RetrievalConstants.METADATA_GRAPH_TRIPLETS, List.of("a"))),
+                new Document("second", Map.of(RetrievalConstants.METADATA_GRAPH_TRIPLETS, List.of("b"))));
+        assertEquals(List.of("a"), RetrievalEvaluator.extractPredictedTriplets(docs, List.of("a")));
+        assertEquals(List.of(), RetrievalEvaluator.extractPredictedTriplets(docs, List.of()));
+        assertEquals(List.of("a", "b"), RetrievalEvaluator.extractPredictedTriplets(docs, null));
+        assertEquals(List.of("b"), RetrievalEvaluator.extractPredictedTriplets(List.of(), List.of("b")));
+    }
+}

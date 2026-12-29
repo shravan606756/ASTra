@@ -246,7 +246,7 @@ class StructuralEvidenceAssessmentTelemetryTest {
                     RetrievalConstants.METADATA_GRAPH_GENERATION_ID, "g1",
                     RetrievalConstants.METADATA_GRAPH_STATUS, "coherent",
                     RetrievalConstants.METADATA_GRAPH_PATHS, List.of(singleStepPath(
-                            "seed1", "n1", "com.example.Target.work()", GraphEdgeKind.CALLS, "INHERITED", 2, fanOut)),
+                            "seed1", "n1", "com.example.Target.work()", GraphEdgeKind.CALLS, "OVERRIDE_FAN_OUT", 2, fanOut)),
                     RetrievalConstants.METADATA_RETRIEVAL_ROUTES, List.of(RetrievalConstants.ROUTE_GRAPH)));
             var counters = new EvaluationScope.GraphTraceCounters();
             assertTrue(StructuralEvidenceAssessment.assess(constrained, plan, tierCeiling, true, true, counters).verified(),
@@ -254,15 +254,9 @@ class StructuralEvidenceAssessmentTelemetryTest {
             assertEquals(0, counters.snapshotAdmission().rejectedUncorroboratedTier2());
         }
 
-        // Broad fan-out (>= 3) or missing fan-out remains conservative and requires corroboration
-        Document broad = new Document("n1", "unrelated body", Map.of(
-                "type", "METHOD",
-                "repositoryId", "repo",
-                RetrievalConstants.METADATA_GRAPH_GENERATION_ID, "g1",
-                RetrievalConstants.METADATA_GRAPH_STATUS, "coherent",
-                RetrievalConstants.METADATA_GRAPH_PATHS, List.of(tier2Path),
-                RetrievalConstants.METADATA_DISPATCH_FANOUT_COUNT, 3,
-                RetrievalConstants.METADATA_RETRIEVAL_ROUTES, List.of(RetrievalConstants.ROUTE_GRAPH)));
+        // Exercise the override step itself; document-wide scalars cannot establish multiplicity.
+        Document broad = candidateDoc("n1", singleStepPath("seed1", "n1", "com.example.Target.work()",
+                GraphEdgeKind.CALLS, "OVERRIDE_FAN_OUT", 2, 3));
         var broadCounters = new EvaluationScope.GraphTraceCounters();
         assertFalse(StructuralEvidenceAssessment.assess(broad, plan, tierCeiling, true, true, broadCounters).verified());
         assertEquals(1, broadCounters.snapshotAdmission().rejectedUncorroboratedTier2());

@@ -1398,4 +1398,62 @@ class CodeGraphTraversalTest {
         var sql = store.traverseGeneration(REPO, GEN, Set.of("S"), List.of(), options, false);
         assertNull(sql.getFirst().paths().getFirst().steps().getFirst().dispatchFanOutCount());
     }
+
+    private static GraphEdgeRecord invocation(String target, GraphEdgeKind kind, String mode,
+                                              int column, String member) {
+        return new GraphEdgeRecord(REPO, GEN, mode + target, "caller", target, kind, mode,
+                "caller::CHUNK", target + "::CHUNK", "Caller.java", 15, column, target, member, null);
+    }
+
+    private static void assertDispatchCount(int expected, GraphEdgeKind kind, String declarationMode,
+                                            List<String> modifiers, int implementations) {
+        var nodes = new HashMap<String, GraphNodeRecord>();
+        nodes.put("caller", node("caller", "Caller", "run"));
+        nodes.put("base", new GraphNodeRecord(REPO, GEN, "base", "base::CHUNK", "base::LOGICAL", null,
+                "METHOD", "com.acme", "Base", "go", "go()", "go()", "Base.java", 1, 2, null, List.of(), modifiers));
+        List<GraphEdgeRecord> edges = new ArrayList<>();
+        edges.add(invocation("base", kind, declarationMode, 5, "go()"));
+        String mode = kind == GraphEdgeKind.CALLS ? "OVERRIDE_FAN_OUT" : "FAN_OUT";
+        for (String id : List.of("A", "B").subList(0, implementations)) {
+            nodes.put(id, node(id, id, "go"));
+            edges.add(invocation(id, kind, mode, 5, "go()"));
+        }
+        // Same line, same member at another column, and colliding coordinates with other callables.
+        nodes.put("helper", node("helper", "Helper", "log"));
+        nodes.put("other", node("other", "Other", "go"));
+        nodes.put("overload", node("overload", "Other", "go"));
+        edges.add(invocation("helper", GraphEdgeKind.CALLS, "DIRECT", 5, "log()"));
+        edges.add(invocation("other", GraphEdgeKind.CALLS, "DIRECT", 18, "go()"));
+        edges.add(invocation("overload", GraphEdgeKind.CALLS, "OVERLOAD", 5, "go(int)"));
+        var store = new CodeGraphStore(mockParityJdbcTemplate(List.copyOf(nodes.values()), edges, nodes));
+        assertNotNull(store.getOrLoadSnapshot(REPO, GEN));
+        var options = new GraphTraversalOptions(1, 0.85, 0.01, 2, 12, 50, 20);
+        for (boolean cached : List.of(true, false)) {
+            var hits = store.traverseGeneration(REPO, GEN, Set.of("caller"), List.of(), options, cached);
+            for (String id : List.of("A", "B").subList(0, implementations)) {
+                var step = hits.stream().filter(hit -> hit.nodeId().equals(id)).findFirst().orElseThrow()
+                        .paths().getFirst().steps().getFirst();
+                assertEquals(mode, step.resolutionMode());
+                assertEquals(cached ? Integer.valueOf(expected) : null, step.dispatchFanOutCount());
+            }
+        }
+    }
+
+    @Test
+    void concreteBaseAndTwoOverridesExceedConstrainedDispatchLimit() {
+        assertDispatchCount(3, GraphEdgeKind.CALLS, "DIRECT", List.of("public"), 2);
+    }
+
+    @Test
+    void singleOverrideSharesOnlyItsOwnDeclarationAcrossModes() {
+        assertDispatchCount(2, GraphEdgeKind.CALLS, "DIRECT", List.of("public"), 1);
+        assertDispatchCount(2, GraphEdgeKind.CALLS, "INHERITED", List.of("public"), 1);
+    }
+
+    @Test
+    void abstractDeclarationsDoNotAddImplementationsButDefaultsDo() {
+        assertDispatchCount(2, GraphEdgeKind.CALLS, "DIRECT", List.of("abstract"), 2);
+        assertDispatchCount(2, GraphEdgeKind.INTERFACE_DISPATCH, "INTERFACE_DISPATCH", List.of(), 2);
+        assertDispatchCount(3, GraphEdgeKind.INTERFACE_DISPATCH, "INTERFACE_DISPATCH", List.of("default"), 2);
+    }
 }

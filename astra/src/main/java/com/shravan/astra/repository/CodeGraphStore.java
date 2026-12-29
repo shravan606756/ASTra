@@ -1429,7 +1429,7 @@ public class CodeGraphStore {
                 }
                 List<GraphTraversalHit> computed = runBoundedTraversal(
                         gen, snapshot.nodesById(), snapshot.incidentEdgesByNode(), frontier, effective, null, null, counters,
-                        new DispatchCounts(snapshot.incidentEdgesByNode(), snapshot.selfDispatchSites));
+                        new DispatchCounts(snapshot.nodesById(), snapshot.incidentEdgesByNode(), snapshot.selfDispatchSites));
                 synchronized (repoCacheLock(repo)) {
                     if (!evaluationTraversal() && cacheEpochCounter(repo).get() == startEpoch && snapshotCache.containsKey(key)) {
                         traversalCache.put(travKey, computed);
@@ -1862,8 +1862,9 @@ public class CodeGraphStore {
                 }
                 if (edge.sourceNodeId().equals(edge.targetNodeId())) {
                     // Self-dispatch contributes one distinct implementation but is never traversable.
-                    if (edge.resolutionMode() != null) {
-                        selfDispatchSites.add(DispatchSite.of(edge));
+                    DispatchSite site = DispatchSite.of(edge, nodesById);
+                    if (site != null) {
+                        selfDispatchSites.add(site);
                     }
                     continue;
                 }
@@ -2502,7 +2503,7 @@ public class CodeGraphStore {
                                                          Map<String, Boolean> precomputedTestPaths,
                                                          EvaluationScope.GraphTraceCounters counters) {
         return runBoundedTraversal(generationId, nodesById, incidentEdgesByNode, resolvedFrontier,
-                options, precomputedNodeDegrees, precomputedTestPaths, counters, new DispatchCounts(incidentEdgesByNode, Set.of()));
+                options, precomputedNodeDegrees, precomputedTestPaths, counters, new DispatchCounts(nodesById, incidentEdgesByNode, Set.of()));
     }
 
     private static List<GraphTraversalHit> runBoundedTraversal(String generationId,
@@ -2781,20 +2782,65 @@ public class CodeGraphStore {
         return List.copyOf(selected);
     }
 
-    private record DispatchSite(String caller, GraphEdgeKind kind, String mode, int line, int column) {
-        static DispatchSite of(GraphEdgeRecord edge) {
-            return new DispatchSite(edge.sourceNodeId(), edge.edgeKind(), edge.resolutionMode().toUpperCase(Locale.ROOT),
-                    edge.callLine(), Math.max(0, edge.callColumn()));
+    /**
+     * The extractor emits one declaration and separate implementation edges at the method name.
+     * Pair only compatible modes, using name and arity because generic overrides can specialize
+     * parameter types. Without a usable callable identity the dispatch count remains unknown.
+     */
+    private record DispatchSite(String caller, GraphEdgeKind kind, String mode, int line, int column,
+                                String member, int arity) {
+        static DispatchSite of(GraphEdgeRecord edge, Map<String, GraphNodeRecord> nodes) {
+            if (edge.resolutionMode() == null || edge.callLine() <= 0) {
+                return null;
+            }
+            String mode = edge.resolutionMode().toUpperCase(Locale.ROOT);
+            boolean interfaceCall = edge.edgeKind() == GraphEdgeKind.INTERFACE_DISPATCH;
+            boolean declaration = switch (mode) {
+                case "DIRECT", "OVERLOAD", "INHERITED" -> edge.edgeKind() == GraphEdgeKind.CALLS;
+                case "INTERFACE_DISPATCH" -> interfaceCall;
+                case "CHAIN", "VAR" -> interfaceCall || edge.edgeKind() == GraphEdgeKind.CALLS;
+                default -> false;
+            };
+            if (!declaration && !"OVERRIDE_FAN_OUT".equals(mode) && !"FAN_OUT".equals(mode)) {
+                return null;
+            }
+            GraphNodeRecord target = nodes.get(edge.targetNodeId());
+            if (declaration) {
+                // Implicit interface methods lack an explicit abstract modifier. Only default
+                // methods supply a body. Count missing node metadata conservatively as concrete.
+                if (target != null && (target.modifiers().contains("abstract")
+                        || interfaceCall && !target.modifiers().contains("default"))) {
+                    return null;
+                }
+                mode = interfaceCall ? "FAN_OUT" : "OVERRIDE_FAN_OUT";
+            }
+            String key = edge.calleeIdentityKey();
+            if ((key == null || key.isBlank()) && target != null) {
+                key = target.identityKey();
+            }
+            int open = key == null ? -1 : key.indexOf('(');
+            if (open <= 0 || !key.endsWith(")")) {
+                return null;
+            }
+            int arity = open + 2 == key.length() ? 0 : 1;
+            for (int i = open + 1; i < key.length() - 1; i++) {
+                if (key.charAt(i) == ',') arity++;
+            }
+            return new DispatchSite(edge.sourceNodeId(), edge.edgeKind(), mode, edge.callLine(),
+                    Math.max(0, edge.callColumn()), key.substring(0, open), arity);
         }
     }
 
     /** Index each caller once from the complete snapshot, before traversal eligibility filters. */
     private static final class DispatchCounts {
+        private final Map<String, GraphNodeRecord> nodes;
         private final Map<String, List<IncidentEdge>> adjacency;
         private final Map<String, Map<DispatchSite, Set<String>>> callers = new HashMap<>();
         private final Set<DispatchSite> selfDispatchSites;
 
-        DispatchCounts(Map<String, List<IncidentEdge>> adjacency, Set<DispatchSite> selfDispatchSites) {
+        DispatchCounts(Map<String, GraphNodeRecord> nodes, Map<String, List<IncidentEdge>> adjacency,
+                       Set<DispatchSite> selfDispatchSites) {
+            this.nodes = nodes;
             this.selfDispatchSites = selfDispatchSites;
             this.adjacency = adjacency;
         }
@@ -2805,7 +2851,10 @@ public class CodeGraphStore {
                 return null;
             }
             var sites = callers.computeIfAbsent(edge.sourceNodeId(), this::indexCaller);
-            DispatchSite site = DispatchSite.of(edge);
+            DispatchSite site = DispatchSite.of(edge, nodes);
+            if (site == null) {
+                return null;
+            }
             Set<String> targets = sites.get(site);
             return targets != null && targets.contains(edge.targetNodeId()) ? targets.size() : null;
         }
@@ -2816,7 +2865,10 @@ public class CodeGraphStore {
                 GraphEdgeRecord edge = incident.edge();
                 if (caller.equals(edge.sourceNodeId()) && incident.direction() == EdgeDirection.OUTGOING
                         && edge.resolutionMode() != null) {
-                    DispatchSite site = DispatchSite.of(edge);
+                    DispatchSite site = DispatchSite.of(edge, nodes);
+                    if (site == null) {
+                        continue;
+                    }
                     Set<String> targets = sites.computeIfAbsent(site, ignored -> new HashSet<>());
                     targets.add(edge.targetNodeId());
                     if (selfDispatchSites.contains(site)) {

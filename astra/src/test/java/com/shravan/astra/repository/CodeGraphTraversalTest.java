@@ -1334,6 +1334,8 @@ class CodeGraphTraversalTest {
 
         CodeGraphStore store = new CodeGraphStore(mockParityJdbcTemplate(nodes, edges, nodeById));
         var opts = new GraphTraversalOptions(2, 0.85, 0.10, 2, 16, 20, 6);
+        assertNotNull(store.getOrLoadSnapshot(REPO, GEN));
+        assertTrue(store.hasCachedSnapshot(REPO, GEN));
         List<GraphTraversalHit> snapshotHits = store.traverseGeneration(REPO, GEN, Set.of("Seed"), List.of(), opts, true);
         List<GraphTraversalHit> sqlHits = store.traverseGeneration(REPO, GEN, Set.of("Seed"), List.of(), opts, false);
 
@@ -1381,8 +1383,18 @@ class CodeGraphTraversalTest {
                 .paths().getFirst().steps().getFirst().dispatchFanOutCount());
         assertEquals(1, snapshot.stream().filter(h -> h.nodeId().equals("D")).findFirst().orElseThrow()
                 .paths().getFirst().steps().getFirst().dispatchFanOutCount());
-        var store = new CodeGraphStore(mockParityJdbcTemplate(List.copyOf(nodes.values()),
-                outgoing.stream().map(CodeGraphStore.IncidentEdge::edge).toList(), nodes));
+        var edges = new ArrayList<>(outgoing.stream().map(CodeGraphStore.IncidentEdge::edge).toList());
+        edges.add(new GraphEdgeRecord(REPO, GEN, "self", "S", "S", GraphEdgeKind.INTERFACE_DISPATCH,
+                "FAN_OUT", "S", "S", "Caller.java", 10, 1, "Target", "go()", null, 2, 0.9));
+        var store = new CodeGraphStore(mockParityJdbcTemplate(List.copyOf(nodes.values()), edges, nodes));
+        var loaded = store.getOrLoadSnapshot(REPO, GEN);
+        assertNotNull(loaded);
+        assertTrue(loaded.incidentEdgesByNode().get("S").stream().noneMatch(e -> e.neighborNodeId().equals("S")));
+        var cached = store.traverseGeneration(REPO, GEN, Set.of("S"), List.of(), options, true);
+        assertEquals(4, cached.stream().filter(h -> h.nodeId().equals("A")).findFirst().orElseThrow()
+                .paths().getFirst().steps().getFirst().dispatchFanOutCount());
+        assertEquals(1, cached.stream().filter(h -> h.nodeId().equals("D")).findFirst().orElseThrow()
+                .paths().getFirst().steps().getFirst().dispatchFanOutCount());
         var sql = store.traverseGeneration(REPO, GEN, Set.of("S"), List.of(), options, false);
         assertNull(sql.getFirst().paths().getFirst().steps().getFirst().dispatchFanOutCount());
     }

@@ -562,7 +562,10 @@ class StructuralAdditiveRankingTest {
         Document b2 = graph(method("b-dup2", "SameOwner", "second", "second()", 0.89), sharedPath);
         Map<String, Object> b2Meta = new LinkedHashMap<>(b2.getMetadata());
         b2Meta.put(METADATA_CANDIDATE_ORIGIN, ORIGIN_BASELINE_TEXT);
+        b2Meta.put(METADATA_GRAPH_NODE_IDS, List.of("b-dup1"));
         b2 = b2.mutate().metadata(b2Meta).build();
+        assertTrue(assess(b1, plan).verified());
+        assertTrue(assess(b2, plan).verified());
 
         GraphPath distinctPath = caller("seed", "A.one(String)", "b-distinct", "distinct-edge", 1, 0.90);
         Document b3 = graph(method("b-distinct", "OtherOwner", "third", "third()", 0.88), distinctPath);

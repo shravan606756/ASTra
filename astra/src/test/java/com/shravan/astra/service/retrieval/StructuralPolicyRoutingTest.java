@@ -323,6 +323,13 @@ class StructuralPolicyRoutingTest {
                     "Complementary graph discoveries must retain reserved slots: " + ids);
             // 4 graph candidates (2 admitted, 2 dropped) + 3 direct call-sites (2 admitted, 1 dropped) = 3 dropped
             assertEquals(3, scope.trace.graphCounters.snapshotAdmission().rejectedAdmissionCap());
+
+            rc.setStructuredProtectedBaselineShare(1.0);
+            var protectedPolicy = RetrievalConfig.resolveEffectivePolicy(rc, plan, null, 8, 8);
+            var protectedPool = selector.admitStructuredEvidenceOnce(
+                    baseline, graphDocs, callSites, List.of(), plan, protectedPolicy, "repo");
+            assertEquals(baseline.stream().map(Document::getId).toList(),
+                    protectedPool.stream().map(Document::getId).toList());
         }
     }
 }

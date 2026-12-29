@@ -4495,7 +4495,7 @@ public class RetrievalStrategySelector {
         int maxDisplaceableByDiscovery = Math.max(0, poolCap - protectedBaselineCount);
 
         int discoveryCap = Math.min(Math.min(shareDiscoveryBudget, hardMaxGraphOnly), maxDisplaceableByDiscovery);
-        int callSiteFirstReserve = (policy.callSitesPermitted() && !zeroDiscoveryCap)
+        int callSiteFirstReserve = (policy.callSitesPermitted() && discoveryCap > 0)
                 ? Math.min(directCallSiteOnly.size(),
                         eligibleGraphOnly.isEmpty() ? discoveryCap : Math.max(1, (discoveryCap + 1) / 2))
                 : 0;

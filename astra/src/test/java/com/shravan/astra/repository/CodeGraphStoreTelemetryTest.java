@@ -24,6 +24,22 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class CodeGraphStoreTelemetryTest {
 
     @Test
+    void tierOneSqlTraversalSkipsTheDispatchCensus() {
+        var nodes = Map.of("seed", node("seed", "Alpha", "start"), "n1", node("n1", "Beta", "call"));
+        var jdbc = org.mockito.Mockito.spy(CodeGraphTraversalTest.mockParityJdbcTemplate(
+                List.copyOf(nodes.values()), List.of(edge("direct", "seed", "n1", 0.9).edge()), nodes));
+        var store = new CodeGraphStore(jdbc);
+        var options = new GraphTraversalOptions(1, 0.85, 0.01, 2, 10, 50, 20);
+        var hits = store.traverseGeneration("repo", "g1", Set.of("seed"), List.of(), options, false);
+        assertEquals(List.of("n1"), hits.stream().map(GraphTraversalHit::nodeId).toList());
+        org.mockito.Mockito.verify(jdbc, org.mockito.Mockito.never()).query(
+                org.mockito.ArgumentMatchers.argThat((String sql) ->
+                        sql.contains("FROM code_graph_edges") && !sql.contains("edge_tier")),
+                org.mockito.ArgumentMatchers.any(org.springframework.jdbc.core.PreparedStatementSetter.class),
+                org.mockito.ArgumentMatchers.any(org.springframework.jdbc.core.RowMapper.class));
+    }
+
+    @Test
     void graphCountersAreReadOnlyAndTrackSeedsAndPruningAccurately() {
         GraphNodeRecord seed = node("n0", "Alpha", "entry");
         GraphNodeRecord n1 = node("n1", "Beta", "call1");

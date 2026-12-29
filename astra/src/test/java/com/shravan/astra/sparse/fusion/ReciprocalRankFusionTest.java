@@ -2,6 +2,9 @@ package com.shravan.astra.sparse.fusion;
 
 import com.shravan.astra.config.RetrievalConfig;
 import com.shravan.astra.model.retrieval.QueryIntent;
+import com.shravan.astra.service.evaluation.ablation.AblationArm;
+import com.shravan.astra.service.evaluation.ablation.AblationRunOptions;
+import com.shravan.astra.service.evaluation.ablation.EvaluationScope;
 import com.shravan.astra.service.retrieval.RetrievalConstants;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -332,5 +335,96 @@ class ReciprocalRankFusionTest {
         assertEquals(0.5, RetrievalConfig.BASELINE_SPARSE_WEIGHT, 0.001);
         assertEquals(100, RetrievalConfig.BASELINE_MAX_CANDIDATE_DEPTH);
         assertEquals(1.0f, RetrievalConfig.BASELINE_PACKAGE_NAME_BOOST, 0.001f);
+    }
+
+    @Test
+    @DisplayName("Production-mode three-list fusion reserves bounded pool slots for graph-only discoveries")
+    void testThreeListFusionReservesGraphOnlySlotsWithoutExceedingCap() {
+        RetrievalConfig config = new RetrievalConfig();
+        config.setRrfK(60);
+        config.setStructuredReservedGraphShare(0.25);
+        ReciprocalRankFusion rrf = new ReciprocalRankFusion(config);
+
+        List<Document> dense = new java.util.ArrayList<>();
+        List<Document> sparse = new java.util.ArrayList<>();
+        for (int i = 0; i < 6; i++) {
+            dense.add(new Document("d-" + i, "dense " + i, Map.of("type", "METHOD")));
+            sparse.add(new Document("s-" + i, "sparse " + i, Map.of("type", "METHOD")));
+        }
+        List<Document> graph = List.of(
+                new Document("g-1", "graph 1", Map.of("type", "METHOD")),
+                new Document("g-2", "graph 2", Map.of("type", "METHOD")),
+                new Document("g-3", "graph 3", Map.of("type", "METHOD")));
+
+        // limit=8, reservedShare=0.25 -> 2 graph-only slots reserved within cap 8.
+        List<Document> fused = rrf.fuse(dense, sparse, graph, 0.4, 0.4, 0.2, 8);
+        assertEquals(8, fused.size(), "Reservation must never expand total pool cap");
+        List<String> ids = fused.stream().map(Document::getId).toList();
+        assertTrue(ids.contains("g-1"), "Top graph-only discovery must survive fusion: " + ids);
+        assertTrue(ids.contains("g-2"), "Second graph-only discovery must survive fusion: " + ids);
+        assertFalse(ids.contains("g-3"), "Reservation must stay bounded to 2 slots: " + ids);
+
+        // When legacyRankOnly is active, fusion stays strictly rank-only and evicts low-weight graph-only docs.
+        var rankOnlyOptions = new AblationRunOptions(
+                1, 1, 0, false, true, RetrievalConfig.HeuristicRankingMode.LEGACY, true);
+        try (var scope = new EvaluationScope(rankOnlyOptions, 8, 10000, 0)) {
+            scope.select(AblationArm.A9, 0.25);
+            List<Document> rankOnlyFused = rrf.fuse(dense, sparse, graph, 0.4, 0.4, 0.2, 8);
+            assertEquals(8, rankOnlyFused.size());
+            List<String> rankOnlyIds = rankOnlyFused.stream().map(Document::getId).toList();
+            assertFalse(rankOnlyIds.contains("g-1"), "legacyRankOnly must not reserve graph-only slots: " + rankOnlyIds);
+            assertFalse(rankOnlyIds.contains("g-2"), "legacyRankOnly must not reserve graph-only slots: " + rankOnlyIds);
+        }
+
+        // Setting structuredReservedGraphShare=0.0 disables reservation even outside rank-only mode.
+        config.setStructuredReservedGraphShare(0.0);
+        List<Document> disabledFused = rrf.fuse(dense, sparse, graph, 0.4, 0.4, 0.2, 8);
+        assertEquals(8, disabledFused.size());
+        assertFalse(disabledFused.stream().anyMatch(d -> d.getId().startsWith("g-")));
+    }
+
+    @Test
+    @DisplayName("Graph-only reservation prefers evicting single-branch tail hits over consensus hits")
+    void testThreeListFusionPrefersEvictingSingleBranchOverConsensus() {
+        RetrievalConfig config = new RetrievalConfig();
+        config.setRrfK(60);
+        config.setStructuredReservedGraphShare(0.25);
+        ReciprocalRankFusion rrf = new ReciprocalRankFusion(config);
+
+        Document consensusLow = new Document("c-low", "consensus", Map.of("type", "METHOD"));
+        Document denseOnly = new Document("d-only", "dense", Map.of("type", "METHOD"));
+        Document sparseOnly = new Document("s-only", "sparse", Map.of("type", "METHOD"));
+        // Place consensusLow at dense rank 10 + sparse rank 10; place d-only / s-only at rank 1..2.
+        List<Document> dense = List.of(
+                new Document("d-1", "d1", Map.of()),
+                new Document("d-2", "d2", Map.of()),
+                denseOnly,
+                consensusLow);
+        List<Document> sparse = List.of(
+                new Document("s-1", "s1", Map.of()),
+                new Document("s-2", "s2", Map.of()),
+                sparseOnly,
+                consensusLow);
+        List<Document> graph = List.of(new Document("g-1", "g1", Map.of()));
+
+        // limit=4 -> targetGraphOnly=1. Lowest single-branch must be evicted before c-low.
+        List<Document> fused = rrf.fuse(dense, sparse, graph, 0.4, 0.4, 0.1, 4);
+        assertEquals(4, fused.size());
+        List<String> ids = fused.stream().map(Document::getId).toList();
+        assertTrue(ids.contains("g-1"), "Graph-only doc should be reserved: " + ids);
+        assertTrue(ids.contains("c-low"), "Consensus hit must not be evicted before single-branch hits: " + ids);
+    }
+
+    @Test
+    void reservationProtectsConsensusAndLeadingSingleBranch() {
+        var fusion = new ReciprocalRankFusion(new RetrievalConfig());
+        var a = new Document("a", "first", Map.of());
+        var b = new Document("b", "second", Map.of());
+        var graph = List.of(new Document("g", "discovery", Map.of()));
+        var both = List.of(a, b);
+        assertEquals(List.of("a", "b"), fusion.fuse(both, both, graph, 0.4, 0.4, 0.1, 2)
+                .stream().map(Document::getId).toList());
+        assertEquals(List.of("a", "g"), fusion.fuse(both, List.of(), graph, 0.8, 0.1, 0.01, 2)
+                .stream().map(Document::getId).toList());
     }
 }

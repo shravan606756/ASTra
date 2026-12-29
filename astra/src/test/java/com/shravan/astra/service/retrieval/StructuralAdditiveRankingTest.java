@@ -219,7 +219,7 @@ class StructuralAdditiveRankingTest {
                     retained.getMetadata().get(METADATA_FROZEN_HYBRID_ORDER));
         }
         assertEquals("entry", all.getFirst());
-        assertTrue(all.subList(0, 5).stream().filter(id -> id.startsWith("base")).count() >= 2, all.toString());
+        assertTrue(all.subList(0, 5).stream().filter(id -> id.startsWith("graph")).count() >= 2, all.toString());
         assertTrue(all.subList(0, 15).stream().filter(id -> id.startsWith("graph")).count() >= 2, all.toString());
         assertEquals(9, all.stream().filter(id -> id.startsWith("graph")).count());
         for (int k : List.of(1, 3, 5, 10, 15)) {
@@ -476,6 +476,111 @@ class StructuralAdditiveRankingTest {
         assertTrue(ifaceAssessed.verified(),
                 "Interface Bar reached through intermediate superclass Base must verify for outgoing IMPLEMENTATIONS");
         assertEquals(0.85, ifaceAssessed.relation(), 1e-9);
+    }
+
+    @Test
+    void verifiedTwoHopGraphDiscoveryCompetesAgainstLargeFrozenReferences() {
+        var plan = StructuralQueryPlanner.plan("Who calls A.one(String)?", QueryIntent.RELATIONSHIP);
+        var structured = reranker(true, RetrievalConfig.HeuristicRankingMode.STRUCTURED);
+
+        // Ideal single-seed 2-hop CALLERS discovery: hop decay 0.85^2 = 0.7225, rel=1.0, role=0.55.
+        GraphPathStep s1 = new GraphPathStep("e1", GraphEdgeKind.CALLS, "INCOMING", "DIRECT", 1, 0.85,
+                "mid", "seed", "Mid.call", "A.one", "com.acme.Mid.call()", "com.acme.A.one(String)");
+        GraphPathStep s2 = new GraphPathStep("e2", GraphEdgeKind.CALLS, "INCOMING", "DIRECT", 1, 0.85,
+                "disc", "mid", "Caller.go", "Mid.call", "com.acme.Caller.go()", "com.acme.Mid.call()");
+        GraphPath twoHop = new GraphPath("seed", "EXPLICIT", 1.0, "gen",
+                List.of(s1, s2), 2, 0.7225, 0.7225, 1, "repo");
+        Document discovery = graph(method("disc", "Caller", "go", "go()", null), twoHop);
+
+        for (int[] caseCfg : new int[][]{{25, 5}, {100, 10}}) {
+            int n = caseCfg[0];
+            int cutoff = caseCfg[1];
+            List<Document> baseline = new ArrayList<>();
+            for (int i = 0; i < n; i++) {
+                baseline.add(method("base-" + i, "Owner" + i, "work" + i, "work" + i + "()", 1.0 - i * 0.005));
+            }
+            List<Document> reference = structured.freezeHeuristicReference(baseline, plan, "one", List.of("one", "A"));
+            List<Document> input = new ArrayList<>(reference);
+            input.add(discovery);
+
+            List<String> ranked = ids(structured.rerank(input, plan, "one", List.of("one", "A"), cutoff));
+            assertTrue(ranked.contains("disc"),
+                    "Verified 2-hop discovery must reach top-" + cutoff + " against N=" + n + " baseline: " + ranked);
+        }
+
+        // Unverified candidate, PURE_LOCALIZATION, uncertain plan, and graph-disabled arm (A6)
+        // must preserve exact frozen-reference baseline ordering.
+        List<Document> baseline = new ArrayList<>();
+        for (int i = 0; i < 6; i++) {
+            baseline.add(method("base-" + i, "Owner" + i, "work" + i, "work" + i + "()", 1.0 - i * 0.05));
+        }
+        List<Document> ref = structured.freezeHeuristicReference(baseline, plan, "one", List.of("one", "A"));
+        List<String> expectedOrder = ids(ref);
+
+        Document unverified = graph(method("unver", "Other", "x", "x()", null),
+                caller("seed", "A.one(String)", "unver", "bad", null, 1));
+        List<Document> withUnverified = new ArrayList<>(ref);
+        withUnverified.add(unverified);
+        assertEquals(expectedOrder, ids(structured.rerank(withUnverified, plan, "one", List.of("one", "A"), 6)));
+
+        var locPlan = StructuralQueryPlanner.plan("Where is A.one(String) defined?", QueryIntent.METHOD);
+        List<Document> locInput = new ArrayList<>(structured.freezeHeuristicReference(baseline, locPlan, "one", List.of("one", "A")));
+        List<String> locExpected = ids(locInput);
+        locInput.add(discovery);
+        assertEquals(locExpected, ids(structured.rerank(locInput, locPlan, "one", List.of("one", "A"), 6)));
+
+        var uncertainPlan = StructuralQueryPlanner.plan("Explain how payment processing works", QueryIntent.UNKNOWN);
+        List<Document> uncInput = new ArrayList<>(structured.freezeHeuristicReference(baseline, uncertainPlan, null, List.of()));
+        List<String> uncExpected = ids(uncInput);
+        uncInput.add(discovery);
+        assertEquals(uncExpected, ids(structured.rerank(uncInput, uncertainPlan, null, List.of(), 6)));
+
+        var graphDisabled = reranker(false, RetrievalConfig.HeuristicRankingMode.STRUCTURED);
+        var legacyGraphDisabled = reranker(false, RetrievalConfig.HeuristicRankingMode.LEGACY);
+        List<Document> offInput = new ArrayList<>(ref);
+        offInput.add(discovery);
+        assertEquals(expectedOrder, ids(graphDisabled.rerank(ref, plan, "one", List.of("one", "A"), 6)));
+        assertEquals(ids(legacyGraphDisabled.rerank(offInput, plan, "one", List.of("one", "A"), 6)),
+                ids(graphDisabled.rerank(offInput, plan, "one", List.of("one", "A"), 6)));
+    }
+
+    @Test
+    void symmetricRedundancyPenalizesDuplicateBaselineCandidates() {
+        var plan = StructuralQueryPlanner.plan("Who calls A.one(String)?", QueryIntent.RELATIONSHIP);
+        var structured = reranker(true, RetrievalConfig.HeuristicRankingMode.STRUCTURED);
+
+        // Two baseline docs share the same owner and identical verified path/edge, while a third
+        // slightly lower baseline doc belongs to a distinct owner. Include lower-ranked filler
+        // baseline docs so the frozen-reference gap between b-dup2 and b-distinct is smaller than
+        // wStructuralRedundancy (0.08).
+        GraphPath sharedPath = caller("seed", "A.one(String)", "b-dup1", "shared-edge", 1, 0.90);
+        Document b1 = graph(method("b-dup1", "SameOwner", "first", "first()", 0.90), sharedPath);
+        Map<String, Object> b1Meta = new LinkedHashMap<>(b1.getMetadata());
+        b1Meta.put(METADATA_CANDIDATE_ORIGIN, ORIGIN_BASELINE_TEXT);
+        b1 = b1.mutate().metadata(b1Meta).build();
+
+        Document b2 = graph(method("b-dup2", "SameOwner", "second", "second()", 0.89), sharedPath);
+        Map<String, Object> b2Meta = new LinkedHashMap<>(b2.getMetadata());
+        b2Meta.put(METADATA_CANDIDATE_ORIGIN, ORIGIN_BASELINE_TEXT);
+        b2 = b2.mutate().metadata(b2Meta).build();
+
+        GraphPath distinctPath = caller("seed", "A.one(String)", "b-distinct", "distinct-edge", 1, 0.90);
+        Document b3 = graph(method("b-distinct", "OtherOwner", "third", "third()", 0.88), distinctPath);
+        Map<String, Object> b3Meta = new LinkedHashMap<>(b3.getMetadata());
+        b3Meta.put(METADATA_CANDIDATE_ORIGIN, ORIGIN_BASELINE_TEXT);
+        b3 = b3.mutate().metadata(b3Meta).build();
+
+        List<Document> input = new ArrayList<>(List.of(b1, b2, b3));
+        for (int i = 0; i < 17; i++) {
+            Document filler = method("filler-" + i, "Filler" + i, "f" + i, "f" + i + "()", 0.50 - i * 0.01);
+            input.add(filler);
+        }
+
+        List<String> ranked = ids(structured.rerank(input, plan, "one", List.of("one", "A"), 3));
+        assertEquals("b-dup1", ranked.get(0));
+        assertEquals("b-distinct", ranked.get(1),
+                "Duplicate baseline candidate sharing owner and path must be penalized symmetrically: " + ranked);
+        assertEquals("b-dup2", ranked.get(2));
     }
 
     private static List<String> ids(List<Document> docs) {

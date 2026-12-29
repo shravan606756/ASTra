@@ -519,7 +519,7 @@ public class PromptBuilder {
             if (firstAttempt != null) {
                 selectedIndices.add(0);
                 bestAttempt = firstAttempt;
-                recordEvidenceCoverage(first, firstAttempt.triplets(), coveredOwners, coveredTriplets);
+                recordEvidenceCoverage(firstAttempt, coveredOwners, coveredTriplets);
             }
             boolean preserveTripletSection = bestAttempt != null && !bestAttempt.triplets().isEmpty();
 
@@ -552,7 +552,7 @@ public class PromptBuilder {
                     if (attempt != null) {
                         selectedIndices = trialIndices;
                         bestAttempt = attempt;
-                        recordEvidenceCoverage(candidate, attempt.triplets(), coveredOwners, coveredTriplets);
+                        recordEvidenceCoverage(attempt, coveredOwners, coveredTriplets);
                         if (!attempt.triplets().isEmpty()) {
                             preserveTripletSection = true;
                         }
@@ -665,20 +665,19 @@ public class PromptBuilder {
         return false;
     }
 
-    private static void recordEvidenceCoverage(Document doc,
-                                               List<String> renderedTriplets,
+    private static void recordEvidenceCoverage(RenderedAttempt attempt,
                                                Set<String> coveredOwners,
                                                Set<String> coveredTriplets) {
-        if (doc == null) {
-            return;
+        // Architecture filtering and budget pressure can displace earlier evidence.
+        coveredOwners.clear();
+        for (Document doc : attempt.supplied()) {
+            String ownerKey = evidenceOwnerKey(doc);
+            if (!ownerKey.isBlank()) {
+                coveredOwners.add(ownerKey);
+            }
         }
-        String ownerKey = evidenceOwnerKey(doc);
-        if (!ownerKey.isBlank()) {
-            coveredOwners.add(ownerKey);
-        }
-        // A larger selection can displace previously rendered lines.
         coveredTriplets.clear();
-        for (String triplet : renderedTriplets) {
+        for (String triplet : attempt.triplets()) {
             coveredTriplets.add(canonicalTripletKey(triplet));
         }
     }

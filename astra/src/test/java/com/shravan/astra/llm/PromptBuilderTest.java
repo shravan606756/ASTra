@@ -492,4 +492,23 @@ class PromptBuilderTest {
         assertEquals(List.of("D1", "D3"), result.suppliedDocuments().stream()
                 .map(doc -> doc.getMetadata().get("chunkId")).toList());
     }
+
+    @Test
+    void filteredFieldLeavesItsOwnerAvailableForTheComplementaryPass() {
+        promptBuilder.setMaxContextDocuments(3);
+        Document first = new Document("class First {}", Map.of("type", "CLASS", "className", "First",
+                "filePath", "First.java", "chunkId", "first",
+                com.shravan.astra.service.retrieval.RetrievalConstants.METADATA_GRAPH_TRIPLETS,
+                List.of("X".repeat(PromptBuilder.GRAPH_MAX_RENDERED_CONTEXT_CHARS))));
+        Document field = new Document("int count;", Map.of("type", "FIELD", "filePath", "Second.java",
+                "chunkId", "field", "elementName", "count"));
+        Document second = new Document("class Second {}", Map.of("type", "CLASS", "className", "Second",
+                "filePath", "Second.java", "chunkId", "second"));
+        Document third = new Document("class Third {}", Map.of("type", "CLASS", "className", "Third",
+                "filePath", "Third.java", "chunkId", "third"));
+        var result = promptBuilder.buildPromptContext("Explain architecture", List.of(first, field, second, third),
+                "repo-1", QueryIntent.ARCHITECTURE);
+        assertEquals(List.of("first", "second"), result.suppliedDocuments().stream()
+                .map(d -> d.getMetadata().get("chunkId")).toList());
+    }
 }

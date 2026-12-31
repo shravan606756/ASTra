@@ -304,4 +304,144 @@ class StructuralEvidenceAssessmentTelemetryTest {
         assertFalse(StructuralEvidenceAssessment.assess(new Document("n1", "body", meta), callersPlan(0.95),
                 2, true, true, new EvaluationScope.GraphTraceCounters()).verified());
     }
+
+    @Test
+    void nestedOwnerIsolationCrossFragmentContinuityAndTypeOwnedMemberBinding() {
+        // 1. Nested owners Alpha$Builder vs Beta$Builder stay isolated across $ and dotted representations.
+        QualifiedTarget alphaAnchor = QualifiedTarget.parseTargetKey("Alpha$Builder");
+        var alphaImplPlan = new StructuralQueryPlan(
+                "Who extends Alpha$Builder?",
+                QueryIntent.RELATIONSHIP,
+                List.of(alphaAnchor),
+                List.of(new StructuralQueryPlan.RelationshipClause(
+                        List.of(alphaAnchor),
+                        StructuralQueryPlan.Relation.INHERITANCE,
+                        StructuralQueryPlan.Direction.INCOMING,
+                        Set.of(QualifiedTarget.EntityKind.TYPE),
+                        0.95,
+                        "unit")));
+        Document alphaSub = candidateDoc("sub-a", new GraphPath(
+                "seed-a", "EXPLICIT", 1.0, "g1",
+                List.of(new GraphPathStep(
+                        "e-ext", GraphEdgeKind.EXTENDS, "INCOMING", "HIERARCHY", 1, 0.95,
+                        "sub-a", "seed-a", "CustomBuilder", "Alpha$Builder",
+                        "com.example.CustomBuilder", "com.example.Alpha.Builder")),
+                1, 0.95, 0.95, 1, "repo"));
+        Document betaSub = candidateDoc("sub-b", new GraphPath(
+                "seed-b", "EXPLICIT", 1.0, "g1",
+                List.of(new GraphPathStep(
+                        "e-ext-b", GraphEdgeKind.EXTENDS, "INCOMING", "HIERARCHY", 1, 0.95,
+                        "sub-b", "seed-b", "OtherBuilder", "Beta$Builder",
+                        "com.example.OtherBuilder", "com.example.Beta$Builder")),
+                1, 0.95, 0.95, 1, "repo"));
+        assertTrue(StructuralEvidenceAssessment.assess(
+                alphaSub.mutate().metadata(new java.util.HashMap<>(alphaSub.getMetadata()) {{ put("type", "CLASS"); }}).build(),
+                alphaImplPlan, 2, true, true, null).verified());
+        var betaMismatchCounters = new EvaluationScope.GraphTraceCounters();
+        assertFalse(StructuralEvidenceAssessment.assess(
+                betaSub.mutate().metadata(new java.util.HashMap<>(betaSub.getMetadata()) {{ put("type", "CLASS"); }}).build(),
+                alphaImplPlan, 2, true, true, betaMismatchCounters).verified());
+        assertEquals(1, betaMismatchCounters.snapshotAdmission().rejectedAnchorMismatch());
+
+        // 2. Two-hop cross-fragment validPath passes when adjacent fragment groups match and fails on mismatch.
+        QualifiedTarget workAnchor = QualifiedTarget.parseTargetKey("Target.work()");
+        StructuralQueryPlan workCallersPlan = new StructuralQueryPlan(
+                "Who calls Target.work()?",
+                QueryIntent.RELATIONSHIP,
+                List.of(workAnchor),
+                List.of(new StructuralQueryPlan.RelationshipClause(
+                        List.of(workAnchor),
+                        StructuralQueryPlan.Relation.CALLERS,
+                        StructuralQueryPlan.Direction.INCOMING,
+                        Set.of(QualifiedTarget.EntityKind.METHOD),
+                        0.95,
+                        "unit")));
+        String matchingFragGroup = "repo|g1|com.example.Mid|handle(int)|com.example.Mid::METHOD::handle(int)";
+        GraphPath validCrossFrag = new GraphPath(
+                "seed-work", "EXPLICIT", 1.0, "g1",
+                List.of(
+                        new GraphPathStep("e1", GraphEdgeKind.CALLS, "INCOMING", "DIRECT", 1, 0.90,
+                                "frag1", "seed-work", "Mid.handle", "Target.work",
+                                "com.example.Mid.handle(int)", "com.example.Target.work()",
+                                null, matchingFragGroup, null),
+                        new GraphPathStep("e2", GraphEdgeKind.CALLS, "INCOMING", "DIRECT", 1, 0.90,
+                                "rootCaller", "frag0", "Root.entry", "Mid.handle",
+                                "com.example.Root.entry()", "com.example.Mid.handle(int)",
+                                null, null, matchingFragGroup)),
+                2, 0.81, 0.81, 1, "repo", null);
+        assertTrue(StructuralEvidenceAssessment.assess(
+                candidateDoc("rootCaller", validCrossFrag), workCallersPlan, 2, true, true, null).verified());
+
+        String otherOverloadGroup = "repo|g1|com.example.Mid|handle(String)|com.example.Mid::METHOD::handle(String)";
+        GraphPath mismatchedOverloadFrag = new GraphPath(
+                "seed-work", "EXPLICIT", 1.0, "g1",
+                List.of(
+                        new GraphPathStep("e1", GraphEdgeKind.CALLS, "INCOMING", "DIRECT", 1, 0.90,
+                                "frag1", "seed-work", "Mid.handle", "Target.work",
+                                "com.example.Mid.handle(int)", "com.example.Target.work()",
+                                null, matchingFragGroup, null),
+                        new GraphPathStep("e2", GraphEdgeKind.CALLS, "INCOMING", "DIRECT", 1, 0.90,
+                                "rootCaller", "fragS0", "Root.entry", "Mid.handle",
+                                "com.example.Root.entry()", "com.example.Mid.handle(String)",
+                                null, null, otherOverloadGroup)),
+                2, 0.81, 0.81, 1, "repo", null);
+        assertFalse(StructuralEvidenceAssessment.assess(
+                candidateDoc("rootCaller", mismatchedOverloadFrag), workCallersPlan, 2, true, true, null).verified());
+
+        // 3. Type-only anchor under WORKFLOW binds owned entry-method path; IMPLEMENTATIONS and member-specific reject.
+        QualifiedTarget orderServiceAnchor = QualifiedTarget.parseTargetKey("OrderService");
+        var workflowTypePlan = new StructuralQueryPlan(
+                "Trace OrderService workflow",
+                QueryIntent.WORKFLOW,
+                List.of(orderServiceAnchor),
+                List.of(new StructuralQueryPlan.RelationshipClause(
+                        List.of(orderServiceAnchor),
+                        StructuralQueryPlan.Relation.WORKFLOW,
+                        StructuralQueryPlan.Direction.BOTH,
+                        Set.of(QualifiedTarget.EntityKind.METHOD),
+                        0.95,
+                        "unit")));
+        GraphPath syntheticWorkflowPath = new GraphPath(
+                "m-submit",
+                com.shravan.astra.model.graph.WeightedGraphSeed.SeedOrigin.TYPE_OWNED_ENTRY_METHOD.name(),
+                0.78, "g1",
+                List.of(new GraphPathStep("e-w", GraphEdgeKind.CALLS, "OUTGOING", "DIRECT", 1, 0.95,
+                        "m-submit", "leaf", "OrderService.submit", "Payment.charge",
+                        "com.example.OrderService.submit()", "com.example.Payment.charge()")),
+                1, 0.75, 0.75, 1, "repo", null);
+        assertTrue(syntheticWorkflowPath.usesSyntheticTypeOwnership());
+        assertTrue(StructuralEvidenceAssessment.assess(
+                candidateDoc("leaf", syntheticWorkflowPath), workflowTypePlan, 2, true, true, null).verified());
+
+        var implTypePlan = new StructuralQueryPlan(
+                "Which classes implement OrderService",
+                QueryIntent.RELATIONSHIP,
+                List.of(orderServiceAnchor),
+                List.of(new StructuralQueryPlan.RelationshipClause(
+                        List.of(orderServiceAnchor),
+                        StructuralQueryPlan.Relation.IMPLEMENTATIONS,
+                        StructuralQueryPlan.Direction.INCOMING,
+                        Set.of(QualifiedTarget.EntityKind.TYPE, QualifiedTarget.EntityKind.METHOD),
+                        0.95,
+                        "unit")));
+        assertFalse(StructuralEvidenceAssessment.assess(
+                candidateDoc("leaf", syntheticWorkflowPath), implTypePlan, 2, true, true, null).verified(),
+                "IMPLEMENTATIONS must never bind owned member paths for a type-only anchor");
+
+        QualifiedTarget specificMemberAnchor = QualifiedTarget.parseTargetKey("OrderService.cancel()");
+        var specificMemberPlan = new StructuralQueryPlan(
+                "Trace OrderService.cancel() workflow",
+                QueryIntent.WORKFLOW,
+                List.of(specificMemberAnchor),
+                List.of(new StructuralQueryPlan.RelationshipClause(
+                        List.of(specificMemberAnchor),
+                        StructuralQueryPlan.Relation.WORKFLOW,
+                        StructuralQueryPlan.Direction.BOTH,
+                        Set.of(QualifiedTarget.EntityKind.METHOD),
+                        0.95,
+                        "unit")));
+        assertFalse(StructuralEvidenceAssessment.assess(
+                candidateDoc("leaf", syntheticWorkflowPath), specificMemberPlan, 2, true, true, null).verified(),
+                "Member-specific anchor OrderService.cancel() must reject sibling OrderService.submit() path");
+    }
 }

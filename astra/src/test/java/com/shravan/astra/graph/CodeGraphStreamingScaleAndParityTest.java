@@ -1016,6 +1016,76 @@ class CodeGraphStreamingScaleAndParityTest {
         store.shutdownSnapshotWarmer();
     }
 
+    @Test
+    @DisplayName("Nested types, fragmented callables, and synthetic entry methods stay strictly isolated across repos and generations")
+    void nestedTypesAndFragmentsStayIsolatedAcrossRepositoriesAndGenerations() {
+        InMemoryGraphJdbc jdbc = new InMemoryGraphJdbc();
+        CodeGraphStore store = new CodeGraphStore(jdbc, noopTxManager());
+        for (String[] target : List.of(
+                new String[]{"repo-iso-a", "gen-1"},
+                new String[]{"repo-iso-b", "gen-1"},
+                new String[]{"repo-iso-a", "gen-2"})) {
+            String r = target[0];
+            String g = target[1];
+            GraphStagingSession st = store.beginStaging(r, g, "job-" + r + "-" + g, g, "rev-1");
+            String tag = r + "_" + g;
+            GraphNodeRecord typeNode = new GraphNodeRecord(r, g, "type-" + tag,
+                    "p.Outer.Inner::CLASS", "p.Outer.Inner::CLASS", "p.Outer::CLASS",
+                    "CLASS", "p", "Outer$Inner", "Inner", null, null, "Outer.java", 1, 50, null, List.of(), List.of("public"));
+            GraphNodeRecord frag0 = new GraphNodeRecord(r, g, "frag0-" + tag,
+                    "p.Outer.Inner::METHOD_FRAGMENT::METHOD::run()#fragment0",
+                    "p.Outer.Inner::METHOD::run()", "p.Outer.Inner::CLASS",
+                    "METHOD_FRAGMENT", "p", "Outer$Inner", "run#fragment0", "void run()", "run()",
+                    "Outer.java", 10, 20, null, List.of(), List.of("public"));
+            GraphNodeRecord frag1 = new GraphNodeRecord(r, g, "frag1-" + tag,
+                    "p.Outer.Inner::METHOD_FRAGMENT::METHOD::run()#fragment1",
+                    "p.Outer.Inner::METHOD::run()", "p.Outer.Inner::CLASS",
+                    "METHOD_FRAGMENT", "p", "Outer$Inner", "run#fragment1", "void run()", "run()",
+                    "Outer.java", 21, 35, null, List.of(), List.of("public"));
+            GraphNodeRecord sink = new GraphNodeRecord(r, g, "sink-" + tag,
+                    "p.Sink::METHOD::done()", "p.Sink::METHOD::done()", "p.Sink::CLASS",
+                    "METHOD", "p", "Sink", "done", "void done()", "done()",
+                    "Sink.java", 1, 10, null, List.of(), List.of("public"));
+            GraphNodeRecord leaf = new GraphNodeRecord(r, g, "leaf-" + tag,
+                    "p.Leaf::METHOD::end()", "p.Leaf::METHOD::end()", "p.Leaf::CLASS",
+                    "METHOD", "p", "Leaf", "end", "void end()", "end()",
+                    "Leaf.java", 1, 10, null, List.of(), List.of("public"));
+            store.upsertStagedNodes(st, List.of(typeNode, frag0, frag1, sink, leaf));
+            store.upsertStagedEdges(st, List.of(
+                    new GraphEdgeRecord(r, g, "e1-" + tag, frag1.nodeId(), sink.nodeId(),
+                            GraphEdgeKind.CALLS, "DIRECT", frag1.chunkId(), sink.chunkId(),
+                            "Outer.java", 25, 1, "Sink", "done()", null, 1, 0.95),
+                    new GraphEdgeRecord(r, g, "e2-" + tag, sink.nodeId(), leaf.nodeId(),
+                            GraphEdgeKind.CALLS, "DIRECT", sink.chunkId(), leaf.chunkId(),
+                            "Sink.java", 5, 1, "Leaf", "end()", null, 1, 0.90)
+            ));
+            store.publishGeneration(st);
+        }
+
+        List<WeightedGraphSeed> seeds = List.of(new WeightedGraphSeed(
+                "sym:Outer$Inner", null, "Outer$Inner", "Outer$Inner", "Outer$Inner",
+                WeightedGraphSeed.SeedOrigin.SYMBOL_FALLBACK, 0.85, true));
+        GraphTraversalOptions wfOpts = new GraphTraversalOptions(
+                2, 0.85, 0.10, 2, 10, 50, 20,
+                EdgeTraversalProfile.WORKFLOW_FLOW,
+                EdgeTraversalProfile.TraversalRelationPolicy.WORKFLOW_MIXED,
+                seeds, Set.of());
+
+        store.clearCache();
+        List<GraphTraversalHit> sqlHits = store.traverseGeneration(
+                "repo-iso-a", "gen-2", Set.of(), List.of("Outer$Inner"), wfOpts, false);
+        assertNotNull(store.getOrLoadSnapshot("repo-iso-a", "gen-2"));
+        List<GraphTraversalHit> cachedHits = store.traverseGeneration(
+                "repo-iso-a", "gen-2", Set.of(), List.of("Outer$Inner"), wfOpts, true);
+        assertEquals(cachedHits, sqlHits);
+        Set<String> reachedIds = cachedHits.stream().map(GraphTraversalHit::nodeId).collect(java.util.stream.Collectors.toSet());
+        assertEquals(Set.of("sink-repo-iso-a_gen-2", "leaf-repo-iso-a_gen-2"), reachedIds,
+                "Traversal must stay strictly scoped to active (repo-iso-a, gen-2): " + reachedIds);
+        assertThrows(CodeGraphStore.GenerationUnavailableException.class, () ->
+                store.traverseGeneration("repo-iso-a", "gen-1", Set.of(), List.of("Outer$Inner"), wfOpts, false));
+        store.shutdownSnapshotWarmer();
+    }
+
     private static String buildOversizedBody(int lines) {
         StringBuilder sb = new StringBuilder();
         for (int i = 0; i < lines; i++) {
@@ -1286,6 +1356,38 @@ class CodeGraphStreamingScaleAndParityTest {
                 if (sql.contains("node_id = ANY (?)")) {
                     Set<String> ids = new HashSet<>(Arrays.asList(((MockSqlArray) params.get(2)).values));
                     return (List<T>) ids.stream().map(nodeMap::get).filter(Objects::nonNull).toList();
+                }
+                if (sql.contains("logical_id = ANY (?)")) {
+                    Set<String> logicalIds = new HashSet<>(Arrays.asList(((MockSqlArray) params.get(2)).values));
+                    return (List<T>) nodeMap.values().stream()
+                            .filter(n -> "METHOD_FRAGMENT".equalsIgnoreCase(n.nodeType())
+                                    && n.logicalId() != null && logicalIds.contains(n.logicalId()))
+                            .sorted(Comparator.comparingInt(GraphNodeRecord::startLine)
+                                    .thenComparing(GraphNodeRecord::chunkId)
+                                    .thenComparing(GraphNodeRecord::nodeId))
+                            .toList();
+                }
+                if (sql.contains("parent_chunk_id = ANY (?)")) {
+                    List<MockSqlArray> arrays = params.stream()
+                            .filter(p -> p instanceof MockSqlArray).map(MockSqlArray.class::cast).toList();
+                    Set<String> parents = arrays.size() > 0 ? Set.of(arrays.get(0).values) : Set.of();
+                    Set<String> classes = arrays.size() > 1 ? Set.of(arrays.get(1).values) : Set.of();
+                    return (List<T>) nodeMap.values().stream()
+                            .filter(n -> ("METHOD".equalsIgnoreCase(n.nodeType())
+                                            || "METHOD_FRAGMENT".equalsIgnoreCase(n.nodeType()))
+                                    && ((n.parentChunkId() != null && parents.contains(n.parentChunkId()))
+                                            || (n.className() != null && classes.contains(n.className()))))
+                            .sorted(Comparator.comparing(GraphNodeRecord::chunkId).thenComparing(GraphNodeRecord::nodeId))
+                            .toList();
+                }
+                if (sql.contains("element_name = ANY (?)")) {
+                    Set<String> syms = new HashSet<>();
+                    params.stream().filter(p -> p instanceof MockSqlArray).map(MockSqlArray.class::cast)
+                            .forEach(a -> syms.addAll(Arrays.asList(a.values)));
+                    return (List<T>) nodeMap.values().stream()
+                            .filter(n -> syms.contains(n.elementName()) || syms.contains(n.className()) || syms.contains(n.chunkId()))
+                            .sorted(Comparator.comparing(GraphNodeRecord::chunkId).thenComparing(GraphNodeRecord::nodeId))
+                            .toList();
                 }
                 return List.of();
             } catch (SQLException e) {

@@ -87,7 +87,7 @@ record StructuralEvidenceAssessment(double relation, double confidence, double s
                 if (!validPath(path, doc, reasons)) continue;
                 GraphPathStep first = path.steps().get(0);
                 String seedBinding = incoming(first) ? first.targetBinding() : first.sourceBinding();
-                String binding = boundTarget(seedBinding, clause.anchors());
+                String binding = boundTarget(seedBinding, clause.anchors(), clause.relation());
                 if (binding == null && clause.anchors().isEmpty()
                         && clause.relation() == StructuralQueryPlan.Relation.WORKFLOW
                         && "DENSE_SPARSE_CONSENSUS".equals(path.seedOrigin())) {
@@ -112,7 +112,7 @@ record StructuralEvidenceAssessment(double relation, double confidence, double s
                             && !witness.seed().isBlank() && !other.seed().equals(witness.seed())
                             && !other.path().seedNodeId().equals(path.seedNodeId()));
                     boolean callCorroboration = calls.stream().anyMatch(call ->
-                            Objects.equals(witness.binding(), boundTarget(call.targetDisplay(), clause.anchors())));
+                            Objects.equals(witness.binding(), boundTarget(call.targetDisplay(), clause.anchors(), clause.relation())));
                     boolean constrainedDispatch = isConstrainedTier2Dispatch(path);
                     if (!independent && !callCorroboration && !constrainedDispatch && !textCorroborates(doc, witness.binding())) {
                         if (reasons != null) reasons.add(RejectionReason.UNCORROBORATED_TIER2);
@@ -139,7 +139,7 @@ record StructuralEvidenceAssessment(double relation, double confidence, double s
             for (CallSiteEvidence call : calls) {
                 covered = true;
                 bestRole = Math.max(bestRole, 0.85);
-                coverage.add(clause.relation() + "|" + boundTarget(call.targetDisplay(), clause.anchors()));
+                coverage.add(clause.relation() + "|" + boundTarget(call.targetDisplay(), clause.anchors(), clause.relation()));
                 double reliability = !EvaluationScope.mechanisms().edgeConfidenceAndCallSiteCategoryEnabled()
                         || call.category() == CallSiteEvidence.CallSiteCategory.CONFIRMED_CALL ? 1.0 : 0.85;
                 // A call occurrence is an alternative witness. It contributes no independent
@@ -292,6 +292,7 @@ record StructuralEvidenceAssessment(double relation, double confidence, double s
         Object status = meta.get(RetrievalConstants.METADATA_GRAPH_STATUS);
         if (status != null && !"coherent".equalsIgnoreCase(status.toString())) return false;
         String cursor = path.seedNodeId();
+        String cursorFragmentGroup = path.seedFragmentGroup();
         for (GraphPathStep step : path.steps()) {
             String mode = step.resolutionMode().toUpperCase(Locale.ROOT);
             if (step.edgeId().isBlank() || !VERIFIED_RESOLUTION_MODES.contains(mode)) {
@@ -302,9 +303,18 @@ record StructuralEvidenceAssessment(double relation, double confidence, double s
                 if (reasons != null) reasons.add(RejectionReason.UNVERIFIED_MODE);
                 return false;
             }
-            String start = incoming(step) ? step.targetNodeId() : step.sourceNodeId();
-            if (start.isBlank() || (!cursor.isBlank() && !cursor.equals(start))) return false;
-            cursor = incoming(step) ? step.sourceNodeId() : step.targetNodeId();
+            boolean isIncoming = incoming(step);
+            String start = isIncoming ? step.targetNodeId() : step.sourceNodeId();
+            String startFragmentGroup = isIncoming ? step.targetFragmentGroup() : step.sourceFragmentGroup();
+            if (start.isBlank()) return false;
+            if (!cursor.isBlank() && !cursor.equals(start)) {
+                if (cursorFragmentGroup == null || cursorFragmentGroup.isBlank()
+                        || !cursorFragmentGroup.equals(startFragmentGroup)) {
+                    return false;
+                }
+            }
+            cursor = isIncoming ? step.sourceNodeId() : step.targetNodeId();
+            cursorFragmentGroup = isIncoming ? step.sourceFragmentGroup() : step.targetFragmentGroup();
         }
         Object aliases = meta.get(RetrievalConstants.METADATA_GRAPH_NODE_IDS);
         return !cursor.isBlank() && (cursor.equals(doc.getId()) || cursor.equals(meta.get("chunkId"))
@@ -316,6 +326,20 @@ record StructuralEvidenceAssessment(double relation, double confidence, double s
     }
 
     private static String boundTarget(String identity, List<QualifiedTarget> anchors) {
+        return boundTarget(identity, anchors, null);
+    }
+
+    /**
+     * Binds a path seed binding or call target display string to a matching query anchor.
+     *
+     * <p>Execution relations ({@code WORKFLOW}, {@code CALLEES}, {@code CALLERS}) allow a
+     * type-only anchor ({@code owner != null && member == null}) to bind owned member paths
+     * when the normalized owner matches, whereas hierarchy/type relations and member-specific
+     * anchors remain strictly restricted to their declared member scope.
+     */
+    static String boundTarget(String identity,
+                              List<QualifiedTarget> anchors,
+                              StructuralQueryPlan.Relation relation) {
         if (identity == null || identity.isBlank()) return null;
         QualifiedTarget parsed = QualifiedTarget.parseTargetKey(identity);
         if (parsed == null) {
@@ -324,10 +348,15 @@ record StructuralEvidenceAssessment(double relation, double confidence, double s
         String sigIdentity = parsed.member() != null && parsed.erasedSignature() != null
                 ? parsed.member() + "(" + String.join(",", parsed.erasedSignature()) + ")"
                 : null;
+        boolean allowTypeOwnedMember = relation == StructuralQueryPlan.Relation.WORKFLOW
+                || relation == StructuralQueryPlan.Relation.CALLEES
+                || relation == StructuralQueryPlan.Relation.CALLERS;
         for (QualifiedTarget anchor : anchors) {
             if (anchor.owner() != null && !ownerMatches(anchor.owner(), parsed.owner())) continue;
             if (anchor.member() != null && !anchor.member().equals(parsed.member())) continue;
-            if (anchor.member() == null && parsed.member() != null) continue;
+            if (anchor.member() == null && parsed.member() != null) {
+                if (!allowTypeOwnedMember || anchor.owner() == null) continue;
+            }
             if (anchor.erasedSignature() != null) {
                 if (sigIdentity == null) continue;
                 if (!anchor.matchesSignature(Map.of("identityKey", sigIdentity))) continue;
@@ -338,7 +367,7 @@ record StructuralEvidenceAssessment(double relation, double confidence, double s
     }
 
     private static boolean ownerMatches(String expected, String actual) {
-        return actual != null && (actual.equals(expected) || (!expected.contains(".") && actual.endsWith("." + expected)));
+        return QualifiedTarget.ownerMatches(expected, actual);
     }
 
     private static boolean verifiedCall(CallSiteEvidence call, Document doc, StructuralQueryPlan.RelationshipClause clause) {
@@ -371,7 +400,7 @@ record StructuralEvidenceAssessment(double relation, double confidence, double s
             callerMatches = call.callLine() >= start.intValue() && call.callLine() <= end.intValue();
         }
         if (!callerMatches) return false;
-        String binding = boundTarget(call.targetDisplay(), clause.anchors());
+        String binding = boundTarget(call.targetDisplay(), clause.anchors(), clause.relation());
         return binding != null && clause.anchors().stream().anyMatch(anchor -> anchor.symbol().equals(binding)
                 && (anchor.owner() == null || ownerMatches(anchor.owner(), call.canonicalTargetOwner()))
                 && (anchor.member() == null || anchor.member().equals(call.canonicalTargetMember()))

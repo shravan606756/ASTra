@@ -314,4 +314,27 @@ class SymbolExtractorTest {
                 && "parse".equals(t.member()) && List.of("int").equals(t.erasedSignature())),
                 "Distinct unqualified overload parse(int) must be preserved alongside OwnerA.parse(String): " + mixedOverloads);
     }
+
+    @Test
+    @DisplayName("extractTargets handles nested $ and dotted types without leaking inner or outer simple names")
+    void testExtractTargetsHandlesNestedEnclosingTypesWithoutLeaks() {
+        var standaloneDollar = extractor.extractTargets("Who extends Alpha$Builder?");
+        assertEquals(1, standaloneDollar.size(), "Must not leak spurious Alpha or Builder targets: " + standaloneDollar);
+        assertEquals("Alpha$Builder", standaloneDollar.getFirst().owner());
+        assertNull(standaloneDollar.getFirst().member());
+
+        var dottedAndDollarMembers = extractor.extractTargets(
+                "How does Alpha$Builder.build(int) relate to Beta.Builder.build(String)?");
+        assertEquals(2, dottedAndDollarMembers.size(),
+                "Qualified nested member calls must not leak simple Builder targets: " + dottedAndDollarMembers);
+        assertTrue(dottedAndDollarMembers.stream().anyMatch(t -> "Alpha$Builder".equals(t.owner())
+                && "build".equals(t.member()) && List.of("int").equals(t.erasedSignature())));
+        assertTrue(dottedAndDollarMembers.stream().anyMatch(t -> "Beta.Builder".equals(t.owner())
+                && "build".equals(t.member()) && List.of("String").equals(t.erasedSignature())));
+
+        var outerAlsoExplicit = extractor.extractTargets("Compare Alpha$Builder with Alpha");
+        assertTrue(outerAlsoExplicit.stream().anyMatch(t -> "Alpha$Builder".equals(t.owner())));
+        assertTrue(outerAlsoExplicit.stream().anyMatch(t -> "Alpha".equals(t.owner())),
+                "Explicit standalone outer type alongside Alpha$Builder must still be preserved: " + outerAlsoExplicit);
+    }
 }

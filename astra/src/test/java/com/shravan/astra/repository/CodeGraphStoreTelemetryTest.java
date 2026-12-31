@@ -209,6 +209,43 @@ class CodeGraphStoreTelemetryTest {
         assertEquals(List.of("h1", "h2", "h3", "h4", "h5", "h6"),
                 oneHopHits.stream().map(GraphTraversalHit::nodeId).toList());
         assertEquals(2, oneHopCounters.snapshotTraversal().prunedByCandidateCap());
+
+        // Type-to-entry-method expansion counts synthetic seeds in resolvedSeeds across SQL and snapshot
+        GraphNodeRecord orderType = new GraphNodeRecord(
+                "repo", "g1", "t-order", "com.example.OrderService::CLASS", "com.example.OrderService::CLASS", null,
+                "CLASS", "com.example", "OrderService", "OrderService", null, null,
+                "src/main/java/com/example/OrderService.java", 1, 40, null, List.of(), List.of("public"));
+        GraphNodeRecord mSubmit = new GraphNodeRecord(
+                "repo", "g1", "m-submit", "com.example.OrderService::METHOD::submit()",
+                "com.example.OrderService::METHOD::submit()", "com.example.OrderService::CLASS",
+                "METHOD", "com.example", "OrderService", "submit", "void submit()", "submit()",
+                "src/main/java/com/example/OrderService.java", 5, 15, null, List.of(), List.of("public"));
+        GraphNodeRecord leaf = node("leaf-pay", "Payment", "charge");
+        var wfStore = new CodeGraphStore(CodeGraphTraversalTest.mockParityJdbcTemplate(
+                List.of(orderType, mSubmit, leaf),
+                List.of(edge("e-pay", "m-submit", "leaf-pay", 0.90).edge()),
+                Map.of("t-order", orderType, "m-submit", mSubmit, "leaf-pay", leaf)));
+        GraphTraversalOptions wfOpts = new GraphTraversalOptions(
+                1, 0.85, 0.10, 2, 10, 20, 10,
+                EdgeTraversalProfile.WORKFLOW_FLOW,
+                EdgeTraversalProfile.TraversalRelationPolicy.WORKFLOW_MIXED,
+                List.of(new com.shravan.astra.model.graph.WeightedGraphSeed(
+                        "sym:OrderService", null, "OrderService", "OrderService", "OrderService",
+                        com.shravan.astra.model.graph.WeightedGraphSeed.SeedOrigin.SYMBOL_FALLBACK, 0.85, true)),
+                Set.of());
+        EvaluationScope.trace();
+        try (var scope = new EvaluationScope(
+                new com.shravan.astra.service.evaluation.ablation.AblationRunOptions(
+                        1, 1, 0, false, true,
+                        com.shravan.astra.config.RetrievalConfig.HeuristicRankingMode.STRUCTURED),
+                8, 10000, 0)) {
+            scope.trace = new EvaluationScope.Trace();
+            var wfHits = wfStore.traverseGeneration("repo", "g1", Set.of(), List.of("OrderService"), wfOpts, false);
+            assertEquals(List.of("leaf-pay"), wfHits.stream().map(GraphTraversalHit::nodeId).toList());
+            assertEquals(1, scope.trace.graphCounters.snapshotTraversal().intendedSeeds());
+            assertEquals(2, scope.trace.graphCounters.snapshotTraversal().resolvedSeeds(),
+                    "resolvedSeeds must reflect both type node and synthesized entry method seed");
+        }
     }
 
     private static GraphNodeRecord node(String id, String cls, String elem) {

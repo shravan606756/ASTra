@@ -39,8 +39,12 @@ class BenchmarkDatasetProviderTest {
     void loadsExactJavaParserGraphRagSuite() throws Exception {
         var suite = provider.getSuite("javaparser-graph-rag.json");
         assertEquals("javaparser-graph-rag", suite.getSuiteName());
-        assertEquals(Set.of("javaparser-graph-rag", "resilience4j-graph-rag", "ghidra-graph-rag"),
+        assertEquals(Set.of("javaparser-graph-rag", "resilience4j-graph-rag", "ghidra-graph-rag",
+                        "astra-control-path-complete-v2"),
                 Set.copyOf(provider.getAvailableSuites()));
+        var v2Control = provider.getSuite("astra-control-path-complete-v2");
+        assertEquals("astra-control-path-complete-v2", v2Control.getSuiteName());
+        assertEquals("2.1.0", v2Control.getVersion());
         assertEquals(30, suite.getQueries().size());
         assertEquals("79e3304f08baac72e2519300cfd174d80712ec7e5b51b7cc9e192afe8ee12254", provider.fingerprint(suite));
         assertSame(suite, provider.getSuite(null));

@@ -1,0 +1,1627 @@
+{
+  "suiteName": "astra-control-path-complete-v2",
+  "description": "Separately versioned control and path-complete ASTra benchmark cohort (v2.1.0) covering single-hop localization controls, multi-hop chains, class-led workflows, nested enclosing types, polymorphic dispatch with alternative edge paths, method references, fragmented methods, and negative controls. All frozen v1 suites remain untouched.",
+  "version": "2.1.0",
+  "defaultRepositoryId": "astra",
+  "queries": [
+    {
+      "queryId": "CTL-LOC-CLASS",
+      "query": "Where is QueryIntentClassifier defined?",
+      "category": "Localization Control - Class",
+      "repositoryId": "astra",
+      "expectedIntent": "CLASS",
+      "relevantChunks": [
+        {
+          "filePath": "astra/src/main/java/com/shravan/astra/service/retrieval/QueryIntentClassifier.java",
+          "owner": "com.shravan.astra.service.retrieval.QueryIntentClassifier",
+          "symbol": "QueryIntentClassifier",
+          "chunkType": "CLASS",
+          "signature": null,
+          "evidenceForm": "DECLARATION",
+          "startLine": 27,
+          "endLine": 258,
+          "relevance": 3,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "QueryIntentClassifier is declared in astra/src/main/java/com/shravan/astra/service/retrieval/QueryIntentClassifier.java.",
+      "expectedCitations": [
+        "astra/src/main/java/com/shravan/astra/service/retrieval/QueryIntentClassifier.java:27-258#QueryIntentClassifier"
+      ],
+      "requiredEvidenceGroups": [
+        {
+          "groupId": "G1",
+          "description": "QueryIntentClassifier class declaration",
+          "alternativeEvidenceSets": [
+            [
+              1
+            ]
+          ]
+        }
+      ],
+      "expectedPlan": {
+        "targets": [
+          "QueryIntentClassifier"
+        ],
+        "clauses": [
+          {
+            "relation": "LOCALIZATION",
+            "direction": "NONE",
+            "anchors": [
+              "QueryIntentClassifier"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "queryId": "CTL-LOC-METHOD",
+      "query": "Where is ExpectedEdgeDefinition.matchesTriplet implemented?",
+      "category": "Localization Control - Method",
+      "repositoryId": "astra",
+      "expectedIntent": "CLASS",
+      "relevantChunks": [
+        {
+          "filePath": "astra/src/main/java/com/shravan/astra/model/benchmark/ExpectedEdgeDefinition.java",
+          "owner": "com.shravan.astra.model.benchmark.ExpectedEdgeDefinition",
+          "symbol": "matchesTriplet",
+          "chunkType": "METHOD",
+          "signature": "matchesTriplet(java.lang.String)",
+          "evidenceForm": "BODY",
+          "startLine": 29,
+          "endLine": 39,
+          "relevance": 3,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "ExpectedEdgeDefinition.matchesTriplet(String) is implemented in astra/src/main/java/com/shravan/astra/model/benchmark/ExpectedEdgeDefinition.java at lines 29-39.",
+      "expectedCitations": [
+        "astra/src/main/java/com/shravan/astra/model/benchmark/ExpectedEdgeDefinition.java:29-39#matchesTriplet"
+      ],
+      "requiredEvidenceGroups": [
+        {
+          "groupId": "G1",
+          "description": "ExpectedEdgeDefinition.matchesTriplet implementation",
+          "alternativeEvidenceSets": [
+            [
+              1
+            ]
+          ]
+        }
+      ],
+      "expectedPlan": {
+        "targets": [
+          "ExpectedEdgeDefinition.matchesTriplet"
+        ],
+        "clauses": [
+          {
+            "relation": "LOCALIZATION",
+            "direction": "NONE",
+            "anchors": [
+              "ExpectedEdgeDefinition.matchesTriplet"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "queryId": "CTL-LOC-CTOR",
+      "query": "Where is PromptTemplateLoader constructor defined?",
+      "category": "Localization Control - Constructor",
+      "repositoryId": "astra",
+      "expectedIntent": "CLASS",
+      "relevantChunks": [
+        {
+          "filePath": "astra/src/main/java/com/shravan/astra/llm/PromptTemplateLoader.java",
+          "owner": "com.shravan.astra.llm.PromptTemplateLoader",
+          "symbol": "PromptTemplateLoader",
+          "chunkType": "CONSTRUCTOR",
+          "signature": "PromptTemplateLoader(org.springframework.core.io.ResourceLoader)",
+          "evidenceForm": "BODY",
+          "startLine": 23,
+          "endLine": 25,
+          "relevance": 3,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "PromptTemplateLoader(ResourceLoader) constructor is defined at lines 23-25 of PromptTemplateLoader.java.",
+      "expectedCitations": [
+        "astra/src/main/java/com/shravan/astra/llm/PromptTemplateLoader.java:23-25#PromptTemplateLoader"
+      ],
+      "requiredEvidenceGroups": [
+        {
+          "groupId": "G1",
+          "description": "PromptTemplateLoader constructor",
+          "alternativeEvidenceSets": [
+            [
+              1
+            ]
+          ]
+        }
+      ],
+      "expectedPlan": {
+        "targets": [
+          "PromptTemplateLoader"
+        ],
+        "clauses": [
+          {
+            "relation": "LOCALIZATION",
+            "direction": "NONE",
+            "anchors": [
+              "PromptTemplateLoader"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "queryId": "CTL-LOC-OVERLOAD",
+      "query": "Explain JavaProjectParser.parse(Path, List) method implementation",
+      "category": "Localization Control - Overloaded Method Disambiguation",
+      "repositoryId": "astra",
+      "expectedIntent": "METHOD",
+      "relevantChunks": [
+        {
+          "filePath": "astra/src/main/java/com/shravan/astra/parser/JavaProjectParser.java",
+          "owner": "com.shravan.astra.parser.JavaProjectParser",
+          "symbol": "parse",
+          "chunkType": "METHOD",
+          "signature": "parse(java.nio.file.Path,java.util.List)",
+          "evidenceForm": "BODY",
+          "startLine": 160,
+          "endLine": 211,
+          "relevance": 3,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "The two-argument JavaProjectParser.parse(Path, List) overload (lines 160-211) isolates parsing per file and records digest capture bytes.",
+      "expectedCitations": [
+        "astra/src/main/java/com/shravan/astra/parser/JavaProjectParser.java:160-211#parse"
+      ],
+      "requiredEvidenceGroups": [
+        {
+          "groupId": "G1",
+          "description": "JavaProjectParser.parse(Path, List) two-argument overload",
+          "alternativeEvidenceSets": [
+            [
+              1
+            ]
+          ]
+        }
+      ],
+      "expectedPlan": {
+        "targets": [
+          "JavaProjectParser.parse(Path,List)"
+        ],
+        "clauses": [
+          {
+            "relation": "LOCALIZATION",
+            "direction": "NONE",
+            "anchors": [
+              "JavaProjectParser.parse(Path,List)"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "queryId": "CTL-LOC-FIELD",
+      "query": "Where is BenchmarkDatasetProvider.DEFAULT_SUITE defined?",
+      "category": "Localization Control - Field",
+      "repositoryId": "astra",
+      "expectedIntent": "CLASS",
+      "relevantChunks": [
+        {
+          "filePath": "astra/src/main/java/com/shravan/astra/service/evaluation/BenchmarkDatasetProvider.java",
+          "owner": "com.shravan.astra.service.evaluation.BenchmarkDatasetProvider",
+          "symbol": "DEFAULT_SUITE",
+          "chunkType": "FIELD",
+          "signature": null,
+          "evidenceForm": "DECLARATION",
+          "startLine": 32,
+          "endLine": 32,
+          "relevance": 3,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "BenchmarkDatasetProvider.DEFAULT_SUITE is declared at line 32 of BenchmarkDatasetProvider.java.",
+      "expectedCitations": [
+        "astra/src/main/java/com/shravan/astra/service/evaluation/BenchmarkDatasetProvider.java:32-32#DEFAULT_SUITE"
+      ],
+      "requiredEvidenceGroups": [
+        {
+          "groupId": "G1",
+          "description": "BenchmarkDatasetProvider.DEFAULT_SUITE constant field",
+          "alternativeEvidenceSets": [
+            [
+              1
+            ]
+          ]
+        }
+      ],
+      "expectedPlan": {
+        "targets": [
+          "BenchmarkDatasetProvider.DEFAULT_SUITE"
+        ],
+        "clauses": [
+          {
+            "relation": "LOCALIZATION",
+            "direction": "NONE",
+            "anchors": [
+              "BenchmarkDatasetProvider.DEFAULT_SUITE"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "queryId": "CTL-MHOP-MEMORY",
+      "query": "Which methods does MemoryPressureController.evaluateFlush call?",
+      "category": "Multi-Hop Call Chain",
+      "repositoryId": "astra",
+      "expectedIntent": "METHOD",
+      "relevantChunks": [
+        {
+          "filePath": "astra/src/main/java/com/shravan/astra/service/streaming/MemoryPressureController.java",
+          "owner": "com.shravan.astra.service.streaming.MemoryPressureController",
+          "symbol": "evaluateFlush",
+          "chunkType": "METHOD",
+          "signature": "evaluateFlush(int,int,int)",
+          "evidenceForm": "BODY",
+          "startLine": 93,
+          "endLine": 129,
+          "relevance": 2,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "astra/src/main/java/com/shravan/astra/service/streaming/MemoryPressureController.java",
+          "owner": "com.shravan.astra.service.streaming.MemoryPressureController",
+          "symbol": "sampleHeap",
+          "chunkType": "METHOD",
+          "signature": "sampleHeap()",
+          "evidenceForm": "BODY",
+          "startLine": 76,
+          "endLine": 79,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "astra/src/main/java/com/shravan/astra/service/streaming/MemoryPressureController.java",
+          "owner": "com.shravan.astra.service.streaming.MemoryPressureController.HeapSnapshot",
+          "symbol": "captureFromRuntime",
+          "chunkType": "METHOD",
+          "signature": "captureFromRuntime()",
+          "evidenceForm": "BODY",
+          "startLine": 38,
+          "endLine": 43,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "astra/src/main/java/com/shravan/astra/service/streaming/MemoryPressureController.java",
+          "owner": "com.shravan.astra.service.streaming.MemoryPressureController.HeapSnapshot",
+          "symbol": "availableFraction",
+          "chunkType": "METHOD",
+          "signature": "availableFraction()",
+          "evidenceForm": "BODY",
+          "startLine": 31,
+          "endLine": 36,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "astra/src/main/java/com/shravan/astra/service/streaming/MemoryPressureController.java",
+          "owner": "com.shravan.astra.service.streaming.MemoryPressureController.HeapSnapshot",
+          "symbol": "availableBytes",
+          "chunkType": "METHOD",
+          "signature": "availableBytes()",
+          "evidenceForm": "BODY",
+          "startLine": 27,
+          "endLine": 29,
+          "relevance": 3,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "MemoryPressureController.evaluateFlush calls sampleHeap(), which falls back to HeapSnapshot.captureFromRuntime(), and calls HeapSnapshot.availableFraction(), which delegates to HeapSnapshot.availableBytes().",
+      "expectedCitations": [
+        "astra/src/main/java/com/shravan/astra/service/streaming/MemoryPressureController.java:93-129#evaluateFlush",
+        "astra/src/main/java/com/shravan/astra/service/streaming/MemoryPressureController.java:76-79#sampleHeap",
+        "astra/src/main/java/com/shravan/astra/service/streaming/MemoryPressureController.java:38-43#captureFromRuntime"
+      ],
+      "expectedEdges": [
+        {
+          "sourceSymbol": "MemoryPressureController.evaluateFlush",
+          "edgeKind": "CALLS",
+          "targetSymbol": "MemoryPressureController.sampleHeap"
+        },
+        {
+          "sourceSymbol": "MemoryPressureController.sampleHeap",
+          "edgeKind": "STATIC_CALL",
+          "targetSymbol": "MemoryPressureController$HeapSnapshot.captureFromRuntime"
+        }
+      ],
+      "alternativeExpectedEdgePaths": [
+        [
+          {
+            "sourceSymbol": "MemoryPressureController.evaluateFlush",
+            "edgeKind": "CALLS",
+            "targetSymbol": "MemoryPressureController$HeapSnapshot.availableFraction"
+          },
+          {
+            "sourceSymbol": "MemoryPressureController$HeapSnapshot.availableFraction",
+            "edgeKind": "CALLS",
+            "targetSymbol": "MemoryPressureController$HeapSnapshot.availableBytes"
+          }
+        ]
+      ],
+      "requiredEvidenceGroups": [
+        {
+          "groupId": "G1",
+          "description": "Entry method evaluateFlush",
+          "alternativeEvidenceSets": [
+            [
+              1
+            ]
+          ]
+        },
+        {
+          "groupId": "G2",
+          "description": "Two-hop heap sampling or fraction path",
+          "alternativeEvidenceSets": [
+            [
+              2,
+              3
+            ],
+            [
+              4,
+              5
+            ]
+          ]
+        }
+      ],
+      "expectedPlan": {
+        "targets": [
+          "MemoryPressureController.evaluateFlush"
+        ],
+        "clauses": [
+          {
+            "relation": "CALLEES",
+            "direction": "OUTGOING",
+            "anchors": [
+              "MemoryPressureController.evaluateFlush"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "queryId": "CTL-MHOP-PARSE",
+      "query": "Which methods does JavaProjectParser.parse invoke through DigestCaptureScope.record?",
+      "category": "Multi-Hop Call Chain",
+      "repositoryId": "astra",
+      "expectedIntent": "METHOD",
+      "relevantChunks": [
+        {
+          "filePath": "astra/src/main/java/com/shravan/astra/parser/JavaProjectParser.java",
+          "owner": "com.shravan.astra.parser.JavaProjectParser",
+          "symbol": "parse",
+          "chunkType": "METHOD",
+          "signature": "parse(java.nio.file.Path,java.util.List)",
+          "evidenceForm": "BODY",
+          "startLine": 160,
+          "endLine": 211,
+          "relevance": 2,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "astra/src/main/java/com/shravan/astra/parser/JavaProjectParser.java",
+          "owner": "com.shravan.astra.parser.JavaProjectParser.DigestCaptureScope",
+          "symbol": "record",
+          "chunkType": "METHOD",
+          "signature": "record(java.nio.file.Path,java.nio.file.Path,byte[])",
+          "evidenceForm": "BODY",
+          "startLine": 44,
+          "endLine": 50,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "astra/src/main/java/com/shravan/astra/parser/WorkspaceFingerprint.java",
+          "owner": "com.shravan.astra.parser.WorkspaceFingerprint",
+          "symbol": "digestBytes",
+          "chunkType": "METHOD",
+          "signature": "digestBytes(java.nio.file.Path,java.nio.file.Path,byte[])",
+          "evidenceForm": "BODY",
+          "startLine": 99,
+          "endLine": 108,
+          "relevance": 3,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "JavaProjectParser.parse(Path, List) invokes DigestCaptureScope.record(Path, Path, byte[]), which statically calls WorkspaceFingerprint.digestBytes(Path, Path, byte[]).",
+      "expectedCitations": [
+        "astra/src/main/java/com/shravan/astra/parser/JavaProjectParser.java:160-211#parse",
+        "astra/src/main/java/com/shravan/astra/parser/JavaProjectParser.java:44-50#record",
+        "astra/src/main/java/com/shravan/astra/parser/WorkspaceFingerprint.java:99-108#digestBytes"
+      ],
+      "expectedEdges": [
+        {
+          "sourceSymbol": "JavaProjectParser.parse",
+          "edgeKind": "CALLS",
+          "targetSymbol": "JavaProjectParser$DigestCaptureScope.record"
+        },
+        {
+          "sourceSymbol": "JavaProjectParser$DigestCaptureScope.record",
+          "edgeKind": "STATIC_CALL",
+          "targetSymbol": "WorkspaceFingerprint.digestBytes"
+        }
+      ],
+      "requiredEvidenceGroups": [
+        {
+          "groupId": "G1",
+          "description": "JavaProjectParser.parse anchor",
+          "alternativeEvidenceSets": [
+            [
+              1
+            ]
+          ]
+        },
+        {
+          "groupId": "G2",
+          "description": "Nested DigestCaptureScope.record hop",
+          "alternativeEvidenceSets": [
+            [
+              2
+            ]
+          ]
+        },
+        {
+          "groupId": "G3",
+          "description": "WorkspaceFingerprint.digestBytes terminal hop",
+          "alternativeEvidenceSets": [
+            [
+              3
+            ]
+          ]
+        }
+      ],
+      "expectedPlan": {
+        "targets": [
+          "JavaProjectParser.parse",
+          "DigestCaptureScope.record"
+        ],
+        "clauses": [
+          {
+            "relation": "CALLEES",
+            "direction": "OUTGOING",
+            "anchors": [
+              "JavaProjectParser.parse",
+              "DigestCaptureScope.record"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "queryId": "CTL-WFL-MEMORY",
+      "query": "How does MemoryPressureController handle flush evaluation workflow?",
+      "category": "Class-Led Workflow",
+      "repositoryId": "astra",
+      "expectedIntent": "WORKFLOW",
+      "relevantChunks": [
+        {
+          "filePath": "astra/src/main/java/com/shravan/astra/service/streaming/MemoryPressureController.java",
+          "owner": "com.shravan.astra.service.streaming.MemoryPressureController",
+          "symbol": "MemoryPressureController",
+          "chunkType": "CLASS",
+          "signature": null,
+          "evidenceForm": "DECLARATION",
+          "startLine": 16,
+          "endLine": 157,
+          "relevance": 2,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "astra/src/main/java/com/shravan/astra/service/streaming/MemoryPressureController.java",
+          "owner": "com.shravan.astra.service.streaming.MemoryPressureController",
+          "symbol": "evaluateFlush",
+          "chunkType": "METHOD",
+          "signature": "evaluateFlush(int,int,int)",
+          "evidenceForm": "BODY",
+          "startLine": 93,
+          "endLine": 129,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "astra/src/main/java/com/shravan/astra/service/streaming/MemoryPressureController.java",
+          "owner": "com.shravan.astra.service.streaming.MemoryPressureController",
+          "symbol": "sampleHeap",
+          "chunkType": "METHOD",
+          "signature": "sampleHeap()",
+          "evidenceForm": "BODY",
+          "startLine": 76,
+          "endLine": 79,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "astra/src/main/java/com/shravan/astra/service/streaming/MemoryPressureController.java",
+          "owner": "com.shravan.astra.service.streaming.MemoryPressureController",
+          "symbol": "updateHysteresisState",
+          "chunkType": "METHOD",
+          "signature": "updateHysteresisState(double)",
+          "evidenceForm": "BODY",
+          "startLine": 131,
+          "endLine": 137,
+          "relevance": 3,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "MemoryPressureController.evaluateFlush samples heap headroom via sampleHeap(), updates hysteresis state with updateHysteresisState(), and checks critical or moderate cooldown thresholds.",
+      "expectedCitations": [
+        "astra/src/main/java/com/shravan/astra/service/streaming/MemoryPressureController.java:93-129#evaluateFlush",
+        "astra/src/main/java/com/shravan/astra/service/streaming/MemoryPressureController.java:131-137#updateHysteresisState"
+      ],
+      "expectedEdges": [
+        {
+          "sourceSymbol": "MemoryPressureController.evaluateFlush",
+          "edgeKind": "CALLS",
+          "targetSymbol": "MemoryPressureController.updateHysteresisState"
+        }
+      ],
+      "alternativeExpectedEdgePaths": [
+        [
+          {
+            "sourceSymbol": "MemoryPressureController.evaluateFlush",
+            "edgeKind": "CALLS",
+            "targetSymbol": "MemoryPressureController.sampleHeap"
+          },
+          {
+            "sourceSymbol": "MemoryPressureController.sampleHeap",
+            "edgeKind": "STATIC_CALL",
+            "targetSymbol": "MemoryPressureController$HeapSnapshot.captureFromRuntime"
+          }
+        ]
+      ],
+      "requiredEvidenceGroups": [
+        {
+          "groupId": "G1",
+          "description": "Type anchor and entry method",
+          "alternativeEvidenceSets": [
+            [
+              1,
+              2
+            ]
+          ]
+        },
+        {
+          "groupId": "G2",
+          "description": "Heap sampling and hysteresis helpers",
+          "alternativeEvidenceSets": [
+            [
+              3,
+              4
+            ]
+          ]
+        }
+      ],
+      "expectedPlan": {
+        "targets": [
+          "MemoryPressureController"
+        ],
+        "clauses": [
+          {
+            "relation": "WORKFLOW",
+            "direction": "OUTGOING",
+            "anchors": [
+              "MemoryPressureController"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "queryId": "CTL-WFL-BENCHMARK",
+      "query": "How does BenchmarkDatasetProvider execute suite validation workflow?",
+      "category": "Class-Led Workflow",
+      "repositoryId": "astra",
+      "expectedIntent": "WORKFLOW",
+      "relevantChunks": [
+        {
+          "filePath": "astra/src/main/java/com/shravan/astra/service/evaluation/BenchmarkDatasetProvider.java",
+          "owner": "com.shravan.astra.service.evaluation.BenchmarkDatasetProvider",
+          "symbol": "BenchmarkDatasetProvider",
+          "chunkType": "CLASS",
+          "signature": null,
+          "evidenceForm": "DECLARATION",
+          "startLine": 30,
+          "endLine": 499,
+          "relevance": 2,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "astra/src/main/java/com/shravan/astra/service/evaluation/BenchmarkDatasetProvider.java",
+          "owner": "com.shravan.astra.service.evaluation.BenchmarkDatasetProvider",
+          "symbol": "validateSuite",
+          "chunkType": "METHOD",
+          "signature": "validateSuite(com.shravan.astra.model.benchmark.BenchmarkSuite)",
+          "evidenceForm": "BODY",
+          "startLine": 314,
+          "endLine": 373,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "astra/src/main/java/com/shravan/astra/service/evaluation/BenchmarkDatasetProvider.java",
+          "owner": "com.shravan.astra.service.evaluation.BenchmarkDatasetProvider",
+          "symbol": "validateEvidence",
+          "chunkType": "METHOD",
+          "signature": "validateEvidence(com.shravan.astra.model.benchmark.BenchmarkQueryDefinition,java.lang.String)",
+          "evidenceForm": "BODY",
+          "startLine": 375,
+          "endLine": 419,
+          "relevance": 3,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "BenchmarkDatasetProvider.validateSuite enforces suite structure and delegates evidence group and edge validation to validateEvidence.",
+      "expectedCitations": [
+        "astra/src/main/java/com/shravan/astra/service/evaluation/BenchmarkDatasetProvider.java:314-373#validateSuite",
+        "astra/src/main/java/com/shravan/astra/service/evaluation/BenchmarkDatasetProvider.java:375-419#validateEvidence"
+      ],
+      "expectedEdges": [
+        {
+          "sourceSymbol": "BenchmarkDatasetProvider.validateSuite",
+          "edgeKind": "STATIC_CALL",
+          "targetSymbol": "BenchmarkDatasetProvider.validateEvidence"
+        },
+        {
+          "sourceSymbol": "BenchmarkDatasetProvider.validateEvidence",
+          "edgeKind": "STATIC_CALL",
+          "targetSymbol": "BenchmarkDatasetProvider.validSymbols"
+        }
+      ],
+      "requiredEvidenceGroups": [
+        {
+          "groupId": "G1",
+          "description": "Type anchor and validateSuite",
+          "alternativeEvidenceSets": [
+            [
+              1,
+              2
+            ]
+          ]
+        },
+        {
+          "groupId": "G2",
+          "description": "Evidence validation method",
+          "alternativeEvidenceSets": [
+            [
+              3
+            ]
+          ]
+        }
+      ],
+      "expectedPlan": {
+        "targets": [
+          "BenchmarkDatasetProvider"
+        ],
+        "clauses": [
+          {
+            "relation": "WORKFLOW",
+            "direction": "OUTGOING",
+            "anchors": [
+              "BenchmarkDatasetProvider"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "queryId": "CTL-NEST-HEAP",
+      "query": "Which methods call MemoryPressureController.HeapSnapshot.availableBytes?",
+      "category": "Nested Enclosing Type",
+      "repositoryId": "astra",
+      "expectedIntent": "METHOD",
+      "relevantChunks": [
+        {
+          "filePath": "astra/src/main/java/com/shravan/astra/service/streaming/MemoryPressureController.java",
+          "owner": "com.shravan.astra.service.streaming.MemoryPressureController.HeapSnapshot",
+          "symbol": "availableBytes",
+          "chunkType": "METHOD",
+          "signature": "availableBytes()",
+          "evidenceForm": "BODY",
+          "startLine": 27,
+          "endLine": 29,
+          "relevance": 2,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "astra/src/main/java/com/shravan/astra/service/streaming/MemoryPressureController.java",
+          "owner": "com.shravan.astra.service.streaming.MemoryPressureController.HeapSnapshot",
+          "symbol": "availableFraction",
+          "chunkType": "METHOD",
+          "signature": "availableFraction()",
+          "evidenceForm": "BODY",
+          "startLine": 31,
+          "endLine": 36,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "astra/src/main/java/com/shravan/astra/service/streaming/MemoryPressureController.java",
+          "owner": "com.shravan.astra.service.streaming.MemoryPressureController",
+          "symbol": "logPressureWarnIfAllowed",
+          "chunkType": "METHOD",
+          "signature": "logPressureWarnIfAllowed(long,com.shravan.astra.service.streaming.MemoryPressureController.FlushTrigger,com.shravan.astra.service.streaming.MemoryPressureController.HeapSnapshot,int,int,int)",
+          "evidenceForm": "BODY",
+          "startLine": 139,
+          "endLine": 156,
+          "relevance": 3,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "MemoryPressureController$HeapSnapshot.availableFraction() and MemoryPressureController.logPressureWarnIfAllowed(...) both invoke HeapSnapshot.availableBytes().",
+      "expectedCitations": [
+        "astra/src/main/java/com/shravan/astra/service/streaming/MemoryPressureController.java:31-36#availableFraction",
+        "astra/src/main/java/com/shravan/astra/service/streaming/MemoryPressureController.java:139-156#logPressureWarnIfAllowed"
+      ],
+      "expectedEdges": [
+        {
+          "sourceSymbol": "MemoryPressureController$HeapSnapshot.availableFraction",
+          "edgeKind": "CALLS",
+          "targetSymbol": "MemoryPressureController$HeapSnapshot.availableBytes"
+        }
+      ],
+      "alternativeExpectedEdgePaths": [
+        [
+          {
+            "sourceSymbol": "MemoryPressureController.logPressureWarnIfAllowed",
+            "edgeKind": "CALLS",
+            "targetSymbol": "MemoryPressureController$HeapSnapshot.availableBytes"
+          }
+        ]
+      ],
+      "requiredEvidenceGroups": [
+        {
+          "groupId": "G1",
+          "description": "Nested availableBytes target",
+          "alternativeEvidenceSets": [
+            [
+              1
+            ]
+          ]
+        },
+        {
+          "groupId": "G2",
+          "description": "Caller of nested HeapSnapshot.availableBytes",
+          "alternativeEvidenceSets": [
+            [
+              2
+            ],
+            [
+              3
+            ]
+          ]
+        }
+      ],
+      "expectedPlan": {
+        "targets": [
+          "MemoryPressureController.HeapSnapshot.availableBytes"
+        ],
+        "clauses": [
+          {
+            "relation": "CALLERS",
+            "direction": "INCOMING",
+            "anchors": [
+              "MemoryPressureController.HeapSnapshot.availableBytes"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "queryId": "CTL-NEST-HOLDER",
+      "query": "Which methods call CallSiteIndexStore.SearcherHolder.release?",
+      "category": "Nested Enclosing Type",
+      "repositoryId": "astra",
+      "expectedIntent": "METHOD",
+      "relevantChunks": [
+        {
+          "filePath": "astra/src/main/java/com/shravan/astra/sparse/store/CallSiteIndexStore.java",
+          "owner": "com.shravan.astra.sparse.store.CallSiteIndexStore.SearcherHolder",
+          "symbol": "release",
+          "chunkType": "METHOD",
+          "signature": "release()",
+          "evidenceForm": "BODY",
+          "startLine": 1845,
+          "endLine": 1850,
+          "relevance": 2,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "astra/src/main/java/com/shravan/astra/sparse/store/CallSiteIndexStore.java",
+          "owner": "com.shravan.astra.sparse.store.CallSiteIndexStore",
+          "symbol": "inspectRepository",
+          "chunkType": "METHOD",
+          "signature": "inspectRepository(java.lang.String,java.lang.Boolean)",
+          "evidenceForm": "BODY",
+          "startLine": 430,
+          "endLine": 436,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "astra/src/main/java/com/shravan/astra/sparse/store/CallSiteIndexStore.java",
+          "owner": "com.shravan.astra.sparse.store.CallSiteIndexStore",
+          "symbol": "inspectAndLeaseSearcher",
+          "chunkType": "METHOD",
+          "signature": "inspectAndLeaseSearcher(java.lang.String,java.lang.Boolean,boolean)",
+          "evidenceForm": "BODY",
+          "startLine": 612,
+          "endLine": 614,
+          "relevance": 3,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "CallSiteIndexStore.inspectRepository and CallSiteIndexStore.inspectAndLeaseSearcher invoke SearcherHolder.release() to release leased index searchers.",
+      "expectedCitations": [
+        "astra/src/main/java/com/shravan/astra/sparse/store/CallSiteIndexStore.java:430-436#inspectRepository",
+        "astra/src/main/java/com/shravan/astra/sparse/store/CallSiteIndexStore.java:1845-1850#release"
+      ],
+      "expectedEdges": [
+        {
+          "sourceSymbol": "CallSiteIndexStore.inspectRepository",
+          "edgeKind": "CALLS",
+          "targetSymbol": "CallSiteIndexStore$SearcherHolder.release"
+        }
+      ],
+      "alternativeExpectedEdgePaths": [
+        [
+          {
+            "sourceSymbol": "CallSiteIndexStore.inspectAndLeaseSearcher#fragment68",
+            "edgeKind": "CALLS",
+            "targetSymbol": "CallSiteIndexStore$SearcherHolder.release"
+          }
+        ]
+      ],
+      "requiredEvidenceGroups": [
+        {
+          "groupId": "G1",
+          "description": "Nested SearcherHolder.release target",
+          "alternativeEvidenceSets": [
+            [
+              1
+            ]
+          ]
+        },
+        {
+          "groupId": "G2",
+          "description": "Caller invoking release",
+          "alternativeEvidenceSets": [
+            [
+              2
+            ],
+            [
+              3
+            ]
+          ]
+        }
+      ],
+      "expectedPlan": {
+        "targets": [
+          "CallSiteIndexStore.SearcherHolder.release"
+        ],
+        "clauses": [
+          {
+            "relation": "CALLERS",
+            "direction": "INCOMING",
+            "anchors": [
+              "CallSiteIndexStore.SearcherHolder.release"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "queryId": "CTL-POLY-IMPL",
+      "query": "Which classes implement RerankingStrategy?",
+      "category": "Polymorphic Implementations",
+      "repositoryId": "astra",
+      "expectedIntent": "RELATIONSHIP",
+      "relevantChunks": [
+        {
+          "filePath": "astra/src/main/java/com/shravan/astra/service/reranking/RerankingStrategy.java",
+          "owner": "com.shravan.astra.service.reranking.RerankingStrategy",
+          "symbol": "RerankingStrategy",
+          "chunkType": "INTERFACE",
+          "signature": null,
+          "evidenceForm": "DECLARATION",
+          "startLine": 11,
+          "endLine": 73,
+          "relevance": 2,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "astra/src/main/java/com/shravan/astra/service/reranking/CrossEncoderReranker.java",
+          "owner": "com.shravan.astra.service.reranking.CrossEncoderReranker",
+          "symbol": "CrossEncoderReranker",
+          "chunkType": "CLASS",
+          "signature": null,
+          "evidenceForm": "DECLARATION",
+          "startLine": 41,
+          "endLine": 474,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "astra/src/main/java/com/shravan/astra/service/retrieval/RetrievalReranker.java",
+          "owner": "com.shravan.astra.service.retrieval.RetrievalReranker",
+          "symbol": "RetrievalReranker",
+          "chunkType": "CLASS",
+          "signature": null,
+          "evidenceForm": "DECLARATION",
+          "startLine": 41,
+          "endLine": 1998,
+          "relevance": 3,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "RerankingStrategy is implemented by CrossEncoderReranker and RetrievalReranker.",
+      "expectedCitations": [
+        "astra/src/main/java/com/shravan/astra/service/reranking/CrossEncoderReranker.java:41-474#CrossEncoderReranker",
+        "astra/src/main/java/com/shravan/astra/service/retrieval/RetrievalReranker.java:41-1998#RetrievalReranker"
+      ],
+      "expectedEdges": [
+        {
+          "sourceSymbol": "CrossEncoderReranker",
+          "edgeKind": "IMPLEMENTS",
+          "targetSymbol": "RerankingStrategy"
+        }
+      ],
+      "alternativeExpectedEdgePaths": [
+        [
+          {
+            "sourceSymbol": "RetrievalReranker",
+            "edgeKind": "IMPLEMENTS",
+            "targetSymbol": "RerankingStrategy"
+          }
+        ]
+      ],
+      "requiredEvidenceGroups": [
+        {
+          "groupId": "G1",
+          "description": "RerankingStrategy interface",
+          "alternativeEvidenceSets": [
+            [
+              1
+            ]
+          ]
+        },
+        {
+          "groupId": "G2",
+          "description": "CrossEncoderReranker implementation",
+          "alternativeEvidenceSets": [
+            [
+              2
+            ]
+          ]
+        },
+        {
+          "groupId": "G3",
+          "description": "RetrievalReranker implementation",
+          "alternativeEvidenceSets": [
+            [
+              3
+            ]
+          ]
+        }
+      ],
+      "expectedPlan": {
+        "targets": [
+          "RerankingStrategy"
+        ],
+        "clauses": [
+          {
+            "relation": "IMPLEMENTATIONS",
+            "direction": "INCOMING",
+            "anchors": [
+              "RerankingStrategy"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "queryId": "CTL-POLY-DISPATCH",
+      "query": "What does RetrievalServiceImpl.retrieveInternal invoke through RerankingStrategy?",
+      "category": "Polymorphic Interface Dispatch",
+      "repositoryId": "astra",
+      "expectedIntent": "CLASS",
+      "relevantChunks": [
+        {
+          "filePath": "astra/src/main/java/com/shravan/astra/service/impl/RetrievalServiceImpl.java",
+          "owner": "com.shravan.astra.service.impl.RetrievalServiceImpl",
+          "symbol": "retrieveInternal",
+          "chunkType": "METHOD",
+          "signature": "retrieveInternal(java.lang.String,int,int,java.lang.String,com.shravan.astra.dto.request.ChatMode,com.shravan.astra.model.retrieval.RetrievalStrategy,java.lang.String)",
+          "evidenceForm": "BODY",
+          "startLine": 256,
+          "endLine": 271,
+          "relevance": 2,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "astra/src/main/java/com/shravan/astra/service/reranking/RerankingStrategy.java",
+          "owner": "com.shravan.astra.service.reranking.RerankingStrategy",
+          "symbol": "name",
+          "chunkType": "METHOD",
+          "signature": "name()",
+          "evidenceForm": "DECLARATION",
+          "startLine": 16,
+          "endLine": 16,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "astra/src/main/java/com/shravan/astra/service/reranking/CrossEncoderReranker.java",
+          "owner": "com.shravan.astra.service.reranking.CrossEncoderReranker",
+          "symbol": "name",
+          "chunkType": "METHOD",
+          "signature": "name()",
+          "evidenceForm": "BODY",
+          "startLine": 117,
+          "endLine": 120,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "astra/src/main/java/com/shravan/astra/service/retrieval/RetrievalReranker.java",
+          "owner": "com.shravan.astra.service.retrieval.RetrievalReranker",
+          "symbol": "name",
+          "chunkType": "METHOD",
+          "signature": "name()",
+          "evidenceForm": "BODY",
+          "startLine": 119,
+          "endLine": 122,
+          "relevance": 3,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "RetrievalServiceImpl.retrieveInternal dispatches through RerankingStrategy.name() to CrossEncoderReranker.name() and RetrievalReranker.name().",
+      "expectedCitations": [
+        "astra/src/main/java/com/shravan/astra/service/impl/RetrievalServiceImpl.java:256-271#retrieveInternal",
+        "astra/src/main/java/com/shravan/astra/service/reranking/RerankingStrategy.java:16-16#name"
+      ],
+      "expectedEdges": [
+        {
+          "sourceSymbol": "RetrievalServiceImpl.retrieveInternal#fragment48",
+          "edgeKind": "INTERFACE_DISPATCH",
+          "targetSymbol": "CrossEncoderReranker.name"
+        }
+      ],
+      "alternativeExpectedEdgePaths": [
+        [
+          {
+            "sourceSymbol": "RetrievalServiceImpl.retrieveInternal#fragment48",
+            "edgeKind": "INTERFACE_DISPATCH",
+            "targetSymbol": "RetrievalReranker.name"
+          }
+        ],
+        [
+          {
+            "sourceSymbol": "RetrievalServiceImpl.retrieveInternal#fragment48",
+            "edgeKind": "INTERFACE_DISPATCH",
+            "targetSymbol": "RerankingStrategy.name"
+          }
+        ]
+      ],
+      "requiredEvidenceGroups": [
+        {
+          "groupId": "G1",
+          "description": "Polymorphic caller retrieveInternal",
+          "alternativeEvidenceSets": [
+            [
+              1
+            ]
+          ]
+        },
+        {
+          "groupId": "G2",
+          "description": "RerankingStrategy interface target",
+          "alternativeEvidenceSets": [
+            [
+              2
+            ]
+          ]
+        },
+        {
+          "groupId": "G3",
+          "description": "Concrete override target",
+          "alternativeEvidenceSets": [
+            [
+              3
+            ],
+            [
+              4
+            ]
+          ]
+        }
+      ],
+      "expectedPlan": {
+        "targets": [
+          "RetrievalServiceImpl.retrieveInternal",
+          "RerankingStrategy"
+        ],
+        "clauses": [
+          {
+            "relation": "CALLEES",
+            "direction": "OUTGOING",
+            "anchors": [
+              "RetrievalServiceImpl.retrieveInternal",
+              "RerankingStrategy"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "queryId": "CTL-MREF-TEMPLATE",
+      "query": "Which methods does PromptTemplateLoader.getTemplate invoke or reference?",
+      "category": "Deferred Execution Method Reference",
+      "repositoryId": "astra",
+      "expectedIntent": "METHOD",
+      "relevantChunks": [
+        {
+          "filePath": "astra/src/main/java/com/shravan/astra/llm/PromptTemplateLoader.java",
+          "owner": "com.shravan.astra.llm.PromptTemplateLoader",
+          "symbol": "getTemplate",
+          "chunkType": "METHOD",
+          "signature": "getTemplate(java.lang.String)",
+          "evidenceForm": "BODY",
+          "startLine": 27,
+          "endLine": 37,
+          "relevance": 2,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "astra/src/main/java/com/shravan/astra/llm/PromptTemplateLoader.java",
+          "owner": "com.shravan.astra.llm.PromptTemplateLoader",
+          "symbol": "loadTemplateFromClasspath",
+          "chunkType": "METHOD",
+          "signature": "loadTemplateFromClasspath(java.lang.String)",
+          "evidenceForm": "BODY",
+          "startLine": 39,
+          "endLine": 60,
+          "relevance": 3,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "PromptTemplateLoader.getTemplate references this::loadTemplateFromClasspath via ConcurrentHashMap.computeIfAbsent.",
+      "expectedCitations": [
+        "astra/src/main/java/com/shravan/astra/llm/PromptTemplateLoader.java:27-37#getTemplate",
+        "astra/src/main/java/com/shravan/astra/llm/PromptTemplateLoader.java:39-60#loadTemplateFromClasspath"
+      ],
+      "expectedEdges": [
+        {
+          "sourceSymbol": "PromptTemplateLoader.getTemplate",
+          "edgeKind": "METHOD_REF",
+          "targetSymbol": "PromptTemplateLoader.loadTemplateFromClasspath"
+        }
+      ],
+      "requiredEvidenceGroups": [
+        {
+          "groupId": "G1",
+          "description": "getTemplate anchor",
+          "alternativeEvidenceSets": [
+            [
+              1
+            ]
+          ]
+        },
+        {
+          "groupId": "G2",
+          "description": "Referenced callback loadTemplateFromClasspath",
+          "alternativeEvidenceSets": [
+            [
+              2
+            ]
+          ]
+        }
+      ],
+      "expectedPlan": {
+        "targets": [
+          "PromptTemplateLoader.getTemplate"
+        ],
+        "clauses": [
+          {
+            "relation": "CALLEES",
+            "direction": "OUTGOING",
+            "anchors": [
+              "PromptTemplateLoader.getTemplate"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "queryId": "CTL-MREF-DATASET",
+      "query": "Which helpers does BenchmarkDatasetProvider.validateEvidence call down to hasText?",
+      "category": "Deferred Execution Method Reference Chain",
+      "repositoryId": "astra",
+      "expectedIntent": "CLASS",
+      "relevantChunks": [
+        {
+          "filePath": "astra/src/main/java/com/shravan/astra/service/evaluation/BenchmarkDatasetProvider.java",
+          "owner": "com.shravan.astra.service.evaluation.BenchmarkDatasetProvider",
+          "symbol": "validateEvidence",
+          "chunkType": "METHOD",
+          "signature": "validateEvidence(com.shravan.astra.model.benchmark.BenchmarkQueryDefinition,java.lang.String)",
+          "evidenceForm": "BODY",
+          "startLine": 375,
+          "endLine": 419,
+          "relevance": 2,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "astra/src/main/java/com/shravan/astra/service/evaluation/BenchmarkDatasetProvider.java",
+          "owner": "com.shravan.astra.service.evaluation.BenchmarkDatasetProvider",
+          "symbol": "validSymbols",
+          "chunkType": "METHOD",
+          "signature": "validSymbols(List)",
+          "evidenceForm": "BODY",
+          "startLine": 421,
+          "endLine": 423,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "astra/src/main/java/com/shravan/astra/service/evaluation/BenchmarkDatasetProvider.java",
+          "owner": "com.shravan.astra.service.evaluation.BenchmarkDatasetProvider",
+          "symbol": "hasText",
+          "chunkType": "METHOD",
+          "signature": "hasText(java.lang.String)",
+          "evidenceForm": "BODY",
+          "startLine": 483,
+          "endLine": 485,
+          "relevance": 3,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "BenchmarkDatasetProvider.validateEvidence calls validSymbols(List), which filters non-blank strings via BenchmarkDatasetProvider::hasText.",
+      "expectedCitations": [
+        "astra/src/main/java/com/shravan/astra/service/evaluation/BenchmarkDatasetProvider.java:375-419#validateEvidence",
+        "astra/src/main/java/com/shravan/astra/service/evaluation/BenchmarkDatasetProvider.java:483-485#hasText"
+      ],
+      "expectedEdges": [
+        {
+          "sourceSymbol": "BenchmarkDatasetProvider.validateEvidence",
+          "edgeKind": "STATIC_CALL",
+          "targetSymbol": "BenchmarkDatasetProvider.validSymbols"
+        },
+        {
+          "sourceSymbol": "BenchmarkDatasetProvider.validSymbols",
+          "edgeKind": "METHOD_REF",
+          "targetSymbol": "BenchmarkDatasetProvider.hasText"
+        }
+      ],
+      "requiredEvidenceGroups": [
+        {
+          "groupId": "G1",
+          "description": "validateEvidence anchor",
+          "alternativeEvidenceSets": [
+            [
+              1
+            ]
+          ]
+        },
+        {
+          "groupId": "G2",
+          "description": "validSymbols helper",
+          "alternativeEvidenceSets": [
+            [
+              2
+            ]
+          ]
+        },
+        {
+          "groupId": "G3",
+          "description": "hasText method reference target",
+          "alternativeEvidenceSets": [
+            [
+              3
+            ]
+          ]
+        }
+      ],
+      "expectedPlan": {
+        "targets": [
+          "BenchmarkDatasetProvider.validateEvidence",
+          "hasText"
+        ],
+        "clauses": [
+          {
+            "relation": "CALLEES",
+            "direction": "OUTGOING",
+            "anchors": [
+              "BenchmarkDatasetProvider.validateEvidence",
+              "hasText"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "queryId": "CTL-FRAG-LEASE",
+      "query": "Which methods does CallSiteIndexStore.inspectRepository call through inspectAndLeaseSearcher?",
+      "category": "Fragmented Method Continuity",
+      "repositoryId": "astra",
+      "expectedIntent": "METHOD",
+      "relevantChunks": [
+        {
+          "filePath": "astra/src/main/java/com/shravan/astra/sparse/store/CallSiteIndexStore.java",
+          "owner": "com.shravan.astra.sparse.store.CallSiteIndexStore",
+          "symbol": "inspectRepository",
+          "chunkType": "METHOD",
+          "signature": "inspectRepository(java.lang.String,java.lang.Boolean)",
+          "evidenceForm": "BODY",
+          "startLine": 430,
+          "endLine": 436,
+          "relevance": 2,
+          "role": "ANCHOR"
+        },
+        {
+          "filePath": "astra/src/main/java/com/shravan/astra/sparse/store/CallSiteIndexStore.java",
+          "owner": "com.shravan.astra.sparse.store.CallSiteIndexStore",
+          "symbol": "inspectAndLeaseSearcher",
+          "chunkType": "METHOD",
+          "signature": "inspectAndLeaseSearcher(java.lang.String,java.lang.Boolean,boolean)",
+          "evidenceForm": "BODY",
+          "startLine": 441,
+          "endLine": 445,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "astra/src/main/java/com/shravan/astra/sparse/store/CallSiteIndexStore.java",
+          "owner": "com.shravan.astra.sparse.store.CallSiteIndexStore",
+          "symbol": "inspectAndLeaseSearcher",
+          "chunkType": "METHOD",
+          "signature": "inspectAndLeaseSearcher(java.lang.String,java.lang.Boolean,boolean)",
+          "evidenceForm": "BODY",
+          "startLine": 583,
+          "endLine": 586,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "astra/src/main/java/com/shravan/astra/sparse/store/CallSiteIndexStore.java",
+          "owner": "com.shravan.astra.sparse.store.CallSiteIndexStore",
+          "symbol": "acquireSearcherForGenerationLocked",
+          "chunkType": "METHOD",
+          "signature": "acquireSearcherForGenerationLocked(java.lang.String,java.lang.String,java.nio.file.Path)",
+          "evidenceForm": "BODY",
+          "startLine": 1507,
+          "endLine": 1538,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "astra/src/main/java/com/shravan/astra/sparse/store/CallSiteIndexStore.java",
+          "owner": "com.shravan.astra.sparse.store.CallSiteIndexStore.SearcherHolder",
+          "symbol": "release",
+          "chunkType": "METHOD",
+          "signature": "release()",
+          "evidenceForm": "BODY",
+          "startLine": 1845,
+          "endLine": 1850,
+          "relevance": 3,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "CallSiteIndexStore.inspectRepository delegates to fragmented inspectAndLeaseSearcher, whose later fragments acquireSearchForGenerationLocked and release SearcherHolder.",
+      "expectedCitations": [
+        "astra/src/main/java/com/shravan/astra/sparse/store/CallSiteIndexStore.java:430-436#inspectRepository",
+        "astra/src/main/java/com/shravan/astra/sparse/store/CallSiteIndexStore.java:1507-1538#acquireSearcherForGenerationLocked"
+      ],
+      "expectedEdges": [
+        {
+          "sourceSymbol": "CallSiteIndexStore.inspectAndLeaseSearcher#fragment57",
+          "edgeKind": "CALLS",
+          "targetSymbol": "CallSiteIndexStore.acquireSearcherForGenerationLocked"
+        },
+        {
+          "sourceSymbol": "CallSiteIndexStore.acquireSearcherForGenerationLocked",
+          "edgeKind": "CALLS",
+          "targetSymbol": "CallSiteIndexStore$SearcherHolder.tryAcquire"
+        }
+      ],
+      "alternativeExpectedEdgePaths": [
+        [
+          {
+            "sourceSymbol": "CallSiteIndexStore.inspectRepository",
+            "edgeKind": "CALLS",
+            "targetSymbol": "CallSiteIndexStore.inspectAndLeaseSearcher#fragment0"
+          }
+        ],
+        [
+          {
+            "sourceSymbol": "CallSiteIndexStore.inspectAndLeaseSearcher#fragment68",
+            "edgeKind": "CALLS",
+            "targetSymbol": "CallSiteIndexStore$SearcherHolder.release"
+          },
+          {
+            "sourceSymbol": "CallSiteIndexStore$SearcherHolder.release",
+            "edgeKind": "CALLS",
+            "targetSymbol": "CallSiteIndexStore$SearcherHolder.closeResourcesLocked"
+          }
+        ]
+      ],
+      "requiredEvidenceGroups": [
+        {
+          "groupId": "G1",
+          "description": "inspectRepository anchor",
+          "alternativeEvidenceSets": [
+            [
+              1
+            ]
+          ]
+        },
+        {
+          "groupId": "G2",
+          "description": "Entry fragment of inspectAndLeaseSearcher",
+          "alternativeEvidenceSets": [
+            [
+              2
+            ]
+          ]
+        },
+        {
+          "groupId": "G3",
+          "description": "Downstream callable across fragment boundary",
+          "alternativeEvidenceSets": [
+            [
+              3,
+              4
+            ],
+            [
+              5
+            ]
+          ]
+        }
+      ],
+      "expectedPlan": {
+        "targets": [
+          "CallSiteIndexStore.inspectRepository",
+          "inspectAndLeaseSearcher"
+        ],
+        "clauses": [
+          {
+            "relation": "CALLEES",
+            "direction": "OUTGOING",
+            "anchors": [
+              "CallSiteIndexStore.inspectRepository",
+              "inspectAndLeaseSearcher"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "queryId": "CTL-NEG-UNRELATED",
+      "query": "Which methods in CitationParser call LuceneDocumentMapper?",
+      "category": "Negative Control - Unrelated Types",
+      "repositoryId": "astra",
+      "expectedIntent": "METHOD",
+      "relevantChunks": [
+        {
+          "filePath": "astra/src/main/java/com/shravan/astra/service/evaluation/citation/CitationParser.java",
+          "owner": "com.shravan.astra.service.evaluation.citation.CitationParser",
+          "symbol": "CitationParser",
+          "chunkType": "CLASS",
+          "signature": null,
+          "evidenceForm": "DECLARATION",
+          "startLine": 23,
+          "endLine": 94,
+          "relevance": 3,
+          "role": "ANSWER"
+        },
+        {
+          "filePath": "astra/src/main/java/com/shravan/astra/sparse/mapper/LuceneDocumentMapper.java",
+          "owner": "com.shravan.astra.sparse.mapper.LuceneDocumentMapper",
+          "symbol": "LuceneDocumentMapper",
+          "chunkType": "CLASS",
+          "signature": null,
+          "evidenceForm": "DECLARATION",
+          "startLine": 25,
+          "endLine": 117,
+          "relevance": 2,
+          "role": "ANCHOR"
+        }
+      ],
+      "referenceAnswer": "No methods in CitationParser reference or call LuceneDocumentMapper; the two components are independent.",
+      "expectedCitations": [
+        "astra/src/main/java/com/shravan/astra/service/evaluation/citation/CitationParser.java:23-94#CitationParser"
+      ],
+      "requiredEvidenceGroups": [
+        {
+          "groupId": "G1",
+          "description": "Independent CitationParser and LuceneDocumentMapper declarations",
+          "alternativeEvidenceSets": [
+            [
+              1,
+              2
+            ]
+          ]
+        }
+      ],
+      "expectedPlan": {
+        "targets": [
+          "CitationParser",
+          "LuceneDocumentMapper"
+        ],
+        "clauses": [
+          {
+            "relation": "CALLERS",
+            "direction": "INCOMING",
+            "anchors": [
+              "CitationParser",
+              "LuceneDocumentMapper"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "queryId": "CTL-NEG-FINAL",
+      "query": "Which classes extend CallTargetParser?",
+      "category": "Negative Control - Final Class",
+      "repositoryId": "astra",
+      "expectedIntent": "RELATIONSHIP",
+      "relevantChunks": [
+        {
+          "filePath": "astra/src/main/java/com/shravan/astra/service/calls/CallTargetParser.java",
+          "owner": "com.shravan.astra.service.calls.CallTargetParser",
+          "symbol": "CallTargetParser",
+          "chunkType": "CLASS",
+          "signature": null,
+          "evidenceForm": "DECLARATION",
+          "startLine": 21,
+          "endLine": 222,
+          "relevance": 3,
+          "role": "ANSWER"
+        }
+      ],
+      "referenceAnswer": "CallTargetParser is a final utility class with no subclasses.",
+      "expectedCitations": [
+        "astra/src/main/java/com/shravan/astra/service/calls/CallTargetParser.java:21-222#CallTargetParser"
+      ],
+      "requiredEvidenceGroups": [
+        {
+          "groupId": "G1",
+          "description": "CallTargetParser final class declaration",
+          "alternativeEvidenceSets": [
+            [
+              1
+            ]
+          ]
+        }
+      ],
+      "expectedPlan": {
+        "targets": [
+          "CallTargetParser"
+        ],
+        "clauses": [
+          {
+            "relation": "INHERITANCE",
+            "direction": "INCOMING",
+            "anchors": [
+              "CallTargetParser"
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

@@ -255,18 +255,31 @@ public class RetrievalEvaluator {
     public SuppliedAndEdgeMetrics evaluateSuppliedAndEdges(List<Document> suppliedDocuments,
                                                            List<RelevantChunkDefinition> groundTruths,
                                                            List<ExpectedEdgeDefinition> expectedEdges) {
-        return evaluateSuppliedAndEdges(suppliedDocuments, null, groundTruths, expectedEdges);
+        return evaluateSuppliedAndEdges(suppliedDocuments, null, groundTruths, expectedEdges, null);
     }
 
     /**
-     * Evaluates post-trim supplied span coverage and code-graph edge precision &amp; recall.
-     * A non-null rendered triplet list is authoritative for any prompt size, including an
-     * empty section. Only callers without rendering information use document metadata.
+     * Evaluates post-trim supplied span coverage and code-graph edge precision &amp; recall against
+     * {@code expectedEdges}. A non-null rendered triplet list is authoritative for any prompt size,
+     * including an empty section. Only callers without rendering information use document metadata.
      */
     public SuppliedAndEdgeMetrics evaluateSuppliedAndEdges(List<Document> suppliedDocuments,
                                                            List<String> renderedTriplets,
                                                            List<RelevantChunkDefinition> groundTruths,
                                                            List<ExpectedEdgeDefinition> expectedEdges) {
+        return evaluateSuppliedAndEdges(suppliedDocuments, renderedTriplets, groundTruths, expectedEdges, null);
+    }
+
+    /**
+     * Evaluates post-trim supplied span coverage and code-graph edge precision &amp; recall across
+     * primary {@code expectedEdges} and any {@code alternativeExpectedEdgePaths}, matching the
+     * best-F1 path scoring semantics used by {@link #scoreEvidence}.
+     */
+    public SuppliedAndEdgeMetrics evaluateSuppliedAndEdges(List<Document> suppliedDocuments,
+                                                           List<String> renderedTriplets,
+                                                           List<RelevantChunkDefinition> groundTruths,
+                                                           List<ExpectedEdgeDefinition> expectedEdges,
+                                                           List<List<ExpectedEdgeDefinition>> alternativeExpectedEdgePaths) {
         List<Document> shown = suppliedDocuments != null ? suppliedDocuments : List.of();
         Double suppliedSpanFraction = null;
         Double suppliedAllEvidenceHit = null;
@@ -303,37 +316,68 @@ public class RetrievalEvaluator {
             }
         }
 
-        Double edgePrecision = null;
-        Double edgeRecall = null;
-        if (expectedEdges != null && !expectedEdges.isEmpty()) {
-            List<String> predictedTriplets = extractPredictedTriplets(shown, renderedTriplets);
-            int matchedExpected = 0;
-            for (ExpectedEdgeDefinition expected : expectedEdges) {
-                if (expected == null) {
-                    continue;
-                }
-                for (String triplet : predictedTriplets) {
-                    if (expected.matchesTriplet(triplet)) {
-                        matchedExpected++;
-                        break;
-                    }
-                }
-            }
-            int matchedPredicted = 0;
-            for (String triplet : predictedTriplets) {
-                for (ExpectedEdgeDefinition expected : expectedEdges) {
-                    if (expected != null && expected.matchesTriplet(triplet)) {
-                        matchedPredicted++;
-                        break;
-                    }
-                }
-            }
-            edgeRecall = (double) matchedExpected / expectedEdges.size();
-            edgePrecision = predictedTriplets.isEmpty() ? 0.0 : (double) matchedPredicted / predictedTriplets.size();
-        }
+        List<List<ExpectedEdgeDefinition>> paths = collectExpectedEdgePaths(expectedEdges, alternativeExpectedEdgePaths);
+        BestEdgePathScore bestEdges = paths.isEmpty()
+                ? BestEdgePathScore.EMPTY
+                : scoreBestEdgePath(paths, extractPredictedTriplets(shown, renderedTriplets));
 
         return new SuppliedAndEdgeMetrics(suppliedSpanFraction, suppliedAllEvidenceHit,
-                edgePrecision, edgeRecall, signatureOnlyMatches);
+                bestEdges.precision(), bestEdges.recall(), signatureOnlyMatches);
+    }
+
+    private record BestEdgePathScore(Double precision, Double recall) {
+        private static final BestEdgePathScore EMPTY = new BestEdgePathScore(null, null);
+    }
+
+    private static List<List<ExpectedEdgeDefinition>> collectExpectedEdgePaths(
+            List<ExpectedEdgeDefinition> expectedEdges,
+            List<List<ExpectedEdgeDefinition>> alternativeExpectedEdgePaths) {
+        List<List<ExpectedEdgeDefinition>> paths = new ArrayList<>();
+        if (expectedEdges != null && !expectedEdges.isEmpty()
+                && expectedEdges.stream().noneMatch(Objects::isNull)) {
+            paths.add(expectedEdges);
+        }
+        if (alternativeExpectedEdgePaths != null) {
+            for (List<ExpectedEdgeDefinition> alt : alternativeExpectedEdgePaths) {
+                if (alt != null && !alt.isEmpty()) {
+                    paths.add(alt);
+                }
+            }
+        }
+        return paths;
+    }
+
+    private static BestEdgePathScore scoreBestEdgePath(List<List<ExpectedEdgeDefinition>> paths,
+                                                       List<String> triples) {
+        if (paths == null || paths.isEmpty()) {
+            return BestEdgePathScore.EMPTY;
+        }
+        List<String> distinctTriples = (triples == null) ? List.of() : triples.stream()
+                .filter(t -> t != null && !t.isBlank())
+                .distinct()
+                .toList();
+        Double precision = null;
+        Double recall = null;
+        double bestF1 = -1;
+        for (var path : paths) {
+            if (path == null || path.isEmpty()) {
+                continue;
+            }
+            long matches = distinctTriples.stream()
+                    .filter(t -> path.stream().anyMatch(e -> e != null && e.matchesTriplet(t)))
+                    .count();
+            double p = distinctTriples.isEmpty() ? 0.0 : (double) matches / distinctTriples.size();
+            double r = path.stream()
+                    .filter(e -> e != null && distinctTriples.stream().anyMatch(e::matchesTriplet))
+                    .count() / (double) path.size();
+            double f1 = (p + r == 0.0) ? 0.0 : 2.0 * p * r / (p + r);
+            if (f1 > bestF1) {
+                bestF1 = f1;
+                precision = p;
+                recall = r;
+            }
+        }
+        return new BestEdgePathScore(precision, recall);
     }
 
     public record SuppliedAndEdgeMetrics(
@@ -515,29 +559,13 @@ public class RetrievalEvaluator {
         Double coverage = groups == null || groups.isEmpty() ? null : groups.stream()
                 .filter(g -> g.alternativeEvidenceSets().stream().anyMatch(evidence::containsAll))
                 .count() / (double) groups.size();
-        List<List<ExpectedEdgeDefinition>> paths = new ArrayList<>();
-        if (query.getExpectedEdges() != null && !query.getExpectedEdges().isEmpty()
-                && query.getExpectedEdges().stream().noneMatch(Objects::isNull)) paths.add(query.getExpectedEdges());
-        if (query.getAlternativeExpectedEdgePaths() != null) paths.addAll(query.getAlternativeExpectedEdgePaths());
+        List<List<ExpectedEdgeDefinition>> paths = collectExpectedEdgePaths(
+                query.getExpectedEdges(), query.getAlternativeExpectedEdgePaths());
         List<String> triples = renderedTriplets == null ? extractPredictedTriplets(shown, null) : renderedTriplets;
         Boolean success = evaluateCompletePathSuccess(paths, shown, renderedTriplets, triples);
         // Compare precision/recall to the best matching valid path (F1, then original order).
-        Double precision = null;
-        Double recall = null;
-        double best = -1;
-        for (var path : paths) {
-            if (path == null || path.isEmpty()) continue;
-            long matches = triples.stream().distinct().filter(t -> path.stream().anyMatch(e -> e.matchesTriplet(t))).count();
-            double p = triples.isEmpty() ? 0 : (double) matches / triples.stream().distinct().count();
-            double r = path.stream().filter(e -> triples.stream().anyMatch(e::matchesTriplet)).count() / (double) path.size();
-            double f1 = p + r == 0 ? 0 : 2 * p * r / (p + r);
-            if (f1 > best) {
-                best = f1;
-                precision = p;
-                recall = r;
-            }
-        }
-        return new EvidenceScore(evidence, answers, coverage, success, precision, recall);
+        BestEdgePathScore bestEdges = scoreBestEdgePath(paths, triples);
+        return new EvidenceScore(evidence, answers, coverage, success, bestEdges.precision(), bestEdges.recall());
     }
 
     private record PredictedEdge(

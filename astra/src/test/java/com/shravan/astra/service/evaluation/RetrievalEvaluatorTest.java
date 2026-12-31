@@ -1066,4 +1066,53 @@ class RetrievalEvaluatorTest {
         assertEquals(List.of("a", "b"), RetrievalEvaluator.extractPredictedTriplets(docs, null));
         assertEquals(List.of("b"), RetrievalEvaluator.extractPredictedTriplets(List.of(), List.of("b")));
     }
+
+    @Test
+    void evaluateSuppliedAndEdgesMatchesScoreEvidenceForAlternativeExpectedEdgePaths() {
+        Document doc = createDocument("src/Outer.java", "Outer", "work");
+        RelevantChunkDefinition gt = new RelevantChunkDefinition("src/Outer.java", "work", 3);
+        List<ExpectedEdgeDefinition> nonMatchingPrimary = List.of(
+                new ExpectedEdgeDefinition("Outer.work", "CALLS", "PrimaryHelper.run"));
+        List<List<ExpectedEdgeDefinition>> alternatives = List.of(List.of(
+                new ExpectedEdgeDefinition("Outer.work", "CALLS", "AltHelper.stepOne"),
+                new ExpectedEdgeDefinition("AltHelper.stepOne", "CALLS", "AltHelper.stepTwo")));
+        List<String> matchingAltTriplets = List.of(
+                "p.Outer.work -[CALLS]-> p.AltHelper.stepOne",
+                "p.AltHelper.stepOne -[CALLS]-> p.AltHelper.stepTwo");
+
+        var query = new BenchmarkQueryDefinition(
+                "Q-alt", "How does Outer.work run?", "Relationship", "repo", "RELATIONSHIP",
+                List.of(gt), null, List.of());
+        query.setExpectedEdges(nonMatchingPrimary);
+        query.setAlternativeExpectedEdgePaths(alternatives);
+
+        var supplied = evaluator.evaluateSuppliedAndEdges(
+                List.of(doc), matchingAltTriplets, List.of(gt), nonMatchingPrimary, alternatives);
+        var evidence = evaluator.scoreEvidence(query, List.of(doc), matchingAltTriplets);
+        assertEquals(1.0, supplied.edgeRecall(), 1e-9);
+        assertEquals(1.0, supplied.edgePrecision(), 1e-9);
+        assertEquals(evidence.edgeRecall(), supplied.edgeRecall(), 1e-9);
+        assertEquals(evidence.edgePrecision(), supplied.edgePrecision(), 1e-9);
+
+        // Also match when primary expectedEdges is empty and only alternativeExpectedEdgePaths is set
+        query.setExpectedEdges(List.of());
+        var suppliedOnlyAlt = evaluator.evaluateSuppliedAndEdges(
+                List.of(doc), matchingAltTriplets, List.of(gt), List.of(), alternatives);
+        var evidenceOnlyAlt = evaluator.scoreEvidence(query, List.of(doc), matchingAltTriplets);
+        assertEquals(1.0, suppliedOnlyAlt.edgeRecall(), 1e-9);
+        assertEquals(1.0, suppliedOnlyAlt.edgePrecision(), 1e-9);
+        assertEquals(evidenceOnlyAlt.edgeRecall(), suppliedOnlyAlt.edgeRecall(), 1e-9);
+        assertEquals(evidenceOnlyAlt.edgePrecision(), suppliedOnlyAlt.edgePrecision(), 1e-9);
+
+        // Non-matching triplets produce 0.0 identically when neither primary nor alternative matches
+        List<String> unmatchedTriplets = List.of("p.Outer.work -[CALLS]-> p.Unrelated.noop");
+        query.setExpectedEdges(nonMatchingPrimary);
+        var suppliedMiss = evaluator.evaluateSuppliedAndEdges(
+                List.of(doc), unmatchedTriplets, List.of(gt), nonMatchingPrimary, alternatives);
+        var evidenceMiss = evaluator.scoreEvidence(query, List.of(doc), unmatchedTriplets);
+        assertEquals(0.0, suppliedMiss.edgeRecall(), 1e-9);
+        assertEquals(0.0, suppliedMiss.edgePrecision(), 1e-9);
+        assertEquals(evidenceMiss.edgeRecall(), suppliedMiss.edgeRecall(), 1e-9);
+        assertEquals(evidenceMiss.edgePrecision(), suppliedMiss.edgePrecision(), 1e-9);
+    }
 }

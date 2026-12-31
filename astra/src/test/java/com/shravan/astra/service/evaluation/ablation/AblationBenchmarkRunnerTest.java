@@ -21,6 +21,7 @@ import com.shravan.astra.service.architecture.ArchitectureContextBuilder;
 import com.shravan.astra.service.evaluation.RetrievalEvaluator;
 import com.shravan.astra.service.retrieval.RetrievalConstants;
 import com.shravan.astra.dto.response.AblationReport.*;
+import com.shravan.astra.dto.response.QueryBenchmarkResultDTO;
 import com.shravan.astra.service.evaluation.citation.CitationMetricsCalculator;
 import com.shravan.astra.service.evaluation.citation.CitationParser;
 import com.shravan.astra.service.evaluation.citation.CitationValidator;
@@ -1294,6 +1295,62 @@ class AblationBenchmarkRunnerTest {
         assertEquals(0, report.armResults().get(0).failuresAndFallbacks().failedQueries());
         assertEquals("SUCCESS", report.armResults().get(0).queryResults().get(0).getStatus());
         assertEquals(0, report.armResults().get(0).queryResults().get(0).getObservation().contextCharacters());
+    }
+
+    @Test
+    @DisplayName("Aligns top-level and arm edgeRecall with alternativeExpectedEdgePaths parity against observation.delivered")
+    void testTopLevelEdgeRecallAlignsWithAlternativeExpectedEdgePaths() {
+        Document graphDoc = doc("doc-alt", "src/main/java/com/acme/Controller.java", "Controller", "handle",
+                3, 5, "public void handle() { new PaymentService().process(); }",
+                Map.of(RetrievalConstants.METADATA_RETRIEVAL_ROUTES, Set.of(RetrievalConstants.ROUTE_GRAPH),
+                        RetrievalConstants.METADATA_GRAPH_TRIPLETS, List.of(
+                                "Controller.handle -[CALLS]-> PaymentService.process",
+                                "PaymentService.process -[INTERFACE_DISPATCH]-> CardProcessor.charge")));
+
+        RelevantChunkDefinition gt = new RelevantChunkDefinition(
+                "src/main/java/com/acme/Controller.java", "handle", 3, 5, 3);
+
+        List<ExpectedEdgeDefinition> nonMatchingPrimary = List.of(
+                new ExpectedEdgeDefinition("Controller.handle", "CALLS", "PrimaryProcessor.charge"));
+        List<List<ExpectedEdgeDefinition>> altPaths = List.of(List.of(
+                new ExpectedEdgeDefinition("Controller.handle", "CALLS", "PaymentService.process"),
+                new ExpectedEdgeDefinition("PaymentService.process", "INTERFACE_DISPATCH", "CardProcessor.charge")));
+
+        BenchmarkQueryDefinition qWithNonMatchingPrimary = new BenchmarkQueryDefinition(
+                "Q-ALT-1", "How does Controller.handle dispatch payment?", "Relationship", "ablation-repo", "RELATIONSHIP",
+                List.of(gt), null, List.of());
+        qWithNonMatchingPrimary.setExpectedEdges(nonMatchingPrimary);
+        qWithNonMatchingPrimary.setAlternativeExpectedEdgePaths(altPaths);
+
+        BenchmarkQueryDefinition qAltOnly = new BenchmarkQueryDefinition(
+                "Q-ALT-2", "Trace Controller.handle execution", "Workflow", "ablation-repo", "WORKFLOW",
+                List.of(gt), null, List.of());
+        qAltOnly.setExpectedEdges(List.of());
+        qAltOnly.setAlternativeExpectedEdgePaths(altPaths);
+
+        BenchmarkSuite suite = new BenchmarkSuite("alt-edge-suite", "", "2.1.0", "ablation-repo",
+                List.of(qWithNonMatchingPrimary, qAltOnly));
+        ArmInvariantConfig cfg = new ArmInvariantConfig(
+                "ablation-repo", "idx-1", "heuristic", 5, 5, 4000, 200,
+                null, "rev-1", "stub-embed", "none",
+                new JudgeSettings("none", 0.0, false, "none"),
+                WarmColdState.COLD, 1L, 1024L, false);
+
+        AblationBenchmarkRunner runner = new AblationBenchmarkRunner(
+                mockService(graphDoc, "COHERENT", null), new RetrievalEvaluator(), createPromptBuilder(),
+                new RetrievalConfig(), new IntentRetrievalConfig(), null, null);
+        AblationSuiteReport report = runner.runArms(suite, List.of(AblationArm.A9), cfg);
+        ArmEvaluationResult armRes = report.armResults().get(0);
+
+        assertEquals(2, armRes.queryResults().size());
+        for (QueryBenchmarkResultDTO qr : armRes.queryResults()) {
+            assertEquals(1.0, qr.getQualityMetrics().getEdgeRecall(), 1e-9);
+            assertEquals(1.0, qr.getQualityMetrics().getEdgePrecision(), 1e-9);
+            assertEquals(qr.getObservation().delivered().edgeRecall(), qr.getQualityMetrics().getEdgeRecall(), 1e-9);
+            assertEquals(qr.getObservation().delivered().edgePrecision(), qr.getQualityMetrics().getEdgePrecision(), 1e-9);
+        }
+        assertEquals(1.0, armRes.metrics().edgeRecall(), 1e-9);
+        assertEquals(1.0, armRes.metrics().edgePrecision(), 1e-9);
     }
 
     private static RetrievalService mockService(Document d, String graphStatus, String fallbackReason) {

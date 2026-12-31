@@ -606,7 +606,8 @@ public class AblationBenchmarkRunner {
             List<Document> suppliedDocs = promptResult.suppliedDocuments();
 
             RetrievalEvaluator.SuppliedAndEdgeMetrics suppliedMetrics = evaluator.evaluateSuppliedAndEdges(
-                    suppliedDocs, promptResult.renderedTriplets(), bq.getRelevantChunks(), bq.getExpectedEdges());
+                    suppliedDocs, promptResult.renderedTriplets(), bq.getRelevantChunks(),
+                    bq.getExpectedEdges(), bq.getAlternativeExpectedEdgePaths());
 
             qm.setSuppliedSpanFraction(suppliedMetrics.suppliedSpanFraction());
             qm.setSuppliedAllEvidenceHit(suppliedMetrics.suppliedAllEvidenceHit());
@@ -642,7 +643,7 @@ public class AblationBenchmarkRunner {
                     "SUCCESS",
                     null,
                     chunkDtos,
-                    hasGroundTruth || (bq.getExpectedEdges() != null && !bq.getExpectedEdges().isEmpty()) ? qm : null,
+                    hasGroundTruth || suppliedMetrics.edgeRecall() != null ? qm : null,
                     op
             );
             trace.nanos.put("endToEnd", System.nanoTime() - startNanos);
@@ -697,7 +698,7 @@ public class AblationBenchmarkRunner {
             failDto.setHasGroundTruth(hasValidGroundTruth);
             if (hasValidGroundTruth) failDto.setUnmatchedGroundTruths(safeGroundTruths);
             RetrievalEvaluator.SuppliedAndEdgeMetrics emptySupplied = evaluator.evaluateSuppliedAndEdges(
-                    List.of(), safeGroundTruths, bq.getExpectedEdges());
+                    List.of(), null, safeGroundTruths, bq.getExpectedEdges(), bq.getAlternativeExpectedEdgePaths());
             if (failDto.getQualityMetrics() != null || emptySupplied.edgeRecall() != null) {
                 QueryQualityMetricsDTO failedQuality = failDto.getQualityMetrics() != null
                         ? failDto.getQualityMetrics() : new QueryQualityMetricsDTO();

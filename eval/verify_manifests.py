@@ -203,6 +203,9 @@ def validate_projections(row):
         for key in ("requiredEvidenceGroupCoverage", "edgePrecision", "edgeRecall"):
             if obs[score].get(key) is not None:
                 require(0 <= number(obs[score][key]) <= 1, score+"."+key)
+    for edge_key in ("edgePrecision", "edgeRecall"):
+        if quality.get(edge_key) is not None and obs.get("delivered", {}).get(edge_key) is not None:
+            equal(quality[edge_key], obs["delivered"][edge_key], f"delivered.{edge_key}")
     for prefix in ("preHydration", "postHydration"):
         ids = obs[prefix+"AnswerIds"]
         require(len(set(ids)) == len(ids) and all(type(i) is int and i>0 for i in ids), prefix)

@@ -2035,6 +2035,23 @@ public class CodeGraphStore {
             List<IncidentEdge> rawNodeEdges = fragmented
                     ? collectFragmentGroupIncidentEdges(siblings, incidentEdges)
                     : incidentEdges.getOrDefault(current.nodeId(), List.of());
+            if (!rawNodeEdges.isEmpty()) {
+                Set<String> candidateEndpoints = new LinkedHashSet<>();
+                for (IncidentEdge edge : rawNodeEdges) {
+                    if (edge != null && edge.neighborNodeId() != null && !edge.neighborNodeId().isBlank()) {
+                        candidateEndpoints.add(edge.neighborNodeId());
+                    }
+                }
+                if (!candidateEndpoints.isEmpty()) {
+                    int loadedBefore = loadedSqlNodes.size();
+                    ensureSqlNodesAndFragmentSiblingsLoaded(
+                            repo, gen, candidateEndpoints, loadedSqlNodes, attemptedSqlNodeLoads,
+                            testPathByNode, fetchedFragmentLogicalIds);
+                    if (loadedSqlNodes.size() > loadedBefore) {
+                        stepFragIndex = FragmentContinuityIndex.fromNodes(repo, gen, loadedSqlNodes);
+                    }
+                }
+            }
             int baseSourceDegree = resolveNodeDegree(current.nodeId(), incidentEdges, nodeDegrees, options);
             java.util.function.ToIntFunction<IncidentEdge> sourceDegreeLookup = fragmented
                     ? ie -> resolveNodeDegree(physicalOriginNodeId(ie), incidentEdges, nodeDegrees, options)
@@ -3958,7 +3975,17 @@ public class CodeGraphStore {
                     matchedProduction.add(node.nodeId());
                 }
                 if (directChunk) matchedSymbols.add(node.chunkId());
-                if (directElement) matchedSymbols.add(node.elementName());
+                if (directElement) {
+                    if (symSet.contains(node.elementName())) {
+                        matchedSymbols.add(node.elementName());
+                    }
+                    if ("METHOD_FRAGMENT".equalsIgnoreCase(node.nodeType())) {
+                        String bareElement = stripFragmentSuffix(node.elementName());
+                        if (symSet.contains(bareElement)) {
+                            matchedSymbols.add(bareElement);
+                        }
+                    }
+                }
                 if (typeClassMatch) matchedSymbols.add(node.className());
                 matchedSymbols.addAll(nestedSymHits);
             }
@@ -3966,7 +3993,7 @@ public class CodeGraphStore {
 
         // Only if a symbol had no type declaration or direct element/chunk match (e.g. method-only test graph),
         // fall back to non-FIELD members carrying that className.
-        if (matchedSymbols.size() < symSet.size()) {
+        if (!matchedSymbols.containsAll(symSet)) {
             for (GraphNodeRecord node : sortedNodes) {
                 if (isFieldNode(node.nodeType())) {
                     continue;
@@ -4304,7 +4331,8 @@ public class CodeGraphStore {
         if (matchedCount <= 1) {
             return baseWeight;
         }
-        return Math.max(0.35, baseWeight / (1.0 + 0.15 * Math.log1p(matchedCount - 1.0)));
+        double floor = Math.min(0.35, baseWeight);
+        return Math.max(floor, baseWeight / (1.0 + 0.15 * Math.log1p(matchedCount - 1.0)));
     }
 
     private record TraversalCacheKey(
@@ -5245,6 +5273,10 @@ public class CodeGraphStore {
         double baseCap = Math.min(
                 parentTypeSeed.weight() * 0.92,
                 WeightedGraphSeed.SeedOrigin.TYPE_OWNED_ENTRY_METHOD.baseWeight());
+        if (baseCap <= 0.0) {
+            return 0;
+        }
+        double floor = Math.min(0.45, baseCap);
         for (int i = 0; i < entryMethods.size(); i++) {
             if (byNode.size() >= DEFAULT_FRONTIER_MAX_SEEDS) {
                 break;
@@ -5253,7 +5285,7 @@ public class CodeGraphStore {
             if (entry == null || entry.nodeId() == null) {
                 continue;
             }
-            double decayedWeight = Math.max(0.45, baseCap - (i * 0.04));
+            double decayedWeight = Math.max(floor, baseCap - (i * 0.04));
             boolean isNew = !byNode.containsKey(entry.nodeId());
             mergeSeedState(byNode, new WeightedSeedState(
                     entry.nodeId(),

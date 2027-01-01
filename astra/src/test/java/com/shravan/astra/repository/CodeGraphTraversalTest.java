@@ -2021,6 +2021,188 @@ class CodeGraphTraversalTest {
         assertEquals(List.of("built-sink"), bareCached.stream().map(GraphTraversalHit::nodeId).toList());
     }
 
+    @Test
+    @DisplayName("Multiple fragments of one method count as one requested symbol and do not suppress fallback for another symbol")
+    void selectSymbolSeedNodeIdsMultipleFragmentsDoNotSuppressUnmatchedFallback() {
+        GraphNodeRecord frag0 = new GraphNodeRecord(
+                REPO, GEN, "frag-build-0", "com.acme.Builder::METHOD_FRAGMENT::METHOD::build()#fragment0",
+                "com.acme.Builder::METHOD::build()", "com.acme.Builder::CLASS",
+                "METHOD_FRAGMENT", "com.acme", "Builder", "build#fragment0", "void build()", "build()",
+                "src/main/java/com/acme/Builder.java", 10, 20, null, List.of(), List.of("public"));
+        GraphNodeRecord frag1 = new GraphNodeRecord(
+                REPO, GEN, "frag-build-1", "com.acme.Builder::METHOD_FRAGMENT::METHOD::build()#fragment1",
+                "com.acme.Builder::METHOD::build()", "com.acme.Builder::CLASS",
+                "METHOD_FRAGMENT", "com.acme", "Builder", "build#fragment1", "void build()", "build()",
+                "src/main/java/com/acme/Builder.java", 21, 35, null, List.of(), List.of("public"));
+        GraphNodeRecord buildSink = node("build-sink", "BuildSink", "consume");
+        // Method-only class without a CLASS node so FallbackClass requires className fallback
+        GraphNodeRecord fallbackMethod = new GraphNodeRecord(
+                REPO, GEN, "fallback-run", "com.acme.FallbackClass::METHOD::run()",
+                "com.acme.FallbackClass::METHOD::run()", null,
+                "METHOD", "com.acme", "FallbackClass", "run", "void run()", "run()",
+                "src/main/java/com/acme/FallbackClass.java", 5, 15, null, List.of(), List.of("public"));
+        GraphNodeRecord fallbackSink = node("fallback-sink", "FallbackSink", "finish");
+
+        List<GraphNodeRecord> allNodes = List.of(frag0, frag1, buildSink, fallbackMethod, fallbackSink);
+        List<GraphEdgeRecord> allEdges = List.of(
+                new GraphEdgeRecord(REPO, GEN, "e-build-sink", "frag-build-1", "build-sink",
+                        GraphEdgeKind.CALLS, "DIRECT", frag1.chunkId(), buildSink.chunkId(),
+                        "Builder.java", 25, 1, "BuildSink", "consume()", null, 1, 0.95),
+                new GraphEdgeRecord(REPO, GEN, "e-fallback-sink", "fallback-run", "fallback-sink",
+                        GraphEdgeKind.CALLS, "DIRECT", fallbackMethod.chunkId(), fallbackSink.chunkId(),
+                        "FallbackClass.java", 8, 1, "FallbackSink", "finish()", null, 1, 0.95)
+        );
+        Map<String, GraphNodeRecord> nodeById = new HashMap<>();
+        allNodes.forEach(n -> nodeById.put(n.nodeId(), n));
+        CodeGraphStore store = new CodeGraphStore(mockParityJdbcTemplate(allNodes, allEdges, nodeById));
+        assertNotNull(store.getOrLoadSnapshot(REPO, GEN));
+
+        GraphTraversalOptions opts = new GraphTraversalOptions(
+                1, 0.85, 0.10, 2, 10, 50, 20,
+                EdgeTraversalProfile.BALANCED,
+                EdgeTraversalProfile.TraversalRelationPolicy.CALLEES_OUTGOING,
+                List.of(), Set.of());
+        List<GraphTraversalHit> cached = store.traverseGeneration(
+                REPO, GEN, Set.of(), List.of("build", "FallbackClass"), opts, true);
+        List<GraphTraversalHit> sql = store.traverseGeneration(
+                REPO, GEN, Set.of(), List.of("build", "FallbackClass"), opts, false);
+
+        assertEquals(cached, sql, "Snapshot vs SQL must match when fragment symbol and fallback class co-occur");
+        Set<String> hitIds = cached.stream().map(GraphTraversalHit::nodeId).collect(java.util.stream.Collectors.toSet());
+        assertEquals(Set.of("build-sink", "fallback-sink"), hitIds,
+                "Multiple fragments for 'build' must not suppress class fallback for 'FallbackClass'");
+    }
+
+    @Test
+    @DisplayName("Weak parent type seed clamps synthetic entry-method floor and attenuated symbol floor to cap")
+    void weakParentTypeSeedClampsSyntheticEntryWeightToBaseCap() {
+        GraphNodeRecord weakType = new GraphNodeRecord(
+                REPO, GEN, "weak-type", "com.acme.WeakService::CLASS",
+                "com.acme.WeakService::CLASS", null,
+                "CLASS", "com.acme", "WeakService", "WeakService", null, null,
+                "src/main/java/com/acme/WeakService.java", 1, 40, null, List.of(), List.of("public"));
+        GraphNodeRecord weakEntry = new GraphNodeRecord(
+                REPO, GEN, "weak-entry", "com.acme.WeakService::METHOD::handle()",
+                "com.acme.WeakService::METHOD::handle()", "com.acme.WeakService::CLASS",
+                "METHOD", "com.acme", "WeakService", "handle", "public void handle()", "handle()",
+                "src/main/java/com/acme/WeakService.java", 10, 25, null, List.of(), List.of("public"));
+        GraphNodeRecord weakSink = node("weak-sink", "WeakSink", "persist");
+
+        GraphNodeRecord multiA = node("multi-a", "Multi", "ping");
+        GraphNodeRecord multiB = node("multi-b", "OtherMulti", "ping");
+        GraphNodeRecord multiSink = node("multi-sink", "MultiSink", "pong");
+
+        List<GraphNodeRecord> allNodes = List.of(weakType, weakEntry, weakSink, multiA, multiB, multiSink);
+        List<GraphEdgeRecord> allEdges = List.of(
+                new GraphEdgeRecord(REPO, GEN, "e-weak", "weak-entry", "weak-sink",
+                        GraphEdgeKind.CALLS, "DIRECT", weakEntry.chunkId(), weakSink.chunkId(),
+                        "WeakService.java", 15, 1, "WeakSink", "persist()", null, 1, 0.95),
+                new GraphEdgeRecord(REPO, GEN, "e-multi-a", "multi-a", "multi-sink",
+                        GraphEdgeKind.CALLS, "DIRECT", multiA.chunkId(), multiSink.chunkId(),
+                        "Multi.java", 5, 1, "MultiSink", "pong()", null, 1, 0.95),
+                new GraphEdgeRecord(REPO, GEN, "e-multi-b", "multi-b", "multi-sink",
+                        GraphEdgeKind.CALLS, "DIRECT", multiB.chunkId(), multiSink.chunkId(),
+                        "OtherMulti.java", 5, 1, "MultiSink", "pong()", null, 1, 0.95)
+        );
+        Map<String, GraphNodeRecord> nodeById = new HashMap<>();
+        allNodes.forEach(n -> nodeById.put(n.nodeId(), n));
+        CodeGraphStore store = new CodeGraphStore(mockParityJdbcTemplate(allNodes, allEdges, nodeById));
+        assertNotNull(store.getOrLoadSnapshot(REPO, GEN));
+
+        double weakTypeWeight = 0.30;
+        double expectedTypeCap = weakTypeWeight * 0.92;
+        double weakMultiWeight = 0.25;
+        List<WeightedGraphSeed> weightedSeeds = List.of(
+                new WeightedGraphSeed("sym:WeakService", null, "WeakService", "WeakService", "WeakService",
+                        WeightedGraphSeed.SeedOrigin.SYMBOL_FALLBACK, weakTypeWeight, true),
+                new WeightedGraphSeed("sym:ping", null, "ping", null, null,
+                        WeightedGraphSeed.SeedOrigin.SYMBOL_FALLBACK, weakMultiWeight, false)
+        );
+        GraphTraversalOptions opts = new GraphTraversalOptions(
+                2, 0.85, 0.05, 2, 10, 50, 20,
+                EdgeTraversalProfile.WORKFLOW_FLOW,
+                EdgeTraversalProfile.TraversalRelationPolicy.WORKFLOW_MIXED,
+                weightedSeeds, Set.of());
+        List<GraphTraversalHit> cached = store.traverseGeneration(
+                REPO, GEN, Set.of(), List.of("WeakService", "ping"), opts, true);
+        List<GraphTraversalHit> sql = store.traverseGeneration(
+                REPO, GEN, Set.of(), List.of("WeakService", "ping"), opts, false);
+
+        assertEquals(cached, sql, "Snapshot vs SQL must match for weak seed weight clamping");
+        GraphTraversalHit sinkHit = cached.stream()
+                .filter(h -> "weak-sink".equals(h.nodeId()))
+                .findFirst().orElseThrow(() -> new AssertionError("Expected weak-sink in " + cached));
+        for (GraphPath path : sinkHit.paths()) {
+            assertTrue(path.seedConfidence() <= expectedTypeCap + 1e-9,
+                    "Synthetic entry seed weight must not exceed parent baseCap " + expectedTypeCap + ", got " + path.seedConfidence());
+        }
+        GraphTraversalHit multiHit = cached.stream()
+                .filter(h -> "multi-sink".equals(h.nodeId()))
+                .findFirst().orElseThrow(() -> new AssertionError("Expected multi-sink in " + cached));
+        for (GraphPath path : multiHit.paths()) {
+            assertTrue(path.seedConfidence() <= weakMultiWeight + 1e-9,
+                    "Attenuated symbol weight must not exceed input weight " + weakMultiWeight + ", got " + path.seedConfidence());
+        }
+    }
+
+    @Test
+    @DisplayName("SQL traversal excludes recursive sibling-fragment return under tight visit budget matching snapshot")
+    void sqlTraversalExcludesRecursiveSiblingFragmentReturnUnderTightVisitCap() {
+        GraphNodeRecord root = node("n-root", "Root", "enter");
+        GraphNodeRecord frag0 = new GraphNodeRecord(
+                REPO, GEN, "n-frag-0", "com.acme.Worker::METHOD_FRAGMENT::METHOD::process()#fragment0",
+                "com.acme.Worker::METHOD::process()", "com.acme.Worker::CLASS",
+                "METHOD_FRAGMENT", "com.acme", "Worker", "process#fragment0", "void process()", "process()",
+                "src/main/java/com/acme/Worker.java", 10, 25, null, List.of(), List.of("public"));
+        GraphNodeRecord frag1 = new GraphNodeRecord(
+                REPO, GEN, "n-frag-1", "com.acme.Worker::METHOD_FRAGMENT::METHOD::process()#fragment1",
+                "com.acme.Worker::METHOD::process()", "com.acme.Worker::CLASS",
+                "METHOD_FRAGMENT", "com.acme", "Worker", "process#fragment1", "void process()", "process()",
+                "src/main/java/com/acme/Worker.java", 26, 45, null, List.of(), List.of("public"));
+        GraphNodeRecord helper = node("n-helper", "Helper", "assist");
+        GraphNodeRecord downstream = node("n-downstream", "Downstream", "finish");
+
+        List<GraphNodeRecord> allNodes = List.of(root, frag0, frag1, helper, downstream);
+        List<GraphEdgeRecord> allEdges = List.of(
+                new GraphEdgeRecord(REPO, GEN, "e-root-frag0", "n-root", "n-frag-0",
+                        GraphEdgeKind.CALLS, "DIRECT", root.chunkId(), frag0.chunkId(),
+                        "Root.java", 5, 1, "Worker", "process()", null, 1, 1.0),
+                new GraphEdgeRecord(REPO, GEN, "e-frag1-helper", "n-frag-1", "n-helper",
+                        GraphEdgeKind.CALLS, "DIRECT", frag1.chunkId(), helper.chunkId(),
+                        "Worker.java", 30, 1, "Helper", "assist()", null, 1, 1.0),
+                // Higher-weight recursive edge back to sibling frag1 would steal slot 3 if fragGroup was missing
+                new GraphEdgeRecord(REPO, GEN, "e-helper-frag1", "n-helper", "n-frag-1",
+                        GraphEdgeKind.CALLS, "DIRECT", helper.chunkId(), frag1.chunkId(),
+                        "Helper.java", 6, 1, "Worker", "process()", null, 1, 0.95),
+                new GraphEdgeRecord(REPO, GEN, "e-helper-downstream", "n-helper", "n-downstream",
+                        GraphEdgeKind.CALLS, "DIRECT", helper.chunkId(), downstream.chunkId(),
+                        "Helper.java", 8, 1, "Downstream", "finish()", null, 1, 0.75)
+        );
+        Map<String, GraphNodeRecord> nodeById = new HashMap<>();
+        allNodes.forEach(n -> nodeById.put(n.nodeId(), n));
+        CodeGraphStore store = new CodeGraphStore(mockParityJdbcTemplate(allNodes, allEdges, nodeById));
+        assertNotNull(store.getOrLoadSnapshot(REPO, GEN));
+
+        // Visit budget 3 holds n-frag-0 (hop 1), n-helper (hop 2), and n-downstream (hop 3)
+        GraphTraversalOptions tightOpts = new GraphTraversalOptions(
+                3, 0.85, 0.10, 2, 10, 3, 10,
+                EdgeTraversalProfile.BALANCED,
+                EdgeTraversalProfile.TraversalRelationPolicy.CALLEES_OUTGOING,
+                List.of(), Set.of());
+        List<GraphTraversalHit> cached = store.traverseGeneration(
+                REPO, GEN, Set.of("n-root"), List.of(), tightOpts, true);
+        List<GraphTraversalHit> sql = store.traverseGeneration(
+                REPO, GEN, Set.of("n-root"), List.of(), tightOpts, false);
+
+        assertEquals(cached, sql, "SQL traversal must match snapshot traversal under tight visit cap");
+        List<String> hitIds = sql.stream().map(GraphTraversalHit::nodeId).toList();
+        assertTrue(hitIds.contains("n-downstream"),
+                "Legitimate downstream hit must not be displaced by recursive sibling-fragment return: " + hitIds);
+        assertFalse(hitIds.contains("n-frag-1"),
+                "Recursive return to sibling fragment must be excluded: " + hitIds);
+        assertEquals(List.of("n-frag-0", "n-helper", "n-downstream"), hitIds);
+    }
+
     private static boolean matchesAnySqlLikePredicate(GraphNodeRecord n, List<String> cols, List<String> pats) {
         int count = Math.min(cols.size(), pats.size());
         for (int i = 0; i < count; i++) {

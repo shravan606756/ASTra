@@ -1066,6 +1066,17 @@ public class BenchmarkCommand implements Command {
         return BenchmarkSuiteCatalog.matchBuiltInSuiteForRepository(repositoryId, stats).orElse(null);
     }
 
+    private static boolean isLocalRegularFile(String candidate) {
+        if (candidate == null || candidate.isBlank()) {
+            return false;
+        }
+        try {
+            return Files.isRegularFile(Path.of(candidate.trim()));
+        } catch (java.nio.file.InvalidPathException ignored) {
+            return false;
+        }
+    }
+
     private void printUsage() {
         String builtInNames = BenchmarkSuiteCatalog.formatBuiltInSuiteNames();
         consoleUI.printInfo("Usage:");
@@ -1409,7 +1420,8 @@ public class BenchmarkCommand implements Command {
             if (suiteName != null && BenchmarkDatasetProvider.isDatasetPath(suiteName)) {
                 datasetPath = suiteName;
                 suiteName = null;
-            } else if (datasetPath != null && !BenchmarkDatasetProvider.isDatasetPath(datasetPath)) {
+            } else if (datasetPath != null && !isLocalRegularFile(datasetPath)
+                    && !BenchmarkDatasetProvider.isDatasetPath(datasetPath)) {
                 suiteName = datasetPath;
                 datasetPath = null;
             }

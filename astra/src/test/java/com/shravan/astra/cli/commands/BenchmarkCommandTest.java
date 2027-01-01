@@ -2402,7 +2402,7 @@ class BenchmarkCommandTest {
 
     @Test
     @DisplayName("CLI lists, selects, auto-binds, and validates astra-control-path-complete-v2 cleanly")
-    void v2ControlSuiteCliDiscoverySelectionAndValidation() {
+    void v2ControlSuiteCliDiscoverySelectionAndValidation(@TempDir Path tempDir) throws Exception {
         AtomicReference<BenchmarkRequest> capturedBench = new AtomicReference<>();
         AtomicReference<AblationRequest> capturedAblation = new AtomicReference<>();
         ApiClient mockClient = new ApiClient("http://localhost:8080") {
@@ -2428,7 +2428,7 @@ class BenchmarkCommandTest {
             @Override
             public AblationComparison compareAblation(AblationRequest request) {
                 capturedAblation.set(request);
-                return new AblationComparison(new Export("runs/astra-v2", 1, 2), List.of());
+                return new AblationComparison(new Export(tempDir.resolve("astra-v2").toString(), 1, 2), List.of());
             }
         };
 
@@ -2485,6 +2485,21 @@ class BenchmarkCommandTest {
         assertEquals(CommandResult.SUCCESS, stdCmd.execute(List.of(
                 "--ablation", "--repo", "astra-local", "--preset", "graph-impact", "--no-verify", "--no-analyze")));
         assertEquals("astra-control-path-complete-v2", capturedAblation.get().suiteName());
+
+        // Existing regular local file without .json suffix stays in datasetPath for upload instead of suite alias conversion
+        Path noExtLocalFile = Files.createTempFile(Path.of("").toAbsolutePath(), ".tmp-dataset-upload-", "");
+        String noExtName = noExtLocalFile.getFileName().toString();
+        try {
+            Files.writeString(noExtLocalFile, "{}", StandardCharsets.UTF_8);
+            capturedAblation.set(null);
+            assertEquals(CommandResult.SUCCESS, stdCmd.execute(List.of(
+                    "--ablation", "--repo", "astra", "--dataset", noExtName,
+                    "--preset", "graph-impact", "--no-verify", "--no-analyze")));
+            assertNull(capturedAblation.get().suiteName());
+            assertEquals(noExtName, capturedAblation.get().datasetPath());
+        } finally {
+            Files.deleteIfExists(noExtLocalFile);
+        }
 
         // 5. Unknown built-in suite returns ERROR and reports available suites cleanly
         ByteArrayOutputStream errOut = new ByteArrayOutputStream();

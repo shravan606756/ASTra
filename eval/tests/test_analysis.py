@@ -947,6 +947,137 @@ class ControlAndPathCompleteTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             vm.verify([grp_bad_dir])
 
+    def test_v2_control_path_complete_suite_discovery_and_mixed_cohort_e2e(self):
+        """Discover astra-control-path-complete-v2, verify a real mixed manifest, and analyze without warnings."""
+        list_run = subprocess.run(
+            [sys.executable, "-B", str(ROOT / "verify_manifests.py"), "--list-suites", "--format", "json"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(list_run.returncode, 0, list_run.stderr)
+        listed = json.loads(list_run.stdout)
+        v2_entry = next((s for s in listed if s["suiteName"] == "astra-control-path-complete-v2"), None)
+        self.assertIsNotNone(v2_entry, f"Expected astra-control-path-complete-v2 in {listed}")
+        self.assertEqual(v2_entry["version"], "2.1.0")
+        self.assertEqual(v2_entry["queryCount"], 18)
+
+        # Build a mixed v2 manifest covering localization control, negative control, and alt-edge path query
+        v2_path = Path(v2_entry["path"])
+        v2_sha = hashlib.sha256(v2_path.read_bytes()).hexdigest()
+        m, r = fixture()
+        m["suiteName"] = "astra-control-path-complete-v2"
+        m["datasetSha256"] = v2_sha
+        m["before"]["repositoryId"] = "astra"
+        m["after"]["repositoryId"] = "astra"
+        m["request"]["repositoryId"] = "astra"
+        m["request"]["suiteName"] = "astra-control-path-complete-v2"
+        r["suiteName"] = "astra-control-path-complete-v2"
+        r["repositoryId"] = "astra"
+        r["invariants"]["repositoryId"] = "astra"
+        m["comparisons"][0]["invariants"]["repositoryId"] = "astra"
+
+        def make_v2_row(arm_name, qid, query_text, intent, has_edges, alt_hit, groups_hit):
+            row = copy.deepcopy(sample(arm_name)["queryResults"][0])
+            row["queryId"] = qid
+            row["query"] = query_text
+            row["expectedIntent"] = intent
+            row["classifiedIntent"] = intent
+            edge_val = float(alt_hit) if has_edges else None
+            path_val = bool(alt_hit) if has_edges else None
+            cov_val = 1.0 if groups_hit else 0.0
+            row["qualityMetrics"]["edgePrecision"] = edge_val
+            row["qualityMetrics"]["edgeRecall"] = edge_val
+            obs = row["observation"]
+            obs["expectedPlan"] = None
+            obs["predictedPlan"] = None
+            obs["planCorrect"] = True
+            for stage in ("fusionInput", "candidates", "ranked", "delivered"):
+                obs[stage]["edgePrecision"] = edge_val
+                obs[stage]["edgeRecall"] = edge_val
+                obs[stage]["completePathSuccess"] = path_val
+                obs[stage]["requiredEvidenceGroupCoverage"] = cov_val
+                obs[stage]["allGroupsHit"] = groups_hit
+            return row
+
+        specs = [
+            ("CTL-LOC-CLASS", "Where is QueryIntentClassifier defined?", "CLASS", False, False, True),
+            ("CTL-NEG-UNRELATED", "Which methods in CitationParser call LuceneDocumentMapper?", "METHOD", False, False, False),
+            ("CTL-FRAG-LEASE", "Which methods does CallSiteIndexStore.inspectRepository call through inspectAndLeaseSearcher?", "METHOD", True, True, True),
+        ]
+        rows_a6 = []
+        rows_a9 = []
+        for qid, text, intent, has_edges, alt_hit, groups_hit in specs:
+            for _ in range(2):
+                rows_a6.append(make_v2_row("A6", qid, text, intent, has_edges, False, groups_hit))
+                rows_a9.append(make_v2_row("A9", qid, text, intent, has_edges, alt_hit, True))
+        r["armResults"][0]["queryResults"] = rows_a6
+        r["armResults"][1]["queryResults"] = rows_a9
+        for arm_res in r["armResults"]:
+            rec = vm.reconstruct(arm_res["queryResults"], r["invariants"])
+            arm_res["stageLatencyMs"] = rec["stageLatencyMs"]
+            arm_res["memoryHighWater"] = rec["memoryHighWater"]
+            for key, val in rec["metrics"].items():
+                if key in arm_res["metrics"]:
+                    arm_res["metrics"][key] = val
+        exec_order = []
+        for q_idx, (qid, _, _, _, _, _) in enumerate(specs):
+            exec_order.append(dict(armId="A6", queryId=qid, executionIndex=len(exec_order), rawLatencyMs=10))
+            exec_order.append(dict(armId="A9", queryId=qid, executionIndex=len(exec_order), rawLatencyMs=12))
+            exec_order.append(dict(armId="A9", queryId=qid, executionIndex=len(exec_order), rawLatencyMs=12))
+            exec_order.append(dict(armId="A6", queryId=qid, executionIndex=len(exec_order), rawLatencyMs=10))
+        m["comparisons"][0]["executionOrder"] = exec_order
+        r["executionOrder"] = exec_order
+        r["graphExclusiveAnswers"] = [
+            dict(queryId=rows_a6[i]["queryId"], sampleIndex=i, baseline="A6", candidates=[2], ranked=[2], delivered=[2])
+            for i in range(len(rows_a6))
+        ]
+
+        v2_dir = self.root / "v2-e2e"
+        save(v2_dir, m, r)
+
+        v_run = subprocess.run(
+            [sys.executable, "-B", str(ROOT / "verify_manifests.py"), str(v2_dir),
+             "--seed", "42", "--suite", "astra-control-path-complete-v2", "--format", "json"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(v_run.returncode, 0, v_run.stderr)
+        self.assertNotIn("WARNING", v_run.stderr)
+        v_obj = json.loads(v_run.stdout)
+        self.assertEqual(v_obj["status"], "PASS")
+        self.assertEqual(v_obj["suiteName"], "astra-control-path-complete-v2")
+        self.assertEqual(v_obj["datasetVersion"], "2.1.0")
+
+        a_run = subprocess.run(
+            [sys.executable, "-B", str(ROOT / "analyze_ablation.py"), str(v2_dir),
+             "--seed", "42", "--suite", "astra-control-path-complete-v2",
+             "--all-metrics", "--nim", "0.02", "--format", "json"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(a_run.returncode, 0, a_run.stderr)
+        self.assertNotIn("WARNING", a_run.stderr)
+        a_obj = json.loads(a_run.stdout)
+        self.assertEqual(a_obj["pairedQueries"], 3)
+        by_metric = {row["metric"]: row for row in a_obj["metrics"]}
+        self.assertEqual(by_metric["answerReciprocalRank@10"]["n"], 3)
+        self.assertEqual(by_metric["edgeRecall"]["n"], 1)
+        self.assertEqual(by_metric["delivered.completePathSuccess"]["n"], 1)
+
+        # Reject unknown suite selector cleanly
+        bad_suite = subprocess.run(
+            [sys.executable, "-B", str(ROOT / "verify_manifests.py"), str(v2_dir),
+             "--seed", "42", "--suite", "unknown-v99"],
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(bad_suite.returncode, 0)
+        self.assertIn("Unknown benchmark suite 'unknown-v99'", bad_suite.stdout)
+
+        # Reject non-boolean completePathSuccess
+        m_bad_cps, r_bad_cps = copy.deepcopy(m), copy.deepcopy(r)
+        r_bad_cps["armResults"][0]["queryResults"][4]["observation"]["delivered"]["completePathSuccess"] = "true"
+        bad_cps_dir = self.root / "v2-bad-cps"
+        save(bad_cps_dir, m_bad_cps, r_bad_cps)
+        with self.assertRaisesRegex(ValueError, "completePathSuccess"):
+            vm.verify([bad_cps_dir])
+
 
 if __name__ == "__main__":
     unittest.main()

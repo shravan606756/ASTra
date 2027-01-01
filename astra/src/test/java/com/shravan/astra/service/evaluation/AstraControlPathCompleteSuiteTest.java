@@ -99,6 +99,26 @@ class AstraControlPathCompleteSuiteTest {
                 q.getRequiredEvidenceGroups() != null && !q.getRequiredEvidenceGroups().isEmpty()
                         && q.getRelevantChunks().stream().anyMatch(c -> c.getRole() == EvidenceRole.ANSWER)),
                 "Every v2.1 query must declare requiredEvidenceGroups and at least one ANSWER judgment");
+
+        // Verify CTL-FRAG-LEASE cannot falsely achieve completePathSuccess from entry edge alone
+        BenchmarkQueryDefinition fragQuery = suite.getQueries().stream()
+                .filter(q -> "CTL-FRAG-LEASE".equals(q.getQueryId()))
+                .findFirst().orElseThrow();
+        RetrievalEvaluator evaluator = new RetrievalEvaluator();
+        List<String> entryOnlyTriplets = List.of(
+                "CallSiteIndexStore.inspectRepository -[CALLS]-> CallSiteIndexStore.inspectAndLeaseSearcher#fragment0");
+        var entryOnlyScore = evaluator.scoreEvidence(fragQuery, List.of(), entryOnlyTriplets);
+        assertFalse(Boolean.TRUE.equals(entryOnlyScore.completePathSuccess()),
+                "Entry-only fragment edge must NOT score as complete path success");
+        assertEquals(0.0, entryOnlyScore.edgeRecall(), 1e-9);
+
+        List<String> altDownstreamTriplets = List.of(
+                "CallSiteIndexStore.inspectAndLeaseSearcher#fragment68 -[CALLS]-> CallSiteIndexStore$SearcherHolder.release",
+                "CallSiteIndexStore$SearcherHolder.release -[CALLS]-> CallSiteIndexStore$SearcherHolder.closeResourcesLocked");
+        var downstreamScore = evaluator.scoreEvidence(fragQuery, List.of(), altDownstreamTriplets);
+        assertTrue(Boolean.TRUE.equals(downstreamScore.completePathSuccess()),
+                "Connected downstream fragment alternative path must achieve complete path success");
+        assertEquals(1.0, downstreamScore.edgeRecall(), 1e-9);
     }
 
     @Test

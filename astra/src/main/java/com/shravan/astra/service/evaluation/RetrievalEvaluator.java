@@ -334,12 +334,12 @@ public class RetrievalEvaluator {
             List<List<ExpectedEdgeDefinition>> alternativeExpectedEdgePaths) {
         List<List<ExpectedEdgeDefinition>> paths = new ArrayList<>();
         if (expectedEdges != null && !expectedEdges.isEmpty()
-                && expectedEdges.stream().noneMatch(Objects::isNull)) {
+                && expectedEdges.stream().anyMatch(Objects::nonNull)) {
             paths.add(expectedEdges);
         }
         if (alternativeExpectedEdgePaths != null) {
             for (List<ExpectedEdgeDefinition> alt : alternativeExpectedEdgePaths) {
-                if (alt != null && !alt.isEmpty()) {
+                if (alt != null && !alt.isEmpty() && alt.stream().anyMatch(Objects::nonNull)) {
                     paths.add(alt);
                 }
             }
@@ -574,7 +574,9 @@ public class RetrievalEvaluator {
             String sourceNodeId,
             String targetNodeId,
             String sourceEndpoint,
-            String targetEndpoint
+            String targetEndpoint,
+            String sourceFragmentGroup,
+            String targetFragmentGroup
     ) {}
 
     /**
@@ -624,7 +626,9 @@ public class RetrievalEvaluator {
                                 step.sourceNodeId(),
                                 step.targetNodeId(),
                                 sourceEndpoint,
-                                targetEndpoint
+                                targetEndpoint,
+                                step.sourceFragmentGroup(),
+                                step.targetFragmentGroup()
                         ));
                     }
                 }
@@ -640,7 +644,7 @@ public class RetrievalEvaluator {
                     ExpectedEdgeDefinition parsed = ExpectedEdgeDefinition.parseTriplet(t);
                     if (parsed != null) {
                         parsedTriplets.add(new PredictedEdge(
-                                t, t, "", "", parsed.sourceSymbol(), parsed.targetSymbol()));
+                                t, t, "", "", parsed.sourceSymbol(), parsed.targetSymbol(), null, null));
                     }
                 }
             }
@@ -691,18 +695,30 @@ public class RetrievalEvaluator {
 
     /**
      * Compares the target endpoint of {@code previous} and the source endpoint of {@code next},
-     * preferring graph node IDs when both are non-blank and otherwise requiring exact normalized
-     * binding/label equality.
+     * accepting identical node IDs, matching nonblank scoped fragment-group keys across physical
+     * fragments of the same callable, or (when node IDs are absent) exact normalized binding/label equality.
      */
     private static boolean consecutiveEndpointsMatch(PredictedEdge previous, PredictedEdge next) {
         String prevNode = previous.targetNodeId();
         String nextNode = next.sourceNodeId();
         if (prevNode != null && !prevNode.isBlank() && nextNode != null && !nextNode.isBlank()) {
-            return prevNode.trim().equals(nextNode.trim());
+            if (prevNode.trim().equals(nextNode.trim())) {
+                return true;
+            }
+            return matchingFragmentGroup(previous.targetFragmentGroup(), next.sourceFragmentGroup());
+        }
+        if (matchingFragmentGroup(previous.targetFragmentGroup(), next.sourceFragmentGroup())) {
+            return true;
         }
         String prevSymbol = normalizeEndpoint(previous.targetEndpoint());
         String nextSymbol = normalizeEndpoint(next.sourceEndpoint());
         return !prevSymbol.isEmpty() && prevSymbol.equals(nextSymbol);
+    }
+
+    private static boolean matchingFragmentGroup(String prevGroup, String nextGroup) {
+        return prevGroup != null && !prevGroup.isBlank()
+                && nextGroup != null && !nextGroup.isBlank()
+                && prevGroup.trim().equals(nextGroup.trim());
     }
 
     private static String normalizeEndpoint(String raw) {

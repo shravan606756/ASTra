@@ -170,4 +170,116 @@ class CodeGraphExtractorNestedTypeTest {
         assertTrue(edges.stream().noneMatch(e -> betaBuilderMethod.nodeId().equals(e.targetNodeId())),
                 "Service.run() must never resolve to Beta$Builder.build(): " + edges);
     }
+
+    @Test
+    @DisplayName("resolveTransitiveInternalAncestors canonicalizes nested $ base type and registers subtype fan-out")
+    void resolveTransitiveInternalAncestorsCanonicalizesNestedDollarBaseType() {
+        Document outerBaseType = new Document("doc-base-type", "static class Base { void handle() {} }", Map.of(
+                "type", "CLASS",
+                "packageName", "com.example",
+                "className", "Base",
+                "outerClassName", "Handler",
+                "elementName", "Base",
+                "chunkId", "com.example.Handler.Base::CLASS",
+                "parentChunkId", "com.example.Handler::CLASS",
+                "filePath", "src/main/java/com/example/Handler.java",
+                "startLine", 2,
+                "endLine", 8
+        ));
+        Document outerBaseMethod = new Document("doc-base-method", "void handle() {}", Map.ofEntries(
+                Map.entry("type", "METHOD"),
+                Map.entry("packageName", "com.example"),
+                Map.entry("className", "Base"),
+                Map.entry("outerClassName", "Handler"),
+                Map.entry("elementName", "handle"),
+                Map.entry("identityKey", "handle()"),
+                Map.entry("chunkId", "com.example.Handler.Base::CLASS::METHOD::handle()"),
+                Map.entry("parentChunkId", "com.example.Handler.Base::CLASS"),
+                Map.entry("filePath", "src/main/java/com/example/Handler.java"),
+                Map.entry("startLine", 4),
+                Map.entry("endLine", 6)
+        ));
+        Document subType = new Document("doc-sub-type", "class Sub extends Handler.Base { void handle() {} }", Map.of(
+                "type", "CLASS",
+                "packageName", "com.example",
+                "className", "Sub",
+                "elementName", "Sub",
+                "chunkId", "com.example.Sub::CLASS",
+                "filePath", "src/main/java/com/example/Sub.java",
+                "startLine", 1,
+                "endLine", 8
+        ));
+        Document subMethod = new Document("doc-sub-method", "void handle() {}", Map.ofEntries(
+                Map.entry("type", "METHOD"),
+                Map.entry("packageName", "com.example"),
+                Map.entry("className", "Sub"),
+                Map.entry("elementName", "handle"),
+                Map.entry("identityKey", "handle()"),
+                Map.entry("chunkId", "com.example.Sub::CLASS::METHOD::handle()"),
+                Map.entry("parentChunkId", "com.example.Sub::CLASS"),
+                Map.entry("filePath", "src/main/java/com/example/Sub.java"),
+                Map.entry("startLine", 3),
+                Map.entry("endLine", 5)
+        ));
+        Document callerMethod = new Document("doc-caller-method", "void dispatch(Handler.Base b) { b.handle(); }", Map.ofEntries(
+                Map.entry("type", "METHOD"),
+                Map.entry("packageName", "com.example"),
+                Map.entry("className", "Caller"),
+                Map.entry("elementName", "dispatch"),
+                Map.entry("identityKey", "dispatch(com.example.Handler.Base)"),
+                Map.entry("chunkId", "com.example.Caller::CLASS::METHOD::dispatch(com.example.Handler.Base)"),
+                Map.entry("parentChunkId", "com.example.Caller::CLASS"),
+                Map.entry("filePath", "src/main/java/com/example/Caller.java"),
+                Map.entry("startLine", 3),
+                Map.entry("endLine", 5)
+        ));
+
+        CodeGraphExtractor extractor = new CodeGraphExtractor();
+        List<GraphNodeRecord> nodes = extractor.toGraphNodes(
+                "repo-nested-hier", "g1", List.of(outerBaseType, outerBaseMethod, subType, subMethod, callerMethod));
+
+        // Simulate binary/nested '$' naming on Handler$Base in TypeHierarchyObservation
+        var baseHier = new CodeGraphExtractor.TypeHierarchyObservation(
+                "com.example.Handler$Base", false, null, List.of(), List.of(),
+                "src/main/java/com/example/Handler.java", 2);
+        var subHier = new CodeGraphExtractor.TypeHierarchyObservation(
+                "com.example.Sub", false, "com.example.Handler$Base", List.of(), List.of("com.example.Handler$Base"),
+                "src/main/java/com/example/Sub.java", 1);
+        var callObs = new CodeGraphExtractor.InvocationObservation(
+                "com.example.Caller::CLASS::METHOD::dispatch(com.example.Handler.Base)",
+                "com.example.Caller",
+                "src/main/java/com/example/Caller.java",
+                4, 10,
+                com.shravan.astra.model.graph.GraphEdgeKind.CALLS,
+                "DIRECT",
+                "com.example.Handler$Base",
+                "handle()",
+                "METHOD",
+                "com.example.Handler$Base",
+                false, false, false, false, false,
+                "b.handle()");
+
+        var subObs = new CodeGraphExtractor.FileObservations(
+                "src/main/java/com/example/Sub.java", List.of(subHier), List.of(), List.of(), List.of());
+        var handlerObs = new CodeGraphExtractor.FileObservations(
+                "src/main/java/com/example/Handler.java", List.of(baseHier), List.of(), List.of(), List.of());
+        var callerObs = new CodeGraphExtractor.FileObservations(
+                "src/main/java/com/example/Caller.java", List.of(), List.of(), List.of(callObs), List.of());
+
+        List<GraphEdgeRecord> edges = extractor.resolveEdges(
+                "repo-nested-hier", "g1", nodes, List.of(handlerObs, subObs, callerObs));
+
+        assertTrue(edges.stream().anyMatch(e -> "doc-sub-type".equals(e.sourceNodeId())
+                        && "doc-base-type".equals(e.targetNodeId())
+                        && e.edgeKind() == com.shravan.astra.model.graph.GraphEdgeKind.EXTENDS),
+                "EXTENDS edge to Handler$Base must resolve cleanly: " + edges);
+        assertTrue(edges.stream().anyMatch(e -> "doc-sub-method".equals(e.sourceNodeId())
+                        && "doc-base-method".equals(e.targetNodeId())
+                        && e.edgeKind() == com.shravan.astra.model.graph.GraphEdgeKind.OVERRIDES),
+                "OVERRIDES edge from Sub.handle to Handler$Base.handle requires canonicalized ancestor lookup: " + edges);
+        assertTrue(edges.stream().anyMatch(e -> "doc-caller-method".equals(e.sourceNodeId())
+                        && "doc-sub-method".equals(e.targetNodeId())
+                        && "OVERRIDE_FAN_OUT".equals(e.resolutionMode())),
+                "Subtype index keyed by Handler$Base must emit OVERRIDE_FAN_OUT to Sub.handle: " + edges);
+    }
 }

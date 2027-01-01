@@ -614,6 +614,8 @@ class StructuralAdditiveRankingTest {
         List<Document> input = new ArrayList<>(frozen);
         input.add(graphDiscovery);
         List<String> ranked = ids(structured.rerank(input, plan, "OrderService", List.of("OrderService"), 3));
+        assertTrue(ranked.contains("leaf"), "Ranked results must include 'leaf': " + ranked);
+        assertTrue(ranked.contains("noise"), "Ranked results must include 'noise': " + ranked);
         assertTrue(ranked.indexOf("leaf") < ranked.indexOf("noise"),
                 "Verified TYPE_OWNED_ENTRY_METHOD discovery must outrank weaker baseline noise: " + ranked);
     }

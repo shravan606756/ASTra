@@ -1440,13 +1440,6 @@
       "alternativeExpectedEdgePaths": [
         [
           {
-            "sourceSymbol": "CallSiteIndexStore.inspectRepository",
-            "edgeKind": "CALLS",
-            "targetSymbol": "CallSiteIndexStore.inspectAndLeaseSearcher#fragment0"
-          }
-        ],
-        [
-          {
             "sourceSymbol": "CallSiteIndexStore.inspectAndLeaseSearcher#fragment68",
             "edgeKind": "CALLS",
             "targetSymbol": "CallSiteIndexStore$SearcherHolder.release"

@@ -336,5 +336,27 @@ class SymbolExtractorTest {
         assertTrue(outerAlsoExplicit.stream().anyMatch(t -> "Alpha$Builder".equals(t.owner())));
         assertTrue(outerAlsoExplicit.stream().anyMatch(t -> "Alpha".equals(t.owner())),
                 "Explicit standalone outer type alongside Alpha$Builder must still be preserved: " + outerAlsoExplicit);
+
+        // Suffix-matched leaf type Builder alongside Alpha$Builder.build(int) must stay preserved when explicit
+        var leafAlsoExplicit = extractor.extractTargets("Compare Alpha$Builder.build(int) and Builder");
+        assertTrue(leafAlsoExplicit.stream().anyMatch(t -> "Alpha$Builder".equals(t.owner())
+                && "build".equals(t.member()) && List.of("int").equals(t.erasedSignature())));
+        assertTrue(leafAlsoExplicit.stream().anyMatch(t -> "Builder".equals(t.owner()) && t.member() == null),
+                "Explicit standalone Builder alongside Alpha$Builder.build(int) must not be suppressed: " + leafAlsoExplicit);
+
+        // Sentence-ending period after standalone outer/simple type must retain both targets
+        for (String q : List.of("Trace Alpha.Builder and Alpha.", "Trace Alpha.Builder and Alpha")) {
+            var targets = extractor.extractTargets(q);
+            assertTrue(targets.stream().anyMatch(t -> "Alpha.Builder".equals(t.owner())),
+                    "Expected Alpha.Builder for query: " + q + " got " + targets);
+            assertTrue(targets.stream().anyMatch(t -> "Alpha".equals(t.owner()) && t.member() == null),
+                    "Expected standalone Alpha for query: " + q + " got " + targets);
+        }
+
+        // Trailing period on nested type without standalone outer occurrence must still not leak Alpha
+        var nestedSentenceEnd = extractor.extractTargets("Explain Alpha.Builder.");
+        assertEquals(1, nestedSentenceEnd.size(),
+                "Trailing period on Alpha.Builder. alone must not leak Alpha: " + nestedSentenceEnd);
+        assertEquals("Alpha.Builder", nestedSentenceEnd.getFirst().owner());
     }
 }

@@ -551,7 +551,10 @@ public class CodeGraphExtractor {
             // Index hierarchies temporarily to resolve transitive closure (including bridge ancestors across excluded types)
             Map<String, List<TypeHierarchyObservation>> hierarchiesByFqn = new HashMap<>(allHierarchies.size());
             for (TypeHierarchyObservation h : allHierarchies) {
-                hierarchiesByFqn.computeIfAbsent(h.typeFqn(), k -> new ArrayList<>(1)).add(h);
+                String hKey = canonicalTypeFqnKey(h.typeFqn());
+                if (hKey != null) {
+                    hierarchiesByFqn.computeIfAbsent(hKey, k -> new ArrayList<>(1)).add(h);
+                }
             }
 
             // 2. Method OVERRIDES edges & ancestor->subtype index (computed per type and immediately discarded)
@@ -826,7 +829,10 @@ public class CodeGraphExtractor {
             SlimNodeCatalog catalog) {
         List<String> internalAncestors = new ArrayList<>();
         Set<String> visitedFqns = new HashSet<>();
-        visitedFqns.add(root.typeFqn());
+        String rootKey = canonicalTypeFqnKey(root.typeFqn());
+        if (rootKey != null) {
+            visitedFqns.add(rootKey);
+        }
         ArrayDeque<TypeHierarchyObservation> queue = new ArrayDeque<>();
         queue.add(root);
         while (!queue.isEmpty()) {
@@ -845,16 +851,21 @@ public class CodeGraphExtractor {
                 candidateAncestors.addAll(current.allAncestorFqns());
             }
             for (String parentFqn : candidateAncestors) {
-                if (parentFqn == null || parentFqn.isBlank() || !visitedFqns.add(parentFqn)) {
+                String canonicalParent = canonicalTypeFqnKey(parentFqn);
+                if (canonicalParent == null || !visitedFqns.add(canonicalParent)) {
                     continue;
                 }
-                if (catalog.typeNodesByFqn.containsKey(parentFqn)) {
-                    internalAncestors.add(parentFqn);
+                if (catalog.typeNodesByFqn.containsKey(canonicalParent)) {
+                    internalAncestors.add(canonicalParent);
                 }
                 if (hierarchiesByFqn != null) {
+                    List<TypeHierarchyObservation> candidates = hierarchiesByFqn.get(canonicalParent);
+                    if ((candidates == null || candidates.isEmpty()) && !canonicalParent.equals(parentFqn)) {
+                        candidates = hierarchiesByFqn.get(parentFqn);
+                    }
                     TypeHierarchyObservation parentObs = findScopedHierarchy(
-                            hierarchiesByFqn.get(parentFqn), current.filePath(), rootTypeNode.packageName(),
-                            catalog, parentFqn);
+                            candidates, current.filePath(), rootTypeNode.packageName(),
+                            catalog, canonicalParent);
                     if (parentObs != null) {
                         queue.add(parentObs);
                     }

@@ -3944,7 +3944,9 @@ public class CodeGraphStore {
 
         for (GraphNodeRecord node : sortedNodes) {
             boolean directChunk = node.chunkId() != null && symSet.contains(node.chunkId());
-            boolean directElement = node.elementName() != null && symSet.contains(node.elementName());
+            boolean directElement = node.elementName() != null && (symSet.contains(node.elementName())
+                    || ("METHOD_FRAGMENT".equalsIgnoreCase(node.nodeType())
+                            && symSet.contains(stripFragmentSuffix(node.elementName()))));
             boolean typeClassMatch = isTypeDeclarationNode(node.nodeType())
                     && node.className() != null && symSet.contains(node.className());
             List<String> nestedSymHits = nestedTargetsBySym.isEmpty()
@@ -4100,43 +4102,62 @@ public class CodeGraphStore {
                                                               EvaluationScope.GraphTraceCounters counters,
                                                               Map<String, GraphNodeRecord> loadedSqlNodesOut) {
         Set<String> symbolsToQuery = new LinkedHashSet<>();
+        Set<String> elementLikePatterns = new LinkedHashSet<>();
+        Set<String> identityLikePatterns = new LinkedHashSet<>();
+        Set<String> classLikePatterns = new LinkedHashSet<>();
         if (options.weightedSeeds().isEmpty()) {
             for (String s : syms) {
-                symbolsToQuery.add(s);
-                var parsed = com.shravan.astra.model.retrieval.QualifiedTarget.parseTargetKey(s);
-                if (parsed != null) {
-                    if (parsed.member() != null) symbolsToQuery.add(parsed.member());
-                    addOwnerQueryVariants(symbolsToQuery, parsed.owner());
-                }
+                addSqlSeedQueryCandidates(s, symbolsToQuery, elementLikePatterns, identityLikePatterns, classLikePatterns);
             }
         }
         for (WeightedGraphSeed ws : options.weightedSeeds()) {
-            if (ws != null && ws.nodeId() == null && ws.symbol() != null) {
-                symbolsToQuery.add(ws.symbol());
-                var target = com.shravan.astra.model.retrieval.QualifiedTarget.parseTargetKey(ws.symbol());
-                if (target != null) {
-                    if (target.member() != null) symbolsToQuery.add(target.member());
-                    addOwnerQueryVariants(symbolsToQuery, target.owner());
+            if (ws != null && ws.nodeId() == null) {
+                String sym = firstNonBlankText(ws.symbol(), ws.targetKey());
+                if (!sym.isEmpty()) {
+                    addSqlSeedQueryCandidates(sym, symbolsToQuery, elementLikePatterns, identityLikePatterns, classLikePatterns);
                 }
             }
         }
+        List<String> boundedElemLikes = limitPatterns(elementLikePatterns, 32);
+        List<String> boundedIdentityLikes = limitPatterns(identityLikePatterns, 32);
+        List<String> boundedClassLikes = limitPatterns(classLikePatterns, 32);
         List<GraphNodeRecord> matchedNodes = List.of();
-        if (!symbolsToQuery.isEmpty()) {
+        if (!symbolsToQuery.isEmpty() || !boundedElemLikes.isEmpty()
+                || !boundedIdentityLikes.isEmpty() || !boundedClassLikes.isEmpty()) {
             String[] symArray = symbolsToQuery.toArray(new String[0]);
-            matchedNodes = jdbcTemplate.query(
-                    """
+            StringBuilder sql = new StringBuilder("""
                     SELECT * FROM code_graph_nodes
                     WHERE repository_id = ? AND generation_id = ?
-                      AND (element_name = ANY (?) OR class_name = ANY (?) OR chunk_id = ANY (?))
-                    ORDER BY chunk_id ASC, node_id ASC
-                    """,
+                      AND (element_name = ANY (?) OR class_name = ANY (?) OR chunk_id = ANY (?)""");
+            for (int i = 0; i < boundedElemLikes.size(); i++) {
+                sql.append(" OR element_name LIKE ? ESCAPE '\\'");
+            }
+            for (int i = 0; i < boundedIdentityLikes.size(); i++) {
+                sql.append(" OR identity_key LIKE ? ESCAPE '\\'");
+            }
+            for (int i = 0; i < boundedClassLikes.size(); i++) {
+                sql.append(" OR class_name LIKE ? ESCAPE '\\'");
+            }
+            sql.append(")\nORDER BY chunk_id ASC, node_id ASC");
+            matchedNodes = jdbcTemplate.query(
+                    sql.toString(),
                     ps -> {
-                        ps.setString(1, repo);
-                        ps.setString(2, gen);
+                        int idx = 1;
+                        ps.setString(idx++, repo);
+                        ps.setString(idx++, gen);
                         var arr = ps.getConnection().createArrayOf("text", symArray);
-                        ps.setArray(3, arr);
-                        ps.setArray(4, arr);
-                        ps.setArray(5, arr);
+                        ps.setArray(idx++, arr);
+                        ps.setArray(idx++, arr);
+                        ps.setArray(idx++, arr);
+                        for (String p : boundedElemLikes) {
+                            ps.setString(idx++, p);
+                        }
+                        for (String p : boundedIdentityLikes) {
+                            ps.setString(idx++, p);
+                        }
+                        for (String p : boundedClassLikes) {
+                            ps.setString(idx++, p);
+                        }
                     },
                     this::mapNodeRow
             );
@@ -4437,7 +4458,12 @@ public class CodeGraphStore {
         if (logicalBase.isEmpty() && canonicalOwner.isEmpty() && signatureKey.isEmpty()) {
             return null;
         }
-        return repo + "|" + gen + "|" + canonicalOwner + "|" + signatureKey + "|" + logicalBase;
+        // Scope fragment groups by normalized filePath so identically named callables in different
+        // files never collide or bridge across unrelated compilation units.
+        String normPath = (node.filePath() != null && !node.filePath().isBlank())
+                ? com.shravan.astra.util.DocumentIdGenerator.normalizeFilePath(node.filePath())
+                : "";
+        return repo + "|" + gen + "|" + normPath + "|" + canonicalOwner + "|" + signatureKey + "|" + logicalBase;
     }
 
     private static String stripFragmentSuffix(String value) {
@@ -4661,6 +4687,74 @@ public class CodeGraphStore {
             }
         }
         return hits;
+    }
+
+    private static void addSqlSeedQueryCandidates(String rawSymbol,
+                                                  Set<String> symbolsToQuery,
+                                                  Set<String> elementLikePatterns,
+                                                  Set<String> identityLikePatterns,
+                                                  Set<String> classLikePatterns) {
+        if (rawSymbol == null || rawSymbol.isBlank()) {
+            return;
+        }
+        String trimmed = rawSymbol.trim();
+        symbolsToQuery.add(trimmed);
+        var parsed = com.shravan.astra.model.retrieval.QualifiedTarget.parseTargetKey(trimmed);
+        if (parsed == null) {
+            return;
+        }
+        String member = parsed.member();
+        if (member != null) {
+            symbolsToQuery.add(member);
+            if (!"<init>".equals(member)) {
+                String escapedMember = escapeSqlLike(member);
+                elementLikePatterns.add(escapedMember + "#%");
+                identityLikePatterns.add(escapedMember + "(%");
+            } else {
+                identityLikePatterns.add("<init>(%");
+            }
+        }
+        if (parsed.owner() != null) {
+            addOwnerQueryVariants(symbolsToQuery, parsed.owner());
+            String normDot = com.shravan.astra.model.retrieval.QualifiedTarget.canonicalizeOwnerSeparators(parsed.owner());
+            boolean packageQualified = normDot.indexOf('.') >= 0 && Character.isLowerCase(normDot.charAt(0));
+            if (!packageQualified && !normDot.isEmpty()) {
+                String dollarSuffix = normDot.replace('.', '$');
+                classLikePatterns.add("%$" + escapeSqlLike(dollarSuffix));
+                classLikePatterns.add("%." + escapeSqlLike(normDot));
+                if ("<init>".equals(member)) {
+                    int lastDot = normDot.lastIndexOf('.');
+                    String leaf = lastDot >= 0 && lastDot + 1 < normDot.length()
+                            ? normDot.substring(lastDot + 1) : normDot;
+                    if (!leaf.isEmpty()) {
+                        elementLikePatterns.add(escapeSqlLike(leaf) + "#%");
+                    }
+                }
+            }
+        }
+    }
+
+    private static List<String> limitPatterns(Set<String> patterns, int max) {
+        if (patterns == null || patterns.isEmpty() || max <= 0) {
+            return List.of();
+        }
+        List<String> out = new ArrayList<>(Math.min(patterns.size(), max));
+        for (String p : patterns) {
+            if (out.size() >= max) {
+                break;
+            }
+            out.add(p);
+        }
+        return out;
+    }
+
+    private static String escapeSqlLike(String raw) {
+        if (raw == null || raw.isEmpty()) {
+            return "";
+        }
+        return raw.replace("\\", "\\\\")
+                .replace("%", "\\%")
+                .replace("_", "\\_");
     }
 
     private static void addOwnerQueryVariants(Set<String> symbolsToQuery, String rawOwner) {
@@ -4988,6 +5082,12 @@ public class CodeGraphStore {
                 && !typeNode.generationId().equals(candidate.generationId())) {
             return false;
         }
+        if (typeNode.filePath() != null && !typeNode.filePath().isBlank()
+                && candidate.filePath() != null && !candidate.filePath().isBlank()
+                && !com.shravan.astra.util.DocumentIdGenerator.normalizeFilePath(typeNode.filePath())
+                        .equals(com.shravan.astra.util.DocumentIdGenerator.normalizeFilePath(candidate.filePath()))) {
+            return false;
+        }
         if (typeNode.chunkId() != null && !typeNode.chunkId().isBlank()
                 && typeNode.chunkId().equals(candidate.parentChunkId())) {
             return true;
@@ -4998,11 +5098,6 @@ public class CodeGraphStore {
                 resolveFullTypeOwner(candidate));
         if (typeOwner.isEmpty() || !typeOwner.equals(candOwner)) {
             return false;
-        }
-        if (typeNode.filePath() != null && !typeNode.filePath().isBlank()
-                && candidate.filePath() != null && !candidate.filePath().isBlank()) {
-            return com.shravan.astra.util.DocumentIdGenerator.normalizeFilePath(typeNode.filePath())
-                    .equals(com.shravan.astra.util.DocumentIdGenerator.normalizeFilePath(candidate.filePath()));
         }
         return true;
     }

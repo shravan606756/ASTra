@@ -150,8 +150,9 @@ public class SymbolExtractor {
         }
         ExtractedSymbols symbolsOutsideParams = extractDetailed(queryOutsideParams);
         for (String owner : symbolsOutsideParams.classSymbols()) {
+            String canonicalOwner = QualifiedTarget.canonicalizeOwnerSeparators(owner);
             boolean ownerPresent = targets.stream().anyMatch(t -> t.owner() != null
-                    && QualifiedTarget.ownerMatches(owner, t.owner()));
+                    && canonicalOwner.equals(QualifiedTarget.canonicalizeOwnerSeparators(t.owner())));
             if (!ownerPresent && isPartOfExistingQualifiedOwner(owner, targets, queryOutsideParams)) {
                 ownerPresent = true;
             }
@@ -215,7 +216,7 @@ public class SymbolExtractor {
         if (!matchesAnySegment) {
             return false;
         }
-        return !Pattern.compile("(?<![.$])\\b" + Pattern.quote(candidateOwner) + "\\b(?![.$])")
+        return !Pattern.compile("(?<![.$])\\b" + Pattern.quote(candidateOwner) + "\\b(?!(?:\\$|\\.[\\w$]))")
                 .matcher(queryOutsideParams)
                 .find();
     }

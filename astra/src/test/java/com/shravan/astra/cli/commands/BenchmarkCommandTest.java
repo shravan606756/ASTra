@@ -1914,6 +1914,9 @@ class BenchmarkCommandTest {
         }
         String text = output.toString(StandardCharsets.UTF_8);
         assertTrue(text.contains("benchmark --ablation"));
+        assertTrue(text.contains("benchmark --list-suites"));
+        assertTrue(text.contains("astra-control-path-complete-v2"));
+        assertTrue(text.contains("--list-suites, --suites"));
         assertTrue(text.contains("graph-impact"));
         assertTrue(text.contains("ranking-mode"));
         assertTrue(text.contains("full-matrix"));
@@ -2395,5 +2398,110 @@ class BenchmarkCommandTest {
         assertEquals("SPARSE_ONLY", captured.get().getRetrievalConfiguration());
         assertEquals("LEGACY", captured.get().getHeuristicRankingMode());
         assertTrue(warnOut.contains("not applicable to SPARSE_ONLY; using LEGACY"));
+    }
+
+    @Test
+    @DisplayName("CLI lists, selects, auto-binds, and validates astra-control-path-complete-v2 cleanly")
+    void v2ControlSuiteCliDiscoverySelectionAndValidation() {
+        AtomicReference<BenchmarkRequest> capturedBench = new AtomicReference<>();
+        AtomicReference<AblationRequest> capturedAblation = new AtomicReference<>();
+        ApiClient mockClient = new ApiClient("http://localhost:8080") {
+            @Override
+            public RepositoryStatsDTO getRepositoryStats(String repositoryId) {
+                RepositoryStatsDTO dto = new RepositoryStatsDTO();
+                dto.setEnrichmentStatus("READY");
+                dto.setSourceLocation("https://github.com/shravan606756/ASTra.git");
+                dto.setSourceType("GIT");
+                return dto;
+            }
+
+            @Override
+            public BenchmarkResponse runBenchmark(BenchmarkRequest request) {
+                capturedBench.set(request);
+                BenchmarkSummaryDTO summary = new BenchmarkSummaryDTO();
+                summary.setTotalQueries(18);
+                summary.setSuccessfulQueries(18);
+                return new BenchmarkResponse(request.getRepositoryName(), request.getSuiteName(),
+                        request.getRetrievalConfiguration(), request.getTopK(), summary, List.of());
+            }
+
+            @Override
+            public AblationComparison compareAblation(AblationRequest request) {
+                capturedAblation.set(request);
+                return new AblationComparison(new Export("runs/astra-v2", 1, 2), List.of());
+            }
+        };
+
+        // 1. --list-suites renders table with astra-control-path-complete-v2 and all v1 suites
+        String listOut = stripAnsi(outputOf(new BenchmarkCommand(null, context, consoleUI, new Scanner("")), "--list-suites"));
+        assertTrue(listOut.contains("BUILT-IN BENCHMARK SUITES"), listOut);
+        assertTrue(listOut.contains("astra-control-path-complete-v2"), listOut);
+        assertTrue(listOut.contains("astra-control-path-complete-v2.json"), listOut);
+        assertTrue(listOut.contains("2.1.0"), listOut);
+        assertTrue(listOut.contains("18"), listOut);
+        assertTrue(listOut.contains("javaparser-graph-rag"), listOut);
+
+        String listAliasOut = stripAnsi(outputOf(new BenchmarkCommand(null, context, consoleUI, new Scanner("")), "--ablation", "--suites"));
+        assertTrue(listAliasOut.contains("astra-control-path-complete-v2"), listAliasOut);
+
+        // 2. Standard benchmark with --suite astra-control-path-complete-v2 and auto-binding for repo 'astra'
+        BenchmarkCommand stdCmd = new BenchmarkCommand(mockClient, context, consoleUI, new Scanner(""));
+        assertEquals(CommandResult.SUCCESS, stdCmd.execute(List.of("astra", "--suite", "astra-control-path-complete-v2")));
+        assertEquals("astra-control-path-complete-v2", capturedBench.get().getSuiteName());
+
+        capturedBench.set(null);
+        assertEquals(CommandResult.SUCCESS, stdCmd.execute(List.of("astra", "--top-k", "20")));
+        assertEquals("astra-control-path-complete-v2", capturedBench.get().getSuiteName());
+
+        // 3. Ablation with explicit --suite astra-control-path-complete-v2 and paired A6,A9 graph-impact
+        ByteArrayOutputStream ablationBytes = new ByteArrayOutputStream();
+        PrintStream orig = System.out;
+        CommandResult ablResult;
+        try {
+            System.setOut(new PrintStream(ablationBytes, true, StandardCharsets.UTF_8));
+            ablResult = stdCmd.execute(List.of(
+                    "--ablation", "--repo", "astra", "--suite", "astra-control-path-complete-v2",
+                    "--preset", "graph-impact", "--top-k", "50", "--no-verify", "--no-analyze"));
+        } finally {
+            System.setOut(orig);
+        }
+        assertEquals(CommandResult.SUCCESS, ablResult);
+        assertEquals("astra", capturedAblation.get().repositoryId());
+        assertEquals("astra-control-path-complete-v2", capturedAblation.get().suiteName());
+        assertNull(capturedAblation.get().datasetPath());
+        String ablText = stripAnsi(ablationBytes.toString(StandardCharsets.UTF_8));
+        assertTrue(ablText.contains("suite=astra-control-path-complete-v2.json"), ablText);
+        assertTrue(ablText.contains("Reproducible command: benchmark --ablation --repo astra --suite astra-control-path-complete-v2 --preset graph-impact --top-k 50 --no-verify --no-analyze"), ablText);
+
+        // 4. Ablation with --dataset astra-control-path-complete-v2 or omitted suite on repo 'astra-local' binds built-in suite
+        capturedAblation.set(null);
+        assertEquals(CommandResult.SUCCESS, stdCmd.execute(List.of(
+                "--ablation", "--repo", "astra-local", "--dataset", "astra-control-path-complete-v2",
+                "--preset", "graph-impact", "--no-verify", "--no-analyze")));
+        assertEquals("astra-control-path-complete-v2", capturedAblation.get().suiteName());
+        assertNull(capturedAblation.get().datasetPath());
+
+        capturedAblation.set(null);
+        assertEquals(CommandResult.SUCCESS, stdCmd.execute(List.of(
+                "--ablation", "--repo", "astra-local", "--preset", "graph-impact", "--no-verify", "--no-analyze")));
+        assertEquals("astra-control-path-complete-v2", capturedAblation.get().suiteName());
+
+        // 5. Unknown built-in suite returns ERROR and reports available suites cleanly
+        ByteArrayOutputStream errOut = new ByteArrayOutputStream();
+        PrintStream origErr = System.out;
+        CommandResult unknownStd;
+        CommandResult unknownAbl;
+        try {
+            System.setOut(new PrintStream(errOut, true, StandardCharsets.UTF_8));
+            unknownStd = stdCmd.execute(List.of("astra", "--suite", "nonexistent-v99"));
+            unknownAbl = stdCmd.execute(List.of("--ablation", "--repo", "astra", "--suite", "nonexistent-v99"));
+        } finally {
+            System.setOut(origErr);
+        }
+        assertEquals(CommandResult.ERROR, unknownStd);
+        assertEquals(CommandResult.ERROR, unknownAbl);
+        String errText = stripAnsi(errOut.toString(StandardCharsets.UTF_8));
+        assertTrue(errText.contains("Unknown benchmark suite 'nonexistent-v99'"), errText);
+        assertTrue(errText.contains("astra-control-path-complete-v2"), errText);
     }
 }

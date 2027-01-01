@@ -194,6 +194,12 @@ public class AblationExperimentService {
                 return candidate.displayName().toLowerCase(Locale.ROOT);
             }
         }
+        String suiteDefaultRepo = suite != null ? suite.getDefaultRepositoryId() : null;
+        if (suiteDefaultRepo != null && !suiteDefaultRepo.isBlank()
+                && officialSuites.stream().noneMatch(s -> s.suiteName().equalsIgnoreCase(suite.getSuiteName()))
+                && OfficialBenchmarkRegistry.matchesRepositorySlugOrDirectory(stats.getSourceLocation(), suiteDefaultRepo)) {
+            return suiteDefaultRepo.trim().toLowerCase(Locale.ROOT);
+        }
         return null;
     }
 

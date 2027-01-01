@@ -105,6 +105,25 @@ class OfficialBenchmarkRegistryTest {
                 "Index name prefixes without matching slug or pinned revision must not match Ghidra");
     }
 
+    @Test
+    void matchesRepositorySlugOrDirectoryHandlesRemotesAndLocalPathsWithoutFalsePositives() {
+        assertTrue(OfficialBenchmarkRegistry.matchesRepositorySlugOrDirectory(
+                "https://github.com/shravan606756/ASTra.git", "astra"));
+        assertTrue(OfficialBenchmarkRegistry.matchesRepositorySlugOrDirectory(
+                "git@github.com:org/ASTra.git", "astra"));
+        assertTrue(OfficialBenchmarkRegistry.matchesRepositorySlugOrDirectory(
+                "/home/user/Projects/ASTra/", "astra"));
+        assertTrue(OfficialBenchmarkRegistry.matchesRepositorySlugOrDirectory(
+                "C:\\workspace\\ASTra", "astra"));
+
+        assertFalse(OfficialBenchmarkRegistry.matchesRepositorySlugOrDirectory(
+                "https://github.com/javaparser/javaparser.git", "astra"));
+        assertFalse(OfficialBenchmarkRegistry.matchesRepositorySlugOrDirectory(
+                "/home/user/Projects/ASTra-fork", "astra"));
+        assertFalse(OfficialBenchmarkRegistry.matchesRepositorySlugOrDirectory(".", "astra"));
+        assertFalse(OfficialBenchmarkRegistry.matchesRepositorySlugOrDirectory(null, "astra"));
+    }
+
     private static RepositoryStatsDTO stats(String repoId, int totalChunks, String enrichmentStatus,
                                             String sourceLocation, String commitSha) {
         RepositoryStatsDTO dto = new RepositoryStatsDTO();

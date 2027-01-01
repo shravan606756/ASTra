@@ -4831,6 +4831,10 @@ public class CodeGraphStore {
         }
         int added = 0;
         FragmentContinuityIndex fragIndex = FragmentContinuityIndex.fromNodes(null, null, nodesById);
+        boolean filterTestNeighbors = hasAnyProductionSeed(byNode.keySet(), nodesById, null);
+        java.util.function.Predicate<String> excludedTestNeighbor = filterTestNeighbors
+                ? nid -> isNodeTestPath(nid, nodesById, null)
+                : null;
         for (WeightedSeedState parentState : eligibleTypes) {
             if (byNode.size() >= DEFAULT_FRONTIER_MAX_SEEDS) {
                 break;
@@ -4846,7 +4850,7 @@ public class CodeGraphStore {
                 }
             }
             List<GraphNodeRecord> entryMethods = selectBoundedEntryMethodsForType(
-                    typeNode, ownedCallables, incidentEdgesByNode, fragIndex, options, syms);
+                    typeNode, ownedCallables, incidentEdgesByNode, fragIndex, options, syms, excludedTestNeighbor);
             added += mergeSyntheticEntryMethodSeeds(byNode, parentState, entryMethods);
         }
         return added;
@@ -5002,6 +5006,33 @@ public class CodeGraphStore {
             }
         }
         FragmentContinuityIndex fragIndex = FragmentContinuityIndex.fromNodes(repo, gen, nodeLookup);
+        Map<String, Boolean> entryTestPaths = new HashMap<>();
+        for (String seedId : byNode.keySet()) {
+            entryTestPaths.put(seedId, isNodeTestPath(seedId, nodeLookup, null));
+        }
+        boolean filterTestNeighbors = hasAnyProductionSeed(byNode.keySet(), nodeLookup, entryTestPaths);
+        if (filterTestNeighbors && !entryIncidentEdges.isEmpty()) {
+            Set<String> neighborIds = new LinkedHashSet<>();
+            for (List<IncidentEdge> ieList : entryIncidentEdges.values()) {
+                for (IncidentEdge ie : ieList) {
+                    if (ie != null && ie.neighborNodeId() != null
+                            && !entryTestPaths.containsKey(ie.neighborNodeId())) {
+                        GraphNodeRecord existing = nodeLookup.get(ie.neighborNodeId());
+                        if (existing != null) {
+                            entryTestPaths.put(ie.neighborNodeId(), isTestFilePath(existing.filePath()));
+                        } else {
+                            neighborIds.add(ie.neighborNodeId());
+                        }
+                    }
+                }
+            }
+            if (!neighborIds.isEmpty()) {
+                loadNodeTestPathsBatch(repo, gen, neighborIds, entryTestPaths);
+            }
+        }
+        java.util.function.Predicate<String> excludedTestNeighbor = filterTestNeighbors
+                ? nid -> isNodeTestPath(nid, nodeLookup, entryTestPaths)
+                : null;
         int added = 0;
         for (WeightedSeedState parentState : eligibleTypes) {
             if (byNode.size() >= DEFAULT_FRONTIER_MAX_SEEDS) {
@@ -5013,7 +5044,7 @@ public class CodeGraphStore {
                 continue;
             }
             List<GraphNodeRecord> entryMethods = selectBoundedEntryMethodsForType(
-                    typeNode, ownedCallables, entryIncidentEdges, fragIndex, options, syms);
+                    typeNode, ownedCallables, entryIncidentEdges, fragIndex, options, syms, excludedTestNeighbor);
             added += mergeSyntheticEntryMethodSeeds(byNode, parentState, entryMethods);
         }
         return added;
@@ -5166,6 +5197,23 @@ public class CodeGraphStore {
                                                                   FragmentContinuityIndex fragmentIndex,
                                                                   GraphTraversalOptions options,
                                                                   List<String> syms) {
+        return selectBoundedEntryMethodsForType(
+                typeNode, ownedCallables, incidentEdgesByNode, fragmentIndex, options, syms, null);
+    }
+
+    /**
+     * Deterministically selects up to {@link #MAX_ENTRY_METHODS_PER_TYPE} owned executing methods
+     * for a type declaration seed under an execution-oriented relation policy, grouping
+     * {@code METHOD_FRAGMENT} slices per logical callable and skipping neighbors matched by
+     * {@code excludedTestNeighbor} (matching traversal test-path filtering) before counting and ranking.
+     */
+    static List<GraphNodeRecord> selectBoundedEntryMethodsForType(GraphNodeRecord typeNode,
+                                                                  Collection<GraphNodeRecord> ownedCallables,
+                                                                  Map<String, List<IncidentEdge>> incidentEdgesByNode,
+                                                                  FragmentContinuityIndex fragmentIndex,
+                                                                  GraphTraversalOptions options,
+                                                                  List<String> syms,
+                                                                  java.util.function.Predicate<String> excludedTestNeighbor) {
         if (typeNode == null || ownedCallables == null || ownedCallables.isEmpty()) {
             return List.of();
         }
@@ -5205,6 +5253,9 @@ public class CodeGraphStore {
                 int fragPolicyEdges = 0;
                 for (IncidentEdge ie : incidentEdgesByNode.getOrDefault(frag.nodeId(), List.of())) {
                     if (ie == null || ie.edge() == null || ie.neighborNodeId() == null) {
+                        continue;
+                    }
+                    if (excludedTestNeighbor != null && excludedTestNeighbor.test(ie.neighborNodeId())) {
                         continue;
                     }
                     GraphEdgeRecord edge = ie.edge();

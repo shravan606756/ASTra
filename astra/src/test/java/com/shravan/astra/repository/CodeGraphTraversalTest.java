@@ -2203,6 +2203,131 @@ class CodeGraphTraversalTest {
         assertEquals(List.of("n-frag-0", "n-helper", "n-downstream"), hitIds);
     }
 
+    @Test
+    @DisplayName("Production entry-method ranking excludes test callers in snapshot and SQL while preserving test-only seeds")
+    void productionEntryMethodRankingExcludesTestNeighborsAcrossSnapshotAndSqlWhilePreservingTestOnlySeeds() {
+        GraphNodeRecord prodType = new GraphNodeRecord(
+                REPO, GEN, "t-svc", "com.acme.WorkflowService::CLASS", "com.acme.WorkflowService::CLASS", null,
+                "CLASS", "com.acme", "WorkflowService", "WorkflowService", null, null,
+                "src/main/java/com/acme/WorkflowService.java", 1, 100, null, List.of(), List.of("public"));
+        GraphNodeRecord testHeavy = new GraphNodeRecord(
+                REPO, GEN, "m-test-heavy", "com.acme.WorkflowService::METHOD::testHeavy()",
+                "com.acme.WorkflowService::METHOD::testHeavy()", "com.acme.WorkflowService::CLASS",
+                "METHOD", "com.acme", "WorkflowService", "testHeavy", "void testHeavy()", "testHeavy()",
+                "src/main/java/com/acme/WorkflowService.java", 5, 10, null, List.of(), List.of("public"));
+        GraphNodeRecord prodA = new GraphNodeRecord(
+                REPO, GEN, "m-a", "com.acme.WorkflowService::METHOD::handleA()",
+                "com.acme.WorkflowService::METHOD::handleA()", "com.acme.WorkflowService::CLASS",
+                "METHOD", "com.acme", "WorkflowService", "handleA", "void handleA()", "handleA()",
+                "src/main/java/com/acme/WorkflowService.java", 12, 20, null, List.of(), List.of("public"));
+        GraphNodeRecord prodB = new GraphNodeRecord(
+                REPO, GEN, "m-b", "com.acme.WorkflowService::METHOD::handleB()",
+                "com.acme.WorkflowService::METHOD::handleB()", "com.acme.WorkflowService::CLASS",
+                "METHOD", "com.acme", "WorkflowService", "handleB", "void handleB()", "handleB()",
+                "src/main/java/com/acme/WorkflowService.java", 22, 30, null, List.of(), List.of("public"));
+        GraphNodeRecord prodC = new GraphNodeRecord(
+                REPO, GEN, "m-c", "com.acme.WorkflowService::METHOD::handleC()",
+                "com.acme.WorkflowService::METHOD::handleC()", "com.acme.WorkflowService::CLASS",
+                "METHOD", "com.acme", "WorkflowService", "handleC", "void handleC()", "handleC()",
+                "src/main/java/com/acme/WorkflowService.java", 32, 40, null, List.of(), List.of("public"));
+        // handleC (2 prod callees) must outrank noisy (1 prod callee + 5 test callers)
+        GraphNodeRecord noisy = new GraphNodeRecord(
+                REPO, GEN, "m-noisy", "com.acme.WorkflowService::METHOD::noisy()",
+                "com.acme.WorkflowService::METHOD::noisy()", "com.acme.WorkflowService::CLASS",
+                "METHOD", "com.acme", "WorkflowService", "noisy", "void noisy()", "noisy()",
+                "src/main/java/com/acme/WorkflowService.java", 42, 50, null, List.of(), List.of("public"));
+
+        GraphNodeRecord sinkA1 = node("sink-a1", "SinkA", "a1");
+        GraphNodeRecord sinkA2 = node("sink-a2", "SinkA", "a2");
+        GraphNodeRecord sinkB1 = node("sink-b1", "SinkB", "b1");
+        GraphNodeRecord sinkB2 = node("sink-b2", "SinkB", "b2");
+        GraphNodeRecord sinkC1 = node("sink-c1", "SinkC", "c1");
+        GraphNodeRecord sinkC2 = node("sink-c2", "SinkC", "c2");
+        GraphNodeRecord sinkNoisy = node("sink-noisy", "SinkNoisy", "n1");
+
+        GraphNodeRecord testType = new GraphNodeRecord(
+                REPO, GEN, "t-svc-test", "com.acme.WorkflowServiceTest::CLASS", "com.acme.WorkflowServiceTest::CLASS", null,
+                "CLASS", "com.acme", "WorkflowServiceTest", "WorkflowServiceTest", null, null,
+                "src/test/java/com/acme/WorkflowServiceTest.java", 1, 80, null, List.of(), List.of("public"));
+
+        List<GraphNodeRecord> allNodes = new ArrayList<>(List.of(
+                prodType, testHeavy, prodA, prodB, prodC, noisy,
+                sinkA1, sinkA2, sinkB1, sinkB2, sinkC1, sinkC2, sinkNoisy,
+                testType));
+        List<GraphEdgeRecord> allEdges = new ArrayList<>();
+        int eSeq = 0;
+
+        for (int i = 1; i <= 6; i++) {
+            GraphNodeRecord caller = new GraphNodeRecord(
+                    REPO, GEN, "tc-" + i, "com.acme.WorkflowServiceTest::METHOD::testCase" + i + "()",
+                    "com.acme.WorkflowServiceTest::METHOD::testCase" + i + "()", "com.acme.WorkflowServiceTest::CLASS",
+                    "METHOD", "com.acme", "WorkflowServiceTest", "testCase" + i, "void testCase" + i + "()", "testCase" + i + "()",
+                    "src/test/java/com/acme/WorkflowServiceTest.java", 10 + i, 10 + i, null, List.of(), List.of("public"));
+            allNodes.add(caller);
+            allEdges.add(new GraphEdgeRecord(REPO, GEN, "e-th-" + (++eSeq), caller.nodeId(), testHeavy.nodeId(),
+                    GraphEdgeKind.CALLS, "DIRECT", caller.chunkId(), testHeavy.chunkId(),
+                    caller.filePath(), 10 + i, 1, "WorkflowService", "testHeavy()", null, 1, 0.95));
+            allEdges.add(new GraphEdgeRecord(REPO, GEN, "e-ns-" + (++eSeq), caller.nodeId(), noisy.nodeId(),
+                    GraphEdgeKind.CALLS, "DIRECT", caller.chunkId(), noisy.chunkId(),
+                    caller.filePath(), 10 + i, 2, "WorkflowService", "noisy()", null, 1, 0.95));
+        }
+
+        allEdges.add(new GraphEdgeRecord(REPO, GEN, "e-p-" + (++eSeq), prodA.nodeId(), sinkA1.nodeId(),
+                GraphEdgeKind.CALLS, "DIRECT", prodA.chunkId(), sinkA1.chunkId(), prodA.filePath(), 14, 1, "SinkA", "a1()", null, 1, 0.90));
+        allEdges.add(new GraphEdgeRecord(REPO, GEN, "e-p-" + (++eSeq), prodA.nodeId(), sinkA2.nodeId(),
+                GraphEdgeKind.CALLS, "DIRECT", prodA.chunkId(), sinkA2.chunkId(), prodA.filePath(), 15, 1, "SinkA", "a2()", null, 1, 0.90));
+        allEdges.add(new GraphEdgeRecord(REPO, GEN, "e-p-" + (++eSeq), prodB.nodeId(), sinkB1.nodeId(),
+                GraphEdgeKind.CALLS, "DIRECT", prodB.chunkId(), sinkB1.chunkId(), prodB.filePath(), 24, 1, "SinkB", "b1()", null, 1, 0.90));
+        allEdges.add(new GraphEdgeRecord(REPO, GEN, "e-p-" + (++eSeq), prodB.nodeId(), sinkB2.nodeId(),
+                GraphEdgeKind.CALLS, "DIRECT", prodB.chunkId(), sinkB2.chunkId(), prodB.filePath(), 25, 1, "SinkB", "b2()", null, 1, 0.90));
+        allEdges.add(new GraphEdgeRecord(REPO, GEN, "e-p-" + (++eSeq), prodC.nodeId(), sinkC1.nodeId(),
+                GraphEdgeKind.CALLS, "DIRECT", prodC.chunkId(), sinkC1.chunkId(), prodC.filePath(), 34, 1, "SinkC", "c1()", null, 1, 0.90));
+        allEdges.add(new GraphEdgeRecord(REPO, GEN, "e-p-" + (++eSeq), prodC.nodeId(), sinkC2.nodeId(),
+                GraphEdgeKind.CALLS, "DIRECT", prodC.chunkId(), sinkC2.chunkId(), prodC.filePath(), 35, 1, "SinkC", "c2()", null, 1, 0.90));
+        allEdges.add(new GraphEdgeRecord(REPO, GEN, "e-p-" + (++eSeq), noisy.nodeId(), sinkNoisy.nodeId(),
+                GraphEdgeKind.CALLS, "DIRECT", noisy.chunkId(), sinkNoisy.chunkId(), noisy.filePath(), 44, 1, "SinkNoisy", "n1()", null, 1, 0.90));
+
+        Map<String, GraphNodeRecord> nodeById = new HashMap<>();
+        allNodes.forEach(n -> nodeById.put(n.nodeId(), n));
+        CodeGraphStore store = new CodeGraphStore(mockParityJdbcTemplate(allNodes, allEdges, nodeById));
+        assertNotNull(store.getOrLoadSnapshot(REPO, GEN));
+
+        List<WeightedGraphSeed> prodSeeds = List.of(new WeightedGraphSeed(
+                "sym:WorkflowService", prodType.nodeId(), "WorkflowService", "WorkflowService", "WorkflowService",
+                WeightedGraphSeed.SeedOrigin.EXACT_QUALIFIED_DECLARATION, 0.85, true));
+        GraphTraversalOptions opts = new GraphTraversalOptions(
+                2, 0.85, 0.10, 2, 10, 50, 20,
+                EdgeTraversalProfile.WORKFLOW_FLOW,
+                EdgeTraversalProfile.TraversalRelationPolicy.WORKFLOW_MIXED,
+                prodSeeds, Set.of(prodType.nodeId()));
+
+        List<GraphTraversalHit> cached = store.traverseGeneration(
+                REPO, GEN, Set.of(prodType.nodeId()), List.of("WorkflowService"), opts, true);
+        List<GraphTraversalHit> sql = store.traverseGeneration(
+                REPO, GEN, Set.of(prodType.nodeId()), List.of("WorkflowService"), opts, false);
+        assertEquals(cached, sql, "Snapshot and SQL entry-method test-path filtering must match identically");
+
+        Set<String> reached = cached.stream().map(GraphTraversalHit::nodeId).collect(java.util.stream.Collectors.toSet());
+        assertEquals(Set.of("sink-a1", "sink-a2", "sink-b1", "sink-b2", "sink-c1", "sink-c2"), reached,
+                "Test-called methods must neither consume entry slots nor inflate rank over handleA/handleB/handleC: " + reached);
+        assertFalse(reached.contains("sink-noisy"),
+                "Test callers must not boost noisy() above 2-prod-edge handleC(): " + reached);
+
+        // Test-only seed must preserve test entry-method expansion and test traversal
+        List<WeightedGraphSeed> testOnlySeeds = List.of(new WeightedGraphSeed(
+                "sym:WorkflowServiceTest", testType.nodeId(), "WorkflowServiceTest", "WorkflowServiceTest", "WorkflowServiceTest",
+                WeightedGraphSeed.SeedOrigin.EXACT_QUALIFIED_DECLARATION, 0.85, true));
+        GraphTraversalOptions testOnlyOpts = opts.withFrontier(testOnlySeeds, Set.of(testType.nodeId()));
+        List<GraphTraversalHit> testCached = store.traverseGeneration(
+                REPO, GEN, Set.of(testType.nodeId()), List.of("WorkflowServiceTest"), testOnlyOpts, true);
+        List<GraphTraversalHit> testSql = store.traverseGeneration(
+                REPO, GEN, Set.of(testType.nodeId()), List.of("WorkflowServiceTest"), testOnlyOpts, false);
+        assertEquals(testCached, testSql, "Test-only seed snapshot and SQL traversal must match identically");
+        Set<String> testReached = testCached.stream().map(GraphTraversalHit::nodeId).collect(java.util.stream.Collectors.toSet());
+        assertTrue(testReached.contains("m-test-heavy") && testReached.contains("m-noisy"),
+                "Test-only seeds must traverse from test methods into targets: " + testReached);
+    }
+
     private static boolean matchesAnySqlLikePredicate(GraphNodeRecord n, List<String> cols, List<String> pats) {
         int count = Math.min(cols.size(), pats.size());
         for (int i = 0; i < count; i++) {

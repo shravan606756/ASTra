@@ -332,4 +332,14 @@ class StructuralPolicyRoutingTest {
                     protectedPool.stream().map(Document::getId).toList());
         }
     }
+
+    @Test
+    void nestedLocalizationQueryStaysOffEvenWithQualifiedOwnerTarget() {
+        RetrievalConfig rc = new RetrievalConfig();
+        RetrievalStrategySelector sel = selector(rc, mock(CodeGraphService.class));
+        StructuralQueryPlan locPlan = StructuralQueryPlanner.plan(
+                "Where is Alpha$Builder defined?", QueryIntent.CLASS);
+        assertEquals(RetrievalConfig.GraphActivation.OFF,
+                rc.resolveGraphActivation(locPlan, RetrievalStrategy.HYBRID).activation());
+    }
 }

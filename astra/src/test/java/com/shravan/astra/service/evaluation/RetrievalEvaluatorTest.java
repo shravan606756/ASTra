@@ -1066,4 +1066,131 @@ class RetrievalEvaluatorTest {
         assertEquals(List.of("a", "b"), RetrievalEvaluator.extractPredictedTriplets(docs, null));
         assertEquals(List.of("b"), RetrievalEvaluator.extractPredictedTriplets(List.of(), List.of("b")));
     }
+
+    @Test
+    void evaluateSuppliedAndEdgesMatchesScoreEvidenceForAlternativeExpectedEdgePaths() {
+        Document doc = createDocument("src/Outer.java", "Outer", "work");
+        RelevantChunkDefinition gt = new RelevantChunkDefinition("src/Outer.java", "work", 3);
+        List<ExpectedEdgeDefinition> nonMatchingPrimary = List.of(
+                new ExpectedEdgeDefinition("Outer.work", "CALLS", "PrimaryHelper.run"));
+        List<List<ExpectedEdgeDefinition>> alternatives = List.of(List.of(
+                new ExpectedEdgeDefinition("Outer.work", "CALLS", "AltHelper.stepOne"),
+                new ExpectedEdgeDefinition("AltHelper.stepOne", "CALLS", "AltHelper.stepTwo")));
+        List<String> matchingAltTriplets = List.of(
+                "p.Outer.work -[CALLS]-> p.AltHelper.stepOne",
+                "p.AltHelper.stepOne -[CALLS]-> p.AltHelper.stepTwo");
+
+        var query = new BenchmarkQueryDefinition(
+                "Q-alt", "How does Outer.work run?", "Relationship", "repo", "RELATIONSHIP",
+                List.of(gt), null, List.of());
+        query.setExpectedEdges(nonMatchingPrimary);
+        query.setAlternativeExpectedEdgePaths(alternatives);
+
+        var supplied = evaluator.evaluateSuppliedAndEdges(
+                List.of(doc), matchingAltTriplets, List.of(gt), nonMatchingPrimary, alternatives);
+        var evidence = evaluator.scoreEvidence(query, List.of(doc), matchingAltTriplets);
+        assertEquals(1.0, supplied.edgeRecall(), 1e-9);
+        assertEquals(1.0, supplied.edgePrecision(), 1e-9);
+        assertEquals(evidence.edgeRecall(), supplied.edgeRecall(), 1e-9);
+        assertEquals(evidence.edgePrecision(), supplied.edgePrecision(), 1e-9);
+
+        // Also match when primary expectedEdges is empty and only alternativeExpectedEdgePaths is set
+        query.setExpectedEdges(List.of());
+        var suppliedOnlyAlt = evaluator.evaluateSuppliedAndEdges(
+                List.of(doc), matchingAltTriplets, List.of(gt), List.of(), alternatives);
+        var evidenceOnlyAlt = evaluator.scoreEvidence(query, List.of(doc), matchingAltTriplets);
+        assertEquals(1.0, suppliedOnlyAlt.edgeRecall(), 1e-9);
+        assertEquals(1.0, suppliedOnlyAlt.edgePrecision(), 1e-9);
+        assertEquals(evidenceOnlyAlt.edgeRecall(), suppliedOnlyAlt.edgeRecall(), 1e-9);
+        assertEquals(evidenceOnlyAlt.edgePrecision(), suppliedOnlyAlt.edgePrecision(), 1e-9);
+
+        // Non-matching triplets produce 0.0 identically when neither primary nor alternative matches
+        List<String> unmatchedTriplets = List.of("p.Outer.work -[CALLS]-> p.Unrelated.noop");
+        query.setExpectedEdges(nonMatchingPrimary);
+        var suppliedMiss = evaluator.evaluateSuppliedAndEdges(
+                List.of(doc), unmatchedTriplets, List.of(gt), nonMatchingPrimary, alternatives);
+        var evidenceMiss = evaluator.scoreEvidence(query, List.of(doc), unmatchedTriplets);
+        assertEquals(0.0, suppliedMiss.edgeRecall(), 1e-9);
+        assertEquals(0.0, suppliedMiss.edgePrecision(), 1e-9);
+        assertEquals(evidenceMiss.edgeRecall(), suppliedMiss.edgeRecall(), 1e-9);
+        assertEquals(evidenceMiss.edgePrecision(), suppliedMiss.edgePrecision(), 1e-9);
+    }
+
+    @Test
+    void nullEntryInPrimaryExpectedEdgesPreservesLegacyPrecisionAndRecall() {
+        Document doc = createDocument("src/Outer.java", "Outer", "work");
+        ExpectedEdgeDefinition validEdge = new ExpectedEdgeDefinition("Outer.work", "CALLS", "Helper.run");
+        List<ExpectedEdgeDefinition> primaryWithNull = Arrays.asList(validEdge, null);
+        List<String> predicted = List.of("p.Outer.work -[CALLS]-> p.Helper.run");
+
+        var supplied = evaluator.evaluateSuppliedAndEdges(
+                List.of(doc), predicted, List.of(), primaryWithNull, null);
+        assertEquals(1.0, supplied.edgePrecision(), 1e-9);
+        assertEquals(0.5, supplied.edgeRecall(), 1e-9);
+
+        var query = new BenchmarkQueryDefinition(
+                "Q-null-edge", "How does Outer.work run?", "Relationship", "repo", "RELATIONSHIP",
+                List.of(), null, List.of());
+        query.setExpectedEdges(primaryWithNull);
+        var evidence = evaluator.scoreEvidence(query, List.of(doc), predicted);
+        assertEquals(1.0, evidence.edgePrecision(), 1e-9);
+        assertEquals(0.5, evidence.edgeRecall(), 1e-9);
+    }
+
+    @Test
+    void completePathSuccessBridgesFragmentsByScopedGroupWithoutCrossFileBleed() {
+        BenchmarkQueryDefinition query = new BenchmarkQueryDefinition();
+        query.setRelevantChunks(List.of(v2("mod-a/src/Worker.java", "p.Worker", "work", "METHOD", "work()", "BODY")));
+        query.setExpectedEdges(List.of(
+                new ExpectedEdgeDefinition("Caller.go", "CALLS", "Worker.work"),
+                new ExpectedEdgeDefinition("Worker.work", "INTERFACE_DISPATCH", "ImplA.handle")));
+
+        String scopedGroup = "repo|gen|mod-a/src/Worker.java|p.Worker|work()|p.Worker::METHOD::work()";
+        var step0 = new com.shravan.astra.model.graph.GraphPathStep(
+                "e1", com.shravan.astra.model.graph.GraphEdgeKind.CALLS, "OUTGOING", "DIRECT", 1, 0.95,
+                "root-caller", "frag-int-0", "Caller.go", "Worker.work#fragment0",
+                "p.Caller.go()", "p.Worker.work()", null, null, scopedGroup);
+        var step1SameFile = new com.shravan.astra.model.graph.GraphPathStep(
+                "e2", com.shravan.astra.model.graph.GraphEdgeKind.INTERFACE_DISPATCH, "OUTGOING", "FAN_OUT", 2, 0.85,
+                "frag-int-1", "impl-a", "Worker.work#fragment1", "ImplA.handle",
+                "p.Worker.work()", "p.ImplA.handle()", null, scopedGroup, null);
+        Document docBridged = new Document("void work() {}", Map.of(
+                "filePath", "mod-a/src/Worker.java", "chunkId", "p.Worker::CLASS::METHOD::work()",
+                "className", "Worker", "elementName", "work", "type", "METHOD", "identityKey", "work()",
+                RetrievalConstants.METADATA_GRAPH_PATHS, List.of(
+                        com.shravan.astra.model.graph.GraphPath.of("root-caller", "EXPLICIT", 1.0, "gen",
+                                List.of(step0, step1SameFile), 0.8, 0.85))));
+        // Use non-fragment labels so triplet pattern matches ExpectedEdgeDefinition symbols cleanly
+        var step0Clean = new com.shravan.astra.model.graph.GraphPathStep(
+                "e1", com.shravan.astra.model.graph.GraphEdgeKind.CALLS, "OUTGOING", "DIRECT", 1, 0.95,
+                "root-caller", "frag-int-0", "Caller.go", "Worker.work",
+                "p.Caller.go()", "p.Worker.work()", null, null, scopedGroup);
+        var step1Clean = new com.shravan.astra.model.graph.GraphPathStep(
+                "e2", com.shravan.astra.model.graph.GraphEdgeKind.INTERFACE_DISPATCH, "OUTGOING", "FAN_OUT", 2, 0.85,
+                "frag-int-1", "impl-a", "Worker.work", "ImplA.handle",
+                "p.Worker.work()", "p.ImplA.handle()", null, scopedGroup, null);
+        Document bridged = docBridged.mutate().metadata(Map.of(
+                "filePath", "mod-a/src/Worker.java", "chunkId", "p.Worker::CLASS::METHOD::work()",
+                "className", "Worker", "elementName", "work", "type", "METHOD", "identityKey", "work()",
+                RetrievalConstants.METADATA_GRAPH_PATHS, List.of(
+                        com.shravan.astra.model.graph.GraphPath.of("root-caller", "EXPLICIT", 1.0, "gen",
+                                List.of(step0Clean, step1Clean), 0.8, 0.85)))).build();
+        assertTrue(evaluator.scoreEvidence(query, List.of(bridged), null).completePathSuccess(),
+                "Distinct fragment endpoints sharing the same scoped fragment group must form a complete path");
+
+        // Cross-file fragment group mismatch must NOT connect distinct fragment node IDs
+        String otherFileGroup = "repo|gen|mod-b/src/Worker.java|p.Worker|work()|p.Worker::METHOD::work()";
+        var step1CrossFile = new com.shravan.astra.model.graph.GraphPathStep(
+                "e3", com.shravan.astra.model.graph.GraphEdgeKind.INTERFACE_DISPATCH, "OUTGOING", "FAN_OUT", 2, 0.85,
+                "frag-int-1", "impl-a", "Worker.work", "ImplA.handle",
+                "p.Worker.work()", "p.ImplA.handle()", null, otherFileGroup, null);
+        Document crossFile = bridged.mutate().metadata(Map.of(
+                "filePath", "mod-a/src/Worker.java", "chunkId", "p.Worker::CLASS::METHOD::work()",
+                "className", "Worker", "elementName", "work", "type", "METHOD", "identityKey", "work()",
+                RetrievalConstants.METADATA_GRAPH_PATHS, List.of(
+                        com.shravan.astra.model.graph.GraphPath.of("root-caller", "EXPLICIT", 1.0, "gen",
+                                List.of(step0Clean, step1CrossFile), 0.8, 0.85)))).build();
+        assertFalse(evaluator.scoreEvidence(query, List.of(crossFile), null).completePathSuccess(),
+                "Distinct fragment groups across different files must remain disconnected");
+    }
 }

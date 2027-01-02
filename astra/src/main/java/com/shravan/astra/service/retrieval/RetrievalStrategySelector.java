@@ -2488,6 +2488,17 @@ public class RetrievalStrategySelector {
      */
     List<Document> lookupClassBySymbol(String className, String repositoryId) {
         try {
+            boolean nestedOrQualified = className != null && (className.indexOf('.') >= 0 || className.indexOf('$') >= 0);
+            String querySymbol = className;
+            QualifiedTarget nestedFilter = null;
+            if (nestedOrQualified) {
+                String canonical = QualifiedTarget.canonicalizeOwnerSeparators(className);
+                int dot = canonical.lastIndexOf('.');
+                if (dot >= 0 && dot + 1 < canonical.length()) {
+                    querySymbol = canonical.substring(dot + 1);
+                }
+                nestedFilter = QualifiedTarget.parseTargetKey(className);
+            }
             String sql;
             Object[] params;
 
@@ -2496,15 +2507,22 @@ public class RetrievalStrategySelector {
                       "WHERE metadata->>'type' IN ('CLASS', 'INTERFACE', 'RECORD', 'ENUM') " +
                       "AND (metadata->>'className' = ? OR metadata->>'elementName' = ?) " +
                       "AND metadata->>'repositoryId' = ?";
-                params = new Object[]{className, className, repositoryId};
+                params = new Object[]{querySymbol, querySymbol, repositoryId};
             } else {
                 sql = "SELECT id, content, metadata FROM " + targetTableName + " " +
                       "WHERE metadata->>'type' IN ('CLASS', 'INTERFACE', 'RECORD', 'ENUM') " +
                       "AND (metadata->>'className' = ? OR metadata->>'elementName' = ?)";
-                params = new Object[]{className, className};
+                params = new Object[]{querySymbol, querySymbol};
             }
 
-            return executeQuery(sql, params);
+            List<Document> docs = executeQuery(sql, params);
+            if (nestedFilter == null || docs.isEmpty()) {
+                return docs;
+            }
+            QualifiedTarget target = nestedFilter;
+            return docs.stream()
+                    .filter(doc -> doc != null && target.matchesOwner(doc.getMetadata()))
+                    .toList();
         } catch (Exception e) {
             log.error("Class lookup failed for symbol '{}': {}", className, e.getMessage(), e);
             return List.of();
@@ -3418,8 +3436,31 @@ public class RetrievalStrategySelector {
                 profile,
                 relationPolicy,
                 frontier != null ? frontier.seeds() : List.of(),
-                frontier != null ? frontier.explicitAnchorIds() : Set.of()
+                frontier != null ? frontier.explicitAnchorIds() : Set.of(),
+                extractQueryRelevanceTokens(plan != null ? plan.query() : null)
         );
+    }
+
+    private static List<String> extractQueryRelevanceTokens(String query) {
+        if (query == null || query.isBlank()) {
+            return List.of();
+        }
+        Set<String> tokens = new LinkedHashSet<>();
+        for (String raw : query.split("[^A-Za-z0-9_]+")) {
+            if (raw.length() < 3) {
+                continue;
+            }
+            for (String sub : raw.split("(?<=[a-z0-9])(?=[A-Z])|_+")) {
+                if (sub.length() >= 3) {
+                    tokens.add(sub.toLowerCase(Locale.ROOT));
+                }
+            }
+            tokens.add(raw.toLowerCase(Locale.ROOT));
+            if (tokens.size() >= 32) {
+                break;
+            }
+        }
+        return List.copyOf(tokens);
     }
 
     private List<Document> fetchGraphCandidates(StructuralQueryPlan plan,
@@ -3583,7 +3624,7 @@ public class RetrievalStrategySelector {
             GraphTraversalOptions bounded = new GraphTraversalOptions(options.maxHops(), options.hopDecay(),
                     options.minScoreThreshold(), options.maxTier(), options.maxFanoutPerNode(), visited, candidates,
                     options.profile(), policy, unboundRelation ? options.weightedSeeds() : boundSeeds,
-                    unboundRelation ? options.explicitAnchorIds() : boundAnchorIds);
+                    unboundRelation ? options.explicitAnchorIds() : boundAnchorIds, options.queryTokens());
             var result = codeGraphService.expandConnectedNodes(repositoryId,
                     unboundRelation ? seedNodeIds : boundIds,
                     unboundRelation ? querySymbols : List.copyOf(boundSymbols), bounded);

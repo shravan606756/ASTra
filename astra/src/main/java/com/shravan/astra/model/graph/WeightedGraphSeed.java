@@ -15,15 +15,17 @@ public record WeightedGraphSeed(
 ) {
     /**
      * Ordered seed prior provenance tiers: exact qualified declaration > dense/sparse consensus
-     * > verified call site > single-branch text match > supplementary metadata > symbol fallback.
+     * > verified call site > synthetic type-owned entry method > single-branch text match
+     * > supplementary metadata > symbol fallback.
      */
     public enum SeedOrigin {
         EXACT_QUALIFIED_DECLARATION(1, 1.00),
         DENSE_SPARSE_CONSENSUS(2, 0.92),
         VERIFIED_CALL_SITE(3, 0.84),
-        SINGLE_BRANCH_TEXT_MATCH(4, 0.72),
-        SUPPLEMENTARY_METADATA(5, 0.68),
-        SYMBOL_FALLBACK(6, 0.60);
+        TYPE_OWNED_ENTRY_METHOD(4, 0.78),
+        SINGLE_BRANCH_TEXT_MATCH(5, 0.72),
+        SUPPLEMENTARY_METADATA(6, 0.68),
+        SYMBOL_FALLBACK(7, 0.60);
 
         private final int rankOrder;
         private final double baseWeight;
@@ -39,6 +41,14 @@ public record WeightedGraphSeed(
 
         public double baseWeight() {
             return baseWeight;
+        }
+
+        /**
+         * Returns {@code true} when this origin denotes synthetic declaration ownership expansion
+         * from a type node to one of its owned entry methods rather than a direct AST call site.
+         */
+        public boolean isSyntheticOwnership() {
+            return this == TYPE_OWNED_ENTRY_METHOD;
         }
     }
 

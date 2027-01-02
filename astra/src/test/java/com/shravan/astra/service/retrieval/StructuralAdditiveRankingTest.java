@@ -586,6 +586,40 @@ class StructuralAdditiveRankingTest {
         assertEquals("b-dup2", ranked.get(2));
     }
 
+    @Test
+    void syntheticTypeOwnedWorkflowEntryPathReceivesFullStructuredEvidence() {
+        var plan = StructuralQueryPlanner.plan("Trace the OrderService workflow", QueryIntent.WORKFLOW);
+        var structured = reranker(true, RetrievalConfig.HeuristicRankingMode.STRUCTURED);
+
+        Document anchor = method("anchor", "OrderService", "OrderService", "OrderService", 0.05);
+        Map<String, Object> anchorMeta = new LinkedHashMap<>(anchor.getMetadata());
+        anchorMeta.put("type", "CLASS");
+        anchor = anchor.mutate().metadata(anchorMeta).build();
+        Document noise = method("noise", "Unrelated", "noop", "noop()", 0.01);
+        List<Document> frozen = structured.freezeHeuristicReference(
+                List.of(anchor, noise), plan, "OrderService", List.of("OrderService"));
+
+        GraphPathStep step = new GraphPathStep(
+                "e-wf", GraphEdgeKind.CALLS, "OUTGOING", "DIRECT", 1, 0.90,
+                "m-submit", "leaf", "OrderService.submit", "Payment.charge",
+                "com.acme.OrderService.submit()", "com.acme.Payment.charge()");
+        GraphPath synthetic = new GraphPath(
+                "m-submit",
+                com.shravan.astra.model.graph.WeightedGraphSeed.SeedOrigin.TYPE_OWNED_ENTRY_METHOD.name(),
+                0.78, "gen", List.of(step), 1, 0.75, 0.75, 1, "repo", null);
+        Document graphDiscovery = graph(method("leaf", "Payment", "charge", "charge()", null), synthetic);
+
+        assertTrue(assess(graphDiscovery, plan).verified(),
+                "Synthetic type-owned workflow entry path must verify against type-only WORKFLOW anchor");
+        List<Document> input = new ArrayList<>(frozen);
+        input.add(graphDiscovery);
+        List<String> ranked = ids(structured.rerank(input, plan, "OrderService", List.of("OrderService"), 3));
+        assertTrue(ranked.contains("leaf"), "Ranked results must include 'leaf': " + ranked);
+        assertTrue(ranked.contains("noise"), "Ranked results must include 'noise': " + ranked);
+        assertTrue(ranked.indexOf("leaf") < ranked.indexOf("noise"),
+                "Verified TYPE_OWNED_ENTRY_METHOD discovery must outrank weaker baseline noise: " + ranked);
+    }
+
     private static List<String> ids(List<Document> docs) {
         return docs.stream().map(Document::getId).toList();
     }

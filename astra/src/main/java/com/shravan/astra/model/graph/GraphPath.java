@@ -6,8 +6,10 @@ import java.util.List;
  * Immutable bounded path from a weighted seed node to a reached graph candidate (or corroborated seed).
  *
  * <p>Keeps path reliability confidence ({@code seedConfidence * product(edgeReliability) * hopDecay})
- * separate from the direction/degree-adjusted {@code traversalScore}, and derives {@code pathTier}
- * as {@code max(edge.tier)} across steps ({@code null} if empty or any step lacks a valid tier).
+ * separate from the direction/degree-adjusted {@code traversalScore}, derives {@code pathTier}
+ * as {@code max(edge.tier)} across steps ({@code null} if empty or any step lacks a valid tier),
+ * and preserves optional {@code seedFragmentGroup} provenance when traversal begins from a
+ * {@code METHOD_FRAGMENT} node.
  */
 public record GraphPath(
         String seedNodeId,
@@ -19,11 +21,20 @@ public record GraphPath(
         double traversalScore,
         double pathConfidence,
         Integer pathTier,
-        String repositoryId
+        String repositoryId,
+        String seedFragmentGroup
 ) {
+    /** Backward-compatible constructor omitting {@code repositoryId} and {@code seedFragmentGroup}. */
     public GraphPath(String seedNodeId, String seedOrigin, double seedConfidence, String generationId,
                      List<GraphPathStep> steps, int hops, double traversalScore, double pathConfidence, Integer pathTier) {
-        this(seedNodeId, seedOrigin, seedConfidence, generationId, steps, hops, traversalScore, pathConfidence, pathTier, null);
+        this(seedNodeId, seedOrigin, seedConfidence, generationId, steps, hops, traversalScore, pathConfidence, pathTier, null, null);
+    }
+
+    /** Backward-compatible constructor omitting {@code seedFragmentGroup}. */
+    public GraphPath(String seedNodeId, String seedOrigin, double seedConfidence, String generationId,
+                     List<GraphPathStep> steps, int hops, double traversalScore, double pathConfidence, Integer pathTier,
+                     String repositoryId) {
+        this(seedNodeId, seedOrigin, seedConfidence, generationId, steps, hops, traversalScore, pathConfidence, pathTier, repositoryId, null);
     }
 
     public GraphPath {
@@ -32,12 +43,21 @@ public record GraphPath(
         seedConfidence = clamp01(seedConfidence);
         repositoryId = repositoryId != null && !repositoryId.isBlank() ? repositoryId.trim() : null;
         generationId = (generationId != null && !generationId.isBlank()) ? generationId.trim() : null;
+        seedFragmentGroup = seedFragmentGroup != null && !seedFragmentGroup.isBlank() ? seedFragmentGroup.trim() : null;
         List<GraphPathStep> safeSteps = steps != null ? List.copyOf(steps) : List.of();
         steps = safeSteps;
         hops = safeSteps.size();
         traversalScore = Double.isNaN(traversalScore) ? 0.0 : Math.max(0.0, traversalScore);
         pathConfidence = clamp01(pathConfidence);
         pathTier = derivePathTier(safeSteps);
+    }
+
+    /**
+     * Returns {@code true} when this path originated from a type-declaration-to-entry-method
+     * synthetic ownership resolution rather than a direct AST call edge.
+     */
+    public boolean usesSyntheticTypeOwnership() {
+        return WeightedGraphSeed.SeedOrigin.TYPE_OWNED_ENTRY_METHOD.name().equals(seedOrigin);
     }
 
     public static GraphPath of(String seedNodeId,

@@ -197,6 +197,7 @@ public class CodeGraphStore {
     // Bound the extra edge records and target hydration for high-degree SQL fallback callers.
     private static final int MAX_DISPATCH_CENSUS_EDGES = 16_384;
     private static final int DEFAULT_FRONTIER_MAX_SEEDS = 16;
+    static final int MAX_ENTRY_METHODS_PER_TYPE = 3;
 
     private final AtomicBoolean schemaInitialized = new AtomicBoolean(false);
     private final Object schemaLock = new Object();
@@ -1936,7 +1937,9 @@ public class CodeGraphStore {
             throw new GenerationUnavailableException(
                     "Code graph generation '" + gen + "' for repository '" + repo + "' is no longer active");
         }
-        Map<String, WeightedSeedState> resolvedFrontier = resolveSqlFrontier(repo, gen, explicitSeeds, syms, options, counters);
+        Map<String, GraphNodeRecord> loadedSqlNodes = new HashMap<>();
+        Map<String, WeightedSeedState> resolvedFrontier = resolveSqlFrontier(
+                repo, gen, explicitSeeds, syms, options, counters, loadedSqlNodes);
         if (resolvedFrontier.isEmpty()) {
             return List.of();
         }
@@ -1947,16 +1950,28 @@ public class CodeGraphStore {
         Map<String, List<IncidentEdge>> incidentEdges = new HashMap<>();
         Map<String, Integer> nodeDegrees = new HashMap<>();
         Map<String, Boolean> testPathByNode = new HashMap<>();
-        loadNodeTestPathsBatch(repo, gen, resolvedSeeds, testPathByNode);
-        boolean filterTestNeighbors = hasAnyProductionSeed(resolvedSeeds, null, testPathByNode);
+        Set<String> attemptedSqlNodeLoads = new HashSet<>();
+        Set<String> fetchedFragmentLogicalIds = new HashSet<>();
+        for (GraphNodeRecord n : loadedSqlNodes.values()) {
+            if (n != null && n.nodeId() != null) {
+                testPathByNode.put(n.nodeId(), isTestFilePath(n.filePath()));
+                attemptedSqlNodeLoads.add(n.nodeId());
+            }
+        }
+        ensureSqlNodesAndFragmentSiblingsLoaded(
+                repo, gen, resolvedSeeds, loadedSqlNodes, attemptedSqlNodeLoads, testPathByNode, fetchedFragmentLogicalIds);
+        boolean filterTestNeighbors = hasAnyProductionSeed(resolvedSeeds, loadedSqlNodes, testPathByNode);
 
         PriorityQueue<TraversalState> pq = new PriorityQueue<>(TRAVERSAL_STATE_ORDER);
         Map<String, NavigableMap<Integer, List<TraversalState>>> bestStatesByNode = new HashMap<>();
         double maxSeedWeight = seedFrontierMaxWeight(resolvedFrontier);
+        FragmentContinuityIndex seedFragIndex = FragmentContinuityIndex.fromNodes(repo, gen, loadedSqlNodes);
         for (WeightedSeedState seed : sortFrontierSeeds(resolvedFrontier)) {
+            String seedFragGroup = seedFragIndex.groupKeyForNode(seed.nodeId());
+            Set<String> initFragGroups = seedFragGroup != null ? Set.of(seedFragGroup) : Set.of();
             TraversalState initial = new TraversalState(
                     seed.nodeId(), seed.weight(), 0, seed.nodeId(), seed.origin(), seed.weight(),
-                    Set.of(seed.nodeId()), List.of());
+                    Set.of(seed.nodeId()), initFragGroups, List.of(), List.of());
             bestStatesByNode.computeIfAbsent(stateKey(seed.nodeId(), seed.nodeId()), k -> new TreeMap<>())
                     .computeIfAbsent(0, h -> new ArrayList<>())
                     .add(initial);
@@ -1988,7 +2003,12 @@ public class CodeGraphStore {
                         batch.add(queued.nodeId());
                     }
                 }
-                loadAdjacencyBatch(repo, gen, options, resolvedSeeds, batch, loadedAdjacencyNodes, incidentEdges, nodeDegrees, testPathByNode, filterTestNeighbors);
+                ensureSqlNodesAndFragmentSiblingsLoaded(
+                        repo, gen, batch, loadedSqlNodes, attemptedSqlNodeLoads, testPathByNode, fetchedFragmentLogicalIds);
+                FragmentContinuityIndex batchFragIndex = FragmentContinuityIndex.fromNodes(repo, gen, loadedSqlNodes);
+                Set<String> expandedBatch = expandBatchWithFragmentSiblings(batch, batchFragIndex, loadedAdjacencyNodes);
+                loadAdjacencyBatch(repo, gen, options, resolvedSeeds, expandedBatch, loadedAdjacencyNodes,
+                        incidentEdges, nodeDegrees, testPathByNode, filterTestNeighbors);
             }
 
             TraversalState current = pq.poll();
@@ -2009,16 +2029,44 @@ public class CodeGraphStore {
                 continue;
             }
 
-            List<IncidentEdge> rawNodeEdges = incidentEdges.getOrDefault(current.nodeId(), List.of());
-            int sourceDegree = resolveNodeDegree(current.nodeId(), incidentEdges, nodeDegrees, options);
-            boolean sourceIsExplicitAnchor = isExplicitHubAnchor(current.nodeId(), effectiveExplicitAnchors);
+            FragmentContinuityIndex stepFragIndex = FragmentContinuityIndex.fromNodes(repo, gen, loadedSqlNodes);
+            List<String> siblings = stepFragIndex.siblingsForNode(current.nodeId());
+            boolean fragmented = siblings.size() > 1;
+            List<IncidentEdge> rawNodeEdges = fragmented
+                    ? collectFragmentGroupIncidentEdges(siblings, incidentEdges)
+                    : incidentEdges.getOrDefault(current.nodeId(), List.of());
+            if (!rawNodeEdges.isEmpty()) {
+                Set<String> candidateEndpoints = new LinkedHashSet<>();
+                for (IncidentEdge edge : rawNodeEdges) {
+                    if (edge != null && edge.neighborNodeId() != null && !edge.neighborNodeId().isBlank()) {
+                        candidateEndpoints.add(edge.neighborNodeId());
+                    }
+                }
+                if (!candidateEndpoints.isEmpty()) {
+                    int loadedBefore = loadedSqlNodes.size();
+                    ensureSqlNodesAndFragmentSiblingsLoaded(
+                            repo, gen, candidateEndpoints, loadedSqlNodes, attemptedSqlNodeLoads,
+                            testPathByNode, fetchedFragmentLogicalIds);
+                    if (loadedSqlNodes.size() > loadedBefore) {
+                        stepFragIndex = FragmentContinuityIndex.fromNodes(repo, gen, loadedSqlNodes);
+                    }
+                }
+            }
+            int baseSourceDegree = resolveNodeDegree(current.nodeId(), incidentEdges, nodeDegrees, options);
+            java.util.function.ToIntFunction<IncidentEdge> sourceDegreeLookup = fragmented
+                    ? ie -> resolveNodeDegree(physicalOriginNodeId(ie), incidentEdges, nodeDegrees, options)
+                    : ie -> baseSourceDegree;
+            boolean sourceIsExplicitAnchor = isLogicalGroupExplicitAnchor(current.nodeId(), siblings, effectiveExplicitAnchors);
             int fanoutCap = computePreferentialFanout(current.originSeedWeight(), maxSeedWeight, options.maxFanoutPerNode(), current.hops());
             List<IncidentEdge> topFanout = selectTopFanoutEdges(
-                    rawNodeEdges, sourceDegree, sourceIsExplicitAnchor, fanoutCap, options, resolvedSeeds, current.pathNodeIds(),
+                    rawNodeEdges, sourceDegreeLookup, sourceIsExplicitAnchor, fanoutCap, options,
+                    resolvedSeeds, current.pathNodeIds(), stepFragIndex, current.pathFragmentGroups(),
                     nid -> resolveNodeDegree(nid, incidentEdges, nodeDegrees, options),
-                    filterTestNeighbors ? nid -> isNodeTestPath(nid, null, testPathByNode) : null);
+                    filterTestNeighbors ? nid -> isNodeTestPath(nid, loadedSqlNodes, testPathByNode) : null,
+                    null, null, null);
             for (IncidentEdge incident : topFanout) {
                 String neighborId = incident.neighborNodeId();
+                int sourceDegree = sourceDegreeLookup.applyAsInt(incident);
                 int neighborDegree = resolveNodeDegree(neighborId, incidentEdges, nodeDegrees, options);
                 double effectiveWeight = computeEffectiveEdgeWeight(
                         incident, sourceDegree, neighborDegree, options.profile(), options.relationPolicy(), sourceIsExplicitAnchor);
@@ -2031,13 +2079,20 @@ public class CodeGraphStore {
                 nextEdges.addAll(current.pathEdges());
                 nextEdges.add(incident.edge());
 
+                List<Boolean> nextIncoming = new ArrayList<>(current.pathIncoming().size() + 1);
+                nextIncoming.addAll(current.pathIncoming());
+                nextIncoming.add(incident.direction() == EdgeDirection.INCOMING);
+
                 Set<String> nextPathNodes = new HashSet<>(current.pathNodeIds().size() + 2);
                 nextPathNodes.addAll(current.pathNodeIds());
                 nextPathNodes.add(neighborId);
 
+                Set<String> nextFragGroups = addFragmentGroup(
+                        current.pathFragmentGroups(), stepFragIndex.groupKeyForNode(neighborId));
+
                 TraversalState candidate = new TraversalState(
                         neighborId, nextScore, nextHops, current.originSeedId(), current.originSeedOrigin(),
-                        current.originSeedWeight(), nextPathNodes, nextEdges);
+                        current.originSeedWeight(), nextPathNodes, nextFragGroups, nextEdges, nextIncoming);
                 if (!isDominated(bestStatesByNode, candidate, resolvedSeeds, options)) {
                     if (!settledNonSeeds.containsKey(neighborId)
                             && settledNonSeeds.size() >= options.maxVisitedNodes()) {
@@ -2077,24 +2132,32 @@ public class CodeGraphStore {
         for (GraphEdgeRecord edge : census) {
             nodeIdsToHydrate.add(edge.targetNodeId());
         }
-        Map<String, GraphNodeRecord> nodesById = new HashMap<>();
+        Map<String, GraphNodeRecord> nodesById = new HashMap<>(loadedSqlNodes);
         if (!nodeIdsToHydrate.isEmpty()) {
-            String[] idArr = nodeIdsToHydrate.toArray(new String[0]);
-            List<GraphNodeRecord> hydrated = jdbcTemplate.query(
-                    """
-                    SELECT * FROM code_graph_nodes
-                    WHERE repository_id = ? AND generation_id = ? AND node_id = ANY (?)
-                    """,
-                    ps -> {
-                        ps.setString(1, repo);
-                        ps.setString(2, gen);
-                        ps.setArray(3, ps.getConnection().createArrayOf("text", idArr));
-                    },
-                    this::mapNodeRow
-            );
-            for (GraphNodeRecord node : hydrated) {
-                if (node != null && node.nodeId() != null) {
-                    nodesById.put(node.nodeId(), node);
+            Set<String> unhydratedIds = new LinkedHashSet<>();
+            for (String nid : nodeIdsToHydrate) {
+                if (nid != null && !nid.isBlank() && !nodesById.containsKey(nid)) {
+                    unhydratedIds.add(nid);
+                }
+            }
+            if (!unhydratedIds.isEmpty()) {
+                String[] idArr = unhydratedIds.toArray(new String[0]);
+                List<GraphNodeRecord> hydrated = jdbcTemplate.query(
+                        """
+                        SELECT * FROM code_graph_nodes
+                        WHERE repository_id = ? AND generation_id = ? AND node_id = ANY (?)
+                        """,
+                        ps -> {
+                            ps.setString(1, repo);
+                            ps.setString(2, gen);
+                            ps.setArray(3, ps.getConnection().createArrayOf("text", idArr));
+                        },
+                        this::mapNodeRow
+                );
+                for (GraphNodeRecord node : hydrated) {
+                    if (node != null && node.nodeId() != null) {
+                        nodesById.put(node.nodeId(), node);
+                    }
                 }
             }
         }
@@ -2592,11 +2655,14 @@ public class CodeGraphStore {
         PriorityQueue<TraversalState> pq = new PriorityQueue<>(TRAVERSAL_STATE_ORDER);
         Map<String, NavigableMap<Integer, List<TraversalState>>> bestStatesByNode = new HashMap<>();
         double maxSeedWeight = seedFrontierMaxWeight(resolvedFrontier);
+        FragmentContinuityIndex fragmentIndex = FragmentContinuityIndex.fromNodes(null, generationId, nodesById);
 
         for (WeightedSeedState seed : sortFrontierSeeds(resolvedFrontier)) {
+            String seedGroup = fragmentIndex.groupKeyForNode(seed.nodeId());
+            Set<String> initGroups = seedGroup != null ? Set.of(seedGroup) : Set.of();
             TraversalState initial = new TraversalState(
                     seed.nodeId(), seed.weight(), 0, seed.nodeId(), seed.origin(), seed.weight(),
-                    Set.of(seed.nodeId()), List.of());
+                    Set.of(seed.nodeId()), initGroups, List.of(), List.of());
             bestStatesByNode.computeIfAbsent(stateKey(seed.nodeId(), seed.nodeId()), k -> new TreeMap<>())
                     .computeIfAbsent(0, h -> new ArrayList<>())
                     .add(initial);
@@ -2631,22 +2697,33 @@ public class CodeGraphStore {
                 continue;
             }
 
-            List<IncidentEdge> rawNodeEdges = incidentEdgesByNode.getOrDefault(current.nodeId(), List.of());
-            int sourceDegree = resolveNodeDegree(current.nodeId(), incidentEdgesByNode, degreeCache, options);
-            boolean sourceIsExplicitAnchor = isExplicitHubAnchor(current.nodeId(), effectiveExplicitAnchors);
-            rawNodeEdges = selectTopFanoutEdges(rawNodeEdges, sourceDegree, sourceIsExplicitAnchor,
+            List<String> siblings = fragmentIndex.siblingsForNode(current.nodeId());
+            boolean fragmented = siblings.size() > 1;
+            List<IncidentEdge> rawNodeEdges = fragmented
+                    ? collectFragmentGroupIncidentEdges(siblings, incidentEdgesByNode)
+                    : incidentEdgesByNode.getOrDefault(current.nodeId(), List.of());
+            int baseSourceDegree = resolveNodeDegree(current.nodeId(), incidentEdgesByNode, degreeCache, options);
+            java.util.function.ToIntFunction<IncidentEdge> sourceDegreeLookup = fragmented
+                    ? ie -> resolveNodeDegree(physicalOriginNodeId(ie), incidentEdgesByNode, degreeCache, options)
+                    : ie -> baseSourceDegree;
+            boolean sourceIsExplicitAnchor = isLogicalGroupExplicitAnchor(current.nodeId(), siblings, effectiveExplicitAnchors);
+            rawNodeEdges = selectTopFanoutEdges(
+                    rawNodeEdges, sourceDegreeLookup, sourceIsExplicitAnchor,
                     Math.max(options.maxFanoutPerNode() * 64, 512), options, Set.of(), Set.of(),
+                    fragmentIndex, Set.of(),
                     nid -> resolveNodeDegree(nid, incidentEdgesByNode, degreeCache, options),
                     filterTestNeighbors ? nid -> isNodeTestPath(nid, nodesById, precomputedTestPaths) : null,
                     counters, resolvedSeeds, current.pathNodeIds());
             int fanoutCap = computePreferentialFanout(current.originSeedWeight(), maxSeedWeight, options.maxFanoutPerNode(), current.hops());
             List<IncidentEdge> topFanout = selectTopFanoutEdges(
-                    rawNodeEdges, sourceDegree, sourceIsExplicitAnchor, fanoutCap, options, resolvedSeeds, current.pathNodeIds(),
+                    rawNodeEdges, sourceDegreeLookup, sourceIsExplicitAnchor, fanoutCap, options,
+                    resolvedSeeds, current.pathNodeIds(), fragmentIndex, current.pathFragmentGroups(),
                     nid -> resolveNodeDegree(nid, incidentEdgesByNode, degreeCache, options),
                     filterTestNeighbors ? nid -> isNodeTestPath(nid, nodesById, precomputedTestPaths) : null,
                     counters, null, null);
             for (IncidentEdge incident : topFanout) {
                 String neighborId = incident.neighborNodeId();
+                int sourceDegree = sourceDegreeLookup.applyAsInt(incident);
                 int neighborDegree = resolveNodeDegree(neighborId, incidentEdgesByNode, degreeCache, options);
                 double effectiveWeight = computeEffectiveEdgeWeight(
                         incident, sourceDegree, neighborDegree, options.profile(), options.relationPolicy(), sourceIsExplicitAnchor);
@@ -2660,13 +2737,20 @@ public class CodeGraphStore {
                 nextEdges.addAll(current.pathEdges());
                 nextEdges.add(incident.edge());
 
+                List<Boolean> nextIncoming = new ArrayList<>(current.pathIncoming().size() + 1);
+                nextIncoming.addAll(current.pathIncoming());
+                nextIncoming.add(incident.direction() == EdgeDirection.INCOMING);
+
                 Set<String> nextPathNodes = new HashSet<>(current.pathNodeIds().size() + 2);
                 nextPathNodes.addAll(current.pathNodeIds());
                 nextPathNodes.add(neighborId);
 
+                Set<String> nextFragGroups = addFragmentGroup(
+                        current.pathFragmentGroups(), fragmentIndex.groupKeyForNode(neighborId));
+
                 TraversalState candidate = new TraversalState(
                         neighborId, nextScore, nextHops, current.originSeedId(), current.originSeedOrigin(),
-                        current.originSeedWeight(), nextPathNodes, nextEdges);
+                        current.originSeedWeight(), nextPathNodes, nextFragGroups, nextEdges, nextIncoming);
 
                 recordRetainedPath(retainedPathsByNode, candidate);
                 if (!isDominated(bestStatesByNode, candidate, resolvedSeeds, options)) {
@@ -2685,6 +2769,7 @@ public class CodeGraphStore {
                     && (!options.weightedSeeds().isEmpty()
                             || options.relationPolicy() != EdgeTraversalProfile.TraversalRelationPolicy.PROFILE_DEFAULT);
             if (enableSeedCorroboration) {
+                String originSeedGroup = fragmentIndex.groupKeyForNode(current.originSeedId());
                 for (IncidentEdge incident : rawNodeEdges) {
                     if (incident == null || incident.edge() == null) {
                         continue;
@@ -2698,9 +2783,16 @@ public class CodeGraphStore {
                                     && incident.edge().sourceNodeId().equals(incident.edge().targetNodeId()))) {
                         continue;
                     }
+                    String neighborGroup = fragmentIndex.groupKeyForNode(neighborId);
+                    if (neighborGroup != null
+                            && (neighborGroup.equals(originSeedGroup)
+                                    || current.pathFragmentGroups().contains(neighborGroup))) {
+                        continue;
+                    }
                     if (incident.edge().edgeTier() > options.maxTier()) {
                         continue;
                     }
+                    int sourceDegree = sourceDegreeLookup.applyAsInt(incident);
                     int neighborDegree = resolveNodeDegree(neighborId, incidentEdgesByNode, degreeCache, options);
                     double effectiveWeight = computeEffectiveEdgeWeight(
                             incident, sourceDegree, neighborDegree, options.profile(), options.relationPolicy(), sourceIsExplicitAnchor);
@@ -2715,12 +2807,17 @@ public class CodeGraphStore {
                     List<GraphEdgeRecord> nextEdges = new ArrayList<>(current.pathEdges().size() + 1);
                     nextEdges.addAll(current.pathEdges());
                     nextEdges.add(incident.edge());
+                    List<Boolean> nextIncoming = new ArrayList<>(current.pathIncoming().size() + 1);
+                    nextIncoming.addAll(current.pathIncoming());
+                    nextIncoming.add(incident.direction() == EdgeDirection.INCOMING);
                     Set<String> nextPathNodes = new HashSet<>(current.pathNodeIds().size() + 2);
                     nextPathNodes.addAll(current.pathNodeIds());
                     nextPathNodes.add(neighborId);
+                    Set<String> nextFragGroups = addFragmentGroup(current.pathFragmentGroups(), neighborGroup);
                     recordRetainedPath(retainedPathsByNode, new TraversalState(
                             neighborId, nextScore, current.hops() + 1, current.originSeedId(),
-                            current.originSeedOrigin(), current.originSeedWeight(), nextPathNodes, nextEdges));
+                            current.originSeedOrigin(), current.originSeedWeight(), nextPathNodes, nextFragGroups,
+                            nextEdges, nextIncoming));
                 }
             }
         }
@@ -2742,7 +2839,7 @@ public class CodeGraphStore {
             }
             List<GraphPath> paths = new ArrayList<>(retained.size());
             for (TraversalState state : retained) {
-                paths.add(buildGraphPath(generationId, state, nodesById, options.hopDecay(), counts));
+                paths.add(buildGraphPath(generationId, state, nodesById, options.hopDecay(), counts, fragmentIndex));
             }
             paths.sort(Comparator
                     .comparingDouble(GraphPath::traversalScore).reversed()
@@ -2949,12 +3046,17 @@ public class CodeGraphStore {
                                             TraversalState state,
                                             Map<String, GraphNodeRecord> nodesById,
                                             double hopDecay,
-                                            DispatchCounts counts) {
+                                            DispatchCounts counts,
+                                            FragmentContinuityIndex fragmentIndex) {
         List<GraphPathStep> steps = new ArrayList<>(state.pathEdges().size());
         String cursor = state.originSeedId();
-        for (GraphEdgeRecord edge : state.pathEdges()) {
-            boolean incoming = cursor != null && cursor.equals(edge.targetNodeId())
-                    && !cursor.equals(edge.sourceNodeId());
+        List<Boolean> incomingList = state.pathIncoming();
+        for (int i = 0; i < state.pathEdges().size(); i++) {
+            GraphEdgeRecord edge = state.pathEdges().get(i);
+            boolean incoming = (incomingList != null && i < incomingList.size())
+                    ? incomingList.get(i)
+                    : (cursor != null && cursor.equals(edge.targetNodeId())
+                            && !cursor.equals(edge.sourceNodeId()));
             String direction = incoming ? EdgeDirection.INCOMING.name() : EdgeDirection.OUTGOING.name();
             String nextCursor = incoming ? edge.sourceNodeId() : edge.targetNodeId();
             String sourceLabel = resolveNodeLabel(nodesById.get(edge.sourceNodeId()), edge.sourceChunkId(), edge.sourceNodeId());
@@ -2973,7 +3075,9 @@ public class CodeGraphStore {
                     targetLabel,
                     resolveNodeBinding(nodesById.get(edge.sourceNodeId()), sourceLabel),
                     resolveNodeBinding(nodesById.get(edge.targetNodeId()), targetLabel),
-                    counts == null ? null : counts.count(edge)
+                    counts == null ? null : counts.count(edge),
+                    fragmentIndex != null ? fragmentIndex.groupKeyForNode(edge.sourceNodeId()) : null,
+                    fragmentIndex != null ? fragmentIndex.groupKeyForNode(edge.targetNodeId()) : null
             ));
             cursor = nextCursor;
         }
@@ -2990,8 +3094,10 @@ public class CodeGraphStore {
                 hopDecay
         );
         String repositoryId = state.pathEdges().isEmpty() ? null : state.pathEdges().get(0).repositoryId();
+        String seedFragGroup = fragmentIndex != null ? fragmentIndex.groupKeyForNode(state.originSeedId()) : null;
         return new GraphPath(path.seedNodeId(), path.seedOrigin(), path.seedConfidence(), path.generationId(),
-                path.steps(), path.hops(), path.traversalScore(), path.pathConfidence(), path.pathTier(), repositoryId);
+                path.steps(), path.hops(), path.traversalScore(), path.pathConfidence(), path.pathTier(),
+                repositoryId, seedFragGroup);
     }
 
     private static void recordRetainedPath(Map<String, Map<String, TraversalState>> retainedPathsByNode,
@@ -3049,8 +3155,8 @@ public class CodeGraphStore {
                                                             Set<String> pathNodeIds,
                                                             java.util.function.ToIntFunction<String> neighborDegreeLookup,
                                                             java.util.function.Predicate<String> excludeTestNeighbor) {
-        return selectTopFanoutEdges(rawEdges, sourceDegree, sourceIsExplicitAnchor, fanoutCap, options,
-                resolvedSeeds, pathNodeIds, neighborDegreeLookup, excludeTestNeighbor, null, null, null);
+        return selectTopFanoutEdges(rawEdges, ie -> sourceDegree, sourceIsExplicitAnchor, fanoutCap, options,
+                resolvedSeeds, pathNodeIds, null, Set.of(), neighborDegreeLookup, excludeTestNeighbor, null, null, null);
     }
 
     /**
@@ -3061,12 +3167,14 @@ public class CodeGraphStore {
      * without changing selection order or results.
      */
     private static List<IncidentEdge> selectTopFanoutEdges(List<IncidentEdge> rawEdges,
-                                                            int sourceDegree,
+                                                            java.util.function.ToIntFunction<IncidentEdge> sourceDegreeLookup,
                                                             boolean sourceIsExplicitAnchor,
                                                             int fanoutCap,
                                                             GraphTraversalOptions options,
                                                             Set<String> resolvedSeeds,
                                                             Set<String> pathNodeIds,
+                                                            FragmentContinuityIndex fragmentIndex,
+                                                            Set<String> pathFragmentGroups,
                                                             java.util.function.ToIntFunction<String> neighborDegreeLookup,
                                                             java.util.function.Predicate<String> excludeTestNeighbor,
                                                             EvaluationScope.GraphTraceCounters counters,
@@ -3083,7 +3191,8 @@ public class CodeGraphStore {
                 : EdgeTraversalProfile.TraversalRelationPolicy.PROFILE_DEFAULT;
         Comparator<IncidentEdge> edgeOrder = Comparator
                 .comparingDouble((IncidentEdge ie) -> computeEffectiveEdgeWeight(
-                        ie, sourceDegree, neighborDegreeLookup.applyAsInt(ie.neighborNodeId()),
+                        ie, sourceDegreeLookup.applyAsInt(ie),
+                        neighborDegreeLookup.applyAsInt(ie.neighborNodeId()),
                         profile, relationPolicy, sourceIsExplicitAnchor)).reversed()
                 .thenComparingInt(ie -> normalizedTierSortKey(ie.edge().edgeTier()))
                 .thenComparing(ie -> ie.edge().edgeKind().name())
@@ -3105,9 +3214,16 @@ public class CodeGraphStore {
                     || (excludeTestNeighbor != null && excludeTestNeighbor.test(neighborId))) {
                 continue;
             }
+            if (fragmentIndex != null && pathFragmentGroups != null && !pathFragmentGroups.isEmpty()) {
+                String neighborGroup = fragmentIndex.groupKeyForNode(neighborId);
+                if (neighborGroup != null && pathFragmentGroups.contains(neighborGroup)) {
+                    continue;
+                }
+            }
             if (ie.edge().edgeTier() <= options.maxTier()
                     && computeEffectiveEdgeWeight(
-                            ie, sourceDegree, neighborDegreeLookup.applyAsInt(neighborId),
+                            ie, sourceDegreeLookup.applyAsInt(ie),
+                            neighborDegreeLookup.applyAsInt(neighborId),
                             profile, relationPolicy, sourceIsExplicitAnchor) > 0.0) {
                 filtered.add(ie);
             }
@@ -3337,6 +3453,11 @@ public class CodeGraphStore {
                 return false;
             }
         }
+        for (String fragGroup : stronger.pathFragmentGroups()) {
+            if (!weaker.pathFragmentGroups().contains(fragGroup)) {
+                return false;
+            }
+        }
         return true;
     }
 
@@ -3440,10 +3561,13 @@ public class CodeGraphStore {
     }
 
     private static String resolveNodeBinding(GraphNodeRecord node, String fallback) {
-        if (node == null || node.className() == null) return fallback;
-        String owner = node.className();
+        if (node == null) return fallback;
+        String owner = resolveRelativeEnclosingClassName(node);
+        if (owner == null || owner.isBlank()) return fallback;
         if (node.packageName() != null && !node.packageName().isBlank()
-                && !owner.startsWith(node.packageName() + ".")) owner = node.packageName() + "." + owner;
+                && !owner.startsWith(node.packageName() + ".")) {
+            owner = node.packageName() + "." + owner;
+        }
         String identity = node.identityKey();
         if ("CONSTRUCTOR".equals(node.nodeType())) {
             if (identity != null) {
@@ -3464,16 +3588,18 @@ public class CodeGraphStore {
 
     private static String resolveNodeLabel(GraphNodeRecord node, String fallbackChunkId, String fallbackNodeId) {
         if (node != null) {
-            String cls = node.className();
+            String cls = resolveRelativeEnclosingClassName(node);
             String elem = node.elementName();
-            if (cls != null && !cls.isBlank() && elem != null && !elem.isBlank() && !cls.equals(elem)) {
+            if (cls != null && !cls.isBlank() && elem != null && !elem.isBlank()
+                    && !cls.equals(elem) && !trailingOwnerSegment(cls).equals(elem)) {
                 return cls.trim() + "." + elem.trim();
+            }
+            if (cls != null && !cls.isBlank() && (elem == null || elem.isBlank()
+                    || cls.equals(elem) || trailingOwnerSegment(cls).equals(elem))) {
+                return cls.trim();
             }
             if (elem != null && !elem.isBlank()) {
                 return elem.trim();
-            }
-            if (cls != null && !cls.isBlank()) {
-                return cls.trim();
             }
             if (node.chunkId() != null && !node.chunkId().isBlank()) {
                 return node.chunkId().trim();
@@ -3483,6 +3609,84 @@ public class CodeGraphStore {
             return fallbackChunkId.trim();
         }
         return fallbackNodeId != null ? fallbackNodeId : "unknown";
+    }
+
+    private static String resolveRelativeEnclosingClassName(GraphNodeRecord node) {
+        if (node == null) {
+            return null;
+        }
+        String cls = node.className();
+        if (cls != null && cls.indexOf('$') >= 0) {
+            return cls.trim();
+        }
+        String pkg = node.packageName() != null ? node.packageName().trim() : "";
+        String chunkOwner = firstNonBlankText(
+                extractChunkOwnerPrefix(node.chunkId()),
+                extractChunkOwnerPrefix(node.parentChunkId()));
+        if (!chunkOwner.isEmpty()) {
+            String canonical = chunkOwner.replace('$', '.');
+            String rel = (!pkg.isEmpty() && canonical.startsWith(pkg + "."))
+                    ? canonical.substring(pkg.length() + 1)
+                    : canonical;
+            if (cls != null && !cls.isBlank() && rel.endsWith("." + cls.trim())) {
+                String prefix = rel.substring(0, rel.length() - cls.trim().length() - 1);
+                String[] parts = prefix.split("\\.");
+                List<String> enclosingTypes = new ArrayList<>();
+                for (int i = parts.length - 1; i >= 0; i--) {
+                    String part = parts[i];
+                    if (part.isEmpty() || Character.isLowerCase(part.charAt(0))) {
+                        break;
+                    }
+                    enclosingTypes.add(0, part);
+                }
+                if (!enclosingTypes.isEmpty()) {
+                    return String.join("$", enclosingTypes) + "$" + cls.trim();
+                }
+            } else if ((cls == null || cls.isBlank()) && !isPackageNode(node.nodeType())) {
+                int splitIdx = -1;
+                String[] parts = rel.split("\\.");
+                StringBuilder out = new StringBuilder();
+                for (String part : parts) {
+                    if (!part.isEmpty() && Character.isUpperCase(part.charAt(0))) {
+                        if (out.length() > 0) out.append('$');
+                        out.append(part);
+                        splitIdx = 1;
+                    } else if (splitIdx > 0) {
+                        out.append('$').append(part);
+                    }
+                }
+                if (out.length() > 0) {
+                    return out.toString();
+                }
+            }
+        }
+        return cls != null ? cls.trim() : null;
+    }
+
+    private static String trailingOwnerSegment(String owner) {
+        if (owner == null || owner.isBlank()) {
+            return "";
+        }
+        String norm = com.shravan.astra.model.retrieval.QualifiedTarget.canonicalizeOwnerSeparators(owner);
+        int dot = norm.lastIndexOf('.');
+        return dot >= 0 && dot + 1 < norm.length() ? norm.substring(dot + 1) : norm;
+    }
+
+    private static String extractChunkOwnerPrefix(String rawChunkId) {
+        if (rawChunkId == null || rawChunkId.isBlank()) {
+            return "";
+        }
+        int sep = rawChunkId.indexOf("::");
+        return sep > 0 ? rawChunkId.substring(0, sep).trim() : "";
+    }
+
+    private static String firstNonBlankText(String a, String b) {
+        if (a != null && !a.isBlank()) return a.trim();
+        return b != null && !b.isBlank() ? b.trim() : "";
+    }
+
+    private static boolean isPackageNode(String nodeType) {
+        return nodeType != null && "PACKAGE".equalsIgnoreCase(nodeType.trim());
     }
 
     private static String sanitizeLine(String value) {
@@ -3738,9 +3942,17 @@ public class CodeGraphStore {
                 .thenComparing(GraphNodeRecord::nodeId));
 
         Set<String> symSet = new LinkedHashSet<>();
+        Map<String, com.shravan.astra.model.retrieval.QualifiedTarget> nestedTargetsBySym = new LinkedHashMap<>();
         for (String s : symbols) {
             if (s != null && !s.isBlank()) {
-                symSet.add(s.trim());
+                String trimmed = s.trim();
+                symSet.add(trimmed);
+                if (trimmed.indexOf('.') >= 0 || trimmed.indexOf('$') >= 0) {
+                    var parsed = com.shravan.astra.model.retrieval.QualifiedTarget.parseTargetKey(trimmed);
+                    if (parsed != null && parsed.owner() != null) {
+                        nestedTargetsBySym.put(trimmed, parsed);
+                    }
+                }
             }
         }
         Set<String> matched = new LinkedHashSet<>();
@@ -3749,29 +3961,51 @@ public class CodeGraphStore {
 
         for (GraphNodeRecord node : sortedNodes) {
             boolean directChunk = node.chunkId() != null && symSet.contains(node.chunkId());
-            boolean directElement = node.elementName() != null && symSet.contains(node.elementName());
+            boolean directElement = node.elementName() != null && (symSet.contains(node.elementName())
+                    || ("METHOD_FRAGMENT".equalsIgnoreCase(node.nodeType())
+                            && symSet.contains(stripFragmentSuffix(node.elementName()))));
             boolean typeClassMatch = isTypeDeclarationNode(node.nodeType())
                     && node.className() != null && symSet.contains(node.className());
-            if (directChunk || directElement || typeClassMatch) {
+            List<String> nestedSymHits = nestedTargetsBySym.isEmpty()
+                    ? List.of()
+                    : findMatchingTargetKeys(node, nestedTargetsBySym, true);
+            if (directChunk || directElement || typeClassMatch || !nestedSymHits.isEmpty()) {
                 matched.add(node.nodeId());
                 if (!isTestFilePath(node.filePath())) {
                     matchedProduction.add(node.nodeId());
                 }
                 if (directChunk) matchedSymbols.add(node.chunkId());
-                if (directElement) matchedSymbols.add(node.elementName());
+                if (directElement) {
+                    if (symSet.contains(node.elementName())) {
+                        matchedSymbols.add(node.elementName());
+                    }
+                    if ("METHOD_FRAGMENT".equalsIgnoreCase(node.nodeType())) {
+                        String bareElement = stripFragmentSuffix(node.elementName());
+                        if (symSet.contains(bareElement)) {
+                            matchedSymbols.add(bareElement);
+                        }
+                    }
+                }
                 if (typeClassMatch) matchedSymbols.add(node.className());
+                matchedSymbols.addAll(nestedSymHits);
             }
         }
 
         // Only if a symbol had no type declaration or direct element/chunk match (e.g. method-only test graph),
         // fall back to non-FIELD members carrying that className.
-        if (matchedSymbols.size() < symSet.size()) {
+        if (!matchedSymbols.containsAll(symSet)) {
             for (GraphNodeRecord node : sortedNodes) {
                 if (isFieldNode(node.nodeType())) {
                     continue;
                 }
                 String cls = node.className();
-                if (cls != null && symSet.contains(cls) && !matchedSymbols.contains(cls)) {
+                boolean clsDirect = cls != null && symSet.contains(cls) && !matchedSymbols.contains(cls);
+                List<String> fallbackNestedHits = nestedTargetsBySym.isEmpty()
+                        ? List.of()
+                        : findMatchingTargetKeys(node, nestedTargetsBySym, false).stream()
+                                .filter(k -> !matchedSymbols.contains(k))
+                                .toList();
+                if (clsDirect || !fallbackNestedHits.isEmpty()) {
                     matched.add(node.nodeId());
                     if (!isTestFilePath(node.filePath())) {
                         matchedProduction.add(node.nodeId());
@@ -3875,7 +4109,16 @@ public class CodeGraphStore {
                                                                    GraphTraversalOptions options,
                                                                    EvaluationScope.GraphTraceCounters counters) {
         Collection<GraphNodeRecord> allNodes = snapshot.nodesById().values();
-        return assembleFrontierFromCandidateNodes(explicitSeeds, syms, allNodes, options, counters);
+        Map<String, WeightedSeedState> byNode = new LinkedHashMap<>(
+                assembleFrontierFromCandidateNodes(explicitSeeds, syms, allNodes, options, counters));
+        if (isExecutionRelationPolicy(options.relationPolicy()) && !byNode.isEmpty()) {
+            int added = expandTypeSeedsSnapshot(byNode, explicitSeeds, syms,
+                    snapshot.nodesById(), snapshot.incidentEdgesByNode(), options);
+            if (counters != null && added > 0) {
+                counters.addResolvedSeeds(added);
+            }
+        }
+        return Collections.unmodifiableMap(byNode);
     }
 
     private Map<String, WeightedSeedState> resolveSqlFrontier(String repo,
@@ -3883,41 +4126,86 @@ public class CodeGraphStore {
                                                               Set<String> explicitSeeds,
                                                               List<String> syms,
                                                               GraphTraversalOptions options,
-                                                              EvaluationScope.GraphTraceCounters counters) {
+                                                              EvaluationScope.GraphTraceCounters counters,
+                                                              Map<String, GraphNodeRecord> loadedSqlNodesOut) {
         Set<String> symbolsToQuery = new LinkedHashSet<>();
-        if (options.weightedSeeds().isEmpty()) symbolsToQuery.addAll(syms);
+        Set<String> elementLikePatterns = new LinkedHashSet<>();
+        Set<String> identityLikePatterns = new LinkedHashSet<>();
+        Set<String> classLikePatterns = new LinkedHashSet<>();
+        if (options.weightedSeeds().isEmpty()) {
+            for (String s : syms) {
+                addSqlSeedQueryCandidates(s, symbolsToQuery, elementLikePatterns, identityLikePatterns, classLikePatterns);
+            }
+        }
         for (WeightedGraphSeed ws : options.weightedSeeds()) {
-            if (ws != null && ws.nodeId() == null && ws.symbol() != null) {
-                symbolsToQuery.add(ws.symbol());
-                var target = com.shravan.astra.model.retrieval.QualifiedTarget.parseTargetKey(ws.symbol());
-                if (target != null) {
-                    if (target.member() != null) symbolsToQuery.add(target.member());
-                    if (target.owner() != null) symbolsToQuery.add(target.owner().substring(target.owner().lastIndexOf('.') + 1));
+            if (ws != null && ws.nodeId() == null) {
+                String sym = firstNonBlankText(ws.symbol(), ws.targetKey());
+                if (!sym.isEmpty()) {
+                    addSqlSeedQueryCandidates(sym, symbolsToQuery, elementLikePatterns, identityLikePatterns, classLikePatterns);
                 }
             }
         }
+        List<String> boundedElemLikes = limitPatterns(elementLikePatterns, 32);
+        List<String> boundedIdentityLikes = limitPatterns(identityLikePatterns, 32);
+        List<String> boundedClassLikes = limitPatterns(classLikePatterns, 32);
         List<GraphNodeRecord> matchedNodes = List.of();
-        if (!symbolsToQuery.isEmpty()) {
+        if (!symbolsToQuery.isEmpty() || !boundedElemLikes.isEmpty()
+                || !boundedIdentityLikes.isEmpty() || !boundedClassLikes.isEmpty()) {
             String[] symArray = symbolsToQuery.toArray(new String[0]);
-            matchedNodes = jdbcTemplate.query(
-                    """
+            StringBuilder sql = new StringBuilder("""
                     SELECT * FROM code_graph_nodes
                     WHERE repository_id = ? AND generation_id = ?
-                      AND (element_name = ANY (?) OR class_name = ANY (?) OR chunk_id = ANY (?))
-                    ORDER BY chunk_id ASC, node_id ASC
-                    """,
+                      AND (element_name = ANY (?) OR class_name = ANY (?) OR chunk_id = ANY (?)""");
+            for (int i = 0; i < boundedElemLikes.size(); i++) {
+                sql.append(" OR element_name LIKE ? ESCAPE '\\'");
+            }
+            for (int i = 0; i < boundedIdentityLikes.size(); i++) {
+                sql.append(" OR identity_key LIKE ? ESCAPE '\\'");
+            }
+            for (int i = 0; i < boundedClassLikes.size(); i++) {
+                sql.append(" OR class_name LIKE ? ESCAPE '\\'");
+            }
+            sql.append(")\nORDER BY chunk_id ASC, node_id ASC");
+            matchedNodes = jdbcTemplate.query(
+                    sql.toString(),
                     ps -> {
-                        ps.setString(1, repo);
-                        ps.setString(2, gen);
+                        int idx = 1;
+                        ps.setString(idx++, repo);
+                        ps.setString(idx++, gen);
                         var arr = ps.getConnection().createArrayOf("text", symArray);
-                        ps.setArray(3, arr);
-                        ps.setArray(4, arr);
-                        ps.setArray(5, arr);
+                        ps.setArray(idx++, arr);
+                        ps.setArray(idx++, arr);
+                        ps.setArray(idx++, arr);
+                        for (String p : boundedElemLikes) {
+                            ps.setString(idx++, p);
+                        }
+                        for (String p : boundedIdentityLikes) {
+                            ps.setString(idx++, p);
+                        }
+                        for (String p : boundedClassLikes) {
+                            ps.setString(idx++, p);
+                        }
                     },
                     this::mapNodeRow
             );
+            if (loadedSqlNodesOut != null) {
+                for (GraphNodeRecord n : matchedNodes) {
+                    if (n != null && n.nodeId() != null) {
+                        loadedSqlNodesOut.put(n.nodeId(), n);
+                    }
+                }
+            }
         }
-        return assembleFrontierFromCandidateNodes(explicitSeeds, syms, matchedNodes, options, counters);
+        Map<String, WeightedSeedState> byNode = new LinkedHashMap<>(
+                assembleFrontierFromCandidateNodes(explicitSeeds, syms, matchedNodes, options, counters));
+        if (isExecutionRelationPolicy(options.relationPolicy()) && !byNode.isEmpty()) {
+            Map<String, GraphNodeRecord> nodeLookup = (loadedSqlNodesOut != null) ? loadedSqlNodesOut : new HashMap<>();
+            int added = expandTypeSeedsSql(repo, gen, byNode, explicitSeeds, syms, nodeLookup, options);
+            if (counters != null && added > 0) {
+                counters.addResolvedSeeds(added);
+            }
+        }
+        return Collections.unmodifiableMap(byNode);
     }
 
     static Map<String, WeightedSeedState> assembleFrontierFromCandidateNodes(Set<String> explicitSeeds,
@@ -4022,6 +4310,7 @@ public class CodeGraphStore {
             meta.put("type", node.nodeType());
             meta.put("identityKey", node.identityKey());
             meta.put("chunkId", node.chunkId());
+            meta.put("parentChunkId", node.parentChunkId());
             return target.matchesOwner(meta) && target.matchesMember(meta) && target.matchesSignature(meta)
                     && (target.member() != null || isTypeDeclarationNode(node.nodeType()));
         }).sorted(Comparator.comparing((GraphNodeRecord n) -> isTestFilePath(n.filePath()))
@@ -4042,7 +4331,8 @@ public class CodeGraphStore {
         if (matchedCount <= 1) {
             return baseWeight;
         }
-        return Math.max(0.35, baseWeight / (1.0 + 0.15 * Math.log1p(matchedCount - 1.0)));
+        double floor = Math.min(0.35, baseWeight);
+        return Math.max(floor, baseWeight / (1.0 + 0.15 * Math.log1p(matchedCount - 1.0)));
     }
 
     private record TraversalCacheKey(
@@ -4060,7 +4350,8 @@ public class CodeGraphStore {
             EdgeTraversalProfile profile,
             EdgeTraversalProfile.TraversalRelationPolicy relationPolicy,
             List<String> weightedSeedTokens,
-            List<String> explicitAnchors
+            List<String> explicitAnchors,
+            List<String> queryTokens
     ) {
         static TraversalCacheKey of(String repo,
                                     String gen,
@@ -4074,12 +4365,15 @@ public class CodeGraphStore {
                     .sorted()
                     .toList();
             List<String> sortedAnchors = options.explicitAnchorIds().stream().sorted().toList();
+            List<String> sortedQueryTokens = options.queryTokens() == null
+                    ? List.of()
+                    : options.queryTokens().stream().sorted().toList();
             return new TraversalCacheKey(
                     repo, gen, sortedExplicit, sortedSyms,
                     options.maxHops(), options.hopDecay(), options.minScoreThreshold(),
                     options.maxTier(), options.maxFanoutPerNode(), options.maxVisitedNodes(),
                     options.maxCandidates(), options.profile(), options.relationPolicy(),
-                    sortedWeighted, sortedAnchors
+                    sortedWeighted, sortedAnchors, sortedQueryTokens
             );
         }
     }
@@ -4100,8 +4394,1063 @@ public class CodeGraphStore {
             String originSeedOrigin,
             double originSeedWeight,
             Set<String> pathNodeIds,
-            List<GraphEdgeRecord> pathEdges
+            Set<String> pathFragmentGroups,
+            List<GraphEdgeRecord> pathEdges,
+            List<Boolean> pathIncoming
     ) {
+    }
+
+    private record FragmentContinuityIndex(
+            Map<String, String> groupKeyByNodeId,
+            Map<String, List<String>> siblingsByNodeId
+    ) {
+        private static final FragmentContinuityIndex EMPTY = new FragmentContinuityIndex(Map.of(), Map.of());
+
+        static FragmentContinuityIndex fromNodes(String defaultRepo,
+                                                 String defaultGen,
+                                                 Map<String, GraphNodeRecord> nodesById) {
+            if (nodesById == null || nodesById.isEmpty()) {
+                return EMPTY;
+            }
+            Map<String, List<GraphNodeRecord>> byGroup = new LinkedHashMap<>();
+            for (GraphNodeRecord n : nodesById.values()) {
+                if (n == null || n.nodeId() == null || !"METHOD_FRAGMENT".equalsIgnoreCase(n.nodeType())) {
+                    continue;
+                }
+                String key = resolveFragmentGroupKey(n, defaultRepo, defaultGen);
+                if (key != null) {
+                    byGroup.computeIfAbsent(key, k -> new ArrayList<>(2)).add(n);
+                }
+            }
+            if (byGroup.isEmpty()) {
+                return EMPTY;
+            }
+            Map<String, String> groupKeyByNode = new HashMap<>(byGroup.size() * 4);
+            Map<String, List<String>> siblingsByNode = new HashMap<>(byGroup.size() * 4);
+            Comparator<GraphNodeRecord> fragmentOrder = Comparator
+                    .comparingInt((GraphNodeRecord n) -> n.startLine() > 0 ? n.startLine() : Integer.MAX_VALUE)
+                    .thenComparing(n -> n.chunkId() != null ? n.chunkId() : "")
+                    .thenComparing(GraphNodeRecord::nodeId);
+            for (Map.Entry<String, List<GraphNodeRecord>> entry : byGroup.entrySet()) {
+                String grpKey = entry.getKey();
+                List<GraphNodeRecord> groupNodes = entry.getValue();
+                if (groupNodes.size() > 1) {
+                    groupNodes.sort(fragmentOrder);
+                }
+                List<String> siblingIds = new ArrayList<>(groupNodes.size());
+                for (GraphNodeRecord n : groupNodes) {
+                    siblingIds.add(n.nodeId());
+                    groupKeyByNode.put(n.nodeId(), grpKey);
+                }
+                List<String> frozen = List.copyOf(siblingIds);
+                for (String nid : frozen) {
+                    siblingsByNode.put(nid, frozen);
+                }
+            }
+            return new FragmentContinuityIndex(groupKeyByNode, siblingsByNode);
+        }
+
+        String groupKeyForNode(String nodeId) {
+            return nodeId == null ? null : groupKeyByNodeId.get(nodeId);
+        }
+
+        List<String> siblingsForNode(String nodeId) {
+            if (nodeId == null || siblingsByNodeId.isEmpty()) {
+                return List.of();
+            }
+            return siblingsByNodeId.getOrDefault(nodeId, List.of());
+        }
+    }
+
+    private static String resolveFragmentGroupKey(GraphNodeRecord node,
+                                                  String defaultRepo,
+                                                  String defaultGen) {
+        if (node == null || !"METHOD_FRAGMENT".equalsIgnoreCase(node.nodeType())) {
+            return null;
+        }
+        String repo = firstNonBlankText(node.repositoryId(), defaultRepo);
+        String gen = firstNonBlankText(node.generationId(), defaultGen);
+        String relOwner = resolveRelativeEnclosingClassName(node);
+        String fullOwner = relOwner != null && !relOwner.isBlank()
+                ? ((node.packageName() != null && !node.packageName().isBlank()
+                        && !relOwner.startsWith(node.packageName() + "."))
+                        ? node.packageName().trim() + "." + relOwner
+                        : relOwner)
+                : "";
+        String canonicalOwner = com.shravan.astra.model.retrieval.QualifiedTarget.canonicalizeOwnerSeparators(fullOwner);
+        String signatureKey = firstNonBlankText(node.identityKey(), node.signature());
+        if (signatureKey.isEmpty() && node.elementName() != null) {
+            signatureKey = stripFragmentSuffix(node.elementName());
+        }
+        String logicalBase = normalizeLogicalCallableBase(node.logicalId(), node.chunkId());
+        if (logicalBase.isEmpty() && canonicalOwner.isEmpty() && signatureKey.isEmpty()) {
+            return null;
+        }
+        // Scope fragment groups by normalized filePath so identically named callables in different
+        // files never collide or bridge across unrelated compilation units.
+        String normPath = (node.filePath() != null && !node.filePath().isBlank())
+                ? com.shravan.astra.util.DocumentIdGenerator.normalizeFilePath(node.filePath())
+                : "";
+        return repo + "|" + gen + "|" + normPath + "|" + canonicalOwner + "|" + signatureKey + "|" + logicalBase;
+    }
+
+    private static String stripFragmentSuffix(String value) {
+        if (value == null) {
+            return "";
+        }
+        String trimmed = value.trim();
+        int idx = trimmed.lastIndexOf("#fragment");
+        if (idx > 0) {
+            String tail = trimmed.substring(idx + "#fragment".length());
+            if (!tail.isEmpty() && tail.chars().allMatch(Character::isDigit)) {
+                return trimmed.substring(0, idx);
+            }
+        }
+        return trimmed;
+    }
+
+    private static String normalizeLogicalCallableBase(String logicalId, String chunkId) {
+        String base = stripFragmentSuffix(logicalId);
+        if (!base.isEmpty()) {
+            return base;
+        }
+        String fromChunk = stripFragmentSuffix(chunkId);
+        if (fromChunk.isEmpty()) {
+            return "";
+        }
+        return fromChunk.replace("::METHOD_FRAGMENT::", "::");
+    }
+
+    private void ensureSqlNodesAndFragmentSiblingsLoaded(String repo,
+                                                         String gen,
+                                                         Collection<String> nodeIds,
+                                                         Map<String, GraphNodeRecord> loadedSqlNodes,
+                                                         Set<String> attemptedNodeIds,
+                                                         Map<String, Boolean> testPathByNode,
+                                                         Set<String> fetchedFragmentLogicalIds) {
+        if (nodeIds == null || nodeIds.isEmpty()) {
+            return;
+        }
+        List<String> missingNodeIds = new ArrayList<>();
+        for (String nid : nodeIds) {
+            if (nid != null && !nid.isBlank()
+                    && !loadedSqlNodes.containsKey(nid)
+                    && attemptedNodeIds.add(nid)) {
+                missingNodeIds.add(nid);
+            }
+        }
+        if (!missingNodeIds.isEmpty()) {
+            String[] idArr = missingNodeIds.toArray(new String[0]);
+            List<GraphNodeRecord> fetched = jdbcTemplate.query(
+                    """
+                    SELECT * FROM code_graph_nodes
+                    WHERE repository_id = ? AND generation_id = ? AND node_id = ANY (?)
+                    """,
+                    ps -> {
+                        ps.setString(1, repo);
+                        ps.setString(2, gen);
+                        ps.setArray(3, ps.getConnection().createArrayOf("text", idArr));
+                    },
+                    this::mapNodeRow
+            );
+            if (fetched != null) {
+                for (GraphNodeRecord rec : fetched) {
+                    if (rec != null && rec.nodeId() != null) {
+                        loadedSqlNodes.put(rec.nodeId(), rec);
+                        if (testPathByNode != null) {
+                            testPathByNode.put(rec.nodeId(), isTestFilePath(rec.filePath()));
+                        }
+                    }
+                }
+            }
+            if (testPathByNode != null) {
+                for (String nid : missingNodeIds) {
+                    testPathByNode.putIfAbsent(nid, false);
+                }
+            }
+        }
+
+        Set<String> logicalIdsToQuery = new LinkedHashSet<>();
+        for (String nid : nodeIds) {
+            GraphNodeRecord rec = loadedSqlNodes.get(nid);
+            if (rec == null || !"METHOD_FRAGMENT".equalsIgnoreCase(rec.nodeType())) {
+                continue;
+            }
+            if (rec.logicalId() != null && !rec.logicalId().isBlank()
+                    && fetchedFragmentLogicalIds.add(rec.logicalId())) {
+                logicalIdsToQuery.add(rec.logicalId());
+            }
+            String base = normalizeLogicalCallableBase(rec.logicalId(), rec.chunkId());
+            if (!base.isEmpty() && fetchedFragmentLogicalIds.add(base)) {
+                logicalIdsToQuery.add(base);
+            }
+        }
+        if (!logicalIdsToQuery.isEmpty()) {
+            String[] logicalArr = logicalIdsToQuery.toArray(new String[0]);
+            List<GraphNodeRecord> siblingRows = jdbcTemplate.query(
+                    """
+                    SELECT * FROM code_graph_nodes
+                    WHERE repository_id = ? AND generation_id = ?
+                      AND node_type = 'METHOD_FRAGMENT'
+                      AND logical_id = ANY (?)
+                    ORDER BY start_line ASC, chunk_id ASC, node_id ASC
+                    """,
+                    ps -> {
+                        ps.setString(1, repo);
+                        ps.setString(2, gen);
+                        ps.setArray(3, ps.getConnection().createArrayOf("text", logicalArr));
+                    },
+                    this::mapNodeRow
+            );
+            if (siblingRows != null) {
+                for (GraphNodeRecord sib : siblingRows) {
+                    if (sib != null && sib.nodeId() != null) {
+                        loadedSqlNodes.put(sib.nodeId(), sib);
+                        attemptedNodeIds.add(sib.nodeId());
+                        if (testPathByNode != null) {
+                            testPathByNode.put(sib.nodeId(), isTestFilePath(sib.filePath()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private static Set<String> expandBatchWithFragmentSiblings(Set<String> batch,
+                                                               FragmentContinuityIndex fragIndex,
+                                                               Set<String> loadedAdjacencyNodes) {
+        if (batch == null || batch.isEmpty() || fragIndex == FragmentContinuityIndex.EMPTY) {
+            return batch;
+        }
+        Set<String> expanded = new LinkedHashSet<>(batch);
+        for (String nid : batch) {
+            for (String sib : fragIndex.siblingsForNode(nid)) {
+                if (!loadedAdjacencyNodes.contains(sib)) {
+                    expanded.add(sib);
+                }
+            }
+        }
+        return expanded;
+    }
+
+    private static List<IncidentEdge> collectFragmentGroupIncidentEdges(List<String> siblings,
+                                                                      Map<String, List<IncidentEdge>> incidentEdgesByNode) {
+        Set<String> siblingSet = new HashSet<>(siblings);
+        List<IncidentEdge> combined = new ArrayList<>();
+        for (String sibId : siblings) {
+            for (IncidentEdge ie : incidentEdgesByNode.getOrDefault(sibId, List.of())) {
+                if (ie == null || ie.edge() == null || siblingSet.contains(ie.neighborNodeId())) {
+                    continue;
+                }
+                combined.add(ie);
+            }
+        }
+        return combined;
+    }
+
+    private static String physicalOriginNodeId(IncidentEdge ie) {
+        if (ie == null || ie.edge() == null) {
+            return null;
+        }
+        return ie.direction() == EdgeDirection.INCOMING
+                ? ie.edge().targetNodeId()
+                : ie.edge().sourceNodeId();
+    }
+
+    private static boolean isLogicalGroupExplicitAnchor(String nodeId,
+                                                        List<String> siblings,
+                                                        Set<String> explicitAnchors) {
+        if (explicitAnchors == null || explicitAnchors.isEmpty()) {
+            return false;
+        }
+        if (isExplicitHubAnchor(nodeId, explicitAnchors)) {
+            return true;
+        }
+        if (siblings != null) {
+            for (String sibId : siblings) {
+                if (explicitAnchors.contains(sibId)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static Set<String> addFragmentGroup(Set<String> currentGroups, String groupKey) {
+        if (groupKey == null || groupKey.isBlank()) {
+            return currentGroups == null ? Set.of() : currentGroups;
+        }
+        if (currentGroups != null && currentGroups.contains(groupKey)) {
+            return currentGroups;
+        }
+        Set<String> next = new HashSet<>((currentGroups != null ? currentGroups.size() : 0) + 2);
+        if (currentGroups != null) {
+            next.addAll(currentGroups);
+        }
+        next.add(groupKey);
+        return next;
+    }
+
+    private static List<String> findMatchingTargetKeys(GraphNodeRecord node,
+                                                       Map<String, com.shravan.astra.model.retrieval.QualifiedTarget> targetsBySym,
+                                                       boolean typePass) {
+        Map<String, Object> meta = new HashMap<>();
+        meta.put("className", node.className());
+        meta.put("packageName", node.packageName());
+        meta.put("elementName", node.elementName());
+        meta.put("type", node.nodeType());
+        meta.put("identityKey", node.identityKey());
+        meta.put("chunkId", node.chunkId());
+        meta.put("parentChunkId", node.parentChunkId());
+        List<String> hits = new ArrayList<>();
+        for (Map.Entry<String, com.shravan.astra.model.retrieval.QualifiedTarget> e : targetsBySym.entrySet()) {
+            var target = e.getValue();
+            if (!target.matchesOwner(meta) || !target.matchesMember(meta) || !target.matchesSignature(meta)) {
+                continue;
+            }
+            if (target.member() != null) {
+                hits.add(e.getKey());
+            } else if (typePass ? isTypeDeclarationNode(node.nodeType()) : !isFieldNode(node.nodeType())) {
+                hits.add(e.getKey());
+            }
+        }
+        return hits;
+    }
+
+    private static void addSqlSeedQueryCandidates(String rawSymbol,
+                                                  Set<String> symbolsToQuery,
+                                                  Set<String> elementLikePatterns,
+                                                  Set<String> identityLikePatterns,
+                                                  Set<String> classLikePatterns) {
+        if (rawSymbol == null || rawSymbol.isBlank()) {
+            return;
+        }
+        String trimmed = rawSymbol.trim();
+        symbolsToQuery.add(trimmed);
+        var parsed = com.shravan.astra.model.retrieval.QualifiedTarget.parseTargetKey(trimmed);
+        if (parsed == null) {
+            return;
+        }
+        String member = parsed.member();
+        if (member != null) {
+            symbolsToQuery.add(member);
+            if (!"<init>".equals(member)) {
+                String escapedMember = escapeSqlLike(member);
+                elementLikePatterns.add(escapedMember + "#%");
+                identityLikePatterns.add(escapedMember + "(%");
+            } else {
+                identityLikePatterns.add("<init>(%");
+            }
+        }
+        if (parsed.owner() != null) {
+            addOwnerQueryVariants(symbolsToQuery, parsed.owner());
+            String normDot = com.shravan.astra.model.retrieval.QualifiedTarget.canonicalizeOwnerSeparators(parsed.owner());
+            boolean packageQualified = normDot.indexOf('.') >= 0 && Character.isLowerCase(normDot.charAt(0));
+            if (!packageQualified && !normDot.isEmpty()) {
+                String dollarSuffix = normDot.replace('.', '$');
+                classLikePatterns.add("%$" + escapeSqlLike(dollarSuffix));
+                classLikePatterns.add("%." + escapeSqlLike(normDot));
+                if ("<init>".equals(member)) {
+                    int lastDot = normDot.lastIndexOf('.');
+                    String leaf = lastDot >= 0 && lastDot + 1 < normDot.length()
+                            ? normDot.substring(lastDot + 1) : normDot;
+                    if (!leaf.isEmpty()) {
+                        elementLikePatterns.add(escapeSqlLike(leaf) + "#%");
+                    }
+                }
+            }
+        }
+    }
+
+    private static List<String> limitPatterns(Set<String> patterns, int max) {
+        if (patterns == null || patterns.isEmpty() || max <= 0) {
+            return List.of();
+        }
+        List<String> out = new ArrayList<>(Math.min(patterns.size(), max));
+        for (String p : patterns) {
+            if (out.size() >= max) {
+                break;
+            }
+            out.add(p);
+        }
+        return out;
+    }
+
+    private static String escapeSqlLike(String raw) {
+        if (raw == null || raw.isEmpty()) {
+            return "";
+        }
+        return raw.replace("\\", "\\\\")
+                .replace("%", "\\%")
+                .replace("_", "\\_");
+    }
+
+    private static void addOwnerQueryVariants(Set<String> symbolsToQuery, String rawOwner) {
+        if (rawOwner == null || rawOwner.isBlank()) {
+            return;
+        }
+        String trimmed = rawOwner.trim();
+        symbolsToQuery.add(trimmed);
+        String normDot = com.shravan.astra.model.retrieval.QualifiedTarget.canonicalizeOwnerSeparators(trimmed);
+        symbolsToQuery.add(normDot);
+        int lastDot = normDot.lastIndexOf('.');
+        if (lastDot >= 0 && lastDot + 1 < normDot.length()) {
+            symbolsToQuery.add(normDot.substring(lastDot + 1));
+        }
+        String[] parts = normDot.split("\\.");
+        List<String> upperChain = new ArrayList<>();
+        for (int i = parts.length - 1; i >= 0; i--) {
+            String p = parts[i];
+            if (p.isEmpty() || Character.isLowerCase(p.charAt(0))) {
+                break;
+            }
+            upperChain.add(0, p);
+        }
+        if (upperChain.size() > 1) {
+            symbolsToQuery.add(String.join("$", upperChain));
+            symbolsToQuery.add(String.join(".", upperChain));
+        }
+    }
+
+    private static boolean isExecutionRelationPolicy(EdgeTraversalProfile.TraversalRelationPolicy policy) {
+        return policy == EdgeTraversalProfile.TraversalRelationPolicy.WORKFLOW_MIXED
+                || policy == EdgeTraversalProfile.TraversalRelationPolicy.CALLEES_OUTGOING
+                || policy == EdgeTraversalProfile.TraversalRelationPolicy.CALLERS_INCOMING;
+    }
+
+    private static int expandTypeSeedsSnapshot(Map<String, WeightedSeedState> byNode,
+                                               Set<String> explicitSeeds,
+                                               List<String> syms,
+                                               Map<String, GraphNodeRecord> nodesById,
+                                               Map<String, List<IncidentEdge>> incidentEdgesByNode,
+                                               GraphTraversalOptions options) {
+        List<WeightedSeedState> eligibleTypes = findEligibleTypeSeedsForEntryExpansion(
+                byNode, explicitSeeds, syms, nodesById, options);
+        if (eligibleTypes.isEmpty()) {
+            return 0;
+        }
+        int added = 0;
+        FragmentContinuityIndex fragIndex = FragmentContinuityIndex.fromNodes(null, null, nodesById);
+        boolean filterTestNeighbors = hasAnyProductionSeed(byNode.keySet(), nodesById, null);
+        java.util.function.Predicate<String> excludedTestNeighbor = filterTestNeighbors
+                ? nid -> isNodeTestPath(nid, nodesById, null)
+                : null;
+        for (WeightedSeedState parentState : eligibleTypes) {
+            if (byNode.size() >= DEFAULT_FRONTIER_MAX_SEEDS) {
+                break;
+            }
+            GraphNodeRecord typeNode = nodesById.get(parentState.nodeId());
+            if (typeNode == null) {
+                continue;
+            }
+            List<GraphNodeRecord> ownedCallables = new ArrayList<>();
+            for (GraphNodeRecord cand : nodesById.values()) {
+                if (ownsExecutableMethod(typeNode, cand)) {
+                    ownedCallables.add(cand);
+                }
+            }
+            List<GraphNodeRecord> entryMethods = selectBoundedEntryMethodsForType(
+                    typeNode, ownedCallables, incidentEdgesByNode, fragIndex, options, syms, excludedTestNeighbor);
+            added += mergeSyntheticEntryMethodSeeds(byNode, parentState, entryMethods);
+        }
+        return added;
+    }
+
+    private int expandTypeSeedsSql(String repo,
+                                   String gen,
+                                   Map<String, WeightedSeedState> byNode,
+                                   Set<String> explicitSeeds,
+                                   List<String> syms,
+                                   Map<String, GraphNodeRecord> nodeLookup,
+                                   GraphTraversalOptions options) {
+        List<String> missingSeedIds = new ArrayList<>();
+        for (String nid : byNode.keySet()) {
+            if (!nodeLookup.containsKey(nid)) {
+                missingSeedIds.add(nid);
+            }
+        }
+        if (!missingSeedIds.isEmpty()) {
+            String[] idArr = missingSeedIds.toArray(new String[0]);
+            List<GraphNodeRecord> fetchedSeeds = jdbcTemplate.query(
+                    """
+                    SELECT * FROM code_graph_nodes
+                    WHERE repository_id = ? AND generation_id = ? AND node_id = ANY (?)
+                    """,
+                    ps -> {
+                        ps.setString(1, repo);
+                        ps.setString(2, gen);
+                        ps.setArray(3, ps.getConnection().createArrayOf("text", idArr));
+                    },
+                    this::mapNodeRow
+            );
+            if (fetchedSeeds != null) {
+                for (GraphNodeRecord n : fetchedSeeds) {
+                    if (n != null && n.nodeId() != null) {
+                        nodeLookup.put(n.nodeId(), n);
+                    }
+                }
+            }
+        }
+        List<WeightedSeedState> eligibleTypes = findEligibleTypeSeedsForEntryExpansion(
+                byNode, explicitSeeds, syms, nodeLookup, options);
+        if (eligibleTypes.isEmpty()) {
+            return 0;
+        }
+        Set<String> parentChunkIds = new LinkedHashSet<>();
+        Set<String> classVariants = new LinkedHashSet<>();
+        for (WeightedSeedState parentState : eligibleTypes) {
+            GraphNodeRecord typeNode = nodeLookup.get(parentState.nodeId());
+            if (typeNode == null) {
+                continue;
+            }
+            if (typeNode.chunkId() != null && !typeNode.chunkId().isBlank()) {
+                parentChunkIds.add(typeNode.chunkId());
+            }
+            String rel = resolveRelativeEnclosingClassName(typeNode);
+            if (rel != null && !rel.isBlank()) {
+                classVariants.add(rel);
+                String leaf = trailingOwnerSegment(rel);
+                if (!leaf.isEmpty()) {
+                    classVariants.add(leaf);
+                }
+            }
+            if (typeNode.className() != null && !typeNode.className().isBlank()) {
+                classVariants.add(typeNode.className().trim());
+            }
+        }
+        if (parentChunkIds.isEmpty() && classVariants.isEmpty()) {
+            return 0;
+        }
+        String[] parentArr = parentChunkIds.toArray(new String[0]);
+        String[] classArr = classVariants.toArray(new String[0]);
+        List<GraphNodeRecord> fetchedMethods = jdbcTemplate.query(
+                """
+                SELECT * FROM code_graph_nodes
+                WHERE repository_id = ? AND generation_id = ?
+                  AND node_type IN ('METHOD', 'METHOD_FRAGMENT')
+                  AND (parent_chunk_id = ANY (?) OR class_name = ANY (?))
+                ORDER BY chunk_id ASC, node_id ASC
+                """,
+                ps -> {
+                    ps.setString(1, repo);
+                    ps.setString(2, gen);
+                    var conn = ps.getConnection();
+                    ps.setArray(3, conn.createArrayOf("text", parentArr));
+                    ps.setArray(4, conn.createArrayOf("text", classArr));
+                },
+                this::mapNodeRow
+        );
+        if (fetchedMethods == null || fetchedMethods.isEmpty()) {
+            return 0;
+        }
+        Map<String, List<GraphNodeRecord>> ownedByType = new LinkedHashMap<>();
+        Set<String> candidateMethodIds = new LinkedHashSet<>();
+        for (WeightedSeedState parentState : eligibleTypes) {
+            GraphNodeRecord typeNode = nodeLookup.get(parentState.nodeId());
+            if (typeNode == null) {
+                continue;
+            }
+            List<GraphNodeRecord> owned = new ArrayList<>();
+            for (GraphNodeRecord cand : fetchedMethods) {
+                if (cand != null && cand.nodeId() != null) {
+                    nodeLookup.putIfAbsent(cand.nodeId(), cand);
+                    if (ownsExecutableMethod(typeNode, cand)) {
+                        owned.add(cand);
+                        candidateMethodIds.add(cand.nodeId());
+                    }
+                }
+            }
+            if (!owned.isEmpty()) {
+                ownedByType.put(parentState.nodeId(), owned);
+            }
+        }
+        if (candidateMethodIds.isEmpty()) {
+            return 0;
+        }
+        String[] candIdArr = candidateMethodIds.toArray(new String[0]);
+        List<GraphEdgeRecord> methodEdges = jdbcTemplate.query(
+                """
+                SELECT * FROM code_graph_edges
+                WHERE repository_id = ? AND generation_id = ?
+                  AND edge_tier <= ? AND edge_weight > 0
+                  AND source_node_id <> target_node_id
+                  AND (source_node_id = ANY (?) OR target_node_id = ANY (?))
+                """,
+                ps -> {
+                    ps.setString(1, repo);
+                    ps.setString(2, gen);
+                    ps.setInt(3, options.maxTier());
+                    var arr = ps.getConnection().createArrayOf("text", candIdArr);
+                    ps.setArray(4, arr);
+                    ps.setArray(5, arr);
+                },
+                this::mapEdgeRow
+        );
+        Map<String, List<IncidentEdge>> entryIncidentEdges = new HashMap<>();
+        if (methodEdges != null) {
+            for (GraphEdgeRecord edge : methodEdges) {
+                if (edge == null || edge.sourceNodeId() == null || edge.targetNodeId() == null
+                        || edge.sourceNodeId().equals(edge.targetNodeId())
+                        || edge.edgeTier() > options.maxTier()
+                        || edge.edgeWeight() <= 0.0) {
+                    continue;
+                }
+                if (candidateMethodIds.contains(edge.sourceNodeId())) {
+                    entryIncidentEdges.computeIfAbsent(edge.sourceNodeId(), k -> new ArrayList<>())
+                            .add(new IncidentEdge(edge.targetNodeId(), edge, EdgeDirection.OUTGOING));
+                }
+                if (candidateMethodIds.contains(edge.targetNodeId())) {
+                    entryIncidentEdges.computeIfAbsent(edge.targetNodeId(), k -> new ArrayList<>())
+                            .add(new IncidentEdge(edge.sourceNodeId(), edge, EdgeDirection.INCOMING));
+                }
+            }
+        }
+        FragmentContinuityIndex fragIndex = FragmentContinuityIndex.fromNodes(repo, gen, nodeLookup);
+        Map<String, Boolean> entryTestPaths = new HashMap<>();
+        for (String seedId : byNode.keySet()) {
+            entryTestPaths.put(seedId, isNodeTestPath(seedId, nodeLookup, null));
+        }
+        boolean filterTestNeighbors = hasAnyProductionSeed(byNode.keySet(), nodeLookup, entryTestPaths);
+        if (filterTestNeighbors && !entryIncidentEdges.isEmpty()) {
+            Set<String> neighborIds = new LinkedHashSet<>();
+            for (List<IncidentEdge> ieList : entryIncidentEdges.values()) {
+                for (IncidentEdge ie : ieList) {
+                    if (ie != null && ie.neighborNodeId() != null
+                            && !entryTestPaths.containsKey(ie.neighborNodeId())) {
+                        GraphNodeRecord existing = nodeLookup.get(ie.neighborNodeId());
+                        if (existing != null) {
+                            entryTestPaths.put(ie.neighborNodeId(), isTestFilePath(existing.filePath()));
+                        } else {
+                            neighborIds.add(ie.neighborNodeId());
+                        }
+                    }
+                }
+            }
+            if (!neighborIds.isEmpty()) {
+                loadNodeTestPathsBatch(repo, gen, neighborIds, entryTestPaths);
+            }
+        }
+        java.util.function.Predicate<String> excludedTestNeighbor = filterTestNeighbors
+                ? nid -> isNodeTestPath(nid, nodeLookup, entryTestPaths)
+                : null;
+        int added = 0;
+        for (WeightedSeedState parentState : eligibleTypes) {
+            if (byNode.size() >= DEFAULT_FRONTIER_MAX_SEEDS) {
+                break;
+            }
+            GraphNodeRecord typeNode = nodeLookup.get(parentState.nodeId());
+            List<GraphNodeRecord> ownedCallables = ownedByType.get(parentState.nodeId());
+            if (typeNode == null || ownedCallables == null || ownedCallables.isEmpty()) {
+                continue;
+            }
+            List<GraphNodeRecord> entryMethods = selectBoundedEntryMethodsForType(
+                    typeNode, ownedCallables, entryIncidentEdges, fragIndex, options, syms, excludedTestNeighbor);
+            added += mergeSyntheticEntryMethodSeeds(byNode, parentState, entryMethods);
+        }
+        return added;
+    }
+
+    private static List<WeightedSeedState> findEligibleTypeSeedsForEntryExpansion(Map<String, WeightedSeedState> byNode,
+                                                                                   Set<String> explicitSeeds,
+                                                                                   List<String> syms,
+                                                                                   Map<String, GraphNodeRecord> nodesById,
+                                                                                   GraphTraversalOptions options) {
+        if (byNode == null || byNode.isEmpty() || nodesById == null || nodesById.isEmpty()) {
+            return List.of();
+        }
+        List<com.shravan.astra.model.retrieval.QualifiedTarget> parsedTargets = new ArrayList<>();
+        if (options != null && !options.weightedSeeds().isEmpty()) {
+            for (WeightedGraphSeed ws : options.weightedSeeds()) {
+                if (ws == null) continue;
+                String raw = ws.targetKey() != null ? ws.targetKey() : (ws.nodeId() == null ? ws.symbol() : null);
+                var parsed = com.shravan.astra.model.retrieval.QualifiedTarget.parseTargetKey(raw);
+                if (parsed != null) {
+                    parsedTargets.add(parsed);
+                }
+            }
+        } else if (syms != null) {
+            for (String s : syms) {
+                var parsed = com.shravan.astra.model.retrieval.QualifiedTarget.parseTargetKey(s);
+                if (parsed != null) {
+                    parsedTargets.add(parsed);
+                }
+            }
+        }
+
+        List<WeightedSeedState> candidates = new ArrayList<>();
+        for (WeightedSeedState seed : sortFrontierSeeds(byNode)) {
+            GraphNodeRecord node = nodesById.get(seed.nodeId());
+            if (node == null || !isTypeDeclarationNode(node.nodeType())) {
+                continue;
+            }
+            String ownerFqn = resolveNodeBinding(node, node.className());
+            if (isTypeOnlyAnchorEligible(seed, ownerFqn, parsedTargets, explicitSeeds)) {
+                candidates.add(seed);
+            }
+        }
+        return candidates;
+    }
+
+    private static boolean isTypeOnlyAnchorEligible(WeightedSeedState seed,
+                                                    String typeOwnerFqn,
+                                                    List<com.shravan.astra.model.retrieval.QualifiedTarget> targets,
+                                                    Set<String> explicitSeeds) {
+        if (targets.isEmpty()) {
+            return seed.explicitAnchor()
+                    || (explicitSeeds != null && explicitSeeds.contains(seed.nodeId()))
+                    || WeightedGraphSeed.SeedOrigin.EXACT_QUALIFIED_DECLARATION.name().equals(seed.origin())
+                    || WeightedGraphSeed.SeedOrigin.SYMBOL_FALLBACK.name().equals(seed.origin());
+        }
+        boolean hasExplicitTypeOnly = false;
+        boolean hasMemberSpecificOnSameOwner = false;
+        for (var t : targets) {
+            if (t.owner() == null || !com.shravan.astra.model.retrieval.QualifiedTarget.ownerMatches(t.owner(), typeOwnerFqn)) {
+                continue;
+            }
+            if (t.member() == null) {
+                hasExplicitTypeOnly = true;
+            } else {
+                hasMemberSpecificOnSameOwner = true;
+            }
+        }
+        if (hasExplicitTypeOnly) {
+            return true;
+        }
+        if (hasMemberSpecificOnSameOwner) {
+            return false;
+        }
+        return false;
+    }
+
+    private static boolean ownsExecutableMethod(GraphNodeRecord typeNode, GraphNodeRecord candidate) {
+        if (typeNode == null || candidate == null || candidate.nodeId() == null) {
+            return false;
+        }
+        String candType = candidate.nodeType();
+        if (!"METHOD".equalsIgnoreCase(candType) && !"METHOD_FRAGMENT".equalsIgnoreCase(candType)) {
+            return false;
+        }
+        if (!isTestFilePath(typeNode.filePath()) && isTestFilePath(candidate.filePath())) {
+            return false;
+        }
+        if (typeNode.repositoryId() != null && candidate.repositoryId() != null
+                && !typeNode.repositoryId().equals(candidate.repositoryId())) {
+            return false;
+        }
+        if (typeNode.generationId() != null && candidate.generationId() != null
+                && !typeNode.generationId().equals(candidate.generationId())) {
+            return false;
+        }
+        if (typeNode.filePath() != null && !typeNode.filePath().isBlank()
+                && candidate.filePath() != null && !candidate.filePath().isBlank()
+                && !com.shravan.astra.util.DocumentIdGenerator.normalizeFilePath(typeNode.filePath())
+                        .equals(com.shravan.astra.util.DocumentIdGenerator.normalizeFilePath(candidate.filePath()))) {
+            return false;
+        }
+        if (typeNode.chunkId() != null && !typeNode.chunkId().isBlank()
+                && typeNode.chunkId().equals(candidate.parentChunkId())) {
+            return true;
+        }
+        String typeOwner = com.shravan.astra.model.retrieval.QualifiedTarget.canonicalizeOwnerSeparators(
+                resolveNodeBinding(typeNode, typeNode.className()));
+        String candOwner = com.shravan.astra.model.retrieval.QualifiedTarget.canonicalizeOwnerSeparators(
+                resolveFullTypeOwner(candidate));
+        if (typeOwner.isEmpty() || !typeOwner.equals(candOwner)) {
+            return false;
+        }
+        return true;
+    }
+
+    private static String resolveFullTypeOwner(GraphNodeRecord node) {
+        if (node == null) {
+            return "";
+        }
+        String rel = resolveRelativeEnclosingClassName(node);
+        if (rel == null || rel.isBlank()) {
+            return "";
+        }
+        String pkg = node.packageName() != null ? node.packageName().trim() : "";
+        if (!pkg.isEmpty() && !rel.startsWith(pkg + ".")) {
+            return pkg + "." + rel;
+        }
+        return rel;
+    }
+
+    private record RankedEntryCandidate(
+            GraphNodeRecord representative,
+            boolean nonBoilerplate,
+            int policyExecEdges,
+            int totalExecEdges,
+            int queryTokenMatches,
+            int visibilityRank
+    ) {
+    }
+
+    /**
+     * Deterministically selects up to {@link #MAX_ENTRY_METHODS_PER_TYPE} owned executing methods
+     * for a type declaration seed under an execution-oriented relation policy, grouping
+     * {@code METHOD_FRAGMENT} slices per logical callable so fragmented methods consume one slot.
+     */
+    static List<GraphNodeRecord> selectBoundedEntryMethodsForType(GraphNodeRecord typeNode,
+                                                                  Collection<GraphNodeRecord> ownedCallables,
+                                                                  Map<String, List<IncidentEdge>> incidentEdgesByNode,
+                                                                  FragmentContinuityIndex fragmentIndex,
+                                                                  GraphTraversalOptions options,
+                                                                  List<String> syms) {
+        return selectBoundedEntryMethodsForType(
+                typeNode, ownedCallables, incidentEdgesByNode, fragmentIndex, options, syms, null);
+    }
+
+    /**
+     * Deterministically selects up to {@link #MAX_ENTRY_METHODS_PER_TYPE} owned executing methods
+     * for a type declaration seed under an execution-oriented relation policy, grouping
+     * {@code METHOD_FRAGMENT} slices per logical callable and skipping neighbors matched by
+     * {@code excludedTestNeighbor} (matching traversal test-path filtering) before counting and ranking.
+     */
+    static List<GraphNodeRecord> selectBoundedEntryMethodsForType(GraphNodeRecord typeNode,
+                                                                  Collection<GraphNodeRecord> ownedCallables,
+                                                                  Map<String, List<IncidentEdge>> incidentEdgesByNode,
+                                                                  FragmentContinuityIndex fragmentIndex,
+                                                                  GraphTraversalOptions options,
+                                                                  List<String> syms,
+                                                                  java.util.function.Predicate<String> excludedTestNeighbor) {
+        if (typeNode == null || ownedCallables == null || ownedCallables.isEmpty()) {
+            return List.of();
+        }
+        Map<String, List<GraphNodeRecord>> logicalGroups = new LinkedHashMap<>();
+        for (GraphNodeRecord cand : ownedCallables) {
+            if (cand == null || cand.nodeId() == null) {
+                continue;
+            }
+            String grp = fragmentIndex != null ? fragmentIndex.groupKeyForNode(cand.nodeId()) : null;
+            String key = (grp != null && !grp.isBlank()) ? grp : ("node:" + cand.nodeId());
+            logicalGroups.computeIfAbsent(key, k -> new ArrayList<>(1)).add(cand);
+        }
+        Set<String> queryTokens = collectEntryMethodRelevanceTokens(typeNode, options, syms);
+        EdgeTraversalProfile profile = (options != null && options.profile() != null)
+                ? options.profile() : EdgeTraversalProfile.BALANCED;
+        EdgeTraversalProfile.TraversalRelationPolicy policy = (options != null && options.relationPolicy() != null)
+                ? options.relationPolicy() : EdgeTraversalProfile.TraversalRelationPolicy.WORKFLOW_MIXED;
+        int maxTier = options != null ? options.maxTier() : 2;
+
+        List<RankedEntryCandidate> ranked = new ArrayList<>();
+        for (List<GraphNodeRecord> groupNodes : logicalGroups.values()) {
+            Set<String> siblingIds = new HashSet<>(groupNodes.size() * 2);
+            for (GraphNodeRecord n : groupNodes) {
+                siblingIds.add(n.nodeId());
+            }
+            Set<String> policyNeighbors = new HashSet<>();
+            Set<String> totalNeighbors = new HashSet<>();
+            GraphNodeRecord bestRep = null;
+            int bestRepPolicyEdges = -1;
+
+            Comparator<GraphNodeRecord> repTieOrder = Comparator
+                    .comparingInt((GraphNodeRecord n) -> n.startLine() > 0 ? n.startLine() : Integer.MAX_VALUE)
+                    .thenComparing(n -> n.chunkId() != null ? n.chunkId() : "")
+                    .thenComparing(GraphNodeRecord::nodeId);
+
+            for (GraphNodeRecord frag : groupNodes) {
+                int fragPolicyEdges = 0;
+                for (IncidentEdge ie : incidentEdgesByNode.getOrDefault(frag.nodeId(), List.of())) {
+                    if (ie == null || ie.edge() == null || ie.neighborNodeId() == null) {
+                        continue;
+                    }
+                    if (excludedTestNeighbor != null && excludedTestNeighbor.test(ie.neighborNodeId())) {
+                        continue;
+                    }
+                    GraphEdgeRecord edge = ie.edge();
+                    if (siblingIds.contains(ie.neighborNodeId())
+                            || edge.sourceNodeId().equals(edge.targetNodeId())
+                            || edge.edgeTier() > maxTier
+                            || edge.edgeWeight() <= 0.0
+                            || !isExecutionEdgeKind(edge.edgeKind())) {
+                        continue;
+                    }
+                    totalNeighbors.add(ie.neighborNodeId());
+                    double dirMult = profile.directionalMultiplier(
+                            edge.edgeKind(), ie.direction() == EdgeDirection.INCOMING, policy);
+                    if (dirMult > 0.0) {
+                        policyNeighbors.add(ie.neighborNodeId());
+                        fragPolicyEdges++;
+                    }
+                }
+                if (bestRep == null
+                        || fragPolicyEdges > bestRepPolicyEdges
+                        || (fragPolicyEdges == bestRepPolicyEdges && repTieOrder.compare(frag, bestRep) < 0)) {
+                    bestRep = frag;
+                    bestRepPolicyEdges = fragPolicyEdges;
+                }
+            }
+            if (bestRep == null || policyNeighbors.isEmpty()) {
+                continue;
+            }
+            int tokenHits = countMethodTokenMatches(bestRep, queryTokens);
+            boolean boilerplate = isAccessorOrObjectBoilerplate(bestRep) && tokenHits == 0;
+            ranked.add(new RankedEntryCandidate(
+                    bestRep,
+                    !boilerplate,
+                    policyNeighbors.size(),
+                    totalNeighbors.size(),
+                    tokenHits,
+                    visibilityScore(bestRep)
+            ));
+        }
+
+        ranked.sort(Comparator
+                .comparing(RankedEntryCandidate::nonBoilerplate).reversed()
+                .thenComparing(Comparator.comparingInt(RankedEntryCandidate::policyExecEdges).reversed())
+                .thenComparing(Comparator.comparingInt(RankedEntryCandidate::totalExecEdges).reversed())
+                .thenComparing(Comparator.comparingInt(RankedEntryCandidate::queryTokenMatches).reversed())
+                .thenComparing(Comparator.comparingInt(RankedEntryCandidate::visibilityRank).reversed())
+                .thenComparingInt(c -> c.representative().startLine() > 0 ? c.representative().startLine() : Integer.MAX_VALUE)
+                .thenComparing(c -> c.representative().chunkId() != null ? c.representative().chunkId() : "")
+                .thenComparing(c -> c.representative().nodeId()));
+
+        int limit = Math.min(MAX_ENTRY_METHODS_PER_TYPE, ranked.size());
+        List<GraphNodeRecord> selected = new ArrayList<>(limit);
+        for (int i = 0; i < limit; i++) {
+            selected.add(ranked.get(i).representative());
+        }
+        return selected;
+    }
+
+    private static int mergeSyntheticEntryMethodSeeds(Map<String, WeightedSeedState> byNode,
+                                                      WeightedSeedState parentTypeSeed,
+                                                      List<GraphNodeRecord> entryMethods) {
+        if (entryMethods == null || entryMethods.isEmpty()) {
+            return 0;
+        }
+        int added = 0;
+        double baseCap = Math.min(
+                parentTypeSeed.weight() * 0.92,
+                WeightedGraphSeed.SeedOrigin.TYPE_OWNED_ENTRY_METHOD.baseWeight());
+        if (baseCap <= 0.0) {
+            return 0;
+        }
+        double floor = Math.min(0.45, baseCap);
+        for (int i = 0; i < entryMethods.size(); i++) {
+            if (byNode.size() >= DEFAULT_FRONTIER_MAX_SEEDS) {
+                break;
+            }
+            GraphNodeRecord entry = entryMethods.get(i);
+            if (entry == null || entry.nodeId() == null) {
+                continue;
+            }
+            double decayedWeight = Math.max(floor, baseCap - (i * 0.04));
+            boolean isNew = !byNode.containsKey(entry.nodeId());
+            mergeSeedState(byNode, new WeightedSeedState(
+                    entry.nodeId(),
+                    decayedWeight,
+                    WeightedGraphSeed.SeedOrigin.TYPE_OWNED_ENTRY_METHOD.name(),
+                    false
+            ));
+            if (isNew) {
+                added++;
+            }
+        }
+        return added;
+    }
+
+    private static boolean isExecutionEdgeKind(GraphEdgeKind kind) {
+        return kind == GraphEdgeKind.CALLS
+                || kind == GraphEdgeKind.STATIC_CALL
+                || kind == GraphEdgeKind.CONSTRUCTOR_CALL
+                || kind == GraphEdgeKind.INTERFACE_DISPATCH
+                || kind == GraphEdgeKind.METHOD_REF;
+    }
+
+    private static Set<String> collectEntryMethodRelevanceTokens(GraphNodeRecord typeNode,
+                                                                 GraphTraversalOptions options,
+                                                                 List<String> syms) {
+        Set<String> tokens = new HashSet<>();
+        if (options != null && options.queryTokens() != null) {
+            tokens.addAll(options.queryTokens());
+        }
+        if (syms != null) {
+            for (String s : syms) {
+                addIdentifierSubTokens(tokens, s);
+            }
+        }
+        // Exclude tokens belonging solely to the target class/package name so helper methods
+        // incorporating the class name (e.g. createOrderServiceContext) do not jump above entry points.
+        Set<String> ownerNoise = new HashSet<>();
+        if (typeNode.className() != null) {
+            addIdentifierSubTokens(ownerNoise, typeNode.className());
+        }
+        if (typeNode.packageName() != null) {
+            addIdentifierSubTokens(ownerNoise, typeNode.packageName());
+        }
+        tokens.removeAll(ownerNoise);
+        return tokens;
+    }
+
+    private static void addIdentifierSubTokens(Set<String> dest, String identifier) {
+        if (identifier == null || identifier.isBlank()) {
+            return;
+        }
+        for (String part : identifier.split("[^A-Za-z0-9_]+")) {
+            if (part.length() < 3) continue;
+            for (String sub : part.split("(?<=[a-z0-9])(?=[A-Z])|_+")) {
+                if (sub.length() >= 3) {
+                    dest.add(sub.toLowerCase(Locale.ROOT));
+                }
+            }
+            dest.add(part.toLowerCase(Locale.ROOT));
+        }
+    }
+
+    private static int countMethodTokenMatches(GraphNodeRecord methodNode, Set<String> queryTokens) {
+        if (queryTokens.isEmpty()) {
+            return 0;
+        }
+        Set<String> methodTokens = new HashSet<>();
+        addIdentifierSubTokens(methodTokens, stripFragmentSuffix(methodNode.elementName()));
+        int hits = 0;
+        for (String tok : methodTokens) {
+            if (queryTokens.contains(tok)) {
+                hits++;
+            }
+        }
+        return hits;
+    }
+
+    private static boolean isAccessorOrObjectBoilerplate(GraphNodeRecord methodNode) {
+        String name = stripFragmentSuffix(methodNode.elementName());
+        if (name.isEmpty()) {
+            return false;
+        }
+        if ("toString".equals(name) || "hashCode".equals(name) || "equals".equals(name)
+                || "canEqual".equals(name) || "compareTo".equals(name) || "clone".equals(name)) {
+            return true;
+        }
+        String sig = firstNonBlankText(methodNode.identityKey(), methodNode.signature());
+        int open = sig.indexOf('(');
+        int close = sig.lastIndexOf(')');
+        int arity = -1;
+        if (open >= 0 && close > open) {
+            String params = sig.substring(open + 1, close).trim();
+            arity = (params.isEmpty() || "void".equals(params)) ? 0 : params.split(",").length;
+        }
+        if ((arity <= 0) && ((name.startsWith("get") && name.length() > 3 && Character.isUpperCase(name.charAt(3)))
+                || (name.startsWith("is") && name.length() > 2 && Character.isUpperCase(name.charAt(2)))
+                || (name.startsWith("has") && name.length() > 3 && Character.isUpperCase(name.charAt(3))))) {
+            return true;
+        }
+        return (arity == 1 || arity < 0)
+                && name.startsWith("set") && name.length() > 3 && Character.isUpperCase(name.charAt(3));
+    }
+
+    private static int visibilityScore(GraphNodeRecord methodNode) {
+        if (methodNode == null || methodNode.modifiers() == null) {
+            return 2;
+        }
+        if (methodNode.modifiers().contains("public")) {
+            return 3;
+        }
+        if (methodNode.modifiers().contains("private")) {
+            return 1;
+        }
+        return 2;
     }
 
     private record LockedGenerationRow(

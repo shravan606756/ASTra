@@ -20,6 +20,8 @@ import com.shravan.astra.dto.response.QueryBenchmarkResultDTO.RetrievedChunkDTO;
 import com.shravan.astra.dto.response.QueryBenchmarkResultDTO;
 import com.shravan.astra.dto.response.QueryGenerationResultDTO;
 import com.shravan.astra.dto.response.RepositoryStatsDTO;
+import com.shravan.astra.model.benchmark.BenchmarkSuiteCatalog;
+import com.shravan.astra.model.benchmark.BenchmarkSuiteCatalog.BuiltInSuiteSummary;
 import com.shravan.astra.model.benchmark.OfficialBenchmarkRegistry.MatchedLocalIndex;
 import com.shravan.astra.model.benchmark.OfficialBenchmarkRegistry.OfficialBenchmarkSuite;
 import com.shravan.astra.model.benchmark.OfficialBenchmarkRegistry;
@@ -128,6 +130,10 @@ public class BenchmarkCommand implements Command {
                     || args.contains("--help") || args.contains("-h")) {
                 printUsage();
                 return CommandResult.SUCCESS;
+            }
+            if ("--list-suites".equals(first) || "--suites".equals(first)
+                    || args.contains("--list-suites") || args.contains("--suites")) {
+                return listBuiltInSuites();
             }
             if (Set.of("ablation", "verify", "analyze", "power", "export").contains(first)) {
                 consoleUI.printError("Standalone 'benchmark " + first
@@ -284,6 +290,7 @@ public class BenchmarkCommand implements Command {
         }
 
         // Interactive configuration prompts for suite, strategy, graph toggle, top-K, and advanced options.
+        BuiltInSuiteSummary selectedBuiltInSuite = null;
         if (promptForSuite) {
             List<OfficialBenchmarkSuite> officialSuites = OfficialBenchmarkRegistry.officialSuites();
             if (!customQuestions.isEmpty()) {
@@ -294,12 +301,22 @@ public class BenchmarkCommand implements Command {
             } else {
                 if (selectedOfficialSuite == null) {
                     boundRepoStats = fetchRepositoryStatsBestEffort(repositoryName);
-                    selectedOfficialSuite = resolveOfficialSuiteForRepository(officialSuites, repositoryName, boundRepoStats);
+                    selectedOfficialSuite = resolveMatchedOfficialSuite(officialSuites, repositoryName, boundRepoStats);
+                    if (selectedOfficialSuite == null) {
+                        selectedBuiltInSuite = resolveMatchedBuiltInSuiteForRepository(repositoryName, boundRepoStats);
+                    }
+                    if (selectedOfficialSuite == null && selectedBuiltInSuite == null) {
+                        selectedOfficialSuite = resolveOfficialSuiteForRepository(officialSuites, repositoryName, boundRepoStats);
+                    }
                 }
                 if (selectedOfficialSuite != null) {
                     suiteName = selectedOfficialSuite.suiteName();
                     consoleUI.printInfo("Suite: " + selectedOfficialSuite.suiteFile()
                             + " (" + selectedOfficialSuite.questionCount() + " questions)");
+                } else if (selectedBuiltInSuite != null) {
+                    suiteName = selectedBuiltInSuite.suiteName();
+                    consoleUI.printInfo("Suite: " + selectedBuiltInSuite.suiteFile()
+                            + " (" + selectedBuiltInSuite.queryCount() + " questions)");
                 } else {
                     suiteName = DEFAULT_SUITE;
                     consoleUI.printInfo("Suite: " + suiteName);
@@ -406,7 +423,28 @@ public class BenchmarkCommand implements Command {
         // Bind picked official suite even when configuration prompts were skipped (--strategy / --top-k / --no-graph).
         if (suiteName == null && customQuestions.isEmpty() && selectedOfficialSuite != null) {
             suiteName = selectedOfficialSuite.suiteName();
+        } else if (suiteName == null && customQuestions.isEmpty() && selectedBuiltInSuite != null) {
+            suiteName = selectedBuiltInSuite.suiteName();
         }
+        if (suiteName == null && customQuestions.isEmpty() && repositoryName != null) {
+            BuiltInSuiteSummary repoMatchedBuiltIn = resolveMatchedBuiltInSuiteForRepository(repositoryName, boundRepoStats);
+            if (repoMatchedBuiltIn != null) {
+                selectedBuiltInSuite = repoMatchedBuiltIn;
+                suiteName = repoMatchedBuiltIn.suiteName();
+            }
+        }
+
+        BuiltInSuiteSummary validatedBuiltInSuite = null;
+        if (customQuestions.isEmpty() && suiteName != null && !suiteName.isBlank()
+                && !BenchmarkSuiteCatalog.isDatasetPath(suiteName)) {
+            try {
+                validatedBuiltInSuite = validateAndResolveBuiltInSuite(suiteName);
+            } catch (IllegalArgumentException e) {
+                consoleUI.printError("Cannot load benchmark suite: " + e.getMessage());
+                return CommandResult.ERROR;
+            }
+        }
+        BuiltInSuiteSummary displayBuiltInSuite = validatedBuiltInSuite != null ? validatedBuiltInSuite : selectedBuiltInSuite;
 
         // SPARSE_ONLY has no dense/graph fusion and must always run LEGACY without falling back to STRUCTURED.
         if ("SPARSE_ONLY".equalsIgnoreCase(retrievalStrategy)) {
@@ -442,7 +480,9 @@ public class BenchmarkCommand implements Command {
                     ? "custom (" + customQuestions.size() + "q)"
                     : (selectedOfficialSuite != null
                             ? selectedOfficialSuite.suiteFile()
-                            : (request.getSuiteName() != null ? request.getSuiteName() : "custom"));
+                            : (displayBuiltInSuite != null
+                                    ? displayBuiltInSuite.suiteFile()
+                                    : (request.getSuiteName() != null ? request.getSuiteName() : "custom")));
             String graphSummary = supportsGraphToggle(retrievalStrategy)
                     ? (Boolean.TRUE.equals(graphEnabled) ? "ON" : "OFF")
                     : "N/A";
@@ -715,7 +755,13 @@ public class BenchmarkCommand implements Command {
 
         if (ablationMode) {
             OfficialBenchmarkSuite matchedOfficial = resolveMatchedOfficialSuite(officialSuites, chosenRepoId, chosenStats);
-            String defaultSuite = matchedOfficial != null ? matchedOfficial.suiteName() : DEFAULT_SUITE;
+            BuiltInSuiteSummary matchedBuiltIn = matchedOfficial == null
+                    ? resolveMatchedBuiltInSuiteForRepository(chosenRepoId, chosenStats)
+                    : null;
+            String defaultSuite = matchedOfficial != null
+                    ? matchedOfficial.suiteName()
+                    : (matchedBuiltIn != null ? matchedBuiltIn.suiteName() : DEFAULT_SUITE);
+            consoleUI.printInfo("Built-in suites: " + BenchmarkSuiteCatalog.formatBuiltInSuiteNames());
             String enteredSuite = prompt("Enter suite name or JSON path (default: " + defaultSuite + "): ");
             if (enteredSuite.isBlank()) {
                 return new OfficialRepoSelection(chosenRepoId, matchedOfficial, chosenStats, List.of(), defaultSuite);
@@ -729,18 +775,14 @@ public class BenchmarkCommand implements Command {
         String modeChoice = prompt("Selection [1/2] (default: 1): ");
 
         if ("2".equals(modeChoice)) {
-            OfficialBenchmarkSuite matchedOfficial = null;
-            if (chosenStats != null) {
-                Map<OfficialBenchmarkSuite, List<MatchedLocalIndex>> matched =
-                        OfficialBenchmarkRegistry.matchRepositories(officialSuites, Map.of(chosenRepoId, chosenStats));
-                for (OfficialBenchmarkSuite s : officialSuites) {
-                    if (!matched.getOrDefault(s, List.of()).isEmpty()) {
-                        matchedOfficial = s;
-                        break;
-                    }
-                }
-            }
-            String defaultSuite = matchedOfficial != null ? matchedOfficial.suiteName() : DEFAULT_SUITE;
+            OfficialBenchmarkSuite matchedOfficial = resolveMatchedOfficialSuite(officialSuites, chosenRepoId, chosenStats);
+            BuiltInSuiteSummary matchedBuiltIn = matchedOfficial == null
+                    ? resolveMatchedBuiltInSuiteForRepository(chosenRepoId, chosenStats)
+                    : null;
+            String defaultSuite = matchedOfficial != null
+                    ? matchedOfficial.suiteName()
+                    : (matchedBuiltIn != null ? matchedBuiltIn.suiteName() : DEFAULT_SUITE);
+            consoleUI.printInfo("Built-in suites: " + BenchmarkSuiteCatalog.formatBuiltInSuiteNames());
             String enteredSuite = prompt("Enter suite name or JSON path (default: " + defaultSuite + "): ");
             if (enteredSuite.isBlank()) {
                 return new OfficialRepoSelection(chosenRepoId, matchedOfficial, chosenStats, List.of(), defaultSuite);
@@ -950,6 +992,8 @@ public class BenchmarkCommand implements Command {
                 || "--repository".equals(norm)
                 || "--suite".equals(norm)
                 || "--dataset".equals(norm)
+                || "--list-suites".equals(norm)
+                || "--suites".equals(norm)
                 || "--strategy".equals(norm)
                 || "--mode".equals(norm)
                 || "--top-k".equals(norm)
@@ -980,18 +1024,74 @@ public class BenchmarkCommand implements Command {
                 || "--scripts-dir".equals(norm);
     }
 
+    private CommandResult listBuiltInSuites() {
+        List<BuiltInSuiteSummary> suites = BenchmarkSuiteCatalog.builtInSuites();
+        consoleUI.printHeader("BUILT-IN BENCHMARK SUITES");
+        if (suites.isEmpty()) {
+            consoleUI.printWarning("No built-in benchmark suites found on classpath.");
+            return CommandResult.SUCCESS;
+        }
+        var table = new TableRenderer("Suite Name", "File", "Version", "Default Repo", "Queries", "Pinned Revision")
+                .rightAlign(4);
+        for (BuiltInSuiteSummary suite : suites) {
+            String rev = suite.sourceRevision() != null && !suite.sourceRevision().isBlank()
+                    ? shortHex(suite.sourceRevision(), 7)
+                    : "workspace";
+            table.addRow(
+                    suite.suiteName(),
+                    suite.suiteFile(),
+                    suite.version() != null ? suite.version() : "-",
+                    suite.defaultRepositoryId() != null ? suite.defaultRepositoryId() : "-",
+                    String.valueOf(suite.queryCount()),
+                    rev);
+        }
+        consoleUI.printTable(table);
+        consoleUI.printInfo("Use '--suite <name>' for a built-in suite or '--dataset <path>' for a local JSON file.");
+        return CommandResult.SUCCESS;
+    }
+
+    private static BuiltInSuiteSummary validateAndResolveBuiltInSuite(String selector) {
+        if (selector == null || selector.isBlank() || BenchmarkSuiteCatalog.isDatasetPath(selector)) {
+            return null;
+        }
+        return BenchmarkSuiteCatalog.findSuite(selector)
+                .orElseThrow(() -> new IllegalArgumentException("Unknown benchmark suite '" + selector
+                        + "'. Available built-in suites: " + BenchmarkSuiteCatalog.formatBuiltInSuiteNames()
+                        + ". Pass a local .json file path (for example via --dataset path/to/suite.json) to load a custom dataset."));
+    }
+
+    private static BuiltInSuiteSummary resolveMatchedBuiltInSuiteForRepository(
+            String repositoryId,
+            RepositoryStatsDTO stats) {
+        return BenchmarkSuiteCatalog.matchBuiltInSuiteForRepository(repositoryId, stats).orElse(null);
+    }
+
+    private static boolean isLocalRegularFile(String candidate) {
+        if (candidate == null || candidate.isBlank()) {
+            return false;
+        }
+        try {
+            return Files.isRegularFile(Path.of(candidate.trim()));
+        } catch (java.nio.file.InvalidPathException ignored) {
+            return false;
+        }
+    }
+
     private void printUsage() {
+        String builtInNames = BenchmarkSuiteCatalog.formatBuiltInSuiteNames();
         consoleUI.printInfo("Usage:");
         System.out.print("""
                   benchmark [options]
                   benchmark <repository> [options]
                   benchmark --ablation [options]
+                  benchmark --list-suites
                   benchmark details [all|<#>|<start-end>]
 
                   Standard Benchmark Options:
                     --repo, --repository <id>        Target repository ID
-                    --suite, --dataset <name|path>   Suite name (javaparser-graph-rag, resilience4j-graph-rag,
-                                                     ghidra-graph-rag) or local JSON file path
+                    --suite, --dataset <name|path>   Built-in suite (%s)
+                                                     or local JSON file path
+                    --list-suites, --suites          List built-in suites, versions, and question counts
                     --strategy, --mode <mode>        HYBRID_RRF (default), DENSE_ONLY, SPARSE_ONLY, AUTO, or ChatMode
                     --graph / --no-graph             Enable or disable Code Graph expansion (HYBRID_RRF/AUTO)
                     --ranking-mode <mode>            STRUCTURED or LEGACY (SPARSE_ONLY always uses LEGACY)
@@ -1009,7 +1109,8 @@ public class BenchmarkCommand implements Command {
 
                     Options:
                       --repo <id>                    Target repository ID (omit for interactive official picker)
-                      --suite, --dataset <name|path> Official suite name or local JSON file path
+                      --suite, --dataset <name|path> Built-in suite (%s) or local JSON file path
+                      --list-suites, --suites        List built-in suites, versions, and question counts
                       --preset <name>                graph-impact | ranking-mode | full-matrix | custom
                       --arms <list>                  Comma-separated arms (e.g. A6,A9) or group (requires custom/omitted preset)
                       --scoring <STRUCTURED|LEGACY|BOTH>  Override heuristic ranking mode (default per preset)
@@ -1026,10 +1127,12 @@ public class BenchmarkCommand implements Command {
 
                   Examples:
                     benchmark
+                    benchmark --list-suites
                     benchmark --ablation
                     benchmark --ablation --repo ghidra --preset graph-impact --top-k 50 --verify --analyze
+                    benchmark --ablation --repo astra --suite astra-control-path-complete-v2 --preset graph-impact --top-k 50 --verify --analyze
                     benchmark --ablation --repo javaparser --preset ranking-mode --output-dir runs/jp-ranking
-                """);
+                """.formatted(builtInNames, builtInNames));
     }
 
     @FunctionalInterface
@@ -1238,6 +1341,7 @@ public class BenchmarkCommand implements Command {
                         }
                         analyzeFlag = Boolean.FALSE;
                     }
+                    case "--list-suites", "--suites" -> { }
                     case "--power" -> powerFlag = true;
                     case "--verbose" -> verboseFlag = true;
                     case "--output-dir", "--output" -> outputDirFlag = requireFlagValue(args, ++i, arg);
@@ -1287,6 +1391,7 @@ public class BenchmarkCommand implements Command {
             // 1. Repository & Suite selection
             String repositoryId = repoFlag != null ? repoFlag.trim() : null;
             OfficialBenchmarkSuite matchedOfficialSuite = null;
+            BuiltInSuiteSummary matchedBuiltInSuite = null;
             RepositoryStatsDTO repoStats = null;
             String interactiveSuiteChoice = null;
             boolean pickedInteractively = false;
@@ -1306,12 +1411,19 @@ public class BenchmarkCommand implements Command {
                 repoStats = fetchRepositoryStatsBestEffort(repositoryId);
                 matchedOfficialSuite = resolveMatchedOfficialSuite(officialSuites, repositoryId, repoStats);
             }
+            if (matchedOfficialSuite == null) {
+                matchedBuiltInSuite = resolveMatchedBuiltInSuiteForRepository(repositoryId, repoStats);
+            }
 
             String suiteName = suiteFlag;
             String datasetPath = datasetFlag;
             if (suiteName != null && BenchmarkDatasetProvider.isDatasetPath(suiteName)) {
                 datasetPath = suiteName;
                 suiteName = null;
+            } else if (datasetPath != null && !isLocalRegularFile(datasetPath)
+                    && !BenchmarkDatasetProvider.isDatasetPath(datasetPath)) {
+                suiteName = datasetPath;
+                datasetPath = null;
             }
             if (suiteName == null && datasetPath == null) {
                 if (interactiveSuiteChoice != null && !interactiveSuiteChoice.isBlank()) {
@@ -1322,9 +1434,15 @@ public class BenchmarkCommand implements Command {
                     }
                 } else if (matchedOfficialSuite != null) {
                     suiteName = matchedOfficialSuite.suiteName();
+                } else if (matchedBuiltInSuite != null) {
+                    suiteName = matchedBuiltInSuite.suiteName();
                 } else {
                     suiteName = DEFAULT_SUITE;
                 }
+            }
+            BuiltInSuiteSummary validatedBuiltInSuite = null;
+            if (suiteName != null && !suiteName.isBlank()) {
+                validatedBuiltInSuite = validateAndResolveBuiltInSuite(suiteName);
             }
 
             boolean interactiveConfig = pickedInteractively || explicitPreset == null;
@@ -1349,6 +1467,10 @@ public class BenchmarkCommand implements Command {
             if (pickedInteractively && matchedOfficialSuite != null && suiteFlag == null && datasetFlag == null) {
                 consoleUI.printInfo("Suite: " + matchedOfficialSuite.suiteFile()
                         + " (" + matchedOfficialSuite.questionCount() + " questions)");
+            } else if (pickedInteractively && matchedBuiltInSuite != null && suiteFlag == null && datasetFlag == null
+                    && matchedBuiltInSuite.suiteName().equalsIgnoreCase(suiteName)) {
+                consoleUI.printInfo("Suite: " + matchedBuiltInSuite.suiteFile()
+                        + " (" + matchedBuiltInSuite.queryCount() + " questions)");
             } else if (pickedInteractively) {
                 consoleUI.printInfo("Suite: " + (datasetPath != null ? datasetPath : suiteName));
             }
@@ -1476,7 +1598,8 @@ public class BenchmarkCommand implements Command {
             String suiteDisplay = matchedOfficialSuite != null && datasetPath == null
                     && matchedOfficialSuite.suiteName().equals(suiteName)
                     ? matchedOfficialSuite.suiteFile()
-                    : (datasetPath != null ? datasetPath : suiteName);
+                    : (datasetPath != null ? datasetPath
+                            : (validatedBuiltInSuite != null ? validatedBuiltInSuite.suiteFile() : suiteName));
             consoleUI.printInfo(String.format(
                     "Running: repo=%s | suite=%s | preset=%s | topK=%d | verify=%s | analyze=%s",
                     repositoryId, suiteDisplay, preset.cliName(), topK,

@@ -13,6 +13,8 @@ from eval_logging import configure_cli_logging, parse_log_level
 
 logger = logging.getLogger("verify_manifests")
 
+BUILTIN_BENCHMARKS_DIR = Path(__file__).resolve().parents[1] / "astra" / "src" / "main" / "resources" / "benchmarks"
+GRAPH_SUFFIX = "-graph-rag"
 CUTOFFS = ("3", "5", "10", "20", "25", "50")
 FIELDS = ("hitRate", "recall", "precision", "reciprocalRank", "ndcg", "averagePrecision",
           "answerHitRate", "answerReciprocalRank", "answerNdcg", "anchorOnlyMrr")
@@ -180,6 +182,9 @@ def evidence(row):
         answers[stage] = set(ids)
         coverage = score.get("requiredEvidenceGroupCoverage")
         equal(score.get("allGroupsHit"), None if coverage is None else coverage == 1, stage + ".allGroupsHit")
+        path_success = score.get("completePathSuccess")
+        if path_success is not None:
+            require(type(path_success) is bool, stage + ".completePathSuccess must be bool")
     lost = (set(obs["postHydrationAnswerIds"]) | answers["fusionInput"] | answers["candidates"]) - answers["ranked"]
     equal(set(obs["fusionRerankEvidenceLoss"]), lost, "fusionRerankEvidenceLoss")
     if obs.get("expectedPlan") is not None:
@@ -203,6 +208,9 @@ def validate_projections(row):
         for key in ("requiredEvidenceGroupCoverage", "edgePrecision", "edgeRecall"):
             if obs[score].get(key) is not None:
                 require(0 <= number(obs[score][key]) <= 1, score+"."+key)
+    for edge_key in ("edgePrecision", "edgeRecall"):
+        if quality.get(edge_key) is not None and obs.get("delivered", {}).get(edge_key) is not None:
+            equal(quality[edge_key], obs["delivered"][edge_key], f"delivered.{edge_key}")
     for prefix in ("preHydration", "postHydration"):
         ids = obs[prefix+"AnswerIds"]
         require(len(set(ids)) == len(ids) and all(type(i) is int and i>0 for i in ids), prefix)
@@ -541,11 +549,93 @@ def compatible(left, right, across=False):
         equal(ca["options"][key], cb["options"][key], key)
 
 
-def verify(paths, multi=False):
+def discover_builtin_suites(benchmarks_dir=BUILTIN_BENCHMARKS_DIR):
+    """Discover curated benchmark suite JSON descriptors shipped in the ASTra checkout."""
+    root = Path(benchmarks_dir) if benchmarks_dir is not None else BUILTIN_BENCHMARKS_DIR
+    suites = {}
+    if not root.is_dir():
+        return suites
+    for path in sorted(root.glob("*.json")):
+        raw = path.read_bytes()
+        data = read_json(raw)
+        suite_name = data.get("suiteName")
+        if not isinstance(suite_name, str) or not suite_name.strip():
+            continue
+        queries = data.get("queries")
+        query_ids = tuple(q["queryId"] for q in queries if isinstance(q, dict) and q.get("queryId")) if isinstance(queries, list) else ()
+        suites[suite_name.strip().lower()] = dict(
+            suiteName=suite_name.strip(),
+            suiteFile=path.name,
+            path=str(path),
+            version=data.get("version"),
+            defaultRepositoryId=data.get("defaultRepositoryId"),
+            sourceRevision=data.get("sourceRevision"),
+            queryCount=len(queries) if isinstance(queries, list) else 0,
+            queryIds=frozenset(query_ids),
+            sha256=hashlib.sha256(raw).hexdigest(),
+        )
+    return suites
+
+
+def resolve_suite_selector(selector, benchmarks_dir=BUILTIN_BENCHMARKS_DIR):
+    """Resolve a built-in suite identifier (v1 or v2) or local suite JSON path."""
+    require(isinstance(selector, str) and selector.strip(), "Suite selector must not be blank")
+    raw_selector = selector.strip()
+    suites = discover_builtin_suites(benchmarks_dir)
+    norm = raw_selector.lower()
+    if norm.endswith(".json") and ("/" not in raw_selector and "\\" not in raw_selector) and not Path(raw_selector).is_file():
+        norm = norm[:-5]
+    if norm in suites:
+        return suites[norm]
+    if not norm.endswith(GRAPH_SUFFIX) and (norm + GRAPH_SUFFIX) in suites:
+        return suites[norm + GRAPH_SUFFIX]
+    candidate = Path(raw_selector)
+    if candidate.is_file():
+        raw = candidate.read_bytes()
+        data = read_json(raw)
+        suite_name = data.get("suiteName")
+        require(isinstance(suite_name, str) and suite_name.strip(), f"Suite file missing suiteName: {candidate}")
+        queries = data.get("queries")
+        query_ids = tuple(q["queryId"] for q in queries if isinstance(q, dict) and q.get("queryId")) if isinstance(queries, list) else ()
+        return dict(
+            suiteName=suite_name.strip(),
+            suiteFile=candidate.name,
+            path=str(candidate),
+            version=data.get("version"),
+            defaultRepositoryId=data.get("defaultRepositoryId"),
+            sourceRevision=data.get("sourceRevision"),
+            queryCount=len(queries) if isinstance(queries, list) else 0,
+            queryIds=frozenset(query_ids),
+            sha256=hashlib.sha256(raw).hexdigest(),
+        )
+    available = ", ".join(spec["suiteName"] for spec in suites.values()) or "none"
+    raise ValueError(f"Unknown benchmark suite '{selector}'. Available built-in suites: {available}")
+
+
+def _validate_against_suite_spec(manifest, reports, suite_spec):
+    """Verify manifest suite identity, dataset digest/version, and query IDs against a suite spec."""
+    equal(manifest["suiteName"], suite_spec["suiteName"], "expected suiteName")
+    if suite_spec.get("sha256") is not None:
+        equal(manifest["datasetSha256"], suite_spec["sha256"], "expected datasetSha256")
+    if suite_spec.get("version") is not None and manifest.get("datasetVersion") is not None:
+        equal(manifest["datasetVersion"], suite_spec["version"], "expected datasetVersion")
+    valid_ids = suite_spec.get("queryIds")
+    if valid_ids:
+        for _, arms in reports:
+            for rows in arms.values():
+                for row in rows:
+                    require(row["queryId"] in valid_ids,
+                            f"Query '{row['queryId']}' is absent from suite '{suite_spec['suiteName']}'")
+
+
+def verify(paths, multi=False, expected_suite=None):
+    """Verify all ablation runs under ``paths``, optionally cross-checking against ``expected_suite``."""
     seen = {}
     runs = []
     for path in paths:
         m, reports = read_run(path)
+        if expected_suite is not None:
+            _validate_against_suite_spec(m, reports, expected_suite)
         for comparison, arms in reports:
             repo = m["before"]["repositoryId"]
             if seen:
@@ -561,6 +651,7 @@ def summary(runs):
         pin = manifest["before"]
         arms = sorted({name for _, results in reports for name in results})
         lines.extend([
+            f"Suite: {manifest.get('suiteName', '-')}  Version: {manifest.get('datasetVersion', '-')}",
             f"Repository: {pin['repositoryId']}  Commit: {pin['commitSha']}",
             f"Sparse: {pin['sparseGenerationId']}  Call sites: {pin['callSitesGenerationId']}",
             f"Graph: {pin['graphGenerationId']}",
@@ -580,6 +671,8 @@ def verification_json_payload(runs, elapsed_ms, errors=None):
             manifests=0,
             comparisons=0,
             queryRows=0,
+            suiteName=None,
+            datasetVersion=None,
             repository=None,
             commit=None,
             sparseGeneration=None,
@@ -600,6 +693,8 @@ def verification_json_payload(runs, elapsed_ms, errors=None):
     manifest_details = [
         dict(
             repository=m["before"]["repositoryId"],
+            suiteName=m.get("suiteName"),
+            datasetVersion=m.get("datasetVersion"),
             commit=m["before"].get("commitSha"),
             sparseGeneration=m["before"].get("sparseGenerationId"),
             callSiteGeneration=m["before"].get("callSitesGenerationId"),
@@ -614,6 +709,8 @@ def verification_json_payload(runs, elapsed_ms, errors=None):
         manifests=len(runs),
         comparisons=comparisons_count,
         queryRows=query_rows_count,
+        suiteName=first_manifest.get("suiteName") if single_manifest else None,
+        datasetVersion=first_manifest.get("datasetVersion") if single_manifest else None,
         repository=repos[0] if len(repos) == 1 else ", ".join(repos),
         commit=first_pin.get("commitSha") if single_manifest else None,
         sparseGeneration=first_pin.get("sparseGenerationId") if single_manifest else None,
@@ -628,9 +725,12 @@ def verification_json_payload(runs, elapsed_ms, errors=None):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("runs", nargs="+")
-    parser.add_argument("--seed", type=int, required=True)
+    parser.add_argument("runs", nargs="*")
+    parser.add_argument("--seed", type=int)
     parser.add_argument("--multi-repo", action="store_true")
+    parser.add_argument("--suite", help="Built-in benchmark suite name or path to expected suite JSON")
+    parser.add_argument("--benchmarks-dir", type=Path, help="Override directory scanned for built-in suites")
+    parser.add_argument("--list-suites", action="store_true", help="List available built-in benchmark suites and exit")
     parser.add_argument("--verbose", action="store_true", help="Print the full verification JSON")
     parser.add_argument("--output", type=Path, help="Write full JSON to this file")
     parser.add_argument("--format", choices=("markdown", "json"), default="markdown",
@@ -639,11 +739,31 @@ def main(argv=None):
                         help="Logging verbosity on stderr (DEBUG, INFO, WARNING, ERROR)")
     args = parser.parse_args(argv)
     configure_cli_logging(args.log_level)
+    if args.list_suites:
+        suites = discover_builtin_suites(args.benchmarks_dir or BUILTIN_BENCHMARKS_DIR)
+        if args.format == "json":
+            listing = [
+                {k: v for k, v in spec.items() if k != "queryIds"}
+                for spec in suites.values()
+            ]
+            print(json.dumps(listing, sort_keys=True, allow_nan=False))
+        else:
+            print("Built-in benchmark suites:")
+            for spec in suites.values():
+                print(f"- {spec['suiteName']} ({spec['suiteFile']}, v{spec.get('version') or '-'}, "
+                      f"{spec['queryCount']} queries, defaultRepo={spec.get('defaultRepositoryId') or '-'})")
+        return
+    if not args.runs:
+        parser.error("the following arguments are required: runs")
+    if args.seed is None:
+        parser.error("the following arguments are required: --seed")
     started = time.perf_counter()
     logger.info("verify_manifests started dirs=%d multiRepo=%s paths=%s",
                 len(args.runs), args.multi_repo, ", ".join(args.runs))
     try:
-        runs = verify(args.runs, args.multi_repo)
+        expected_suite = (resolve_suite_selector(args.suite, args.benchmarks_dir or BUILTIN_BENCHMARKS_DIR)
+                          if args.suite else None)
+        runs = verify(args.runs, args.multi_repo, expected_suite=expected_suite)
         comparisons_count = sum(len(reports) for _, reports in runs)
         query_rows_count = sum(len(rows) for _, reports in runs for _, arms in reports for rows in arms.values())
         for manifest, reports in runs:

@@ -535,4 +535,103 @@ class AblationExperimentTest {
             }
         }
     }
+
+    @Test void allowsLocalAstraAliasForV2ControlSuiteWhileRejectingUnrelatedRepos() throws Exception {
+        var runner = mock(AblationBenchmarkRunner.class);
+        var invConfig = new ArmInvariantConfig("astra-local", "g1", "heuristic", 50, 10, 10000, 0,
+                null, "a".repeat(40), "embed", null, null, WarmColdState.WARM, 0, 0, false);
+        when(runner.runArms(any(), anyList(), any(), any())).thenReturn(
+                new AblationSuiteReport("astra-control-path-complete-v2", "astra-local", invConfig, List.of()));
+        when(runner.effectivePolicy(any(), anyList(), any(), any())).thenReturn(Map.of());
+
+        var datasets = mock(BenchmarkDatasetProvider.class);
+        var q = new BenchmarkQueryDefinition();
+        q.setQueryId("CTL-LOC-CLASS");
+        q.setQuery("Where is QueryIntentClassifier defined?");
+        q.setRepositoryId("astra");
+        var v2Suite = new BenchmarkSuite("astra-control-path-complete-v2", "", "2.1.0", "astra", List.of(q));
+        when(datasets.getSuite("astra-control-path-complete-v2")).thenReturn(v2Suite);
+        when(datasets.fingerprint(v2Suite)).thenReturn("e".repeat(64));
+
+        var stateAstra = mock(com.shravan.astra.model.enrichment.RepositoryEnrichmentState.class);
+        when(stateAstra.sparseGenerationId()).thenReturn("s1");
+        when(stateAstra.callSitesGenerationId()).thenReturn("c1");
+        when(stateAstra.graphGenerationId()).thenReturn("g1");
+        when(stateAstra.commitSha()).thenReturn("a".repeat(40));
+        when(stateAstra.sourceLocation()).thenReturn("https://github.com/shravan606756/ASTra.git");
+
+        var stateJp = mock(com.shravan.astra.model.enrichment.RepositoryEnrichmentState.class);
+        when(stateJp.sparseGenerationId()).thenReturn("s2");
+        when(stateJp.callSitesGenerationId()).thenReturn("c2");
+        when(stateJp.graphGenerationId()).thenReturn("g2");
+        when(stateJp.commitSha()).thenReturn("b".repeat(40));
+        when(stateJp.sourceLocation()).thenReturn("https://github.com/javaparser/javaparser.git");
+
+        var states = mock(RepositoryEnrichmentStateStore.class);
+        when(states.findByRepositoryId("astra-local")).thenReturn(Optional.of(stateAstra));
+        when(states.findByRepositoryId("jp-local")).thenReturn(Optional.of(stateJp));
+        when(states.getEffectiveStatus("astra-local", "s1")).thenReturn(
+                com.shravan.astra.model.enrichment.EnrichmentStatus.READY);
+        when(states.getEffectiveStatus("jp-local", "s2")).thenReturn(
+                com.shravan.astra.model.enrichment.EnrichmentStatus.READY);
+
+        var sparse = mock(LuceneGenerationStore.class);
+        var provAstra = mock(com.shravan.astra.model.enrichment.Stage1Provenance.class);
+        when(provAstra.sparseGenerationId()).thenReturn("s1");
+        when(provAstra.commitSha()).thenReturn("a".repeat(40));
+        when(provAstra.location()).thenReturn("https://github.com/shravan606756/ASTra.git");
+        when(sparse.readActiveProvenance("astra-local")).thenReturn(Optional.of(provAstra));
+
+        var provJp = mock(com.shravan.astra.model.enrichment.Stage1Provenance.class);
+        when(provJp.sparseGenerationId()).thenReturn("s2");
+        when(provJp.commitSha()).thenReturn("b".repeat(40));
+        when(provJp.location()).thenReturn("https://github.com/javaparser/javaparser.git");
+        when(sparse.readActiveProvenance("jp-local")).thenReturn(Optional.of(provJp));
+
+        var calls = mock(CallSiteIndexStore.class);
+        when(calls.inspectRepository("astra-local")).thenReturn(mock());
+        var callMock = calls.inspectRepository("astra-local");
+        when(callMock.isReady()).thenReturn(true);
+        when(callMock.generationId()).thenReturn("c1");
+        when(callMock.sparseGenerationId()).thenReturn("s1");
+        when(callMock.revision()).thenReturn("a".repeat(40));
+
+        when(calls.inspectRepository("jp-local")).thenReturn(mock());
+        var jpCallMock = calls.inspectRepository("jp-local");
+        when(jpCallMock.isReady()).thenReturn(true);
+        when(jpCallMock.generationId()).thenReturn("c2");
+        when(jpCallMock.sparseGenerationId()).thenReturn("s2");
+        when(jpCallMock.revision()).thenReturn("b".repeat(40));
+
+        var graphAstra = mock(com.shravan.astra.model.graph.GraphGenerationRecord.class);
+        when(graphAstra.coherent()).thenReturn(true);
+        when(graphAstra.generationId()).thenReturn("g1");
+        when(graphAstra.sparseGenerationId()).thenReturn("s1");
+        when(graphAstra.revision()).thenReturn("a".repeat(40));
+
+        var graphJp = mock(com.shravan.astra.model.graph.GraphGenerationRecord.class);
+        when(graphJp.coherent()).thenReturn(true);
+        when(graphJp.generationId()).thenReturn("g2");
+        when(graphJp.sparseGenerationId()).thenReturn("s2");
+        when(graphJp.revision()).thenReturn("b".repeat(40));
+
+        var graph = mock(CodeGraphStore.class);
+        when(graph.getActiveGeneration("astra-local")).thenReturn(Optional.of(graphAstra));
+        when(graph.getActiveGeneration("jp-local")).thenReturn(Optional.of(graphJp));
+
+        var reader = new GenerationPin.Reader(states, sparse, calls, graph);
+        var expSvc = new AblationExperimentService(runner, datasets, new RetrievalConfig(), reader,
+                new ObjectMapper(), ".", directory.resolve("exports").toString(), "f".repeat(40));
+
+        var req = new AblationRequest("astra-local", "astra-control-path-complete-v2", null, "A6,A9",
+                WarmColdState.WARM, 1, 83L, 50, 50, 10, 10000, "astra-v2", "STRUCTURED", "policy", "fixed");
+        var export = expSvc.run(req);
+        assertEquals(1, export.comparisons());
+        verify(runner).runArms(eq(v2Suite), anyList(), argThat(inv -> "astra-local".equals(inv.repositoryId())), any());
+
+        IllegalArgumentException mismatch = assertThrows(IllegalArgumentException.class, () -> expSvc.run(
+                new AblationRequest("jp-local", "astra-control-path-complete-v2", null, "A6",
+                        WarmColdState.WARM, 1, 83L, 50, 50, 10, 10000, "bad-v2", "STRUCTURED", "policy", "fixed")));
+        assertTrue(mismatch.getMessage().contains("Repository mismatch"), mismatch.getMessage());
+    }
 }

@@ -245,6 +245,13 @@ public class CodeGraphExtractor {
         String chunkId = firstNonBlank(metaString(m, "chunkId"), docId);
         String parentCallableId = metaString(m, "parentCallableId");
         String logicalId = firstNonBlank(parentCallableId, chunkId);
+        String pkg = metaString(m, "packageName");
+        String resolvedClassName = resolveEnclosingClassName(
+                metaString(m, "className"),
+                pkg,
+                chunkId,
+                metaString(m, "parentChunkId"),
+                metaString(m, "outerClassName"));
         return new GraphNodeRecord(
                 repo,
                 gen,
@@ -253,8 +260,8 @@ public class CodeGraphExtractor {
                 logicalId,
                 metaString(m, "parentChunkId"),
                 firstNonBlank(metaString(m, "type"), "UNKNOWN"),
-                metaString(m, "packageName"),
-                metaString(m, "className"),
+                pkg,
+                resolvedClassName,
                 metaString(m, "elementName"),
                 metaString(m, "signature"),
                 metaString(m, "identityKey"),
@@ -544,7 +551,10 @@ public class CodeGraphExtractor {
             // Index hierarchies temporarily to resolve transitive closure (including bridge ancestors across excluded types)
             Map<String, List<TypeHierarchyObservation>> hierarchiesByFqn = new HashMap<>(allHierarchies.size());
             for (TypeHierarchyObservation h : allHierarchies) {
-                hierarchiesByFqn.computeIfAbsent(h.typeFqn(), k -> new ArrayList<>(1)).add(h);
+                String hKey = canonicalTypeFqnKey(h.typeFqn());
+                if (hKey != null) {
+                    hierarchiesByFqn.computeIfAbsent(hKey, k -> new ArrayList<>(1)).add(h);
+                }
             }
 
             // 2. Method OVERRIDES edges & ancestor->subtype index (computed per type and immediately discarded)
@@ -819,7 +829,10 @@ public class CodeGraphExtractor {
             SlimNodeCatalog catalog) {
         List<String> internalAncestors = new ArrayList<>();
         Set<String> visitedFqns = new HashSet<>();
-        visitedFqns.add(root.typeFqn());
+        String rootKey = canonicalTypeFqnKey(root.typeFqn());
+        if (rootKey != null) {
+            visitedFqns.add(rootKey);
+        }
         ArrayDeque<TypeHierarchyObservation> queue = new ArrayDeque<>();
         queue.add(root);
         while (!queue.isEmpty()) {
@@ -838,16 +851,21 @@ public class CodeGraphExtractor {
                 candidateAncestors.addAll(current.allAncestorFqns());
             }
             for (String parentFqn : candidateAncestors) {
-                if (parentFqn == null || parentFqn.isBlank() || !visitedFqns.add(parentFqn)) {
+                String canonicalParent = canonicalTypeFqnKey(parentFqn);
+                if (canonicalParent == null || !visitedFqns.add(canonicalParent)) {
                     continue;
                 }
-                if (catalog.typeNodesByFqn.containsKey(parentFqn)) {
-                    internalAncestors.add(parentFqn);
+                if (catalog.typeNodesByFqn.containsKey(canonicalParent)) {
+                    internalAncestors.add(canonicalParent);
                 }
                 if (hierarchiesByFqn != null) {
+                    List<TypeHierarchyObservation> candidates = hierarchiesByFqn.get(canonicalParent);
+                    if ((candidates == null || candidates.isEmpty()) && !canonicalParent.equals(parentFqn)) {
+                        candidates = hierarchiesByFqn.get(parentFqn);
+                    }
                     TypeHierarchyObservation parentObs = findScopedHierarchy(
-                            hierarchiesByFqn.get(parentFqn), current.filePath(), rootTypeNode.packageName(),
-                            catalog, parentFqn);
+                            candidates, current.filePath(), rootTypeNode.packageName(),
+                            catalog, canonicalParent);
                     if (parentObs != null) {
                         queue.add(parentObs);
                     }
@@ -2232,12 +2250,12 @@ public class CodeGraphExtractor {
                 byLogicalId.computeIfAbsent(slim.logicalId(), k -> new ArrayList<>(1)).add(slim);
             }
             if (isType) {
-                String fqn = extractOwnerFqnFromChunkIdStatic(slim.chunkId());
+                String fqn = canonicalTypeFqnKey(extractOwnerFqnFromChunkIdStatic(slim.chunkId()));
                 if (fqn != null) {
                     typeNodesByFqn.computeIfAbsent(intern(fqn), k -> new ArrayList<>(1)).add(slim);
                 }
             } else {
-                String ownerFqn = extractOwnerFqnFromChunkIdStatic(slim.parentChunkId());
+                String ownerFqn = canonicalTypeFqnKey(extractOwnerFqnFromChunkIdStatic(slim.parentChunkId()));
                 if (ownerFqn != null && slim.identityKey() != null && !slim.identityKey().isBlank()) {
                     String internedOwner = intern(ownerFqn);
                     String callableKind = extractCallableKindStatic(slim);
@@ -2301,15 +2319,19 @@ public class CodeGraphExtractor {
                                   String identityKey,
                                   String referenceFilePath,
                                   String referencePackage) {
-            if (ownerFqn == null || identityKey == null) {
+            String canonicalOwner = canonicalTypeFqnKey(ownerFqn);
+            if (canonicalOwner == null || identityKey == null) {
                 return null;
             }
-            List<SlimNode> list = callablesByOwnerAndKey.get(ownerFqn + "::" + memberKind + "::" + identityKey);
+            List<SlimNode> list = callablesByOwnerAndKey.get(canonicalOwner + "::" + memberKind + "::" + identityKey);
             return pickScopedCandidate(list, referenceFilePath, referencePackage, false);
         }
 
         List<SlimNode> findMethodsForTypeNode(String ownerFqn, SlimNode ownerTypeNode) {
-            List<SlimNode> all = methodsByOwnerFqn.getOrDefault(ownerFqn, List.of());
+            String canonicalOwner = canonicalTypeFqnKey(ownerFqn);
+            List<SlimNode> all = canonicalOwner == null
+                    ? List.of()
+                    : methodsByOwnerFqn.getOrDefault(canonicalOwner, List.of());
             if (all.isEmpty() || ownerTypeNode == null) {
                 return all;
             }
@@ -2334,7 +2356,8 @@ public class CodeGraphExtractor {
         }
 
         SlimNode findTypeNode(String fqn, String filePath) {
-            List<SlimNode> list = typeNodesByFqn.get(fqn);
+            String canonicalFqn = canonicalTypeFqnKey(fqn);
+            List<SlimNode> list = canonicalFqn == null ? null : typeNodesByFqn.get(canonicalFqn);
             if (list == null || list.isEmpty()) {
                 return null;
             }
@@ -2351,7 +2374,8 @@ public class CodeGraphExtractor {
         }
 
         SlimNode findTypeNodeForContext(String fqn, String referenceFilePath, String referencePackage) {
-            List<SlimNode> list = typeNodesByFqn.get(fqn);
+            String canonicalFqn = canonicalTypeFqnKey(fqn);
+            List<SlimNode> list = canonicalFqn == null ? null : typeNodesByFqn.get(canonicalFqn);
             return pickScopedCandidate(list, referenceFilePath, referencePackage, false);
         }
 
@@ -2395,6 +2419,61 @@ public class CodeGraphExtractor {
 
     private String extractOwnerFqnFromChunkId(String chunkId) {
         return extractOwnerFqnFromChunkIdStatic(chunkId);
+    }
+
+    private static String canonicalTypeFqnKey(String fqn) {
+        if (fqn == null || fqn.isBlank()) {
+            return null;
+        }
+        return fqn.trim().replace('$', '.');
+    }
+
+    /**
+     * Preserves full {@code $}-delimited enclosing-type chains (e.g. {@code Alpha$Builder}) on
+     * {@link GraphNodeRecord#className()} even when Stage 1 chunk metadata carries only the leaf
+     * simple class name. Leaves already-qualified names, top-level types, and blank values intact.
+     */
+    static String resolveEnclosingClassName(String rawClassName,
+                                            String packageName,
+                                            String chunkId,
+                                            String parentChunkId,
+                                            String outerClassName) {
+        if (rawClassName == null || rawClassName.isBlank()) {
+            return rawClassName;
+        }
+        if (rawClassName.indexOf('$') >= 0) {
+            return rawClassName;
+        }
+        String chunkOwner = firstNonBlank(
+                extractOwnerFqnFromChunkIdStatic(chunkId),
+                extractOwnerFqnFromChunkIdStatic(parentChunkId));
+        if (chunkOwner != null && !chunkOwner.isBlank()) {
+            String rel = chunkOwner.replace('$', '.');
+            if (packageName != null && !packageName.isBlank() && rel.startsWith(packageName + ".")) {
+                rel = rel.substring(packageName.length() + 1);
+            }
+            if (rel.endsWith("." + rawClassName)) {
+                String prefix = rel.substring(0, rel.length() - rawClassName.length() - 1);
+                String[] parts = prefix.split("\\.");
+                List<String> enclosingTypes = new ArrayList<>();
+                for (int i = parts.length - 1; i >= 0; i--) {
+                    String part = parts[i];
+                    if (part.isEmpty() || Character.isLowerCase(part.charAt(0))) {
+                        break;
+                    }
+                    enclosingTypes.add(0, part);
+                }
+                if (!enclosingTypes.isEmpty()) {
+                    return String.join("$", enclosingTypes) + "$" + rawClassName;
+                }
+            }
+        }
+        if (outerClassName != null && !outerClassName.isBlank()
+                && !outerClassName.equals(rawClassName)
+                && !rawClassName.contains(".")) {
+            return outerClassName + "$" + rawClassName;
+        }
+        return rawClassName;
     }
 
     private static String extractOwnerFqnFromChunkIdStatic(String chunkId) {

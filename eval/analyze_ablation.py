@@ -15,8 +15,9 @@ from functools import lru_cache
 from pathlib import Path
 
 from eval_logging import configure_cli_logging, parse_log_level
-from verify_manifests import (COSTS, STAGES, _is_tier3_arm, query_metrics, compatible,
-                              evidence, nearest, number, read_json, require, verify)
+from verify_manifests import (BUILTIN_BENCHMARKS_DIR, COSTS, STAGES, _is_tier3_arm, query_metrics,
+                              compatible, evidence, nearest, number, read_json, require,
+                              resolve_suite_selector, verify)
 
 logger = logging.getLogger("analyze_ablation")
 
@@ -272,7 +273,7 @@ def paired(runs, arms, comparison=0, comparison_b=None):
         x,y = first[1][a],second[1][b]
         require(first[0]["policies"][a]["candidateCap"]==second[0]["policies"][b]["candidateCap"],"Candidate cap")
         output["provenance"][repo] = {k:left[0][k] for k in
-            ("before","astraGitSha","datasetSha256","datasetVersion","dirtyTree")}
+            ("suiteName","before","astraGitSha","datasetSha256","datasetVersion","dirtyTree")}
         output["provenance"][repo].update(optionsA=first[0]["options"],optionsB=second[0]["options"],
                                            invariants=first[0]["invariants"])
         require([(q["queryId"],q["query"]) for q in x]==[(q["queryId"],q["query"]) for q in y], "Mispaired queries")
@@ -502,7 +503,10 @@ def terminal_json_payload(result, displayed):
     """Build the structured JSON summary of paired metrics and resource usage for CLI rendering."""
     baseline, candidate = [part.strip() for part in result["settings"]["arms"].split(",")]
     repos = list(result["provenance"].keys())
-    paired_queries = next(iter(result["metrics"].values()))["micro"]["n"] if displayed else 0
+    paired_queries = max(
+        (result["metrics"][name]["micro"]["n"] for name in displayed),
+        default=max((table["micro"]["n"] for table in result["metrics"].values()), default=0),
+    )
     holm_scope = ", ".join(result["families"]) or "displayed"
     metrics_rows = []
     for name in displayed:
@@ -572,6 +576,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("runs",nargs="+")
     parser.add_argument("--seed",type=int,required=True)
+    parser.add_argument("--suite", help="Built-in benchmark suite name or path to expected suite JSON")
+    parser.add_argument("--benchmarks-dir", type=Path, help="Override directory scanned for built-in suites")
     parser.add_argument("--nim","--nim-margin",type=float)
     parser.add_argument("--tol","--tie-tolerance",type=float,default=1e-12)
     parser.add_argument("--arms",default="A6,A9")
@@ -599,7 +605,9 @@ def main(argv=None):
             name,values=item.split("=",1)
             require(name and name not in families,"Duplicate/empty family")
             families[name]=values.split(",")
-        exports=verify(args.runs,True)
+        expected_suite = (resolve_suite_selector(args.suite, args.benchmarks_dir or BUILTIN_BENCHMARKS_DIR)
+                          if args.suite else None)
+        exports=verify(args.runs,True,expected_suite=expected_suite)
         data=paired(exports,args.arms,args.comparison,args.comparison_b)
         paired_queries = len(next(iter(data["pairs"].values()))) if data["pairs"] else 0
         logger.info("Paired dataset ready repos=%s pairedQueries=%d availableMetrics=%d bootstrapIterations=10000",

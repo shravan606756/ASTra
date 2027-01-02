@@ -94,6 +94,10 @@ public record QualifiedTarget(String owner, String member, EntityKind kind, List
     /**
      * Returns whether {@code metadata} has the same owner as this target.
      * Unqualified targets ({@code owner == null}) impose no owner constraint and return {@code true}.
+     *
+     * <p>Preserves full enclosing-type chains (such as {@code Alpha$Builder} vs. {@code Beta$Builder})
+     * across both dot-delimited ({@code Outer.Inner}) and binary ({@code Outer$Inner}) representations,
+     * while remaining compatible with unambiguous simple names and legacy nodes.
      */
     public boolean matchesOwner(Map<String, Object> metadata) {
         if (owner == null) {
@@ -104,17 +108,54 @@ public record QualifiedTarget(String owner, String member, EntityKind kind, List
         }
         String simple = textValue(metadata.get("className"));
         String pkg = textValue(metadata.get("packageName"));
-        if (owner.equals(simple)) {
-            return true;
-        }
-        if (!pkg.isEmpty() && !simple.isEmpty() && owner.equals(pkg + "." + simple)) {
-            return true;
-        }
-        String chunkOwner = extractChunkIdOwner(metadata.get("chunkId"));
+        String outer = textValue(metadata.get("outerClassName"));
+        String leafSimple = trailingOwnerSegment(simple);
+        String chunkOwner = extractCoherentChunkOwner(metadata, leafSimple, pkg);
         if (!chunkOwner.isEmpty()) {
-            return owner.equals(chunkOwner) || chunkOwner.endsWith("." + owner);
+            return ownerMatches(owner, chunkOwner);
         }
-        return false;
+        String composed = composeMetadataOwner(pkg, outer, simple);
+        if (!composed.isEmpty() && ownerMatches(owner, composed)) {
+            return true;
+        }
+        return !simple.isEmpty() && ownerMatches(owner, simple);
+    }
+
+    /**
+     * Compares an expected type owner against an actual owner name, normalizing nested-type
+     * {@code '$'} and {@code '.'} separators while preventing distinct enclosing types (such as
+     * {@code Alpha$Builder} and {@code Beta$Builder}) or distinct packages from cross-matching.
+     *
+     * <p>Package-qualified expectations (starting with a lowercase segment and containing {@code '.'})
+     * require exact equality; relative or nested expectations ({@code Outer$Inner}, {@code Outer.Inner},
+     * or unambiguous simple {@code Inner}) match exact owners or strict {@code '.'}-delimited suffixes.
+     */
+    public static boolean ownerMatches(String expectedOwner, String actualOwner) {
+        if (expectedOwner == null || expectedOwner.isBlank() || actualOwner == null || actualOwner.isBlank()) {
+            return false;
+        }
+        String normExpected = canonicalizeOwnerSeparators(expectedOwner);
+        String normActual = canonicalizeOwnerSeparators(actualOwner);
+        if (normExpected.isEmpty() || normActual.isEmpty()) {
+            return false;
+        }
+        if (normActual.equals(normExpected)) {
+            return true;
+        }
+        boolean packageQualified = normExpected.indexOf('.') >= 0
+                && Character.isLowerCase(normExpected.charAt(0));
+        if (packageQualified) {
+            return false;
+        }
+        return normActual.endsWith("." + normExpected);
+    }
+
+    /**
+     * Converts binary nested-type {@code '$'} separators into {@code '.'} without altering casing
+     * or stripping enclosing segments.
+     */
+    public static String canonicalizeOwnerSeparators(String ownerName) {
+        return ownerName == null ? "" : ownerName.trim().replace('$', '.');
     }
 
     /**
@@ -208,6 +249,58 @@ public record QualifiedTarget(String owner, String member, EntityKind kind, List
             }
         }
         return true;
+    }
+
+    private static String extractCoherentChunkOwner(Map<String, Object> metadata,
+                                                    String leafSimple,
+                                                    String pkg) {
+        String candidate = extractChunkIdOwner(metadata.get("chunkId"));
+        if (candidate.isEmpty()) {
+            candidate = extractChunkIdOwner(metadata.get("parentChunkId"));
+        }
+        if (candidate.isEmpty()) {
+            return "";
+        }
+        String normCandidate = canonicalizeOwnerSeparators(candidate);
+        if (!leafSimple.isEmpty()
+                && !normCandidate.equals(leafSimple)
+                && !normCandidate.endsWith("." + leafSimple)) {
+            return "";
+        }
+        if (!pkg.isEmpty()
+                && !normCandidate.equals(pkg + "." + leafSimple)
+                && !normCandidate.startsWith(pkg + ".")) {
+            return "";
+        }
+        return normCandidate;
+    }
+
+    private static String composeMetadataOwner(String pkg, String outer, String simple) {
+        if (simple.isEmpty()) {
+            return "";
+        }
+        String relative = simple;
+        if (!outer.isEmpty()
+                && !simple.contains("$")
+                && !simple.contains(".")
+                && !outer.equals(simple)) {
+            relative = outer + "$" + simple;
+        }
+        if (!pkg.isEmpty()
+                && !relative.equals(pkg)
+                && !relative.startsWith(pkg + ".")) {
+            return pkg + "." + relative;
+        }
+        return relative;
+    }
+
+    private static String trailingOwnerSegment(String ownerName) {
+        if (ownerName == null || ownerName.isEmpty()) {
+            return "";
+        }
+        String norm = canonicalizeOwnerSeparators(ownerName);
+        int dot = norm.lastIndexOf('.');
+        return dot >= 0 && dot + 1 < norm.length() ? norm.substring(dot + 1) : norm;
     }
 
     private static String extractChunkIdOwner(Object rawChunkId) {

@@ -139,10 +139,23 @@ public class SymbolExtractor {
             }
         }
         String queryOutsideParams = query.replaceAll("\\([^)]*\\)", "()");
+        Matcher dollarNestedType = Pattern.compile(
+                "\\b(?:[a-z_][A-Za-z0-9_]{0,63}\\.){0,12}(?:[A-Z][A-Za-z0-9_]{0,63}\\$){1,8}[A-Z][A-Za-z0-9_]{0,63}(?![\\w$.])")
+                .matcher(queryOutsideParams);
+        while (dollarNestedType.find()) {
+            String owner = dollarNestedType.group();
+            if (targets.stream().noneMatch(t -> owner.equals(t.owner()))) {
+                targets.add(new QualifiedTarget(owner, null, QualifiedTarget.EntityKind.TYPE, null));
+            }
+        }
         ExtractedSymbols symbolsOutsideParams = extractDetailed(queryOutsideParams);
         for (String owner : symbolsOutsideParams.classSymbols()) {
+            String canonicalOwner = QualifiedTarget.canonicalizeOwnerSeparators(owner);
             boolean ownerPresent = targets.stream().anyMatch(t -> t.owner() != null
-                    && (owner.equals(t.owner()) || t.owner().endsWith("." + owner)));
+                    && canonicalOwner.equals(QualifiedTarget.canonicalizeOwnerSeparators(t.owner())));
+            if (!ownerPresent && isPartOfExistingQualifiedOwner(owner, targets, queryOutsideParams)) {
+                ownerPresent = true;
+            }
             if (!ownerPresent) {
                 targets.add(new QualifiedTarget(owner, null, QualifiedTarget.EntityKind.TYPE, null));
             }
@@ -176,6 +189,36 @@ public class SymbolExtractor {
             }
         }
         return List.copyOf(targets);
+    }
+
+    private static boolean isPartOfExistingQualifiedOwner(String candidateOwner,
+                                                          Collection<QualifiedTarget> targets,
+                                                          String queryOutsideParams) {
+        if (candidateOwner == null || candidateOwner.isBlank() || targets.isEmpty()) {
+            return false;
+        }
+        String dotToken = "." + candidateOwner;
+        String dotTokenPrefix = candidateOwner + ".";
+        String wrappedToken = "." + candidateOwner + ".";
+        boolean matchesAnySegment = false;
+        for (QualifiedTarget t : targets) {
+            if (t.owner() == null) {
+                continue;
+            }
+            String canonical = QualifiedTarget.canonicalizeOwnerSeparators(t.owner());
+            if (canonical.startsWith(dotTokenPrefix)
+                    || canonical.contains(wrappedToken)
+                    || canonical.endsWith(dotToken)) {
+                matchesAnySegment = true;
+                break;
+            }
+        }
+        if (!matchesAnySegment) {
+            return false;
+        }
+        return !Pattern.compile("(?<![.$])\\b" + Pattern.quote(candidateOwner) + "\\b(?!(?:\\$|\\.[\\w$]))")
+                .matcher(queryOutsideParams)
+                .find();
     }
 
     /**

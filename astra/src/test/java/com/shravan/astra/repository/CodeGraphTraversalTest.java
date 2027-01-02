@@ -1043,12 +1043,59 @@ class CodeGraphTraversalTest {
                                 .forEach(a -> ids.addAll(Arrays.asList(a.values)));
                         return (List<T>) ids.stream().map(nodeById::get).filter(Objects::nonNull).toList();
                     }
+                    if (sql != null && sql.contains("logical_id = ANY (?)")) {
+                        Set<String> logicalIds = new HashSet<>();
+                        params.stream().filter(p -> p instanceof MockSqlArray).map(MockSqlArray.class::cast)
+                                .forEach(a -> logicalIds.addAll(Arrays.asList(a.values)));
+                        String targetRepo = String.valueOf(params.get(0));
+                        String targetGen = String.valueOf(params.get(1));
+                        return (List<T>) allNodes.stream()
+                                .filter(n -> targetRepo.equals(n.repositoryId()) && targetGen.equals(n.generationId())
+                                        && "METHOD_FRAGMENT".equalsIgnoreCase(n.nodeType())
+                                        && n.logicalId() != null && logicalIds.contains(n.logicalId()))
+                                .sorted(Comparator.comparingInt(GraphNodeRecord::startLine)
+                                        .thenComparing(GraphNodeRecord::chunkId)
+                                        .thenComparing(GraphNodeRecord::nodeId))
+                                .toList();
+                    }
+                    if (sql != null && sql.contains("parent_chunk_id = ANY (?)")) {
+                        List<MockSqlArray> arrays = params.stream()
+                                .filter(p -> p instanceof MockSqlArray).map(MockSqlArray.class::cast).toList();
+                        Set<String> parents = arrays.size() > 0 ? Set.of(arrays.get(0).values) : Set.of();
+                        Set<String> classes = arrays.size() > 1 ? Set.of(arrays.get(1).values) : Set.of();
+                        String targetRepo = String.valueOf(params.get(0));
+                        String targetGen = String.valueOf(params.get(1));
+                        return (List<T>) allNodes.stream()
+                                .filter(n -> targetRepo.equals(n.repositoryId()) && targetGen.equals(n.generationId())
+                                        && ("METHOD".equalsIgnoreCase(n.nodeType())
+                                                || "METHOD_FRAGMENT".equalsIgnoreCase(n.nodeType()))
+                                        && ((n.parentChunkId() != null && parents.contains(n.parentChunkId()))
+                                                || (n.className() != null && classes.contains(n.className()))))
+                                .sorted(Comparator.comparing(GraphNodeRecord::chunkId).thenComparing(GraphNodeRecord::nodeId))
+                                .toList();
+                    }
                     if (sql != null && sql.contains("element_name = ANY (?)")) {
                         Set<String> syms = new HashSet<>();
                         params.stream().filter(p -> p instanceof MockSqlArray).map(MockSqlArray.class::cast)
                                 .forEach(a -> syms.addAll(Arrays.asList(a.values)));
+                        List<String> strParams = params.stream().filter(p -> p instanceof String)
+                                .map(String.class::cast).toList();
+                        String targetRepo = strParams.get(0);
+                        String targetGen = strParams.get(1);
+                        List<String> likeColumns = new ArrayList<>();
+                        var likeColMatcher = java.util.regex.Pattern
+                                .compile("(element_name|identity_key|class_name)\\s+LIKE\\s+\\?")
+                                .matcher(sql);
+                        while (likeColMatcher.find()) {
+                            likeColumns.add(likeColMatcher.group(1));
+                        }
+                        List<String> likeValues = strParams.size() > 2
+                                ? strParams.subList(2, strParams.size()) : List.of();
                         return (List<T>) allNodes.stream()
-                                .filter(n -> syms.contains(n.elementName()) || syms.contains(n.className()) || syms.contains(n.chunkId()))
+                                .filter(n -> targetRepo.equals(n.repositoryId()) && targetGen.equals(n.generationId()))
+                                .filter(n -> syms.contains(n.elementName()) || syms.contains(n.className())
+                                        || syms.contains(n.chunkId())
+                                        || matchesAnySqlLikePredicate(n, likeColumns, likeValues))
                                 .sorted(Comparator.comparing(GraphNodeRecord::chunkId).thenComparing(GraphNodeRecord::nodeId))
                                 .toList();
                     }
@@ -1508,5 +1555,816 @@ class CodeGraphTraversalTest {
         assertDispatchCount(2, GraphEdgeKind.CALLS, "DIRECT", List.of("abstract"), 2);
         assertDispatchCount(2, GraphEdgeKind.INTERFACE_DISPATCH, "INTERFACE_DISPATCH", List.of(), 2);
         assertDispatchCount(3, GraphEdgeKind.INTERFACE_DISPATCH, "INTERFACE_DISPATCH", List.of("default"), 2);
+    }
+
+    @Test
+    @DisplayName("Nested enclosing types isolate Alpha$Builder, Beta$Builder, and legacy chunk-backed nodes across snapshot and SQL")
+    void nestedEnclosingTypesIsolateSeedsBindingsLabelsAndLegacyNodes() {
+        List<GraphNodeRecord> allNodes = List.of(
+                new GraphNodeRecord(REPO, GEN, "n-alpha-type", "com.acme.Alpha.Builder::CLASS",
+                        "com.acme.Alpha.Builder::CLASS", "com.acme.Alpha::CLASS",
+                        "CLASS", "com.acme", "Alpha$Builder", "Builder", null, null,
+                        "src/main/java/com/acme/Alpha.java", 2, 20, null, List.of(), List.of("public")),
+                new GraphNodeRecord(REPO, GEN, "n-alpha-caller", "com.acme.Alpha.Builder::METHOD::caller()",
+                        "com.acme.Alpha.Builder::METHOD::caller()", "com.acme.Alpha.Builder::CLASS",
+                        "METHOD", "com.acme", "Alpha$Builder", "caller", "void caller()", "caller()",
+                        "src/main/java/com/acme/Alpha.java", 5, 10, null, List.of(), List.of("public")),
+                new GraphNodeRecord(REPO, GEN, "n-alpha-target", "com.acme.AlphaTarget::METHOD::hit()",
+                        "com.acme.AlphaTarget::METHOD::hit()", "com.acme.AlphaTarget::CLASS",
+                        "METHOD", "com.acme", "AlphaTarget", "hit", "void hit()", "hit()",
+                        "src/main/java/com/acme/AlphaTarget.java", 1, 5, null, List.of(), List.of("public")),
+                new GraphNodeRecord(REPO, GEN, "n-beta-type", "com.acme.Beta.Builder::CLASS",
+                        "com.acme.Beta.Builder::CLASS", "com.acme.Beta::CLASS",
+                        "CLASS", "com.acme", "Beta$Builder", "Builder", null, null,
+                        "src/main/java/com/acme/Beta.java", 2, 20, null, List.of(), List.of("public")),
+                new GraphNodeRecord(REPO, GEN, "n-beta-caller", "com.acme.Beta.Builder::METHOD::caller()",
+                        "com.acme.Beta.Builder::METHOD::caller()", "com.acme.Beta.Builder::CLASS",
+                        "METHOD", "com.acme", "Beta$Builder", "caller", "void caller()", "caller()",
+                        "src/main/java/com/acme/Beta.java", 5, 10, null, List.of(), List.of("public")),
+                new GraphNodeRecord(REPO, GEN, "n-beta-target", "com.acme.BetaTarget::METHOD::miss()",
+                        "com.acme.BetaTarget::METHOD::miss()", "com.acme.BetaTarget::CLASS",
+                        "METHOD", "com.acme", "BetaTarget", "miss", "void miss()", "miss()",
+                        "src/main/java/com/acme/BetaTarget.java", 1, 5, null, List.of(), List.of("public")),
+                // Legacy persisted node carrying only simple leaf className="Entry" while chunkId holds full chain
+                new GraphNodeRecord(REPO, GEN, "n-legacy-outer-entry", "com.acme.Outer.Entry::CLASS",
+                        "com.acme.Outer.Entry::CLASS", "com.acme.Outer::CLASS",
+                        "CLASS", "com.acme", "Entry", "Entry", null, null,
+                        "src/main/java/com/acme/Outer.java", 3, 15, null, List.of(), List.of("public")),
+                new GraphNodeRecord(REPO, GEN, "n-legacy-other-entry", "com.acme.Other.Entry::CLASS",
+                        "com.acme.Other.Entry::CLASS", "com.acme.Other::CLASS",
+                        "CLASS", "com.acme", "Entry", "Entry", null, null,
+                        "src/main/java/com/acme/Other.java", 3, 15, null, List.of(), List.of("public")),
+                new GraphNodeRecord(REPO, GEN, "n-outer-entry-user", "com.acme.OuterEntryUser::CLASS",
+                        "com.acme.OuterEntryUser::CLASS", null,
+                        "CLASS", "com.acme", "OuterEntryUser", "OuterEntryUser", null, null,
+                        "src/main/java/com/acme/OuterEntryUser.java", 1, 5, null, List.of(), List.of("public")),
+                new GraphNodeRecord(REPO, GEN, "n-other-entry-user", "com.acme.OtherEntryUser::CLASS",
+                        "com.acme.OtherEntryUser::CLASS", null,
+                        "CLASS", "com.acme", "OtherEntryUser", "OtherEntryUser", null, null,
+                        "src/main/java/com/acme/OtherEntryUser.java", 1, 5, null, List.of(), List.of("public"))
+        );
+        List<GraphEdgeRecord> allEdges = List.of(
+                new GraphEdgeRecord(REPO, GEN, "e-alpha", "n-alpha-caller", "n-alpha-target",
+                        GraphEdgeKind.CALLS, "DIRECT", "com.acme.Alpha.Builder::METHOD::caller()",
+                        "com.acme.AlphaTarget::METHOD::hit()", "Alpha.java", 6, 1, "AlphaTarget", "hit()", null, 1, 0.95),
+                new GraphEdgeRecord(REPO, GEN, "e-beta", "n-beta-caller", "n-beta-target",
+                        GraphEdgeKind.CALLS, "DIRECT", "com.acme.Beta.Builder::METHOD::caller()",
+                        "com.acme.BetaTarget::METHOD::miss()", "Beta.java", 6, 1, "BetaTarget", "miss()", null, 1, 0.95),
+                new GraphEdgeRecord(REPO, GEN, "e-legacy-outer", "n-outer-entry-user", "n-legacy-outer-entry",
+                        GraphEdgeKind.EXTENDS, "EXACT", "com.acme.OuterEntryUser::CLASS",
+                        "com.acme.Outer.Entry::CLASS", "OuterEntryUser.java", 1, 1, "Entry", "Entry", null, 1, 0.95),
+                new GraphEdgeRecord(REPO, GEN, "e-legacy-other", "n-other-entry-user", "n-legacy-other-entry",
+                        GraphEdgeKind.EXTENDS, "EXACT", "com.acme.OtherEntryUser::CLASS",
+                        "com.acme.Other.Entry::CLASS", "OtherEntryUser.java", 1, 1, "Entry", "Entry", null, 1, 0.95)
+        );
+        Map<String, GraphNodeRecord> nodeById = new HashMap<>();
+        allNodes.forEach(n -> nodeById.put(n.nodeId(), n));
+        CodeGraphStore store = new CodeGraphStore(mockParityJdbcTemplate(allNodes, allEdges, nodeById));
+        assertNotNull(store.getOrLoadSnapshot(REPO, GEN));
+
+        for (String alphaQuerySym : List.of("Alpha$Builder", "Alpha.Builder", "com.acme.Alpha$Builder")) {
+            List<WeightedGraphSeed> seeds = List.of(new WeightedGraphSeed(
+                    "sym:" + alphaQuerySym, null, alphaQuerySym, alphaQuerySym, alphaQuerySym,
+                    WeightedGraphSeed.SeedOrigin.SYMBOL_FALLBACK, 0.85, true));
+            GraphTraversalOptions wfOpts = new GraphTraversalOptions(
+                    2, 0.85, 0.10, 2, 10, 50, 20,
+                    EdgeTraversalProfile.WORKFLOW_FLOW,
+                    EdgeTraversalProfile.TraversalRelationPolicy.WORKFLOW_MIXED,
+                    seeds, Set.of());
+            List<GraphTraversalHit> cached = store.traverseGeneration(
+                    REPO, GEN, Set.of(), List.of(alphaQuerySym), wfOpts, true);
+            List<GraphTraversalHit> sql = store.traverseGeneration(
+                    REPO, GEN, Set.of(), List.of(alphaQuerySym), wfOpts, false);
+            assertEquals(cached, sql, "Snapshot vs SQL must match for " + alphaQuerySym);
+            assertTrue(cached.stream().anyMatch(h -> "n-alpha-target".equals(h.nodeId())),
+                    "Must traverse Alpha$Builder owned entry method for " + alphaQuerySym + ": " + cached);
+            assertFalse(cached.stream().anyMatch(h -> "n-beta-target".equals(h.nodeId()) || "n-beta-caller".equals(h.nodeId())),
+                    "Alpha$Builder query must never cross-bind Beta$Builder: " + cached);
+            var targetStep = cached.stream().filter(h -> "n-alpha-target".equals(h.nodeId()))
+                    .findFirst().orElseThrow().paths().getFirst().steps().getFirst();
+            assertEquals("Alpha$Builder.caller", targetStep.sourceLabel());
+            assertEquals("com.acme.Alpha$Builder.caller()", targetStep.targetBinding().isEmpty() ? "" : targetStep.sourceBinding());
+        }
+
+        // Legacy outer.inner isolation across snapshot and SQL without WeightedGraphSeed
+        GraphTraversalOptions hierOpts = new GraphTraversalOptions(
+                1, 0.85, 0.10, 2, 10, 50, 20, EdgeTraversalProfile.HIERARCHY)
+                .withRelationPolicy(EdgeTraversalProfile.TraversalRelationPolicy.IMPLEMENTATIONS_INCOMING);
+        List<GraphTraversalHit> legacyCached = store.traverseGeneration(
+                REPO, GEN, Set.of(), List.of("Outer$Entry"), hierOpts, true);
+        List<GraphTraversalHit> legacySql = store.traverseGeneration(
+                REPO, GEN, Set.of(), List.of("Outer$Entry"), hierOpts, false);
+        assertEquals(legacyCached, legacySql);
+        assertEquals(List.of("n-outer-entry-user"), legacyCached.stream().map(GraphTraversalHit::nodeId).toList());
+        var legacyStep = legacyCached.getFirst().paths().getFirst().steps().getFirst();
+        assertEquals("Outer$Entry", legacyStep.targetLabel());
+        assertEquals("com.acme.Outer$Entry", legacyStep.targetBinding());
+    }
+
+    @Test
+    @DisplayName("Fragmented callable continuity traverses across fragments, preserves DispatchCounts and overloads, and matches SQL vs snapshot")
+    void fragmentedMethodsBridgeMultiHopWithoutOverloadBleedOrDispatchDrift() {
+        GraphNodeRecord caller = node("root-caller", "Caller", "run");
+        GraphNodeRecord frag0 = new GraphNodeRecord(
+                REPO, GEN, "frag-int-0", "com.acme.Worker::METHOD_FRAGMENT::METHOD::work(int)#fragment0",
+                "com.acme.Worker::METHOD::work(int)", "com.acme.Worker::CLASS",
+                "METHOD_FRAGMENT", "com.acme", "Worker", "work#fragment0", "void work(int)", "work(int)",
+                "src/main/java/com/acme/Worker.java", 10, 30, null, List.of(), List.of("public"));
+        GraphNodeRecord frag1 = new GraphNodeRecord(
+                REPO, GEN, "frag-int-1", "com.acme.Worker::METHOD_FRAGMENT::METHOD::work(int)#fragment1",
+                "com.acme.Worker::METHOD::work(int)", "com.acme.Worker::CLASS",
+                "METHOD_FRAGMENT", "com.acme", "Worker", "work#fragment1", "void work(int)", "work(int)",
+                "src/main/java/com/acme/Worker.java", 31, 60, null, List.of(), List.of("public"));
+        GraphNodeRecord overloadStr = new GraphNodeRecord(
+                REPO, GEN, "frag-str-0", "com.acme.Worker::METHOD_FRAGMENT::METHOD::work(String)#fragment0",
+                "com.acme.Worker::METHOD::work(String)", "com.acme.Worker::CLASS",
+                "METHOD_FRAGMENT", "com.acme", "Worker", "work#fragment0", "void work(String)", "work(String)",
+                "src/main/java/com/acme/Worker.java", 65, 90, null, List.of(), List.of("public"));
+        GraphNodeRecord implA = node("impl-a", "HandlerA", "handle");
+        GraphNodeRecord implB = node("impl-b", "HandlerB", "handle");
+        GraphNodeRecord wrong = node("wrong-target", "Wrong", "fail");
+
+        List<GraphNodeRecord> allNodes = List.of(caller, frag0, frag1, overloadStr, implA, implB, wrong);
+        List<GraphEdgeRecord> allEdges = List.of(
+                new GraphEdgeRecord(REPO, GEN, "e-call-frag0", "root-caller", "frag-int-0",
+                        GraphEdgeKind.CALLS, "DIRECT", caller.chunkId(), frag0.chunkId(),
+                        "Caller.java", 5, 1, "Worker", "work(int)", null, 1, 0.95),
+                new GraphEdgeRecord(REPO, GEN, "e-frag1-a", "frag-int-1", "impl-a",
+                        GraphEdgeKind.INTERFACE_DISPATCH, "FAN_OUT", frag1.chunkId(), implA.chunkId(),
+                        "Worker.java", 45, 5, "Handler", "handle()", null, 2, 0.85),
+                new GraphEdgeRecord(REPO, GEN, "e-frag1-b", "frag-int-1", "impl-b",
+                        GraphEdgeKind.INTERFACE_DISPATCH, "FAN_OUT", frag1.chunkId(), implB.chunkId(),
+                        "Worker.java", 45, 5, "Handler", "handle()", null, 2, 0.85),
+                new GraphEdgeRecord(REPO, GEN, "e-overload-str", "frag-str-0", "wrong-target",
+                        GraphEdgeKind.CALLS, "DIRECT", overloadStr.chunkId(), wrong.chunkId(),
+                        "Worker.java", 75, 5, "Wrong", "fail()", null, 1, 0.95)
+        );
+        Map<String, GraphNodeRecord> nodeById = new HashMap<>();
+        allNodes.forEach(n -> nodeById.put(n.nodeId(), n));
+        CodeGraphStore store = new CodeGraphStore(mockParityJdbcTemplate(allNodes, allEdges, nodeById));
+        assertNotNull(store.getOrLoadSnapshot(REPO, GEN));
+
+        // 1. Outgoing 2-hop continuity: root-caller -> frag-int-0 == frag-int-1 -> impl-a / impl-b
+        GraphTraversalOptions calleesOpts = new GraphTraversalOptions(
+                2, 0.85, 0.10, 2, 10, 50, 20,
+                EdgeTraversalProfile.BALANCED,
+                EdgeTraversalProfile.TraversalRelationPolicy.CALLEES_OUTGOING,
+                List.of(), Set.of("root-caller"));
+        List<GraphTraversalHit> outCached = store.traverseGeneration(REPO, GEN, Set.of("root-caller"), List.of(), calleesOpts, true);
+        List<GraphTraversalHit> outSql = store.traverseGeneration(REPO, GEN, Set.of("root-caller"), List.of(), calleesOpts, false);
+        assertEquals(outCached, outSql, "Fragmented 2-hop SQL vs snapshot must match identically");
+        var hitImplA = outCached.stream().filter(h -> "impl-a".equals(h.nodeId())).findFirst().orElseThrow();
+        assertEquals(2, hitImplA.hops());
+        var secondStep = hitImplA.paths().getFirst().steps().get(1);
+        assertEquals("frag-int-1", secondStep.sourceNodeId(),
+                "Physical step sourceNodeId must remain frag-int-1");
+        assertEquals(2, secondStep.dispatchFanOutCount(),
+                "Tier-2 DispatchCounts must be computed on physical fragment frag-int-1 across both snapshot and SQL");
+        assertNotNull(secondStep.sourceFragmentGroup());
+        assertEquals(hitImplA.paths().getFirst().steps().get(0).targetFragmentGroup(), secondStep.sourceFragmentGroup());
+        assertFalse(outCached.stream().anyMatch(h -> "wrong-target".equals(h.nodeId())),
+                "Overloaded work(String) must never bridge from work(int) fragments");
+
+        // 2. Incoming 2-hop continuity: impl-a <- frag-int-1 == frag-int-0 <- root-caller
+        GraphTraversalOptions callersOpts = new GraphTraversalOptions(
+                2, 0.85, 0.10, 2, 10, 50, 20,
+                EdgeTraversalProfile.CALLERS,
+                EdgeTraversalProfile.TraversalRelationPolicy.CALLERS_INCOMING,
+                List.of(), Set.of("impl-a"));
+        List<GraphTraversalHit> inCached = store.traverseGeneration(REPO, GEN, Set.of("impl-a"), List.of(), callersOpts, true);
+        List<GraphTraversalHit> inSql = store.traverseGeneration(REPO, GEN, Set.of("impl-a"), List.of(), callersOpts, false);
+        assertEquals(inCached, inSql, "Incoming fragmented 2-hop SQL vs snapshot must match identically");
+        var callerHit = inCached.stream().filter(h -> "root-caller".equals(h.nodeId())).findFirst().orElseThrow();
+        assertEquals(2, callerHit.hops());
+        assertEquals("INCOMING", callerHit.paths().getFirst().steps().get(0).direction());
+        assertEquals("INCOMING", callerHit.paths().getFirst().steps().get(1).direction());
+    }
+
+    @Test
+    @DisplayName("Bounded type-to-entry-method resolution ranks non-boilerplate, query tokens, and visibility across snapshot and SQL")
+    void typeOnlyEntryMethodResolutionRespectsBudgetRankingProvenanceAndPolicyScope() {
+        GraphNodeRecord orderType = new GraphNodeRecord(
+                REPO, GEN, "t-order", "com.acme.OrderService::CLASS", "com.acme.OrderService::CLASS", null,
+                "CLASS", "com.acme", "OrderService", "OrderService", null, null,
+                "src/main/java/com/acme/OrderService.java", 1, 100, null, List.of(), List.of("public"));
+        // Higher-degree boilerplate methods that must lose to non-boilerplate domain methods
+        GraphNodeRecord getter = new GraphNodeRecord(
+                REPO, GEN, "m-get", "com.acme.OrderService::METHOD::getStatus()",
+                "com.acme.OrderService::METHOD::getStatus()", "com.acme.OrderService::CLASS",
+                "METHOD", "com.acme", "OrderService", "getStatus", "String getStatus()", "getStatus()",
+                "src/main/java/com/acme/OrderService.java", 5, 10, null, List.of(), List.of("public"));
+        GraphNodeRecord toStringM = new GraphNodeRecord(
+                REPO, GEN, "m-str", "com.acme.OrderService::METHOD::toString()",
+                "com.acme.OrderService::METHOD::toString()", "com.acme.OrderService::CLASS",
+                "METHOD", "com.acme", "OrderService", "toString", "String toString()", "toString()",
+                "src/main/java/com/acme/OrderService.java", 12, 18, null, List.of(), List.of("public"));
+        // Domain methods: submit (2 edges, query-token hit), authorize (2 edges, public),
+        // internalDispatch (2 edges, private), archive (1 edge, public).
+        GraphNodeRecord submit = new GraphNodeRecord(
+                REPO, GEN, "m-submit", "com.acme.OrderService::METHOD::submit()",
+                "com.acme.OrderService::METHOD::submit()", "com.acme.OrderService::CLASS",
+                "METHOD", "com.acme", "OrderService", "submit", "void submit()", "submit()",
+                "src/main/java/com/acme/OrderService.java", 40, 50, null, List.of(), List.of("public"));
+        GraphNodeRecord authorize = new GraphNodeRecord(
+                REPO, GEN, "m-auth", "com.acme.OrderService::METHOD::authorize()",
+                "com.acme.OrderService::METHOD::authorize()", "com.acme.OrderService::CLASS",
+                "METHOD", "com.acme", "OrderService", "authorize", "void authorize()", "authorize()",
+                "src/main/java/com/acme/OrderService.java", 20, 30, null, List.of(), List.of("public"));
+        GraphNodeRecord internalDispatch = new GraphNodeRecord(
+                REPO, GEN, "m-priv", "com.acme.OrderService::METHOD::internalDispatch()",
+                "com.acme.OrderService::METHOD::internalDispatch()", "com.acme.OrderService::CLASS",
+                "METHOD", "com.acme", "OrderService", "internalDispatch", "void internalDispatch()", "internalDispatch()",
+                "src/main/java/com/acme/OrderService.java", 22, 32, null, List.of(), List.of("private"));
+        GraphNodeRecord archive = new GraphNodeRecord(
+                REPO, GEN, "m-arch", "com.acme.OrderService::METHOD::archive()",
+                "com.acme.OrderService::METHOD::archive()", "com.acme.OrderService::CLASS",
+                "METHOD", "com.acme", "OrderService", "archive", "void archive()", "archive()",
+                "src/main/java/com/acme/OrderService.java", 55, 65, null, List.of(), List.of("public"));
+
+        List<GraphNodeRecord> targets = List.of(
+                node("t-get-1", "Helper", "h1"), node("t-get-2", "Helper", "h2"), node("t-get-3", "Helper", "h3"),
+                node("t-str-1", "Helper", "s1"), node("t-str-2", "Helper", "s2"), node("t-str-3", "Helper", "s3"), node("t-str-4", "Helper", "s4"),
+                node("t-sub-1", "Gateway", "charge"), node("t-sub-2", "Ledger", "record"),
+                node("t-auth-1", "Policy", "check"), node("t-auth-2", "Audit", "log"),
+                node("t-priv-1", "Queue", "push"), node("t-priv-2", "Clock", "now"),
+                node("t-arch-1", "Store", "save")
+        );
+        List<GraphNodeRecord> allNodes = new ArrayList<>();
+        allNodes.addAll(List.of(orderType, getter, toStringM, submit, authorize, internalDispatch, archive));
+        allNodes.addAll(targets);
+
+        List<GraphEdgeRecord> allEdges = new ArrayList<>();
+        int eSeq = 0;
+        for (String t : List.of("t-get-1", "t-get-2", "t-get-3")) {
+            allEdges.add(new GraphEdgeRecord(REPO, GEN, "eg-" + (++eSeq), "m-get", t,
+                    GraphEdgeKind.CALLS, "DIRECT", getter.chunkId(), t + "::CHUNK", "OrderService.java", 6, 1, "Helper", "h()", null, 1, 0.90));
+        }
+        for (String t : List.of("t-str-1", "t-str-2", "t-str-3", "t-str-4")) {
+            allEdges.add(new GraphEdgeRecord(REPO, GEN, "es-" + (++eSeq), "m-str", t,
+                    GraphEdgeKind.CALLS, "DIRECT", toStringM.chunkId(), t + "::CHUNK", "OrderService.java", 14, 1, "Helper", "s()", null, 1, 0.90));
+        }
+        for (String t : List.of("t-sub-1", "t-sub-2")) {
+            allEdges.add(new GraphEdgeRecord(REPO, GEN, "esu-" + (++eSeq), "m-submit", t,
+                    GraphEdgeKind.CALLS, "DIRECT", submit.chunkId(), t + "::CHUNK", "OrderService.java", 42, 1, "Gateway", "charge()", null, 1, 0.90));
+        }
+        for (String t : List.of("t-auth-1", "t-auth-2")) {
+            allEdges.add(new GraphEdgeRecord(REPO, GEN, "eau-" + (++eSeq), "m-auth", t,
+                    GraphEdgeKind.CALLS, "DIRECT", authorize.chunkId(), t + "::CHUNK", "OrderService.java", 22, 1, "Policy", "check()", null, 1, 0.90));
+        }
+        for (String t : List.of("t-priv-1", "t-priv-2")) {
+            allEdges.add(new GraphEdgeRecord(REPO, GEN, "ep-" + (++eSeq), "m-priv", t,
+                    GraphEdgeKind.CALLS, "DIRECT", internalDispatch.chunkId(), t + "::CHUNK", "OrderService.java", 24, 1, "Queue", "push()", null, 1, 0.90));
+        }
+        allEdges.add(new GraphEdgeRecord(REPO, GEN, "ear-" + (++eSeq), "m-arch", "t-arch-1",
+                GraphEdgeKind.CALLS, "DIRECT", archive.chunkId(), "t-arch-1::CHUNK", "OrderService.java", 57, 1, "Store", "save()", null, 1, 0.90));
+
+        Map<String, GraphNodeRecord> nodeById = new HashMap<>();
+        allNodes.forEach(n -> nodeById.put(n.nodeId(), n));
+        CodeGraphStore store = new CodeGraphStore(mockParityJdbcTemplate(allNodes, allEdges, nodeById));
+        assertNotNull(store.getOrLoadSnapshot(REPO, GEN));
+
+        List<WeightedGraphSeed> typeSeeds = List.of(new WeightedGraphSeed(
+                "sym:OrderService", null, "OrderService", "OrderService", "OrderService",
+                WeightedGraphSeed.SeedOrigin.SYMBOL_FALLBACK, 0.85, true));
+        GraphTraversalOptions wfOpts = new GraphTraversalOptions(
+                2, 0.85, 0.10, 2, 10, 50, 20,
+                EdgeTraversalProfile.WORKFLOW_FLOW,
+                EdgeTraversalProfile.TraversalRelationPolicy.WORKFLOW_MIXED,
+                typeSeeds, Set.of())
+                .withQueryTokens(List.of("submit"));
+
+        List<GraphTraversalHit> cached = store.traverseGeneration(
+                REPO, GEN, Set.of(), List.of("OrderService"), wfOpts, true);
+        List<GraphTraversalHit> sql = store.traverseGeneration(
+                REPO, GEN, Set.of(), List.of("OrderService"), wfOpts, false);
+        assertEquals(cached, sql, "Type-to-entry-method snapshot vs SQL must match identically");
+
+        Set<String> reached = cached.stream().map(GraphTraversalHit::nodeId).collect(java.util.stream.Collectors.toSet());
+        assertEquals(Set.of("t-sub-1", "t-sub-2", "t-auth-1", "t-auth-2", "t-priv-1", "t-priv-2"), reached,
+                "Must select exactly MAX_ENTRY_METHODS_PER_TYPE=3 domain methods skipping boilerplate and weaker archive(): " + reached);
+        var submitHit = cached.stream().filter(h -> "t-sub-1".equals(h.nodeId())).findFirst().orElseThrow();
+        var authHit = cached.stream().filter(h -> "t-auth-1".equals(h.nodeId())).findFirst().orElseThrow();
+        assertTrue(submitHit.score() > authHit.score(),
+                "Query token 'submit' must outrank tied-connectivity 'authorize': submit=" + submitHit.score() + " auth=" + authHit.score());
+        GraphPath p = submitHit.paths().getFirst();
+        assertEquals(WeightedGraphSeed.SeedOrigin.TYPE_OWNED_ENTRY_METHOD.name(), p.seedOrigin());
+        assertTrue(p.usesSyntheticTypeOwnership());
+        assertEquals(1, p.hops(), "Must start at entry method AST edge without forging a synthetic CALLS step");
+
+        // IMPLEMENTATIONS_INCOMING must NOT expand type declaration into entry methods
+        GraphTraversalOptions implOpts = wfOpts
+                .withProfile(EdgeTraversalProfile.HIERARCHY)
+                .withRelationPolicy(EdgeTraversalProfile.TraversalRelationPolicy.IMPLEMENTATIONS_INCOMING);
+        assertTrue(store.traverseGeneration(REPO, GEN, Set.of(), List.of("OrderService"), implOpts, true).isEmpty());
+
+        // Member-specific anchor OrderService.archive() must NOT expand sibling methods
+        List<WeightedGraphSeed> memberSeeds = List.of(new WeightedGraphSeed(
+                "m-arch", "m-arch", "OrderService.archive()", "OrderService.archive()", "OrderService",
+                WeightedGraphSeed.SeedOrigin.EXACT_QUALIFIED_DECLARATION, 1.0, true));
+        GraphTraversalOptions memberOpts = wfOpts.withFrontier(memberSeeds, Set.of("m-arch"));
+        List<GraphTraversalHit> memberHits = store.traverseGeneration(
+                REPO, GEN, Set.of("m-arch"), List.of("OrderService.archive()"), memberOpts, true);
+        assertEquals(List.of("t-arch-1"), memberHits.stream().map(GraphTraversalHit::nodeId).toList());
+    }
+
+    @Test
+    @DisplayName("Identical parentChunkId across different module filePaths never cross-binds type entry methods")
+    void identicalParentChunkIdAcrossModulesDoesNotCrossBindTypeEntryMethods() {
+        String sharedChunkId = "com.acme.Foo::CLASS";
+        GraphNodeRecord fooA = new GraphNodeRecord(
+                REPO, GEN, "t-foo-a", sharedChunkId, sharedChunkId, null,
+                "CLASS", "com.acme", "Foo", "Foo", null, null,
+                "mod-a/src/main/java/com/acme/Foo.java", 1, 20, null, List.of(), List.of("public"));
+        GraphNodeRecord fooB = new GraphNodeRecord(
+                REPO, GEN, "t-foo-b", sharedChunkId, sharedChunkId, null,
+                "CLASS", "com.acme", "Foo", "Foo", null, null,
+                "mod-b/src/main/java/com/acme/Foo.java", 1, 20, null, List.of(), List.of("public"));
+        GraphNodeRecord methodA = new GraphNodeRecord(
+                REPO, GEN, "m-run-a", "com.acme.Foo::METHOD::runA()", "com.acme.Foo::METHOD::runA()", sharedChunkId,
+                "METHOD", "com.acme", "Foo", "runA", "void runA()", "runA()",
+                "mod-a/src/main/java/com/acme/Foo.java", 5, 10, null, List.of(), List.of("public"));
+        GraphNodeRecord methodB = new GraphNodeRecord(
+                REPO, GEN, "m-run-b", "com.acme.Foo::METHOD::runB()", "com.acme.Foo::METHOD::runB()", sharedChunkId,
+                "METHOD", "com.acme", "Foo", "runB", "void runB()", "runB()",
+                "mod-b/src/main/java/com/acme/Foo.java", 5, 10, null, List.of(), List.of("public"));
+        GraphNodeRecord sinkA = node("sinkA", "SinkA", "execA");
+        GraphNodeRecord sinkB = node("sinkB", "SinkB", "execB");
+
+        List<GraphNodeRecord> allNodes = List.of(fooA, fooB, methodA, methodB, sinkA, sinkB);
+        List<GraphEdgeRecord> allEdges = List.of(
+                new GraphEdgeRecord(REPO, GEN, "e-mod-a", "m-run-a", "sinkA",
+                        GraphEdgeKind.CALLS, "DIRECT", methodA.chunkId(), sinkA.chunkId(),
+                        "mod-a/src/main/java/com/acme/Foo.java", 6, 1, "SinkA", "execA()", null, 1, 0.95),
+                new GraphEdgeRecord(REPO, GEN, "e-mod-b", "m-run-b", "sinkB",
+                        GraphEdgeKind.CALLS, "DIRECT", methodB.chunkId(), sinkB.chunkId(),
+                        "mod-b/src/main/java/com/acme/Foo.java", 6, 1, "SinkB", "execB()", null, 1, 0.95)
+        );
+        Map<String, GraphNodeRecord> nodeById = new HashMap<>();
+        allNodes.forEach(n -> nodeById.put(n.nodeId(), n));
+        CodeGraphStore store = new CodeGraphStore(mockParityJdbcTemplate(allNodes, allEdges, nodeById));
+        assertNotNull(store.getOrLoadSnapshot(REPO, GEN));
+
+        List<WeightedGraphSeed> seedModA = List.of(new WeightedGraphSeed(
+                "explicit:t-foo-a", "t-foo-a", "Foo", "Foo", "Foo",
+                WeightedGraphSeed.SeedOrigin.EXACT_QUALIFIED_DECLARATION, 1.0, true));
+        GraphTraversalOptions opts = new GraphTraversalOptions(
+                2, 0.85, 0.10, 2, 10, 50, 20,
+                EdgeTraversalProfile.WORKFLOW_FLOW,
+                EdgeTraversalProfile.TraversalRelationPolicy.WORKFLOW_MIXED,
+                seedModA, Set.of("t-foo-a"));
+
+        List<GraphTraversalHit> cached = store.traverseGeneration(REPO, GEN, Set.of("t-foo-a"), List.of(), opts, true);
+        List<GraphTraversalHit> sql = store.traverseGeneration(REPO, GEN, Set.of("t-foo-a"), List.of(), opts, false);
+        assertEquals(cached, sql, "Module-scoped type expansion must match between snapshot and SQL");
+        assertEquals(List.of("sinkA"), cached.stream().map(GraphTraversalHit::nodeId).toList(),
+                "Shared parentChunkId from mod-b must never admit sinkB for mod-a type seed: " + cached);
+    }
+
+    @Test
+    @DisplayName("Identically named fragmented callables in different files keep separate fragment groups and never bridge")
+    void fragmentedCallablesInDifferentFilesDoNotBridge() {
+        String logicalWork = "com.acme.Worker::CLASS::METHOD::work()";
+        GraphNodeRecord callerA = new GraphNodeRecord(
+                REPO, GEN, "caller-a", "com.acme.Caller::METHOD::go()", "com.acme.Caller::METHOD::go()", null,
+                "METHOD", "com.acme", "Caller", "go", "void go()", "go()",
+                "mod-a/src/main/java/com/acme/Caller.java", 1, 10, null, List.of(), List.of());
+        GraphNodeRecord fragA0 = new GraphNodeRecord(
+                REPO, GEN, "frag-a-0", logicalWork + "::METHOD_FRAGMENT#fragment0", logicalWork,
+                "com.acme.Worker::CLASS", "METHOD_FRAGMENT", "com.acme", "Worker", "work#fragment0",
+                "void work()", "work()", "mod-a/src/main/java/com/acme/Worker.java", 5, 20, null, List.of(), List.of());
+        GraphNodeRecord fragB1 = new GraphNodeRecord(
+                REPO, GEN, "frag-b-1", logicalWork + "::METHOD_FRAGMENT#fragment1", logicalWork,
+                "com.acme.Worker::CLASS", "METHOD_FRAGMENT", "com.acme", "Worker", "work#fragment1",
+                "void work()", "work()", "mod-b/src/main/java/com/acme/Worker.java", 21, 40, null, List.of(), List.of());
+        GraphNodeRecord targetB = node("target-b", "HelperB", "finish");
+
+        List<GraphNodeRecord> allNodes = List.of(callerA, fragA0, fragB1, targetB);
+        List<GraphEdgeRecord> allEdges = List.of(
+                new GraphEdgeRecord(REPO, GEN, "e-to-a0", "caller-a", "frag-a-0",
+                        GraphEdgeKind.CALLS, "DIRECT", callerA.chunkId(), fragA0.chunkId(),
+                        "mod-a/src/main/java/com/acme/Caller.java", 5, 1, "Worker", "work()", null, 1, 0.95),
+                new GraphEdgeRecord(REPO, GEN, "e-b1-out", "frag-b-1", "target-b",
+                        GraphEdgeKind.CALLS, "DIRECT", fragB1.chunkId(), targetB.chunkId(),
+                        "mod-b/src/main/java/com/acme/Worker.java", 30, 1, "HelperB", "finish()", null, 1, 0.95)
+        );
+        Map<String, GraphNodeRecord> nodeById = new HashMap<>();
+        allNodes.forEach(n -> nodeById.put(n.nodeId(), n));
+        CodeGraphStore store = new CodeGraphStore(mockParityJdbcTemplate(allNodes, allEdges, nodeById));
+        assertNotNull(store.getOrLoadSnapshot(REPO, GEN));
+
+        GraphTraversalOptions opts = new GraphTraversalOptions(
+                2, 0.85, 0.10, 2, 10, 50, 20,
+                EdgeTraversalProfile.BALANCED,
+                EdgeTraversalProfile.TraversalRelationPolicy.CALLEES_OUTGOING,
+                List.of(), Set.of("caller-a"));
+        List<GraphTraversalHit> cached = store.traverseGeneration(REPO, GEN, Set.of("caller-a"), List.of(), opts, true);
+        List<GraphTraversalHit> sql = store.traverseGeneration(REPO, GEN, Set.of("caller-a"), List.of(), opts, false);
+        assertEquals(cached, sql);
+        assertEquals(List.of("frag-a-0"), cached.stream().map(GraphTraversalHit::nodeId).toList(),
+                "Cross-file fragments must never bridge to target-b: " + cached);
+    }
+
+    @Test
+    @DisplayName("SQL seed resolution matches nested relative-owner fragment Alpha$Builder/build#fragment0 with snapshot parity")
+    void sqlAndSnapshotSeedResolutionParityForNestedRelativeOwnerFragment() {
+        String fragChunk = "com.acme.Alpha.Builder::CLASS::METHOD_FRAGMENT::METHOD::build()#fragment0";
+        String fragLogical = "com.acme.Alpha.Builder::CLASS::METHOD::build()";
+        GraphNodeRecord fragBuild0 = new GraphNodeRecord(
+                REPO, GEN, "frag-alpha-build0", fragChunk, fragLogical, "com.acme.Alpha.Builder::CLASS",
+                "METHOD_FRAGMENT", "com.acme", "Alpha$Builder", "build#fragment0", "Alpha.Builder build()", "build()",
+                "src/main/java/com/acme/Alpha.java", 10, 25, null, List.of(), List.of("public"));
+        GraphNodeRecord builtSink = node("built-sink", "BuiltProduct", "create");
+        GraphNodeRecord unrelated = new GraphNodeRecord(
+                REPO, GEN, "other-m", "com.acme.Beta$Other::CLASS::METHOD::unrelated()",
+                "com.acme.Beta$Other::CLASS::METHOD::unrelated()", "com.acme.Beta$Other::CLASS",
+                "METHOD", "com.acme", "Beta$Other", "unrelated", "void unrelated()", "unrelated()",
+                "src/main/java/com/acme/Beta.java", 1, 5, null, List.of(), List.of());
+
+        List<GraphNodeRecord> allNodes = List.of(fragBuild0, builtSink, unrelated);
+        List<GraphEdgeRecord> allEdges = List.of(
+                new GraphEdgeRecord(REPO, GEN, "e-build-sink", "frag-alpha-build0", "built-sink",
+                        GraphEdgeKind.CALLS, "DIRECT", fragChunk, builtSink.chunkId(),
+                        "src/main/java/com/acme/Alpha.java", 15, 1, "BuiltProduct", "create()", null, 1, 0.95)
+        );
+        Map<String, GraphNodeRecord> nodeById = new HashMap<>();
+        allNodes.forEach(n -> nodeById.put(n.nodeId(), n));
+        CodeGraphStore store = new CodeGraphStore(mockParityJdbcTemplate(allNodes, allEdges, nodeById));
+        assertNotNull(store.getOrLoadSnapshot(REPO, GEN));
+
+        // 1. Querying nested relative-owner Builder.build (enclosing Alpha$ unknown)
+        List<WeightedGraphSeed> nestedRelSeeds = List.of(new WeightedGraphSeed(
+                "sym:Builder.build", null, "Builder.build", "Builder.build", "Builder",
+                WeightedGraphSeed.SeedOrigin.EXACT_QUALIFIED_DECLARATION, 0.95, true));
+        GraphTraversalOptions relOpts = new GraphTraversalOptions(
+                1, 0.85, 0.10, 2, 10, 50, 20,
+                EdgeTraversalProfile.BALANCED,
+                EdgeTraversalProfile.TraversalRelationPolicy.CALLEES_OUTGOING,
+                nestedRelSeeds, Set.of());
+        List<GraphTraversalHit> relCached = store.traverseGeneration(
+                REPO, GEN, Set.of(), List.of("Builder.build"), relOpts, true);
+        List<GraphTraversalHit> relSql = store.traverseGeneration(
+                REPO, GEN, Set.of(), List.of("Builder.build"), relOpts, false);
+        assertEquals(relCached, relSql, "Nested relative-owner fragment SQL vs snapshot must match");
+        assertEquals(List.of("built-sink"), relCached.stream().map(GraphTraversalHit::nodeId).toList());
+
+        // 2. Unweighted bare "build" without weighted seeds must also resolve build#fragment0 equally
+        GraphTraversalOptions bareOpts = new GraphTraversalOptions(
+                1, 0.85, 0.10, 2, 10, 50, 20,
+                EdgeTraversalProfile.BALANCED,
+                EdgeTraversalProfile.TraversalRelationPolicy.CALLEES_OUTGOING,
+                List.of(), Set.of());
+        List<GraphTraversalHit> bareCached = store.traverseGeneration(
+                REPO, GEN, Set.of(), List.of("build"), bareOpts, true);
+        List<GraphTraversalHit> bareSql = store.traverseGeneration(
+                REPO, GEN, Set.of(), List.of("build"), bareOpts, false);
+        assertEquals(bareCached, bareSql, "Bare fragment symbol 'build' SQL vs snapshot must match");
+        assertEquals(List.of("built-sink"), bareCached.stream().map(GraphTraversalHit::nodeId).toList());
+    }
+
+    @Test
+    @DisplayName("Multiple fragments of one method count as one requested symbol and do not suppress fallback for another symbol")
+    void selectSymbolSeedNodeIdsMultipleFragmentsDoNotSuppressUnmatchedFallback() {
+        GraphNodeRecord frag0 = new GraphNodeRecord(
+                REPO, GEN, "frag-build-0", "com.acme.Builder::METHOD_FRAGMENT::METHOD::build()#fragment0",
+                "com.acme.Builder::METHOD::build()", "com.acme.Builder::CLASS",
+                "METHOD_FRAGMENT", "com.acme", "Builder", "build#fragment0", "void build()", "build()",
+                "src/main/java/com/acme/Builder.java", 10, 20, null, List.of(), List.of("public"));
+        GraphNodeRecord frag1 = new GraphNodeRecord(
+                REPO, GEN, "frag-build-1", "com.acme.Builder::METHOD_FRAGMENT::METHOD::build()#fragment1",
+                "com.acme.Builder::METHOD::build()", "com.acme.Builder::CLASS",
+                "METHOD_FRAGMENT", "com.acme", "Builder", "build#fragment1", "void build()", "build()",
+                "src/main/java/com/acme/Builder.java", 21, 35, null, List.of(), List.of("public"));
+        GraphNodeRecord buildSink = node("build-sink", "BuildSink", "consume");
+        // Method-only class without a CLASS node so FallbackClass requires className fallback
+        GraphNodeRecord fallbackMethod = new GraphNodeRecord(
+                REPO, GEN, "fallback-run", "com.acme.FallbackClass::METHOD::run()",
+                "com.acme.FallbackClass::METHOD::run()", null,
+                "METHOD", "com.acme", "FallbackClass", "run", "void run()", "run()",
+                "src/main/java/com/acme/FallbackClass.java", 5, 15, null, List.of(), List.of("public"));
+        GraphNodeRecord fallbackSink = node("fallback-sink", "FallbackSink", "finish");
+
+        List<GraphNodeRecord> allNodes = List.of(frag0, frag1, buildSink, fallbackMethod, fallbackSink);
+        List<GraphEdgeRecord> allEdges = List.of(
+                new GraphEdgeRecord(REPO, GEN, "e-build-sink", "frag-build-1", "build-sink",
+                        GraphEdgeKind.CALLS, "DIRECT", frag1.chunkId(), buildSink.chunkId(),
+                        "Builder.java", 25, 1, "BuildSink", "consume()", null, 1, 0.95),
+                new GraphEdgeRecord(REPO, GEN, "e-fallback-sink", "fallback-run", "fallback-sink",
+                        GraphEdgeKind.CALLS, "DIRECT", fallbackMethod.chunkId(), fallbackSink.chunkId(),
+                        "FallbackClass.java", 8, 1, "FallbackSink", "finish()", null, 1, 0.95)
+        );
+        Map<String, GraphNodeRecord> nodeById = new HashMap<>();
+        allNodes.forEach(n -> nodeById.put(n.nodeId(), n));
+        CodeGraphStore store = new CodeGraphStore(mockParityJdbcTemplate(allNodes, allEdges, nodeById));
+        assertNotNull(store.getOrLoadSnapshot(REPO, GEN));
+
+        GraphTraversalOptions opts = new GraphTraversalOptions(
+                1, 0.85, 0.10, 2, 10, 50, 20,
+                EdgeTraversalProfile.BALANCED,
+                EdgeTraversalProfile.TraversalRelationPolicy.CALLEES_OUTGOING,
+                List.of(), Set.of());
+        List<GraphTraversalHit> cached = store.traverseGeneration(
+                REPO, GEN, Set.of(), List.of("build", "FallbackClass"), opts, true);
+        List<GraphTraversalHit> sql = store.traverseGeneration(
+                REPO, GEN, Set.of(), List.of("build", "FallbackClass"), opts, false);
+
+        assertEquals(cached, sql, "Snapshot vs SQL must match when fragment symbol and fallback class co-occur");
+        Set<String> hitIds = cached.stream().map(GraphTraversalHit::nodeId).collect(java.util.stream.Collectors.toSet());
+        assertEquals(Set.of("build-sink", "fallback-sink"), hitIds,
+                "Multiple fragments for 'build' must not suppress class fallback for 'FallbackClass'");
+    }
+
+    @Test
+    @DisplayName("Weak parent type seed clamps synthetic entry-method floor and attenuated symbol floor to cap")
+    void weakParentTypeSeedClampsSyntheticEntryWeightToBaseCap() {
+        GraphNodeRecord weakType = new GraphNodeRecord(
+                REPO, GEN, "weak-type", "com.acme.WeakService::CLASS",
+                "com.acme.WeakService::CLASS", null,
+                "CLASS", "com.acme", "WeakService", "WeakService", null, null,
+                "src/main/java/com/acme/WeakService.java", 1, 40, null, List.of(), List.of("public"));
+        GraphNodeRecord weakEntry = new GraphNodeRecord(
+                REPO, GEN, "weak-entry", "com.acme.WeakService::METHOD::handle()",
+                "com.acme.WeakService::METHOD::handle()", "com.acme.WeakService::CLASS",
+                "METHOD", "com.acme", "WeakService", "handle", "public void handle()", "handle()",
+                "src/main/java/com/acme/WeakService.java", 10, 25, null, List.of(), List.of("public"));
+        GraphNodeRecord weakSink = node("weak-sink", "WeakSink", "persist");
+
+        GraphNodeRecord multiA = node("multi-a", "Multi", "ping");
+        GraphNodeRecord multiB = node("multi-b", "OtherMulti", "ping");
+        GraphNodeRecord multiSink = node("multi-sink", "MultiSink", "pong");
+
+        List<GraphNodeRecord> allNodes = List.of(weakType, weakEntry, weakSink, multiA, multiB, multiSink);
+        List<GraphEdgeRecord> allEdges = List.of(
+                new GraphEdgeRecord(REPO, GEN, "e-weak", "weak-entry", "weak-sink",
+                        GraphEdgeKind.CALLS, "DIRECT", weakEntry.chunkId(), weakSink.chunkId(),
+                        "WeakService.java", 15, 1, "WeakSink", "persist()", null, 1, 0.95),
+                new GraphEdgeRecord(REPO, GEN, "e-multi-a", "multi-a", "multi-sink",
+                        GraphEdgeKind.CALLS, "DIRECT", multiA.chunkId(), multiSink.chunkId(),
+                        "Multi.java", 5, 1, "MultiSink", "pong()", null, 1, 0.95),
+                new GraphEdgeRecord(REPO, GEN, "e-multi-b", "multi-b", "multi-sink",
+                        GraphEdgeKind.CALLS, "DIRECT", multiB.chunkId(), multiSink.chunkId(),
+                        "OtherMulti.java", 5, 1, "MultiSink", "pong()", null, 1, 0.95)
+        );
+        Map<String, GraphNodeRecord> nodeById = new HashMap<>();
+        allNodes.forEach(n -> nodeById.put(n.nodeId(), n));
+        CodeGraphStore store = new CodeGraphStore(mockParityJdbcTemplate(allNodes, allEdges, nodeById));
+        assertNotNull(store.getOrLoadSnapshot(REPO, GEN));
+
+        double weakTypeWeight = 0.30;
+        double expectedTypeCap = weakTypeWeight * 0.92;
+        double weakMultiWeight = 0.25;
+        List<WeightedGraphSeed> weightedSeeds = List.of(
+                new WeightedGraphSeed("sym:WeakService", null, "WeakService", "WeakService", "WeakService",
+                        WeightedGraphSeed.SeedOrigin.SYMBOL_FALLBACK, weakTypeWeight, true),
+                new WeightedGraphSeed("sym:ping", null, "ping", null, null,
+                        WeightedGraphSeed.SeedOrigin.SYMBOL_FALLBACK, weakMultiWeight, false)
+        );
+        GraphTraversalOptions opts = new GraphTraversalOptions(
+                2, 0.85, 0.05, 2, 10, 50, 20,
+                EdgeTraversalProfile.WORKFLOW_FLOW,
+                EdgeTraversalProfile.TraversalRelationPolicy.WORKFLOW_MIXED,
+                weightedSeeds, Set.of());
+        List<GraphTraversalHit> cached = store.traverseGeneration(
+                REPO, GEN, Set.of(), List.of("WeakService", "ping"), opts, true);
+        List<GraphTraversalHit> sql = store.traverseGeneration(
+                REPO, GEN, Set.of(), List.of("WeakService", "ping"), opts, false);
+
+        assertEquals(cached, sql, "Snapshot vs SQL must match for weak seed weight clamping");
+        GraphTraversalHit sinkHit = cached.stream()
+                .filter(h -> "weak-sink".equals(h.nodeId()))
+                .findFirst().orElseThrow(() -> new AssertionError("Expected weak-sink in " + cached));
+        for (GraphPath path : sinkHit.paths()) {
+            assertTrue(path.seedConfidence() <= expectedTypeCap + 1e-9,
+                    "Synthetic entry seed weight must not exceed parent baseCap " + expectedTypeCap + ", got " + path.seedConfidence());
+        }
+        GraphTraversalHit multiHit = cached.stream()
+                .filter(h -> "multi-sink".equals(h.nodeId()))
+                .findFirst().orElseThrow(() -> new AssertionError("Expected multi-sink in " + cached));
+        for (GraphPath path : multiHit.paths()) {
+            assertTrue(path.seedConfidence() <= weakMultiWeight + 1e-9,
+                    "Attenuated symbol weight must not exceed input weight " + weakMultiWeight + ", got " + path.seedConfidence());
+        }
+    }
+
+    @Test
+    @DisplayName("SQL traversal excludes recursive sibling-fragment return under tight visit budget matching snapshot")
+    void sqlTraversalExcludesRecursiveSiblingFragmentReturnUnderTightVisitCap() {
+        GraphNodeRecord root = node("n-root", "Root", "enter");
+        GraphNodeRecord frag0 = new GraphNodeRecord(
+                REPO, GEN, "n-frag-0", "com.acme.Worker::METHOD_FRAGMENT::METHOD::process()#fragment0",
+                "com.acme.Worker::METHOD::process()", "com.acme.Worker::CLASS",
+                "METHOD_FRAGMENT", "com.acme", "Worker", "process#fragment0", "void process()", "process()",
+                "src/main/java/com/acme/Worker.java", 10, 25, null, List.of(), List.of("public"));
+        GraphNodeRecord frag1 = new GraphNodeRecord(
+                REPO, GEN, "n-frag-1", "com.acme.Worker::METHOD_FRAGMENT::METHOD::process()#fragment1",
+                "com.acme.Worker::METHOD::process()", "com.acme.Worker::CLASS",
+                "METHOD_FRAGMENT", "com.acme", "Worker", "process#fragment1", "void process()", "process()",
+                "src/main/java/com/acme/Worker.java", 26, 45, null, List.of(), List.of("public"));
+        GraphNodeRecord helper = node("n-helper", "Helper", "assist");
+        GraphNodeRecord downstream = node("n-downstream", "Downstream", "finish");
+
+        List<GraphNodeRecord> allNodes = List.of(root, frag0, frag1, helper, downstream);
+        List<GraphEdgeRecord> allEdges = List.of(
+                new GraphEdgeRecord(REPO, GEN, "e-root-frag0", "n-root", "n-frag-0",
+                        GraphEdgeKind.CALLS, "DIRECT", root.chunkId(), frag0.chunkId(),
+                        "Root.java", 5, 1, "Worker", "process()", null, 1, 1.0),
+                new GraphEdgeRecord(REPO, GEN, "e-frag1-helper", "n-frag-1", "n-helper",
+                        GraphEdgeKind.CALLS, "DIRECT", frag1.chunkId(), helper.chunkId(),
+                        "Worker.java", 30, 1, "Helper", "assist()", null, 1, 1.0),
+                // Higher-weight recursive edge back to sibling frag1 would steal slot 3 if fragGroup was missing
+                new GraphEdgeRecord(REPO, GEN, "e-helper-frag1", "n-helper", "n-frag-1",
+                        GraphEdgeKind.CALLS, "DIRECT", helper.chunkId(), frag1.chunkId(),
+                        "Helper.java", 6, 1, "Worker", "process()", null, 1, 0.95),
+                new GraphEdgeRecord(REPO, GEN, "e-helper-downstream", "n-helper", "n-downstream",
+                        GraphEdgeKind.CALLS, "DIRECT", helper.chunkId(), downstream.chunkId(),
+                        "Helper.java", 8, 1, "Downstream", "finish()", null, 1, 0.75)
+        );
+        Map<String, GraphNodeRecord> nodeById = new HashMap<>();
+        allNodes.forEach(n -> nodeById.put(n.nodeId(), n));
+        CodeGraphStore store = new CodeGraphStore(mockParityJdbcTemplate(allNodes, allEdges, nodeById));
+        assertNotNull(store.getOrLoadSnapshot(REPO, GEN));
+
+        // Visit budget 3 holds n-frag-0 (hop 1), n-helper (hop 2), and n-downstream (hop 3)
+        GraphTraversalOptions tightOpts = new GraphTraversalOptions(
+                3, 0.85, 0.10, 2, 10, 3, 10,
+                EdgeTraversalProfile.BALANCED,
+                EdgeTraversalProfile.TraversalRelationPolicy.CALLEES_OUTGOING,
+                List.of(), Set.of());
+        List<GraphTraversalHit> cached = store.traverseGeneration(
+                REPO, GEN, Set.of("n-root"), List.of(), tightOpts, true);
+        List<GraphTraversalHit> sql = store.traverseGeneration(
+                REPO, GEN, Set.of("n-root"), List.of(), tightOpts, false);
+
+        assertEquals(cached, sql, "SQL traversal must match snapshot traversal under tight visit cap");
+        List<String> hitIds = sql.stream().map(GraphTraversalHit::nodeId).toList();
+        assertTrue(hitIds.contains("n-downstream"),
+                "Legitimate downstream hit must not be displaced by recursive sibling-fragment return: " + hitIds);
+        assertFalse(hitIds.contains("n-frag-1"),
+                "Recursive return to sibling fragment must be excluded: " + hitIds);
+        assertEquals(List.of("n-frag-0", "n-helper", "n-downstream"), hitIds);
+    }
+
+    @Test
+    @DisplayName("Production entry-method ranking excludes test callers in snapshot and SQL while preserving test-only seeds")
+    void productionEntryMethodRankingExcludesTestNeighborsAcrossSnapshotAndSqlWhilePreservingTestOnlySeeds() {
+        GraphNodeRecord prodType = new GraphNodeRecord(
+                REPO, GEN, "t-svc", "com.acme.WorkflowService::CLASS", "com.acme.WorkflowService::CLASS", null,
+                "CLASS", "com.acme", "WorkflowService", "WorkflowService", null, null,
+                "src/main/java/com/acme/WorkflowService.java", 1, 100, null, List.of(), List.of("public"));
+        GraphNodeRecord testHeavy = new GraphNodeRecord(
+                REPO, GEN, "m-test-heavy", "com.acme.WorkflowService::METHOD::testHeavy()",
+                "com.acme.WorkflowService::METHOD::testHeavy()", "com.acme.WorkflowService::CLASS",
+                "METHOD", "com.acme", "WorkflowService", "testHeavy", "void testHeavy()", "testHeavy()",
+                "src/main/java/com/acme/WorkflowService.java", 5, 10, null, List.of(), List.of("public"));
+        GraphNodeRecord prodA = new GraphNodeRecord(
+                REPO, GEN, "m-a", "com.acme.WorkflowService::METHOD::handleA()",
+                "com.acme.WorkflowService::METHOD::handleA()", "com.acme.WorkflowService::CLASS",
+                "METHOD", "com.acme", "WorkflowService", "handleA", "void handleA()", "handleA()",
+                "src/main/java/com/acme/WorkflowService.java", 12, 20, null, List.of(), List.of("public"));
+        GraphNodeRecord prodB = new GraphNodeRecord(
+                REPO, GEN, "m-b", "com.acme.WorkflowService::METHOD::handleB()",
+                "com.acme.WorkflowService::METHOD::handleB()", "com.acme.WorkflowService::CLASS",
+                "METHOD", "com.acme", "WorkflowService", "handleB", "void handleB()", "handleB()",
+                "src/main/java/com/acme/WorkflowService.java", 22, 30, null, List.of(), List.of("public"));
+        GraphNodeRecord prodC = new GraphNodeRecord(
+                REPO, GEN, "m-c", "com.acme.WorkflowService::METHOD::handleC()",
+                "com.acme.WorkflowService::METHOD::handleC()", "com.acme.WorkflowService::CLASS",
+                "METHOD", "com.acme", "WorkflowService", "handleC", "void handleC()", "handleC()",
+                "src/main/java/com/acme/WorkflowService.java", 32, 40, null, List.of(), List.of("public"));
+        // handleC (2 prod callees) must outrank noisy (1 prod callee + 5 test callers)
+        GraphNodeRecord noisy = new GraphNodeRecord(
+                REPO, GEN, "m-noisy", "com.acme.WorkflowService::METHOD::noisy()",
+                "com.acme.WorkflowService::METHOD::noisy()", "com.acme.WorkflowService::CLASS",
+                "METHOD", "com.acme", "WorkflowService", "noisy", "void noisy()", "noisy()",
+                "src/main/java/com/acme/WorkflowService.java", 42, 50, null, List.of(), List.of("public"));
+
+        GraphNodeRecord sinkA1 = node("sink-a1", "SinkA", "a1");
+        GraphNodeRecord sinkA2 = node("sink-a2", "SinkA", "a2");
+        GraphNodeRecord sinkB1 = node("sink-b1", "SinkB", "b1");
+        GraphNodeRecord sinkB2 = node("sink-b2", "SinkB", "b2");
+        GraphNodeRecord sinkC1 = node("sink-c1", "SinkC", "c1");
+        GraphNodeRecord sinkC2 = node("sink-c2", "SinkC", "c2");
+        GraphNodeRecord sinkNoisy = node("sink-noisy", "SinkNoisy", "n1");
+
+        GraphNodeRecord testType = new GraphNodeRecord(
+                REPO, GEN, "t-svc-test", "com.acme.WorkflowServiceTest::CLASS", "com.acme.WorkflowServiceTest::CLASS", null,
+                "CLASS", "com.acme", "WorkflowServiceTest", "WorkflowServiceTest", null, null,
+                "src/test/java/com/acme/WorkflowServiceTest.java", 1, 80, null, List.of(), List.of("public"));
+
+        List<GraphNodeRecord> allNodes = new ArrayList<>(List.of(
+                prodType, testHeavy, prodA, prodB, prodC, noisy,
+                sinkA1, sinkA2, sinkB1, sinkB2, sinkC1, sinkC2, sinkNoisy,
+                testType));
+        List<GraphEdgeRecord> allEdges = new ArrayList<>();
+        int eSeq = 0;
+
+        for (int i = 1; i <= 6; i++) {
+            GraphNodeRecord caller = new GraphNodeRecord(
+                    REPO, GEN, "tc-" + i, "com.acme.WorkflowServiceTest::METHOD::testCase" + i + "()",
+                    "com.acme.WorkflowServiceTest::METHOD::testCase" + i + "()", "com.acme.WorkflowServiceTest::CLASS",
+                    "METHOD", "com.acme", "WorkflowServiceTest", "testCase" + i, "void testCase" + i + "()", "testCase" + i + "()",
+                    "src/test/java/com/acme/WorkflowServiceTest.java", 10 + i, 10 + i, null, List.of(), List.of("public"));
+            allNodes.add(caller);
+            allEdges.add(new GraphEdgeRecord(REPO, GEN, "e-th-" + (++eSeq), caller.nodeId(), testHeavy.nodeId(),
+                    GraphEdgeKind.CALLS, "DIRECT", caller.chunkId(), testHeavy.chunkId(),
+                    caller.filePath(), 10 + i, 1, "WorkflowService", "testHeavy()", null, 1, 0.95));
+            allEdges.add(new GraphEdgeRecord(REPO, GEN, "e-ns-" + (++eSeq), caller.nodeId(), noisy.nodeId(),
+                    GraphEdgeKind.CALLS, "DIRECT", caller.chunkId(), noisy.chunkId(),
+                    caller.filePath(), 10 + i, 2, "WorkflowService", "noisy()", null, 1, 0.95));
+        }
+
+        allEdges.add(new GraphEdgeRecord(REPO, GEN, "e-p-" + (++eSeq), prodA.nodeId(), sinkA1.nodeId(),
+                GraphEdgeKind.CALLS, "DIRECT", prodA.chunkId(), sinkA1.chunkId(), prodA.filePath(), 14, 1, "SinkA", "a1()", null, 1, 0.90));
+        allEdges.add(new GraphEdgeRecord(REPO, GEN, "e-p-" + (++eSeq), prodA.nodeId(), sinkA2.nodeId(),
+                GraphEdgeKind.CALLS, "DIRECT", prodA.chunkId(), sinkA2.chunkId(), prodA.filePath(), 15, 1, "SinkA", "a2()", null, 1, 0.90));
+        allEdges.add(new GraphEdgeRecord(REPO, GEN, "e-p-" + (++eSeq), prodB.nodeId(), sinkB1.nodeId(),
+                GraphEdgeKind.CALLS, "DIRECT", prodB.chunkId(), sinkB1.chunkId(), prodB.filePath(), 24, 1, "SinkB", "b1()", null, 1, 0.90));
+        allEdges.add(new GraphEdgeRecord(REPO, GEN, "e-p-" + (++eSeq), prodB.nodeId(), sinkB2.nodeId(),
+                GraphEdgeKind.CALLS, "DIRECT", prodB.chunkId(), sinkB2.chunkId(), prodB.filePath(), 25, 1, "SinkB", "b2()", null, 1, 0.90));
+        allEdges.add(new GraphEdgeRecord(REPO, GEN, "e-p-" + (++eSeq), prodC.nodeId(), sinkC1.nodeId(),
+                GraphEdgeKind.CALLS, "DIRECT", prodC.chunkId(), sinkC1.chunkId(), prodC.filePath(), 34, 1, "SinkC", "c1()", null, 1, 0.90));
+        allEdges.add(new GraphEdgeRecord(REPO, GEN, "e-p-" + (++eSeq), prodC.nodeId(), sinkC2.nodeId(),
+                GraphEdgeKind.CALLS, "DIRECT", prodC.chunkId(), sinkC2.chunkId(), prodC.filePath(), 35, 1, "SinkC", "c2()", null, 1, 0.90));
+        allEdges.add(new GraphEdgeRecord(REPO, GEN, "e-p-" + (++eSeq), noisy.nodeId(), sinkNoisy.nodeId(),
+                GraphEdgeKind.CALLS, "DIRECT", noisy.chunkId(), sinkNoisy.chunkId(), noisy.filePath(), 44, 1, "SinkNoisy", "n1()", null, 1, 0.90));
+
+        Map<String, GraphNodeRecord> nodeById = new HashMap<>();
+        allNodes.forEach(n -> nodeById.put(n.nodeId(), n));
+        CodeGraphStore store = new CodeGraphStore(mockParityJdbcTemplate(allNodes, allEdges, nodeById));
+        assertNotNull(store.getOrLoadSnapshot(REPO, GEN));
+
+        List<WeightedGraphSeed> prodSeeds = List.of(new WeightedGraphSeed(
+                "sym:WorkflowService", prodType.nodeId(), "WorkflowService", "WorkflowService", "WorkflowService",
+                WeightedGraphSeed.SeedOrigin.EXACT_QUALIFIED_DECLARATION, 0.85, true));
+        GraphTraversalOptions opts = new GraphTraversalOptions(
+                2, 0.85, 0.10, 2, 10, 50, 20,
+                EdgeTraversalProfile.WORKFLOW_FLOW,
+                EdgeTraversalProfile.TraversalRelationPolicy.WORKFLOW_MIXED,
+                prodSeeds, Set.of(prodType.nodeId()));
+
+        List<GraphTraversalHit> cached = store.traverseGeneration(
+                REPO, GEN, Set.of(prodType.nodeId()), List.of("WorkflowService"), opts, true);
+        List<GraphTraversalHit> sql = store.traverseGeneration(
+                REPO, GEN, Set.of(prodType.nodeId()), List.of("WorkflowService"), opts, false);
+        assertEquals(cached, sql, "Snapshot and SQL entry-method test-path filtering must match identically");
+
+        Set<String> reached = cached.stream().map(GraphTraversalHit::nodeId).collect(java.util.stream.Collectors.toSet());
+        assertEquals(Set.of("sink-a1", "sink-a2", "sink-b1", "sink-b2", "sink-c1", "sink-c2"), reached,
+                "Test-called methods must neither consume entry slots nor inflate rank over handleA/handleB/handleC: " + reached);
+        assertFalse(reached.contains("sink-noisy"),
+                "Test callers must not boost noisy() above 2-prod-edge handleC(): " + reached);
+
+        // Test-only seed must preserve test entry-method expansion and test traversal
+        List<WeightedGraphSeed> testOnlySeeds = List.of(new WeightedGraphSeed(
+                "sym:WorkflowServiceTest", testType.nodeId(), "WorkflowServiceTest", "WorkflowServiceTest", "WorkflowServiceTest",
+                WeightedGraphSeed.SeedOrigin.EXACT_QUALIFIED_DECLARATION, 0.85, true));
+        GraphTraversalOptions testOnlyOpts = opts.withFrontier(testOnlySeeds, Set.of(testType.nodeId()));
+        List<GraphTraversalHit> testCached = store.traverseGeneration(
+                REPO, GEN, Set.of(testType.nodeId()), List.of("WorkflowServiceTest"), testOnlyOpts, true);
+        List<GraphTraversalHit> testSql = store.traverseGeneration(
+                REPO, GEN, Set.of(testType.nodeId()), List.of("WorkflowServiceTest"), testOnlyOpts, false);
+        assertEquals(testCached, testSql, "Test-only seed snapshot and SQL traversal must match identically");
+        Set<String> testReached = testCached.stream().map(GraphTraversalHit::nodeId).collect(java.util.stream.Collectors.toSet());
+        assertTrue(testReached.contains("m-test-heavy") && testReached.contains("m-noisy"),
+                "Test-only seeds must traverse from test methods into targets: " + testReached);
+    }
+
+    private static boolean matchesAnySqlLikePredicate(GraphNodeRecord n, List<String> cols, List<String> pats) {
+        int count = Math.min(cols.size(), pats.size());
+        for (int i = 0; i < count; i++) {
+            String col = cols.get(i);
+            String val = switch (col) {
+                case "element_name" -> n.elementName();
+                case "identity_key" -> n.identityKey();
+                case "class_name" -> n.className();
+                default -> null;
+            };
+            if (val != null && sqlLikeMatches(val, pats.get(i))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean sqlLikeMatches(String value, String pattern) {
+        StringBuilder regex = new StringBuilder("^");
+        boolean escaped = false;
+        for (int i = 0; i < pattern.length(); i++) {
+            char ch = pattern.charAt(i);
+            if (escaped) {
+                regex.append(java.util.regex.Pattern.quote(String.valueOf(ch)));
+                escaped = false;
+            } else if (ch == '\\') {
+                escaped = true;
+            } else if (ch == '%') {
+                regex.append(".*");
+            } else if (ch == '_') {
+                regex.append('.');
+            } else {
+                regex.append(java.util.regex.Pattern.quote(String.valueOf(ch)));
+            }
+        }
+        regex.append('$');
+        return java.util.regex.Pattern.compile(regex.toString(), java.util.regex.Pattern.DOTALL)
+                .matcher(value).matches();
     }
 }

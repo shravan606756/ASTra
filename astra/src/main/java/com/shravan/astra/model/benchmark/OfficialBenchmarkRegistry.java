@@ -255,4 +255,28 @@ public final class OfficialBenchmarkRegistry {
         }
         return (a.length() >= 7 && e.startsWith(a)) || (e.length() >= 7 && a.startsWith(e));
     }
+
+    /**
+     * Returns whether a local path or Git remote location corresponds to the expected short
+     * repository name (for example matching {@code .../ASTra.git} or {@code /work/ASTra} to
+     * {@code "astra"}).
+     */
+    public static boolean matchesRepositorySlugOrDirectory(String sourceLocation, String expectedRepoName) {
+        if (sourceLocation == null || sourceLocation.isBlank()
+                || expectedRepoName == null || expectedRepoName.isBlank()) {
+            return false;
+        }
+        String target = expectedRepoName.trim().toLowerCase(Locale.ROOT);
+        String slug = normalizeGitSlug(sourceLocation);
+        if (slug != null) {
+            return slug.equals(target) || slug.endsWith("/" + target);
+        }
+        String normalized = sourceLocation.trim().replace('\\', '/');
+        while (normalized.endsWith("/") && normalized.length() > 1) {
+            normalized = normalized.substring(0, normalized.length() - 1);
+        }
+        int slash = normalized.lastIndexOf('/');
+        String leaf = slash >= 0 ? normalized.substring(slash + 1) : normalized;
+        return !leaf.isEmpty() && !".".equals(leaf) && !"..".equals(leaf) && leaf.equalsIgnoreCase(target);
+    }
 }

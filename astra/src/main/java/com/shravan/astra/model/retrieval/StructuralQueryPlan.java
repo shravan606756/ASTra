@@ -54,4 +54,57 @@ public record StructuralQueryPlan(String query, QueryIntent intent, List<Qualifi
                 && c.relation() != Relation.LOCALIZATION
                 && c.relation() != Relation.UNCERTAIN);
     }
+
+    /**
+     * Returns {@code true} when this plan contains at least one non-localization,
+     * non-uncertain structural clause with high confidence ({@code >= 0.8}) and at least
+     * one anchor carrying a non-null {@link QualifiedTarget#owner()} (qualified callables
+     * or type anchors). Unqualified bare-method anchors fall through to
+     * {@link #hasAmbiguousOrUnboundStructuralClause()} ({@code SELECTIVE}).
+     */
+    public boolean hasConfidentBoundStructuralClause() {
+        return clauses.stream().anyMatch(c -> c.confidence() >= 0.8
+                && c.relation() != Relation.LOCALIZATION
+                && c.relation() != Relation.UNCERTAIN
+                && c.anchors().stream().anyMatch(a -> a.owner() != null));
+    }
+
+    /**
+     * Returns {@code true} when this plan expresses structural intent that should remain
+     * bounded ({@code SELECTIVE}) rather than fully promoted: a high-confidence structural
+     * clause lacking any owned anchor (unbound or unqualified method only), or a
+     * medium-confidence ({@code >= 0.5 && < 0.8}) ambiguous structural clause.
+     */
+    public boolean hasAmbiguousOrUnboundStructuralClause() {
+        return !hasConfidentBoundStructuralClause()
+                && clauses.stream().anyMatch(c -> c.relation() != Relation.LOCALIZATION
+                        && c.relation() != Relation.UNCERTAIN
+                        && c.confidence() >= 0.5);
+    }
+
+    /**
+     * Returns {@code true} when all clauses are explicit localization/definition lookups
+     * ({@link Relation#LOCALIZATION} with reason {@code "PURE_LOCALIZATION"}) and no
+     * structural expansion clauses are present. Fallback {@code DEFAULT_LOCALIZATION}
+     * clauses for unparsed symbols do not suppress explicit intent-based policies.
+     */
+    public boolean isExplicitLocalization() {
+        return !clauses.isEmpty()
+                && clauses.stream().allMatch(c -> c.relation() == Relation.LOCALIZATION
+                        && "PURE_LOCALIZATION".equals(c.reason()));
+    }
+
+    /**
+     * Returns {@code true} when every high-confidence structural clause is
+     * {@link Relation#WORKFLOW}.
+     */
+    public boolean isWorkflowOnly() {
+        List<RelationshipClause> structural = clauses.stream()
+                .filter(c -> c.confidence() >= 0.8
+                        && c.relation() != Relation.LOCALIZATION
+                        && c.relation() != Relation.UNCERTAIN)
+                .toList();
+        return !structural.isEmpty()
+                && structural.stream().allMatch(c -> c.relation() == Relation.WORKFLOW);
+    }
 }

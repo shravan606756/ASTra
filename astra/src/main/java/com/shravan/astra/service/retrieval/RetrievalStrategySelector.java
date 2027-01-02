@@ -1157,12 +1157,19 @@ public class RetrievalStrategySelector {
         boolean selective = request.activation().activation() == RetrievalConfig.GraphActivation.SELECTIVE;
         double weight = request.activation().weight();
         return new GraphDispatchPolicy(selective, weight, weight > 0,
-                resolveGraphCandidateBudget(intent, rawTopK, selective));
+                resolveGraphCandidateBudget(request.plan(), intent, rawTopK, selective));
     }
 
-    private static int resolveGraphCandidateBudget(QueryIntent intent, int rawTopK, boolean selectiveClassOrMethod) {
+    private static int resolveGraphCandidateBudget(StructuralQueryPlan plan, QueryIntent intent,
+                                                   int rawTopK, boolean selectiveClassOrMethod) {
         if (selectiveClassOrMethod) {
             return SELECTIVE_CLASS_METHOD_MAX_CANDIDATES;
+        }
+        if (plan != null && plan.hasConfidentBoundStructuralClause()) {
+            if (plan.isWorkflowOnly()) {
+                return Math.min(Math.max(rawTopK, 10), WORKFLOW_GRAPH_CANDIDATE_CAP);
+            }
+            return Math.min(Math.max(rawTopK, 12), RELATIONSHIP_GRAPH_CANDIDATE_CAP);
         }
         if (intent == QueryIntent.RELATIONSHIP) {
             return Math.min(Math.max(rawTopK, 12), RELATIONSHIP_GRAPH_CANDIDATE_CAP);
@@ -2280,7 +2287,7 @@ public class RetrievalStrategySelector {
      * SEARCH: Metadata-first strategy.
      * 1. Exact match on className, methodName, elementName, signature
      * 2. Signature partial match (ILIKE)
-     * 3. Strategy-aware candidate search as fallback
+     * 3. Fetch candidates for active graph requests or when both lookups miss
      */
     private List<Document> retrieveForSearch(String query, int rawTopK, String repositoryId, RetrievalStrategy strategy,
                                              AtomicReference<CodeGraphService.GraphRetrievalOutcome> queryGraphOutcome, GraphRequest graphRequest) {
@@ -2301,8 +2308,8 @@ public class RetrievalStrategySelector {
             log.info("SEARCH strategy: symbol '{}' — exact={}, signature={}", sym, exact.size(), sigMatches.size());
         }
 
-        // 3. Candidate fallback
-        if (results.isEmpty()) {
+        // Active graph requests also need candidate expansion on exact hits.
+        if (results.isEmpty() || graphRequest.activation().activation() != RetrievalConfig.GraphActivation.OFF) {
             List<Document> candidateDocs = fetchCandidates(query, rawTopK, repositoryId, strategy, QueryIntent.SEARCH, queryGraphOutcome, graphRequest);
             results.addAll(candidateDocs);
         }
@@ -3350,19 +3357,26 @@ public class RetrievalStrategySelector {
                 && hasExplicitQueryTypeMention(query, seedDocs, querySymbols);
     }
 
-    private GraphTraversalOptions buildGraphTraversalOptions(QueryIntent intent,
-                                                             int maxCandidatesOverride,
-                                                             EdgeTraversalProfile profile,
-                                                             EdgeTraversalProfile.TraversalRelationPolicy relationPolicy,
-                                                             WeightedSeedFrontier frontier,
-                                                             boolean selectiveClassOrMethod) {
+    GraphTraversalOptions buildGraphTraversalOptions(StructuralQueryPlan plan,
+                                                     QueryIntent intent,
+                                                     int maxCandidatesOverride,
+                                                     EdgeTraversalProfile profile,
+                                                     EdgeTraversalProfile.TraversalRelationPolicy relationPolicy,
+                                                     WeightedSeedFrontier frontier,
+                                                     boolean selectiveClassOrMethod) {
         int configuredMaxCandidates = retrievalConfig.getGraphMaxCandidates();
         int configuredMaxVisited = retrievalConfig.getGraphMaxVisitedNodes();
         int maxCand = maxCandidatesOverride > 0
                 ? Math.min(maxCandidatesOverride, configuredMaxCandidates)
                 : configuredMaxCandidates;
+        boolean promotedWorkflowOnly = plan != null && plan.hasConfidentBoundStructuralClause() && plan.isWorkflowOnly();
+        boolean promotedRelationship = plan != null && plan.hasConfidentBoundStructuralClause() && !promotedWorkflowOnly;
         if (selectiveClassOrMethod) {
             maxCand = Math.min(maxCand, SELECTIVE_CLASS_METHOD_MAX_CANDIDATES);
+        } else if (promotedWorkflowOnly) {
+            maxCand = Math.min(maxCand, WORKFLOW_GRAPH_CANDIDATE_CAP);
+        } else if (promotedRelationship) {
+            maxCand = Math.min(maxCand, RELATIONSHIP_GRAPH_CANDIDATE_CAP);
         } else if (intent == QueryIntent.WORKFLOW) {
             maxCand = Math.min(maxCand, WORKFLOW_GRAPH_CANDIDATE_CAP);
         } else if (intent == QueryIntent.RELATIONSHIP) {
@@ -3375,9 +3389,11 @@ public class RetrievalStrategySelector {
         int maxHops = Math.max(1, rawMaxHops);
         int maxTier = selectiveClassOrMethod
                 ? Math.min(retrievalConfig.getGraphMaxTier(), SELECTIVE_CLASS_METHOD_MAX_TIER)
-                : (intent == QueryIntent.WORKFLOW
-                        ? Math.min(retrievalConfig.getGraphMaxTier(), WORKFLOW_GRAPH_MAX_TIER)
-                        : retrievalConfig.getGraphMaxTier());
+                : (promotedRelationship
+                        ? retrievalConfig.getGraphMaxTier()
+                        : ((promotedWorkflowOnly || intent == QueryIntent.WORKFLOW)
+                                ? Math.min(retrievalConfig.getGraphMaxTier(), WORKFLOW_GRAPH_MAX_TIER)
+                                : retrievalConfig.getGraphMaxTier()));
         var trace = EvaluationScope.trace();
         if (EvaluationScope.current() != null) {
             if (EvaluationScope.current().options.fixedTraversal()) {
@@ -3439,7 +3455,7 @@ public class RetrievalStrategySelector {
         EdgeTraversalProfile.TraversalRelationPolicy relationPolicy =
                 EdgeTraversalProfile.resolveRelationPolicy(plan);
 
-        GraphTraversalOptions options = buildGraphTraversalOptions(intent, maxGraphDocs, profile, relationPolicy,
+        GraphTraversalOptions options = buildGraphTraversalOptions(plan, intent, maxGraphDocs, profile, relationPolicy,
                 frontier, selectiveClassOrMethod);
         CodeGraphService.GraphRetrievalOutcome outcome = expandPlanRelations(
                 plan, repositoryId, seedNodeIds, querySymbols, options);
@@ -3509,7 +3525,13 @@ public class RetrievalStrategySelector {
         return EvaluationScope.timed("graphTraversal", () -> executeExpandPlanRelations(plan, repositoryId, seedNodeIds, querySymbols, options));
     }
 
-    private CodeGraphService.GraphRetrievalOutcome executeExpandPlanRelations(StructuralQueryPlan plan, String repositoryId,
+    /**
+     * Expands distinct high-confidence relation policies within the existing total candidate and
+     * visited-node budgets. Unused candidate capacity (and visited capacity when a clause yields
+     * no hits) is reallocated to remaining clauses, and results are merged deterministically in
+     * round-robin clause-balanced order capped at {@code options.maxCandidates()}.
+     */
+    CodeGraphService.GraphRetrievalOutcome executeExpandPlanRelations(StructuralQueryPlan plan, String repositoryId,
             List<String> seedNodeIds, List<String> querySymbols, GraphTraversalOptions options) {
         List<EdgeTraversalProfile.TraversalRelationPolicy> policies = plan.clauses().stream()
                 .filter(c -> c.confidence() >= 0.8)
@@ -3520,14 +3542,19 @@ public class RetrievalStrategySelector {
             GraphTraversalOptions single = policies.isEmpty() ? options : options.withRelationPolicy(policies.getFirst());
             return codeGraphService.expandConnectedNodes(repositoryId, seedNodeIds, querySymbols, single);
         }
-        Map<String, GraphTraversalHit> combinedHits = new LinkedHashMap<>();
-        Set<String> combinedIds = new LinkedHashSet<>();
         GraphCoherenceResult coherence = null;
         int count = policies.size();
+        int remainingCandidates = options.maxCandidates();
+        int remainingVisited = options.maxVisitedNodes();
+        List<List<GraphTraversalHit>> hitsByClause = new ArrayList<>(count);
         for (int i = 0; i < count; i++) {
+            int remainingPolicies = count - i;
+            if (remainingCandidates <= 0 || remainingVisited <= 0) {
+                break;
+            }
             var policy = policies.get(i);
-            int candidates = options.maxCandidates() / count + (i < options.maxCandidates() % count ? 1 : 0);
-            int visited = options.maxVisitedNodes() / count + (i < options.maxVisitedNodes() % count ? 1 : 0);
+            int candidates = remainingCandidates / remainingPolicies + (remainingCandidates % remainingPolicies > 0 ? 1 : 0);
+            int visited = remainingVisited / remainingPolicies + (remainingVisited % remainingPolicies > 0 ? 1 : 0);
             List<QualifiedTarget> anchors = plan.clauses().stream()
                     .filter(c -> EdgeTraversalProfile.resolveRelationPolicy(plan, c) == policy)
                     .flatMap(c -> c.anchors().stream()).distinct().toList();
@@ -3567,8 +3594,26 @@ public class RetrievalStrategySelector {
                         "Graph generation changed during relation expansion"), List.of(), List.of());
             }
             coherence = result.coherence();
-            combinedIds.addAll(result.neighborNodeIds());
-            for (GraphTraversalHit hit : result.hits()) {
+            List<GraphTraversalHit> clauseHits = result.hits();
+            hitsByClause.add(clauseHits);
+            int usedCandidates = Math.max(clauseHits.size(), result.neighborNodeIds().size());
+            remainingCandidates = Math.max(0, remainingCandidates - usedCandidates);
+            if (usedCandidates > 0) {
+                remainingVisited = Math.max(0, remainingVisited - visited);
+            }
+        }
+        // Round-robin clause-balanced merge so an earlier clause cannot monopolize downstream slots.
+        Map<String, GraphTraversalHit> combinedHits = new LinkedHashMap<>();
+        int maxLen = hitsByClause.stream().mapToInt(List::size).max().orElse(0);
+        for (int round = 0; round < maxLen; round++) {
+            for (List<GraphTraversalHit> clauseHits : hitsByClause) {
+                if (round >= clauseHits.size()) {
+                    continue;
+                }
+                GraphTraversalHit hit = clauseHits.get(round);
+                if (!combinedHits.containsKey(hit.nodeId()) && combinedHits.size() >= options.maxCandidates()) {
+                    continue;
+                }
                 combinedHits.merge(hit.nodeId(), hit, (left, right) -> {
                     GraphTraversalHit best = left.score() >= right.score() ? left : right;
                     List<GraphPath> paths = GraphEvidenceMerger.mergePaths(left.paths(), right.paths());
@@ -3577,7 +3622,7 @@ public class RetrievalStrategySelector {
                 });
             }
         }
-        return new CodeGraphService.GraphRetrievalOutcome(coherence, List.copyOf(combinedIds),
+        return new CodeGraphService.GraphRetrievalOutcome(coherence, List.copyOf(combinedHits.keySet()),
                 List.copyOf(combinedHits.values()));
     }
 

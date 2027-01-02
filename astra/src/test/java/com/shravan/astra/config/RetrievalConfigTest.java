@@ -258,26 +258,51 @@ class RetrievalConfigTest {
     }
 
     @Test
-    @DisplayName("Resolves OFF / SELECTIVE / ON graph activation with strict explicit vs implicit zero precedence")
+    @DisplayName("Resolves OFF / SELECTIVE / ON graph activation from structural plan while honoring explicit overrides")
     void testResolveGraphActivationPrecedence() {
         var callerMethodPlan = com.shravan.astra.service.retrieval.StructuralQueryPlanner.plan(
                 "Who calls Foo.bar()?", com.shravan.astra.model.retrieval.QueryIntent.METHOD);
+        var callerUnboundPlan = com.shravan.astra.service.retrieval.StructuralQueryPlanner.plan(
+                "Which classes call something?", com.shravan.astra.model.retrieval.QueryIntent.CLASS);
+        var ambiguousPlan = new com.shravan.astra.model.retrieval.StructuralQueryPlan(
+                "possible callers",
+                com.shravan.astra.model.retrieval.QueryIntent.CLASS,
+                java.util.List.of(),
+                java.util.List.of(new com.shravan.astra.model.retrieval.StructuralQueryPlan.RelationshipClause(
+                        java.util.List.of(),
+                        com.shravan.astra.model.retrieval.StructuralQueryPlan.Relation.CALLERS,
+                        com.shravan.astra.model.retrieval.StructuralQueryPlan.Direction.INCOMING,
+                        java.util.Set.of(com.shravan.astra.model.retrieval.QualifiedTarget.EntityKind.METHOD),
+                        0.6,
+                        "ambiguous")));
         var localizationClassPlan = com.shravan.astra.service.retrieval.StructuralQueryPlanner.plan(
                 "Where is Foo located?", com.shravan.astra.model.retrieval.QueryIntent.CLASS);
+        var localizationDesignPlan = com.shravan.astra.service.retrieval.StructuralQueryPlanner.plan(
+                "Where is InvoiceFactory defined?", com.shravan.astra.model.retrieval.QueryIntent.DESIGN);
         var callerSearchPlan = com.shravan.astra.service.retrieval.StructuralQueryPlanner.plan(
                 "find references to Foo", com.shravan.astra.model.retrieval.QueryIntent.SEARCH);
         var workflowPlan = com.shravan.astra.service.retrieval.StructuralQueryPlanner.plan(
                 "Trace workflow of Foo", com.shravan.astra.model.retrieval.QueryIntent.WORKFLOW);
 
-        // 1. Implicit zero (CLASS/METHOD default 0.0) + confident relationship -> SELECTIVE
+        // 1. Confident bound structural clause promotes CLASS/METHOD to ON with relationship weight
         RetrievalConfig cfg = new RetrievalConfig();
-        var selective = cfg.resolveGraphActivation(callerMethodPlan, RetrievalStrategy.HYBRID);
-        assertEquals(RetrievalConfig.GraphActivation.SELECTIVE, selective.activation());
-        assertEquals(RetrievalConfig.SELECTIVE_CLASS_METHOD_GRAPH_WEIGHT, selective.weight(), 1e-9);
+        var promoted = cfg.resolveGraphActivation(callerMethodPlan, RetrievalStrategy.HYBRID);
+        assertEquals(RetrievalConfig.GraphActivation.ON, promoted.activation());
+        assertEquals(RetrievalConfig.BASELINE_GRAPH_WEIGHT_RELATIONSHIP, promoted.weight(), 1e-9);
 
-        // 2. Implicit zero + LOCALIZATION or SEARCH -> OFF
+        // 1b. Unbound or ambiguous structural wording stays bounded at SELECTIVE
+        var unbound = cfg.resolveGraphActivation(callerUnboundPlan, RetrievalStrategy.HYBRID);
+        assertEquals(RetrievalConfig.GraphActivation.SELECTIVE, unbound.activation());
+        assertEquals(RetrievalConfig.SELECTIVE_CLASS_METHOD_GRAPH_WEIGHT, unbound.weight(), 1e-9);
+        var ambiguous = cfg.resolveGraphActivation(ambiguousPlan, RetrievalStrategy.HYBRID);
+        assertEquals(RetrievalConfig.GraphActivation.SELECTIVE, ambiguous.activation());
+        assertEquals(RetrievalConfig.SELECTIVE_CLASS_METHOD_GRAPH_WEIGHT, ambiguous.weight(), 1e-9);
+
+        // 2. Explicit localization suppresses graph expansion even for DESIGN with positive default weight
         assertEquals(RetrievalConfig.GraphActivation.OFF,
                 cfg.resolveGraphActivation(localizationClassPlan, RetrievalStrategy.HYBRID).activation());
+        assertEquals(RetrievalConfig.GraphActivation.OFF,
+                cfg.resolveGraphActivation(localizationDesignPlan, RetrievalStrategy.HYBRID).activation());
         assertEquals(RetrievalConfig.GraphActivation.OFF,
                 cfg.resolveGraphActivation(callerSearchPlan, RetrievalStrategy.HYBRID).activation());
 
@@ -286,12 +311,12 @@ class RetrievalConfigTest {
         assertEquals(RetrievalConfig.GraphActivation.ON, on.activation());
         assertEquals(0.30, on.weight(), 1e-9);
 
-        // 4. Explicit per-intent zero NEVER triggers SELECTIVE
+        // 4. Explicit per-intent zero NEVER triggers SELECTIVE or promotion
         cfg.setMethodGraphWeight(0.0);
         assertEquals(RetrievalConfig.GraphActivation.OFF,
                 cfg.resolveGraphActivation(callerMethodPlan, RetrievalStrategy.HYBRID).activation());
 
-        // 5. Explicit global zero suppresses default intents AND selective expansion, but explicit intent > 0 wins
+        // 5. Explicit global zero suppresses default intents AND selective/promoted expansion, but explicit intent > 0 wins
         RetrievalConfig globalZero = new RetrievalConfig();
         globalZero.setDefaultGraphWeight(0.0);
         assertEquals(RetrievalConfig.GraphActivation.OFF,
@@ -312,27 +337,16 @@ class RetrievalConfigTest {
         assertEquals(RetrievalConfig.GraphActivation.OFF,
                 cfg.resolveGraphActivation(workflowPlan, RetrievalStrategy.HYBRID).activation());
 
-        // 7. Exhaustive check across every QueryIntent value for implicit default vs explicit 0.0
+        // 7. Exhaustive check across every QueryIntent value for confident bound callers plan
         RetrievalConfig defaults = new RetrievalConfig();
         for (com.shravan.astra.model.retrieval.QueryIntent qIntent :
                 com.shravan.astra.model.retrieval.QueryIntent.values()) {
             var callersPlan = com.shravan.astra.service.retrieval.StructuralQueryPlanner.plan(
                     "Who calls Foo.bar()?", qIntent);
             var decision = defaults.resolveGraphActivation(callersPlan, RetrievalStrategy.HYBRID);
-            switch (qIntent) {
-                case CLASS, METHOD -> {
-                    assertEquals(RetrievalConfig.GraphActivation.SELECTIVE, decision.activation(),
-                            "Implicit 0.0 on " + qIntent + " with confident structural clause should be SELECTIVE");
-                    assertEquals(RetrievalConfig.SELECTIVE_CLASS_METHOD_GRAPH_WEIGHT, decision.weight(), 1e-9);
-                }
-                case SEARCH -> assertEquals(RetrievalConfig.GraphActivation.OFF, decision.activation(),
-                        "SEARCH remains OFF by default");
-                default -> {
-                    assertEquals(RetrievalConfig.GraphActivation.ON, decision.activation(),
-                            qIntent + " should default to ON with positive baseline weight");
-                    assertTrue(decision.weight() > 0.0);
-                }
-            }
+            assertEquals(RetrievalConfig.GraphActivation.ON, decision.activation(),
+                    qIntent + " with confident bound structural clause should promote to ON");
+            assertTrue(decision.weight() > 0.0);
         }
         // Explicit per-intent 0.0 disables CLASS, METHOD, SEARCH, and normally-ON intents alike
         defaults.setClassGraphWeight(0.0);

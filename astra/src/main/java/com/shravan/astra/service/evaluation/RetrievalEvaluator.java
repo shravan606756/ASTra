@@ -260,9 +260,8 @@ public class RetrievalEvaluator {
 
     /**
      * Evaluates post-trim supplied span coverage and code-graph edge precision &amp; recall.
-     * When {@code renderedTriplets} is supplied for a single-document prompt fallback, counts only
-     * the triplets that actually fit in the rendered prompt; multi-document prompts retain full document
-     * triplet evaluation (with partial triplet sections rejected during prompt rendering).
+     * A non-null rendered triplet list is authoritative for any prompt size, including an
+     * empty section. Only callers without rendering information use document metadata.
      */
     public SuppliedAndEdgeMetrics evaluateSuppliedAndEdges(List<Document> suppliedDocuments,
                                                            List<String> renderedTriplets,
@@ -693,10 +692,7 @@ public class RetrievalEvaluator {
     }
 
     static List<String> extractPredictedTriplets(List<Document> docs, List<String> renderedTriplets) {
-        if (docs == null || docs.isEmpty()) {
-            return List.of();
-        }
-        if (renderedTriplets != null && docs.size() <= 1) {
+        if (renderedTriplets != null) {
             Set<String> renderedUnique = new LinkedHashSet<>();
             for (String t : renderedTriplets) {
                 if (t != null && !t.isBlank()) {
@@ -704,6 +700,9 @@ public class RetrievalEvaluator {
                 }
             }
             return List.copyOf(renderedUnique);
+        }
+        if (docs == null || docs.isEmpty()) {
+            return List.of();
         }
         Set<String> unique = new LinkedHashSet<>();
         for (Document doc : docs) {

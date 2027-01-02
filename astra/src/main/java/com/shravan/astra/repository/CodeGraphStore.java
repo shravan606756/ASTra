@@ -194,6 +194,8 @@ public class CodeGraphStore {
 
     private static final int DEFAULT_TRAVERSAL_CACHE_MAX_ENTRIES = 256;
     private static final int MAX_RETAINED_PATHS_PER_NODE = 4;
+    // Bound the extra edge records and target hydration for high-degree SQL fallback callers.
+    private static final int MAX_DISPATCH_CENSUS_EDGES = 16_384;
     private static final int DEFAULT_FRONTIER_MAX_SEEDS = 16;
 
     private final AtomicBoolean schemaInitialized = new AtomicBoolean(false);
@@ -1361,9 +1363,9 @@ public class CodeGraphStore {
     /**
      * Bounded multi-hop weighted traversal within a single coherent generation.
      *
-     * <p>When {@code useCache} is {@code true}, reads from an uncapped generation-level snapshot
-     * cache so arbitrary query bounds produce identical results between cached and uncached SQL
-     * paths with minimal SQL round-trips.
+     * <p>Warm snapshots and SQL fallback compute dispatch multiplicity from complete outgoing
+     * edges, independently of traversal filters. SQL skips the census without higher-tier callers
+     * and leaves multiplicity unknown for callers whose outgoing rows exceed the safety budget.
      */
     public List<GraphTraversalHit> traverseGeneration(String repositoryId,
                                                       String generationId,
@@ -1428,7 +1430,8 @@ public class CodeGraphStore {
                     return List.of();
                 }
                 List<GraphTraversalHit> computed = runBoundedTraversal(
-                        gen, snapshot.nodesById(), snapshot.incidentEdgesByNode(), frontier, effective, null, null, counters);
+                        gen, snapshot.nodesById(), snapshot.incidentEdgesByNode(), frontier, effective, null, null, counters,
+                        new DispatchCounts(snapshot.nodesById(), snapshot.incidentEdgesByNode(), snapshot.selfDispatchSites));
                 synchronized (repoCacheLock(repo)) {
                     if (!evaluationTraversal() && cacheEpochCounter(repo).get() == startEpoch && snapshotCache.containsKey(key)) {
                         traversalCache.put(travKey, computed);
@@ -1854,22 +1857,21 @@ public class CodeGraphStore {
                 }
             }
             Map<String, List<IncidentEdge>> incidentEdges = new HashMap<>();
+            Set<DispatchSite> selfDispatchSites = new HashSet<>();
             for (GraphEdgeRecord edge : loaded.edges()) {
                 if (edge == null || edge.sourceNodeId() == null || edge.targetNodeId() == null) {
                     continue;
                 }
-                if (edge.sourceNodeId().equals(edge.targetNodeId())) {
+                if (!addDispatchEdge(edge, nodesById, incidentEdges, selfDispatchSites)) {
                     continue;
                 }
-                incidentEdges.computeIfAbsent(edge.sourceNodeId(), k -> new ArrayList<>())
-                        .add(new IncidentEdge(edge.targetNodeId(), edge, EdgeDirection.OUTGOING));
                 incidentEdges.computeIfAbsent(edge.targetNodeId(), k -> new ArrayList<>())
                         .add(new IncidentEdge(edge.sourceNodeId(), edge, EdgeDirection.INCOMING));
             }
 
             GenerationGraphSnapshot snapshot = new GenerationGraphSnapshot(
                     Collections.unmodifiableMap(nodesById),
-                    freezeIncidentLists(incidentEdges)
+                    freezeIncidentLists(incidentEdges), Set.copyOf(selfDispatchSites)
             );
             // Atomically insert into snapshotCache only if this generation was not superseded/evicted during loading
             GenerationGraphSnapshot winner;
@@ -2055,15 +2057,26 @@ public class CodeGraphStore {
                 nodeIdsToHydrate.add(e.targetNodeId());
             }
         }
+        Set<String> dispatchCallers = new LinkedHashSet<>();
         for (List<IncidentEdge> ieList : incidentEdges.values()) {
             for (IncidentEdge ie : ieList) {
                 if (ie.edge() != null) {
                     nodeIdsToHydrate.add(ie.edge().sourceNodeId());
                     nodeIdsToHydrate.add(ie.edge().targetNodeId());
+                    // An incoming step also needs the original caller's complete outgoing sites.
+                    if (ie.edge().edgeTier() >= 2) {
+                        dispatchCallers.add(ie.edge().sourceNodeId());
+                    }
                 }
             }
         }
 
+        List<GraphEdgeRecord> census = dispatchCallers.isEmpty()
+                ? List.of() : loadDispatchEdges(repo, gen, dispatchCallers);
+        // Include filtered declarations in the existing generation-scoped hydration round trip.
+        for (GraphEdgeRecord edge : census) {
+            nodeIdsToHydrate.add(edge.targetNodeId());
+        }
         Map<String, GraphNodeRecord> nodesById = new HashMap<>();
         if (!nodeIdsToHydrate.isEmpty()) {
             String[] idArr = nodeIdsToHydrate.toArray(new String[0]);
@@ -2085,7 +2098,68 @@ public class CodeGraphStore {
                 }
             }
         }
-        return runBoundedTraversal(gen, nodesById, incidentEdges, resolvedFrontier, options, nodeDegrees, testPathByNode, counters);
+        DispatchCounts counts = census.isEmpty() ? null : sqlDispatchCounts(census, nodesById);
+        return runBoundedTraversal(gen, nodesById, incidentEdges, resolvedFrontier, options,
+                nodeDegrees, testPathByNode, counters, counts);
+    }
+
+    /**
+     * Fetch all outgoing records, including self calls and declarations, in one bounded query.
+     * Ordering groups callers so only the last group can be partial. Discard it on reaching
+     * either limit; absent callers have no census and cannot receive constrained credit.
+     */
+    private List<GraphEdgeRecord> loadDispatchEdges(String repo, String gen, Set<String> callers) {
+        int jdbcLimit = jdbcTemplate.getMaxRows();
+        int rowLimit = Math.min(MAX_DISPATCH_CENSUS_EDGES + 1, jdbcLimit > 0 ? jdbcLimit : Integer.MAX_VALUE);
+        List<GraphEdgeRecord> edges = jdbcTemplate.query(
+                """
+                SELECT * FROM code_graph_edges
+                WHERE repository_id = ? AND generation_id = ? AND source_node_id = ANY (?)
+                ORDER BY source_node_id, edge_id
+                LIMIT ?
+                """,
+                ps -> {
+                    ps.setString(1, repo);
+                    ps.setString(2, gen);
+                    ps.setArray(3, ps.getConnection().createArrayOf("text", callers.toArray(String[]::new)));
+                    ps.setInt(4, rowLimit);
+                },
+                this::mapEdgeRow
+        );
+        if (edges.size() < rowLimit) {
+            return edges;
+        }
+        int end = rowLimit - 1;
+        String incomplete = edges.get(end).sourceNodeId();
+        while (end > 0 && incomplete.equals(edges.get(end - 1).sourceNodeId())) {
+            end--;
+        }
+        return edges.subList(0, end);
+    }
+
+    /** Keep census-only edges out of the traversal frontier, degree calculations and telemetry. */
+    private static DispatchCounts sqlDispatchCounts(List<GraphEdgeRecord> edges, Map<String, GraphNodeRecord> nodes) {
+        Map<String, List<IncidentEdge>> outgoing = new HashMap<>();
+        Set<DispatchSite> selfSites = new HashSet<>();
+        for (GraphEdgeRecord edge : edges) {
+            addDispatchEdge(edge, nodes, outgoing, selfSites);
+        }
+        return new DispatchCounts(nodes, outgoing, selfSites);
+    }
+
+    /** Self-dispatch counts once but never enters incoming or outgoing traversal adjacency. */
+    private static boolean addDispatchEdge(GraphEdgeRecord edge, Map<String, GraphNodeRecord> nodes,
+                                           Map<String, List<IncidentEdge>> outgoing, Set<DispatchSite> selfSites) {
+        if (edge.sourceNodeId().equals(edge.targetNodeId())) {
+            DispatchSite site = DispatchSite.of(edge, nodes);
+            if (site != null) {
+                selfSites.add(site);
+            }
+            return false;
+        }
+        outgoing.computeIfAbsent(edge.sourceNodeId(), ignored -> new ArrayList<>())
+                .add(new IncidentEdge(edge.targetNodeId(), edge, EdgeDirection.OUTGOING));
+        return true;
     }
 
     private void loadAdjacencyBatch(String repo,
@@ -2493,6 +2567,19 @@ public class CodeGraphStore {
                                                          Map<String, Integer> precomputedNodeDegrees,
                                                          Map<String, Boolean> precomputedTestPaths,
                                                          EvaluationScope.GraphTraceCounters counters) {
+        return runBoundedTraversal(generationId, nodesById, incidentEdgesByNode, resolvedFrontier,
+                options, precomputedNodeDegrees, precomputedTestPaths, counters, new DispatchCounts(nodesById, incidentEdgesByNode, Set.of()));
+    }
+
+    private static List<GraphTraversalHit> runBoundedTraversal(String generationId,
+                                                         Map<String, GraphNodeRecord> nodesById,
+                                                         Map<String, List<IncidentEdge>> incidentEdgesByNode,
+                                                         Map<String, WeightedSeedState> resolvedFrontier,
+                                                         GraphTraversalOptions options,
+                                                         Map<String, Integer> precomputedNodeDegrees,
+                                                         Map<String, Boolean> precomputedTestPaths,
+                                                         EvaluationScope.GraphTraceCounters counters,
+                                                         DispatchCounts counts) {
         if (resolvedFrontier == null || resolvedFrontier.isEmpty()) {
             return List.of();
         }
@@ -2655,7 +2742,7 @@ public class CodeGraphStore {
             }
             List<GraphPath> paths = new ArrayList<>(retained.size());
             for (TraversalState state : retained) {
-                paths.add(buildGraphPath(generationId, state, nodesById, options.hopDecay()));
+                paths.add(buildGraphPath(generationId, state, nodesById, options.hopDecay(), counts));
             }
             paths.sort(Comparator
                     .comparingDouble(GraphPath::traversalScore).reversed()
@@ -2688,15 +2775,181 @@ public class CodeGraphStore {
             if (counters != null) {
                 counters.addPrunedByCandidateCap(hits.size() - options.maxCandidates());
             }
-            return List.copyOf(hits.subList(0, options.maxCandidates()));
+            return selectDepthDiverseHits(hits, options.maxCandidates(), options.maxHops(), hitOrder);
         }
         return List.copyOf(hits);
+    }
+
+    /**
+     * Applies a deterministic, within-budget candidate cutoff shared by both snapshot and SQL
+     * fallback traversal paths. When {@code maxHops >= 2}, {@code maxCandidates >= 3}, and
+     * {@code sortedHits.size() > maxCandidates}, reserves a bounded fraction of
+     * {@code maxCandidates} (20% to 33%, capped at {@code maxCandidates / 3}) for the
+     * highest-scoring distinct multi-hop ({@code hops >= 2}) discoveries without starving top
+     * 1-hop hits or exceeding {@code maxCandidates}. Single-hop ({@code maxHops <= 1}) and tiny
+     * ({@code maxCandidates < 3}) cutoffs preserve flat descending score order unchanged.
+     */
+    static List<GraphTraversalHit> selectDepthDiverseHits(List<GraphTraversalHit> sortedHits,
+                                                          int maxCandidates,
+                                                          int maxHops,
+                                                          Comparator<GraphTraversalHit> hitOrder) {
+        if (sortedHits == null || sortedHits.isEmpty() || maxCandidates <= 0) {
+            return List.of();
+        }
+        if (sortedHits.size() <= maxCandidates) {
+            return List.copyOf(sortedHits);
+        }
+        List<GraphTraversalHit> topSlice = sortedHits.subList(0, maxCandidates);
+        if (maxHops < 2 || maxCandidates < 3) {
+            return List.copyOf(topSlice);
+        }
+        int reservedMultiHop = Math.min(maxCandidates / 3,
+                Math.max(1, (int) Math.round(maxCandidates * 0.25)));
+        int existingMultiHop = 0;
+        for (GraphTraversalHit hit : topSlice) {
+            if (hit.hops() >= 2) {
+                existingMultiHop++;
+            }
+        }
+        int needed = reservedMultiHop - existingMultiHop;
+        if (needed <= 0) {
+            return List.copyOf(topSlice);
+        }
+        List<GraphTraversalHit> tailMultiHop = new ArrayList<>(needed);
+        for (int i = maxCandidates; i < sortedHits.size() && tailMultiHop.size() < needed; i++) {
+            GraphTraversalHit candidate = sortedHits.get(i);
+            if (candidate.hops() >= 2) {
+                tailMultiHop.add(candidate);
+            }
+        }
+        if (tailMultiHop.isEmpty()) {
+            return List.copyOf(topSlice);
+        }
+        List<GraphTraversalHit> selected = new ArrayList<>(topSlice);
+        int replaced = 0;
+        for (GraphTraversalHit multiHopHit : tailMultiHop) {
+            int victimIdx = -1;
+            for (int i = selected.size() - 1; i >= 0; i--) {
+                if (selected.get(i).hops() < 2) {
+                    victimIdx = i;
+                    break;
+                }
+            }
+            if (victimIdx < 0) {
+                break;
+            }
+            selected.set(victimIdx, multiHopHit);
+            replaced++;
+        }
+        if (replaced > 0) {
+            selected.sort(hitOrder);
+        }
+        return List.copyOf(selected);
+    }
+
+    /**
+     * The extractor emits one declaration and separate implementation edges at the method name.
+     * Pair only compatible modes, using name and arity because generic overrides can specialize
+     * parameter types. Without a usable callable identity the dispatch count remains unknown.
+     */
+    private record DispatchSite(String caller, GraphEdgeKind kind, String mode, int line, int column,
+                                String member, int arity) {
+        static DispatchSite of(GraphEdgeRecord edge, Map<String, GraphNodeRecord> nodes) {
+            if (edge.resolutionMode() == null || edge.callLine() <= 0) {
+                return null;
+            }
+            String mode = edge.resolutionMode().toUpperCase(Locale.ROOT);
+            boolean interfaceCall = edge.edgeKind() == GraphEdgeKind.INTERFACE_DISPATCH;
+            boolean declaration = switch (mode) {
+                case "DIRECT", "OVERLOAD", "INHERITED" -> edge.edgeKind() == GraphEdgeKind.CALLS;
+                case "INTERFACE_DISPATCH" -> interfaceCall;
+                case "CHAIN", "VAR" -> interfaceCall || edge.edgeKind() == GraphEdgeKind.CALLS;
+                default -> false;
+            };
+            if (!declaration && !"OVERRIDE_FAN_OUT".equals(mode) && !"FAN_OUT".equals(mode)) {
+                return null;
+            }
+            GraphNodeRecord target = nodes.get(edge.targetNodeId());
+            if (declaration) {
+                // Implicit interface methods lack an explicit abstract modifier. Only default
+                // methods supply a body. Count missing node metadata conservatively as concrete.
+                if (target != null && (target.modifiers().contains("abstract")
+                        || interfaceCall && !target.modifiers().contains("default"))) {
+                    return null;
+                }
+                mode = interfaceCall ? "FAN_OUT" : "OVERRIDE_FAN_OUT";
+            }
+            String key = edge.calleeIdentityKey();
+            if ((key == null || key.isBlank()) && target != null) {
+                key = target.identityKey();
+            }
+            int open = key == null ? -1 : key.indexOf('(');
+            if (open <= 0 || !key.endsWith(")")) {
+                return null;
+            }
+            int arity = open + 2 == key.length() ? 0 : 1;
+            for (int i = open + 1; i < key.length() - 1; i++) {
+                if (key.charAt(i) == ',') arity++;
+            }
+            return new DispatchSite(edge.sourceNodeId(), edge.edgeKind(), mode, edge.callLine(),
+                    Math.max(0, edge.callColumn()), key.substring(0, open), arity);
+        }
+    }
+
+    /** Index each caller once from complete snapshot or SQL adjacency, before traversal filters. */
+    private static final class DispatchCounts {
+        private final Map<String, GraphNodeRecord> nodes;
+        private final Map<String, List<IncidentEdge>> adjacency;
+        private final Map<String, Map<DispatchSite, Set<String>>> callers = new HashMap<>();
+        private final Set<DispatchSite> selfDispatchSites;
+
+        DispatchCounts(Map<String, GraphNodeRecord> nodes, Map<String, List<IncidentEdge>> adjacency,
+                       Set<DispatchSite> selfDispatchSites) {
+            this.nodes = nodes;
+            this.selfDispatchSites = selfDispatchSites;
+            this.adjacency = adjacency;
+        }
+
+        Integer count(GraphEdgeRecord edge) {
+            if (edge.edgeTier() != 2 || edge.callLine() <= 0 || edge.resolutionMode() == null
+                    || edge.targetNodeId() == null || edge.targetNodeId().isBlank()) {
+                return null;
+            }
+            var sites = callers.computeIfAbsent(edge.sourceNodeId(), this::indexCaller);
+            DispatchSite site = DispatchSite.of(edge, nodes);
+            if (site == null) {
+                return null;
+            }
+            Set<String> targets = sites.get(site);
+            return targets != null && targets.contains(edge.targetNodeId()) ? targets.size() : null;
+        }
+
+        private Map<DispatchSite, Set<String>> indexCaller(String caller) {
+            Map<DispatchSite, Set<String>> sites = new HashMap<>();
+            for (IncidentEdge incident : adjacency.getOrDefault(caller, List.of())) {
+                GraphEdgeRecord edge = incident.edge();
+                if (caller.equals(edge.sourceNodeId()) && incident.direction() == EdgeDirection.OUTGOING
+                        && edge.resolutionMode() != null) {
+                    DispatchSite site = DispatchSite.of(edge, nodes);
+                    if (site == null) {
+                        continue;
+                    }
+                    Set<String> targets = sites.computeIfAbsent(site, ignored -> new HashSet<>());
+                    targets.add(edge.targetNodeId());
+                    if (selfDispatchSites.contains(site)) {
+                        targets.add(caller);
+                    }
+                }
+            }
+            return sites;
+        }
     }
 
     private static GraphPath buildGraphPath(String generationId,
                                             TraversalState state,
                                             Map<String, GraphNodeRecord> nodesById,
-                                            double hopDecay) {
+                                            double hopDecay,
+                                            DispatchCounts counts) {
         List<GraphPathStep> steps = new ArrayList<>(state.pathEdges().size());
         String cursor = state.originSeedId();
         for (GraphEdgeRecord edge : state.pathEdges()) {
@@ -2719,7 +2972,8 @@ public class CodeGraphStore {
                     sourceLabel,
                     targetLabel,
                     resolveNodeBinding(nodesById.get(edge.sourceNodeId()), sourceLabel),
-                    resolveNodeBinding(nodesById.get(edge.targetNodeId()), targetLabel)
+                    resolveNodeBinding(nodesById.get(edge.targetNodeId()), targetLabel),
+                    counts == null ? null : counts.count(edge)
             ));
             cursor = nextCursor;
         }
@@ -3441,9 +3695,11 @@ public class CodeGraphStore {
     public static final class GenerationGraphSnapshot {
         private final Map<String, GraphNodeRecord> nodesById;
         private final Map<String, List<IncidentEdge>> incidentEdgesByNode;
+        private final Set<DispatchSite> selfDispatchSites;
 
         GenerationGraphSnapshot(Map<String, GraphNodeRecord> nodesById,
-                                Map<String, List<IncidentEdge>> incidentEdgesByNode) {
+                                Map<String, List<IncidentEdge>> incidentEdgesByNode, Set<DispatchSite> selfDispatchSites) {
+            this.selfDispatchSites = selfDispatchSites;
             this.nodesById = nodesById;
             this.incidentEdgesByNode = incidentEdgesByNode;
         }

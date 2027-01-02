@@ -326,6 +326,51 @@ public class RetrievalReranker implements RerankingStrategy {
         return ordered;
     }
 
+    /**
+     * Scales verified graph-exclusive discovery base relevance into {@code [0, 0.66]} conditioned
+     * on relation compatibility, path confidence, answer role, and anchor ownership quality.
+     * Keeping confidence weight modest avoids double-counting confidence against marginal
+     * redundancy while allowing strong verified 2-hop discoveries to compete inside top-5/top-10
+     * against large frozen references ({@code N = 25..100}) without displacing the rank-1 anchor.
+     */
+    static final double STRUCTURED_DISCOVERY_BASE_SCALE = 0.66;
+
+    static double calibratedDiscoveryBase(StructuralEvidenceAssessment evidence, double anchorQuality) {
+        if (evidence == null || !evidence.verified()) {
+            return 0.0;
+        }
+        double conf = EvaluationScope.mechanisms().confidenceDependentRerankingEnabled()
+                ? evidence.confidence() : 1.0;
+        double quality = 0.45 * clamp01(evidence.relation())
+                + 0.10 * clamp01(conf)
+                + 0.10 * clamp01(evidence.role())
+                + 0.35 * clamp01(anchorQuality);
+        return STRUCTURED_DISCOVERY_BASE_SCALE * clamp01(quality);
+    }
+
+    private static double resolveAnchorQuality(StructuralQueryPlan plan) {
+        if (plan == null || plan.clauses().isEmpty()) {
+            return 0.60;
+        }
+        double best = 0.60;
+        for (var clause : plan.clauses()) {
+            if (clause.confidence() < 0.8
+                    || clause.relation() == StructuralQueryPlan.Relation.LOCALIZATION
+                    || clause.relation() == StructuralQueryPlan.Relation.UNCERTAIN) {
+                continue;
+            }
+            for (var anchor : clause.anchors()) {
+                if (anchor.owner() != null && anchor.member() != null) {
+                    return 1.0;
+                }
+                if (anchor.owner() != null) {
+                    best = Math.max(best, 0.85);
+                }
+            }
+        }
+        return best;
+    }
+
     private List<Document> rerankStructuredWithPlan(List<Document> documents, StructuralQueryPlan plan,
                                                     String primarySymbol, List<String> targetSymbols, int finalTopK) {
         List<Document> baseline = documents.stream().filter(Objects::nonNull)
@@ -345,6 +390,7 @@ public class RetrievalReranker implements RerankingStrategy {
         int ceiling = retrievalConfig != null ? retrievalConfig.getStructuredVerifiedTierCeiling()
                 : RetrievalConfig.BASELINE_STRUCTURED_VERIFIED_TIER_CEILING;
         var policy = RetrievalConfig.resolveEffectivePolicy(retrievalConfig, plan, null, documents.size(), 0);
+        double anchorQuality = resolveAnchorQuality(plan);
         List<StructuredCandidate> candidates = new ArrayList<>();
         for (Document doc : documents) {
             if (doc == null) continue;
@@ -360,7 +406,9 @@ public class RetrievalReranker implements RerankingStrategy {
                         || !RetrievalConstants.ORIGIN_SUPPORTING_CALL_SITE_DISCOVERY.equals(doc.getMetadata().get(RetrievalConstants.METADATA_CANDIDATE_ORIGIN))
                         || !StructuralEvidenceAssessment.hasBoundSupportingCallSite(doc, plan)) continue;
             }
-            double hybrid = ref == null ? 0.0 : finiteDouble(ref.getMetadata().get(RetrievalConstants.METADATA_FROZEN_HYBRID_ORDER));
+            double hybrid = ref == null
+                    ? (evidence.verified() ? calibratedDiscoveryBase(evidence, anchorQuality) : 0.0)
+                    : finiteDouble(ref.getMetadata().get(RetrievalConstants.METADATA_FROZEN_HYBRID_ORDER));
             int rank = ref == null ? Integer.MAX_VALUE : firstInteger(ref.getMetadata(), RetrievalConstants.METADATA_FROZEN_REF_RANK, "frozen_ref_rank");
             candidates.add(new StructuredCandidate(doc, hybrid, rank, discovery, evidence));
         }
@@ -450,13 +498,18 @@ public class RetrievalReranker implements RerankingStrategy {
                 - config.getWStructuralRedundancy() * redundancy;
     }
 
+    /**
+     * Symmetric marginal redundancy penalty applied identically to baseline and discovery candidates
+     * during greedy selection. Empty evidence coverage never triggers repeated-coverage penalties
+     * between unrelated unverified baseline documents.
+     */
     private double redundancy(StructuredCandidate candidate, Set<String> entities, Set<String> paths,
                               Set<String> edges, Set<String> coverage, Map<String, Integer> ownerCounts) {
-        if (!candidate.discovery()) return 0.0;
         if (entities.contains(GraphEvidenceMerger.keyForDocument(null, null, candidate.document()).toString())) return 1.0;
         Set<String> evidencePaths = candidate.evidence().pathKeys();
         if (!evidencePaths.isEmpty() && paths.containsAll(evidencePaths)) return 1.0;
-        boolean repeatedCoverage = coverage.containsAll(candidate.evidence().coverage());
+        Set<String> candidateCoverage = candidate.evidence().coverage();
+        boolean repeatedCoverage = !candidateCoverage.isEmpty() && coverage.containsAll(candidateCoverage);
         if (repeatedCoverage && !evidencePaths.isEmpty()
                 && evidencePaths.stream().allMatch(path -> edges.containsAll(Arrays.asList(path.split("\\|"))))) {
             return 0.5; // same evidence transitions in a different retained path

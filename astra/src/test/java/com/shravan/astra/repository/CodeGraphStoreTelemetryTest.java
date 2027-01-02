@@ -24,6 +24,22 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class CodeGraphStoreTelemetryTest {
 
     @Test
+    void tierOneSqlTraversalSkipsTheDispatchCensus() {
+        var nodes = Map.of("seed", node("seed", "Alpha", "start"), "n1", node("n1", "Beta", "call"));
+        var jdbc = org.mockito.Mockito.spy(CodeGraphTraversalTest.mockParityJdbcTemplate(
+                List.copyOf(nodes.values()), List.of(edge("direct", "seed", "n1", 0.9).edge()), nodes));
+        var store = new CodeGraphStore(jdbc);
+        var options = new GraphTraversalOptions(1, 0.85, 0.01, 2, 10, 50, 20);
+        var hits = store.traverseGeneration("repo", "g1", Set.of("seed"), List.of(), options, false);
+        assertEquals(List.of("n1"), hits.stream().map(GraphTraversalHit::nodeId).toList());
+        org.mockito.Mockito.verify(jdbc, org.mockito.Mockito.never()).query(
+                org.mockito.ArgumentMatchers.argThat((String sql) ->
+                        sql.contains("FROM code_graph_edges") && !sql.contains("edge_tier")),
+                org.mockito.ArgumentMatchers.any(org.springframework.jdbc.core.PreparedStatementSetter.class),
+                org.mockito.ArgumentMatchers.any(org.springframework.jdbc.core.RowMapper.class));
+    }
+
+    @Test
     void graphCountersAreReadOnlyAndTrackSeedsAndPruningAccurately() {
         GraphNodeRecord seed = node("n0", "Alpha", "entry");
         GraphNodeRecord n1 = node("n1", "Beta", "call1");
@@ -136,6 +152,63 @@ class CodeGraphStoreTelemetryTest {
 
         assertEquals(withoutCounters, withCounters, "Preliminary cap telemetry must not alter traversal output");
         assertEquals(513, counters.snapshotTraversal().prunedByFanOut());
+    }
+
+    @Test
+    void depthDiverseCutoffRetainsBoundedMultiHopHitsAndPreservesCandidateCapTelemetry() {
+        GraphNodeRecord seed = node("n0", "Alpha", "entry");
+        Map<String, GraphNodeRecord> nodes = new java.util.HashMap<>();
+        nodes.put("n0", seed);
+        Map<String, List<CodeGraphStore.IncidentEdge>> adj = new java.util.HashMap<>();
+        List<CodeGraphStore.IncidentEdge> seedOut = new java.util.ArrayList<>();
+        // 8 direct 1-hop hits with higher scores than the 2-hop hits behind h1
+        for (int i = 1; i <= 8; i++) {
+            String id = "h" + i;
+            nodes.put(id, node(id, "Hop1_" + i, "call" + i));
+            seedOut.add(edge("e1-" + i, "n0", id, 0.99 - i * 0.01));
+            adj.put(id, List.of());
+        }
+        // Attach 2 valid 2-hop discoveries behind h1
+        nodes.put("d1", node("d1", "Hop2_1", "deep1"));
+        nodes.put("d2", node("d2", "Hop2_2", "deep2"));
+        adj.put("d1", List.of());
+        adj.put("d2", List.of());
+        adj.put("h1", List.of(
+                edge("e2-1", "h1", "d1", 0.70),
+                edge("e2-2", "h1", "d2", 0.65)));
+        adj.put("n0", seedOut);
+
+        Map<String, CodeGraphStore.WeightedSeedState> frontier = Map.of(
+                "n0", new CodeGraphStore.WeightedSeedState("n0", 1.0, "EXACT_QUALIFIED_DECLARATION", true));
+
+        // maxHops=2, maxCandidates=6 -> 10 discovered (8 hop-1 + 2 hop-2), reserve round(6*0.25)=2 (<=6/3)
+        GraphTraversalOptions opts = new GraphTraversalOptions(
+                2, 0.85, 0.10, 2, 16, 20, 6,
+                EdgeTraversalProfile.BALANCED, EdgeTraversalProfile.TraversalRelationPolicy.PROFILE_DEFAULT,
+                List.of(), Set.of());
+        var counters = new EvaluationScope.GraphTraceCounters();
+        List<GraphTraversalHit> hits = CodeGraphStore.runBoundedTraversal(
+                "g1", nodes, adj, frontier, opts, null, null, counters);
+        assertEquals(6, hits.size(), "Depth-diverse cutoff must never exceed maxCandidates");
+        List<String> ids = hits.stream().map(GraphTraversalHit::nodeId).toList();
+        assertTrue(ids.contains("h1") && ids.contains("h2") && ids.contains("h3") && ids.contains("h4"),
+                "Top 1-hop hits must not be starved: " + ids);
+        assertTrue(ids.contains("d1") && ids.contains("d2"),
+                "Bounded 2-hop discoveries must survive flat score truncation: " + ids);
+        assertEquals(4, counters.snapshotTraversal().prunedByCandidateCap(),
+                "10 discovered minus maxCandidates=6 must record exact prunedByCandidateCap=4");
+
+        // Single-hop traversal (maxHops=1) remains pure flat score order with zero multi-hop hits
+        GraphTraversalOptions oneHopOpts = new GraphTraversalOptions(
+                1, 0.85, 0.10, 2, 16, 20, 6,
+                EdgeTraversalProfile.BALANCED, EdgeTraversalProfile.TraversalRelationPolicy.PROFILE_DEFAULT,
+                List.of(), Set.of());
+        var oneHopCounters = new EvaluationScope.GraphTraceCounters();
+        List<GraphTraversalHit> oneHopHits = CodeGraphStore.runBoundedTraversal(
+                "g1", nodes, adj, frontier, oneHopOpts, null, null, oneHopCounters);
+        assertEquals(List.of("h1", "h2", "h3", "h4", "h5", "h6"),
+                oneHopHits.stream().map(GraphTraversalHit::nodeId).toList());
+        assertEquals(2, oneHopCounters.snapshotTraversal().prunedByCandidateCap());
     }
 
     private static GraphNodeRecord node(String id, String cls, String elem) {

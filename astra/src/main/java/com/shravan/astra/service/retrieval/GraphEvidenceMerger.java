@@ -123,6 +123,7 @@ public final class GraphEvidenceMerger {
     /**
      * Attaches traversal hit path provenance, path confidence, best path tier (or leaves {@code edge_tier}
      * absent when unknown), and derived triplets onto a hydrated document metadata map.
+     * Conflicting document, graph and hit generations leave the map untouched.
      */
     public static void applyTraversalHit(Map<String, Object> targetMeta, GraphTraversalHit hit) {
         if (targetMeta == null || hit == null) {
@@ -130,9 +131,18 @@ public final class GraphEvidenceMerger {
         }
         String repository = Objects.toString(targetMeta.get("repositoryId"), "");
         String generation = Objects.toString(targetMeta.get(RetrievalConstants.METADATA_GRAPH_GENERATION_ID), "");
-        if (!compatiblePart(generation, Objects.toString(hit.generationId(), ""))
+        String documentGeneration = Objects.toString(targetMeta.get(RetrievalConstants.METADATA_GENERATION_ID), "");
+        if (!compatiblePart(documentGeneration, generation)
+                || !compatiblePart(documentGeneration, Objects.toString(hit.generationId(), ""))
+                || !compatiblePart(generation, Objects.toString(hit.generationId(), ""))
                 || (hit.node() != null && !repository.isBlank() && !compatiblePart(repository, Objects.toString(hit.node().repositoryId(), "")))) {
             return;
+        }
+        for (GraphPath path : hit.paths()) {
+            if (!compatiblePart(documentGeneration, Objects.toString(path.generationId(), ""))
+                    || !compatiblePart(Objects.toString(hit.generationId(), ""), Objects.toString(path.generationId(), ""))) {
+                return;
+            }
         }
         targetMeta.put(RetrievalConstants.METADATA_GRAPH_STATUS, "coherent");
         Set<String> nodeIds = collectRoutes(targetMeta.get(RetrievalConstants.METADATA_GRAPH_NODE_IDS));
@@ -145,6 +155,7 @@ public final class GraphEvidenceMerger {
         if (hit.generationId() != null && !hit.generationId().isBlank()) {
             targetMeta.put(RetrievalConstants.METADATA_GRAPH_GENERATION_ID, hit.generationId().trim());
         }
+        targetMeta.remove(RetrievalConstants.METADATA_DISPATCH_FANOUT_COUNT);
 
         List<GraphPath> mergedPaths = mergePaths(extractPaths(targetMeta), hit.paths());
         if (!mergedPaths.isEmpty()) {
@@ -236,6 +247,9 @@ public final class GraphEvidenceMerger {
         Object targetGraphGeneration = targetMeta.get(RetrievalConstants.METADATA_GRAPH_GENERATION_ID);
         if (sourceGraphGeneration != null && targetGraphGeneration != null
                 && !sourceGraphGeneration.equals(targetGraphGeneration)) return;
+        String documentGeneration = targetGen != null ? targetGen : sourceGen;
+        if (documentGeneration != null && (sourceGraphGeneration != null && !documentGeneration.equals(sourceGraphGeneration)
+                || targetGraphGeneration != null && !documentGeneration.equals(targetGraphGeneration))) return;
         if (targetGen == null && sourceGen != null) targetMeta.put(RetrievalConstants.METADATA_GENERATION_ID, sourceGen);
         if (sourceGraphGeneration != null) targetMeta.putIfAbsent(RetrievalConstants.METADATA_GRAPH_GENERATION_ID, sourceGraphGeneration);
 
@@ -271,6 +285,8 @@ public final class GraphEvidenceMerger {
         if (sourceHop != null && (targetHop == null || sourceHop < targetHop)) {
             targetMeta.put(RetrievalConstants.METADATA_GRAPH_HOP, sourceHop);
         }
+
+        targetMeta.remove(RetrievalConstants.METADATA_DISPATCH_FANOUT_COUNT);
 
         List<GraphPath> targetPaths = extractPaths(targetMeta);
         List<GraphPath> sourcePaths = extractPaths(sourceMeta);
@@ -343,6 +359,7 @@ public final class GraphEvidenceMerger {
         meta.remove("edgeTier");
         meta.remove(RetrievalConstants.METADATA_GRAPH_PATH_CONFIDENCE);
         meta.remove(RetrievalConstants.METADATA_GRAPH_PATHS);
+        meta.remove(RetrievalConstants.METADATA_DISPATCH_FANOUT_COUNT);
         meta.remove(RetrievalConstants.METADATA_GRAPH_STRUCTURED_EVIDENCE);
         meta.remove(RetrievalConstants.METADATA_GRAPH_STATUS);
         meta.remove(RetrievalConstants.METADATA_GRAPH_GENERATION_ID);

@@ -482,40 +482,88 @@ public class PromptBuilder {
         List<String> chosenTriplets = List.of();
         Map<String, Map<String, Integer>> statsByRepo = new java.util.HashMap<>();
 
-        // Find the largest contiguous prefix [0..k) whose actually rendered context obeys maxDocs & maxRenderedChars
-        for (int k = maxCandidatePrefix; k >= 1; k--) {
-            List<Document> prefix = candidates.subList(0, k);
-            String repoForPrefix = resolveRepositoryId(repositoryId, prefix);
-            List<String> attemptTriplets = new ArrayList<>();
+        // Fast path: try the full ranked prefix first with all unique triplets intact.
+        List<Document> fullPrefix = candidates.subList(0, maxCandidatePrefix);
+        RenderedAttempt fullAttempt = tryRenderSelection(
+                repositoryId, fullPrefix, maxDocs, maxRenderedChars, architectureMode, graphFormat, false, statsByRepo);
+        if (fullAttempt != null) {
+            chosenContext = fullAttempt.rendered();
+            chosenSupplied = fullAttempt.supplied();
+            chosenTriplets = fullAttempt.triplets();
+        } else {
+            // Bounded evidence-aware packing: preserve rank-1 priority, keep whole-source blocks
+            // intact, skip only overflowing documents rather than stopping at the first overflow,
+            // and prioritize complementary owners/files or uncovered graph triplets ahead of duplicates.
+            int n = candidates.size();
+            boolean[] tried = new boolean[n];
+            List<Integer> selectedIndices = new ArrayList<>(Math.min(maxDocs, n));
+            Set<String> coveredOwners = new java.util.HashSet<>();
+            Set<String> coveredTriplets = new java.util.HashSet<>();
+            RenderedAttempt bestAttempt = null;
+            int maxTrials = Math.max(maxDocs * 3, 24);
+            int trials = 0;
 
-            if (architectureMode) {
-                Map<String, Integer> cachedStats = statsByRepo.computeIfAbsent(
-                        repoForPrefix, architectureContextBuilder::fetchRepositoryStatisticsSnapshot);
-                ArchitectureContext archContext = architectureContextBuilder.buildBudgetedContext(
-                        repoForPrefix, prefix, cachedStats);
-                List<Document> archSupplied = archContext != null ? archContext.toFlatDocumentList() : List.of();
-                if (archSupplied.size() > maxDocs) {
-                    continue;
+            // Always try rank-1 first (allow dropping triplets only if rank-1's block leaves no room).
+            tried[0] = true;
+            Document first = candidates.get(0);
+            boolean firstHasTriplets = graphFormat && !collectUniqueTriplets(List.of(first)).isEmpty();
+            RenderedAttempt firstAttempt = tryRenderSelection(
+                    repositoryId, List.of(first), maxDocs, maxRenderedChars, architectureMode, graphFormat,
+                    true, !firstHasTriplets, statsByRepo);
+            if (firstAttempt == null && firstHasTriplets) {
+                firstAttempt = tryRenderSelection(
+                        repositoryId, List.of(first), maxDocs, maxRenderedChars, architectureMode, graphFormat,
+                        true, true, statsByRepo);
+            }
+            trials++;
+            if (firstAttempt != null) {
+                selectedIndices.add(0);
+                bestAttempt = firstAttempt;
+                recordEvidenceCoverage(firstAttempt, coveredOwners, coveredTriplets);
+            }
+            boolean preserveTripletSection = bestAttempt != null && !bestAttempt.triplets().isEmpty();
+
+            // Pass 1: complementary evidence (uncovered owner/file key or uncovered canonical triplet).
+            // Pass 2: remaining unvisited candidates in ranked order that still fit.
+            for (int pass = 0; pass < 2 && selectedIndices.size() < maxDocs && trials < maxTrials; pass++) {
+                boolean requireComplementary = (pass == 0);
+                for (int i = 1; i < n && selectedIndices.size() < maxDocs && trials < maxTrials; i++) {
+                    if (tried[i]) {
+                        continue;
+                    }
+                    Document candidate = candidates.get(i);
+                    if (requireComplementary && !addsComplementaryEvidence(candidate, coveredOwners, coveredTriplets)) {
+                        continue;
+                    }
+                    tried[i] = true;
+                    List<Integer> trialIndices = new ArrayList<>(selectedIndices.size() + 1);
+                    trialIndices.addAll(selectedIndices);
+                    trialIndices.add(i);
+                    Collections.sort(trialIndices);
+                    List<Document> trialDocs = new ArrayList<>(trialIndices.size());
+                    for (int idx : trialIndices) {
+                        trialDocs.add(candidates.get(idx));
+                    }
+                    boolean allowZeroTriplets = !preserveTripletSection;
+                    RenderedAttempt attempt = tryRenderSelection(
+                            repositoryId, trialDocs, maxDocs, maxRenderedChars, architectureMode, graphFormat,
+                            true, allowZeroTriplets, statsByRepo);
+                    trials++;
+                    if (attempt != null) {
+                        selectedIndices = trialIndices;
+                        bestAttempt = attempt;
+                        recordEvidenceCoverage(attempt, coveredOwners, coveredTriplets);
+                        if (!attempt.triplets().isEmpty()) {
+                            preserveTripletSection = true;
+                        }
+                    }
                 }
-                String rendered = graphFormat
-                        ? renderGraphArchitectureContext(archContext, archSupplied, maxRenderedChars, k == 1, attemptTriplets)
-                        : trimWithinRenderedBudget(architectureAnalyzer.analyzeAndFormat(archContext), maxRenderedChars);
-                if (rendered != null && rendered.length() <= maxRenderedChars) {
-                    chosenContext = rendered;
-                    chosenSupplied = archSupplied;
-                    chosenTriplets = List.copyOf(attemptTriplets);
-                    break;
-                }
-            } else {
-                String rendered = graphFormat
-                        ? renderGraphStructuredContext(prefix, maxRenderedChars, k == 1, attemptTriplets)
-                        : trimWithinRenderedBudget(formatStructuredContext(prefix), maxRenderedChars);
-                if (rendered != null && rendered.length() <= maxRenderedChars) {
-                    chosenContext = rendered;
-                    chosenSupplied = List.copyOf(prefix);
-                    chosenTriplets = List.copyOf(attemptTriplets);
-                    break;
-                }
+            }
+
+            if (bestAttempt != null) {
+                chosenContext = bestAttempt.rendered();
+                chosenSupplied = bestAttempt.supplied();
+                chosenTriplets = bestAttempt.triplets();
             }
         }
 
@@ -547,6 +595,111 @@ public class PromptBuilder {
         return new PromptContextResult(promptText, chosenSupplied, omittedDocuments, chosenTriplets);
     }
 
+    private record RenderedAttempt(String rendered, List<Document> supplied, List<String> triplets) {}
+
+    private RenderedAttempt tryRenderSelection(String repositoryId,
+                                               List<Document> selection,
+                                               int maxDocs,
+                                               int maxRenderedChars,
+                                               boolean architectureMode,
+                                               boolean graphFormat,
+                                               boolean allowWholeTripletSubset,
+                                               Map<String, Map<String, Integer>> statsByRepo) {
+        return tryRenderSelection(repositoryId, selection, maxDocs, maxRenderedChars, architectureMode,
+                graphFormat, allowWholeTripletSubset, allowWholeTripletSubset, statsByRepo);
+    }
+
+    private RenderedAttempt tryRenderSelection(String repositoryId,
+                                               List<Document> selection,
+                                               int maxDocs,
+                                               int maxRenderedChars,
+                                               boolean architectureMode,
+                                               boolean graphFormat,
+                                               boolean allowWholeTripletSubset,
+                                               boolean allowZeroTriplets,
+                                               Map<String, Map<String, Integer>> statsByRepo) {
+        String repoForSelection = resolveRepositoryId(repositoryId, selection);
+        List<String> attemptTriplets = new ArrayList<>();
+        if (architectureMode) {
+            Map<String, Integer> cachedStats = statsByRepo.computeIfAbsent(
+                    repoForSelection, architectureContextBuilder::fetchRepositoryStatisticsSnapshot);
+            ArchitectureContext archContext = architectureContextBuilder.buildBudgetedContext(
+                    repoForSelection, selection, cachedStats);
+            List<Document> archSupplied = archContext != null ? archContext.toFlatDocumentList() : List.of();
+            if (archSupplied.size() > maxDocs) {
+                return null;
+            }
+            String rendered = graphFormat
+                    ? renderGraphArchitectureContext(archContext, archSupplied, maxRenderedChars, allowWholeTripletSubset, allowZeroTriplets, attemptTriplets)
+                    : trimWithinRenderedBudget(architectureAnalyzer.analyzeAndFormat(archContext), maxRenderedChars);
+            if (rendered != null && rendered.length() <= maxRenderedChars) {
+                return new RenderedAttempt(rendered, archSupplied, List.copyOf(attemptTriplets));
+            }
+            return null;
+        }
+        String rendered = graphFormat
+                ? renderGraphStructuredContext(selection, maxRenderedChars, allowWholeTripletSubset, allowZeroTriplets, attemptTriplets)
+                : trimWithinRenderedBudget(formatStructuredContext(selection), maxRenderedChars);
+        if (rendered != null && rendered.length() <= maxRenderedChars) {
+            return new RenderedAttempt(rendered, List.copyOf(selection), List.copyOf(attemptTriplets));
+        }
+        return null;
+    }
+
+    private static boolean addsComplementaryEvidence(Document doc,
+                                                     Set<String> coveredOwners,
+                                                     Set<String> coveredTriplets) {
+        if (doc == null) {
+            return false;
+        }
+        String ownerKey = evidenceOwnerKey(doc);
+        if (!ownerKey.isBlank() && !coveredOwners.contains(ownerKey)) {
+            return true;
+        }
+        for (String triplet : collectUniqueTriplets(List.of(doc))) {
+            String key = canonicalTripletKey(triplet);
+            if (!key.isBlank() && !coveredTriplets.contains(key)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void recordEvidenceCoverage(RenderedAttempt attempt,
+                                               Set<String> coveredOwners,
+                                               Set<String> coveredTriplets) {
+        // Architecture filtering and budget pressure can displace earlier evidence.
+        coveredOwners.clear();
+        for (Document doc : attempt.supplied()) {
+            String ownerKey = evidenceOwnerKey(doc);
+            if (!ownerKey.isBlank()) {
+                coveredOwners.add(ownerKey);
+            }
+        }
+        coveredTriplets.clear();
+        for (String triplet : attempt.triplets()) {
+            coveredTriplets.add(canonicalTripletKey(triplet));
+        }
+    }
+
+    private static String evidenceOwnerKey(Document doc) {
+        Map<String, Object> meta = doc.getMetadata() != null ? doc.getMetadata() : Map.of();
+        if (isPackageSource(meta)) {
+            String pkg = resolvePackageIdentifier(meta);
+            return pkg.isBlank() ? "" : "package:" + pkg;
+        }
+        String filePath = stringMeta(meta, "filePath");
+        if (!filePath.isBlank()) {
+            return "file:" + filePath;
+        }
+        String pkg = stringMeta(meta, "packageName");
+        String cls = stringMeta(meta, "className");
+        if (!cls.isBlank()) {
+            return pkg.isBlank() ? "class:" + cls : "class:" + pkg + "." + cls;
+        }
+        return "";
+    }
+
     private static String trimWithinRenderedBudget(String rendered, int maxRenderedChars) {
         if (rendered == null) {
             return null;
@@ -558,6 +711,7 @@ public class PromptBuilder {
     private String renderGraphStructuredContext(List<Document> documents,
                                                 int maxRenderedChars,
                                                 boolean allowWholeTripletSubset,
+                                                boolean allowZeroTriplets,
                                                 List<String> renderedTripletsOut) {
         if (documents == null || documents.isEmpty()) {
             return maxRenderedChars >= EMPTY_CONTEXT_MESSAGE.length() ? EMPTY_CONTEXT_MESSAGE : "";
@@ -610,7 +764,7 @@ public class PromptBuilder {
         }
 
         List<String> triplets = collectUniqueTriplets(documents);
-        if (!appendTripletsSection(sb, triplets, maxRenderedChars, allowWholeTripletSubset, renderedTripletsOut)) {
+        if (!appendTripletsSection(sb, triplets, maxRenderedChars, allowWholeTripletSubset, allowZeroTriplets, renderedTripletsOut)) {
             return null;
         }
 
@@ -622,6 +776,7 @@ public class PromptBuilder {
                                                   List<Document> archSupplied,
                                                   int maxRenderedChars,
                                                   boolean allowWholeTripletSubset,
+                                                  boolean allowZeroTriplets,
                                                   List<String> renderedTripletsOut) {
         String baseArch = architectureAnalyzer.analyzeAndFormat(archContext);
         StringBuilder sb = new StringBuilder(baseArch);
@@ -639,7 +794,7 @@ public class PromptBuilder {
         }
 
         List<String> triplets = collectUniqueTriplets(archSupplied);
-        if (!appendTripletsSection(sb, triplets, maxRenderedChars, allowWholeTripletSubset, renderedTripletsOut)) {
+        if (!appendTripletsSection(sb, triplets, maxRenderedChars, allowWholeTripletSubset, allowZeroTriplets, renderedTripletsOut)) {
             return null;
         }
 
@@ -659,6 +814,7 @@ public class PromptBuilder {
                                           List<String> triplets,
                                           int maxRenderedChars,
                                           boolean allowWholeTripletSubset,
+                                          boolean allowZeroTriplets,
                                           List<String> renderedTripletsOut) {
         if (renderedTripletsOut != null) {
             renderedTripletsOut.clear();
@@ -672,7 +828,7 @@ public class PromptBuilder {
         sb.setLength(baseLen);
 
         if (baseLen + heading.length() > maxRenderedChars) {
-            return false;
+            return allowZeroTriplets;
         }
 
         int added = 0;
@@ -688,11 +844,10 @@ public class PromptBuilder {
                 if (!allowWholeTripletSubset) {
                     return false;
                 }
-                break;
             }
         }
         if (added == 0) {
-            return false;
+            return allowZeroTriplets;
         }
         sb.append(section);
         if (trimTrailingNewlines(sb) <= maxRenderedChars) {
@@ -808,7 +963,7 @@ public class PromptBuilder {
         if (documents == null || documents.isEmpty()) {
             return List.of();
         }
-        Set<String> unique = new LinkedHashSet<>();
+        Map<String, String> unique = new java.util.LinkedHashMap<>();
         for (Document doc : documents) {
             if (doc == null || doc.getMetadata() == null) {
                 continue;
@@ -819,7 +974,7 @@ public class PromptBuilder {
                     if (item != null) {
                         String line = normalizeTripletLine(item.toString());
                         if (!line.isBlank()) {
-                            unique.add(line);
+                            unique.putIfAbsent(canonicalTripletKey(line), line);
                         }
                     }
                 }
@@ -827,19 +982,39 @@ public class PromptBuilder {
                 for (String part : str.split("\\R")) {
                     String line = normalizeTripletLine(part);
                     if (!line.isBlank()) {
-                        unique.add(line);
+                        unique.putIfAbsent(canonicalTripletKey(line), line);
                     }
                 }
             }
         }
-        return List.copyOf(unique);
+        return List.copyOf(unique.values());
     }
 
     private static String normalizeTripletLine(String raw) {
         if (raw == null) {
             return "";
         }
-        return raw.replace('\r', ' ').replace('\n', ' ').trim();
+        String collapsed = raw.replace('\r', ' ').replace('\n', ' ').trim().replaceAll("\\s+", " ");
+        if (collapsed.startsWith("- ") || collapsed.startsWith("* ")) {
+            collapsed = collapsed.substring(2).trim();
+        }
+        return collapsed;
+    }
+
+    /**
+     * Produces a canonical deduplication key for a graph relationship triplet while preserving
+     * identifier casing (e.g., {@code "Foo --[CALLS]-> Bar"} and {@code "-  Foo--[CALLS] ->  Bar"}
+     * share the same key).
+     */
+    private static String canonicalTripletKey(String line) {
+        if (line == null || line.isBlank()) {
+            return "";
+        }
+        return line.replaceAll("\\s*--\\[\\s*", "--[")
+                .replaceAll("\\s*]\\s*->\\s*", "]->")
+                .replaceAll("\\s*->\\s*", "->")
+                .replaceAll("\\s+", " ")
+                .trim();
     }
 
     /**
@@ -1023,15 +1198,14 @@ public class PromptBuilder {
     private record BudgetResult(List<Document> budgetedDocuments, List<Document> omittedDocuments) {}
 
     /**
-     * Admits a prefix of candidate documents in input order under the configured count
-     * limit and estimated character budget, clamped to zero after reserving response space.
-     * A document that exactly fills the character budget is admitted; the first document
-     * that exceeds either limit and every subsequent document are omitted, even if a later
-     * document would fit. The estimate includes text and fixed framing overhead, not the
-     * complete rendered prompt.
+     * Admits candidate documents under the configured count limit and estimated character budget,
+     * clamped to zero after reserving response space. When a document exceeds the remaining
+     * character budget, it is skipped and later smaller documents that fit are still evaluated
+     * while preserving input order. The estimate includes text and fixed framing overhead, not
+     * the complete rendered prompt.
      *
      * @param documents candidate documents; null or empty yields two empty lists
-     * @return admitted prefix and omitted remainder, each preserving input order
+     * @return admitted documents and omitted remainder, each preserving input order
      */
     private BudgetResult applyContextBudget(List<Document> documents) {
         if (documents == null || documents.isEmpty()) {
@@ -1044,27 +1218,26 @@ public class PromptBuilder {
 
         List<Document> budgetedDocuments = new ArrayList<>();
         List<Document> omittedDocuments = new ArrayList<>();
-        boolean budgetExhausted = false;
+        boolean countExhausted = false;
 
         for (Document doc : documents) {
-            if (budgetExhausted) {
+            if (countExhausted) {
                 omittedDocuments.add(doc);
                 continue;
             }
 
             if (includedCount >= getMaxContextDocuments()) {
-                log.info("Context budget reached (max documents: {}). Remaining {} documents omitted.", 
-                         maxContextDocuments, documents.size() - includedCount);
-                budgetExhausted = true;
+                log.info("Context budget reached (max documents: {}). Remaining {} documents omitted.",
+                        maxContextDocuments, documents.size() - includedCount);
+                countExhausted = true;
                 omittedDocuments.add(doc);
                 continue;
             }
 
             int docSize = calculateSize(doc);
             if (currentSize + docSize > availableBudget) {
-                log.info("Context budget reached (size limit: {}/{}). Remaining {} documents omitted.", 
-                         currentSize + docSize, availableBudget, documents.size() - includedCount);
-                budgetExhausted = true;
+                log.debug("Skipping oversized document (would reach {}/{} chars) to evaluate subsequent candidates.",
+                        currentSize + docSize, availableBudget);
                 omittedDocuments.add(doc);
                 continue;
             }

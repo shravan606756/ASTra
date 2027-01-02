@@ -917,7 +917,7 @@ class CodeGraphTraversalTest {
         assertEquals(List.of("TARGET"), hits.stream().map(GraphTraversalHit::nodeId).toList());
     }
 
-    private static org.springframework.jdbc.core.JdbcTemplate mockParityJdbcTemplate(
+    static org.springframework.jdbc.core.JdbcTemplate mockParityJdbcTemplate(
             List<GraphNodeRecord> allNodes,
             List<GraphEdgeRecord> allEdges,
             Map<String, GraphNodeRecord> nodeById) {
@@ -978,6 +978,18 @@ class CodeGraphTraversalTest {
                             .when(ps).setArray(org.mockito.ArgumentMatchers.anyInt(), org.mockito.ArgumentMatchers.any());
                     pss.setValues(ps);
 
+                    if (sql.contains("AND source_node_id = ANY (?)") && !sql.contains("edge_tier <= ?")) {
+                        assertTrue(sql.contains("repository_id = ? AND generation_id = ?"));
+                        assertEquals(REPO, params.get(0));
+                        assertEquals(GEN, params.get(1));
+                        Set<String> callers = Set.of(((MockSqlArray) params.get(2)).values);
+                        int limit = (int) params.get(3);
+                        return (List<T>) allEdges.stream()
+                                .filter(e -> e.repositoryId().equals(params.get(0)) && e.generationId().equals(params.get(1))
+                                        && callers.contains(e.sourceNodeId()))
+                                .sorted(Comparator.comparing(GraphEdgeRecord::sourceNodeId).thenComparing(GraphEdgeRecord::edgeId))
+                                .limit(limit).toList();
+                    }
                     if (sql != null && sql.contains("AS neighbor_degree")) {
                         int maxTier = params.stream().filter(p -> p instanceof Integer).map(Integer.class::cast).findFirst().orElse(2);
                         Set<String> targetNodes = new HashSet<>();
@@ -1300,6 +1312,54 @@ class CodeGraphTraversalTest {
                 "IMPLEMENTATIONS_OUTGOING must preserve EXTENDS traversal so Base leads to Bar: " + hits);
     }
 
+    @Test
+    @DisplayName("Snapshot and SQL fallback preserve identical depth-diverse candidate cutoff when 1-hop hits exceed maxCandidates")
+    void testDepthDiverseCutoffParityBetweenSnapshotAndSqlFallback() {
+        List<GraphNodeRecord> nodes = new java.util.ArrayList<>();
+        Map<String, GraphNodeRecord> nodeById = new java.util.LinkedHashMap<>();
+        List<GraphEdgeRecord> edges = new java.util.ArrayList<>();
+
+        GraphNodeRecord seed = new GraphNodeRecord(REPO, GEN, "Seed", "Seed::M", "Seed::L", null,
+                "METHOD", "com.acme", "App", "seed", "seed()", "seed()",
+                "src/main/java/com/acme/App.java", 1, 10, null, List.of(), List.of("public"));
+        nodes.add(seed);
+        nodeById.put(seed.nodeId(), seed);
+
+        for (int i = 1; i <= 8; i++) {
+            String id = "H1_" + i;
+            GraphNodeRecord n = new GraphNodeRecord(REPO, GEN, id, id + "::M", id + "::L", null,
+                    "METHOD", "com.acme", "Service" + i, "step" + i, "step" + i + "()", "step" + i + "()",
+                    "src/main/java/com/acme/Service" + i + ".java", 1, 10, null, List.of(), List.of("public"));
+            nodes.add(n);
+            nodeById.put(id, n);
+            edges.add(edge("e1_" + i, "Seed", id, GraphEdgeKind.CALLS, "DIRECT", 1, 0.99 - i * 0.01));
+        }
+        for (int i = 1; i <= 2; i++) {
+            String id = "H2_" + i;
+            GraphNodeRecord n = new GraphNodeRecord(REPO, GEN, id, id + "::M", id + "::L", null,
+                    "METHOD", "com.acme", "Leaf" + i, "deep" + i, "deep" + i + "()", "deep" + i + "()",
+                    "src/main/java/com/acme/Leaf" + i + ".java", 1, 10, null, List.of(), List.of("public"));
+            nodes.add(n);
+            nodeById.put(id, n);
+            edges.add(edge("e2_" + i, "H1_1", id, GraphEdgeKind.CALLS, "DIRECT", 1, 0.70 - i * 0.05));
+        }
+
+        CodeGraphStore store = new CodeGraphStore(mockParityJdbcTemplate(nodes, edges, nodeById));
+        var opts = new GraphTraversalOptions(2, 0.85, 0.10, 2, 16, 20, 6);
+        assertNotNull(store.getOrLoadSnapshot(REPO, GEN));
+        assertTrue(store.hasCachedSnapshot(REPO, GEN));
+        List<GraphTraversalHit> snapshotHits = store.traverseGeneration(REPO, GEN, Set.of("Seed"), List.of(), opts, true);
+        List<GraphTraversalHit> sqlHits = store.traverseGeneration(REPO, GEN, Set.of("Seed"), List.of(), opts, false);
+
+        assertEquals(snapshotHits, sqlHits, "Snapshot and SQL fallback must produce identical depth-diverse hits");
+        assertEquals(6, snapshotHits.size());
+        Set<String> ids = snapshotHits.stream().map(GraphTraversalHit::nodeId).collect(java.util.stream.Collectors.toSet());
+        assertTrue(ids.contains("H1_1") && ids.contains("H1_2") && ids.contains("H1_3") && ids.contains("H1_4"),
+                "Top 1-hop hits must remain protected: " + ids);
+        assertTrue(ids.contains("H2_1") && ids.contains("H2_2"),
+                "Valid 2-hop hits must survive cutoff in both snapshot and SQL fallback: " + ids);
+    }
+
     private record MockSqlArray(String[] values) implements java.sql.Array {
         @Override public String getBaseTypeName() { return "text"; }
         @Override public int getBaseType() { return java.sql.Types.VARCHAR; }
@@ -1312,5 +1372,141 @@ class CodeGraphTraversalTest {
         @Override public java.sql.ResultSet getResultSet(long index, int count) { return null; }
         @Override public java.sql.ResultSet getResultSet(long index, int count, Map<String, Class<?>> map) { return null; }
         @Override public void free() {}
+    }
+
+    @Test
+    void dispatchCountsRequireCompleteOutgoingSitesBeforeTestFiltering() {
+        var nodes = Map.of("S", node("S", "Caller", "go"), "A", node("A", "Prod", "go"),
+                "B", testImplementation("B"), "C", testImplementation("C"),
+                "D", node("D", "Second", "go"));
+        List<CodeGraphStore.IncidentEdge> outgoing = new ArrayList<>();
+        for (String id : List.of("A", "B", "C", "D")) {
+            int line = id.equals("D") ? 20 : 10;
+            var edge = new GraphEdgeRecord(REPO, GEN, id, "S", id, GraphEdgeKind.INTERFACE_DISPATCH,
+                    "FAN_OUT", "S", id, "Caller.java", line, 1, "Target", "go()", null, 2, 0.9);
+            outgoing.add(new CodeGraphStore.IncidentEdge(id, edge));
+        }
+        var options = new GraphTraversalOptions(1, 0.85, 0.01, 2, 10, 50, 20);
+        var frontier = Map.of("S", new CodeGraphStore.WeightedSeedState("S", 1.0, "EXPLICIT", true));
+        var tests = Map.of("B", true, "C", true, "S", false);
+        var snapshot = CodeGraphStore.runBoundedTraversal(GEN, nodes, Map.of("S", outgoing),
+                frontier, options, null, tests);
+        assertEquals(3, snapshot.stream().filter(h -> h.nodeId().equals("A")).findFirst().orElseThrow()
+                .paths().getFirst().steps().getFirst().dispatchFanOutCount());
+        assertEquals(1, snapshot.stream().filter(h -> h.nodeId().equals("D")).findFirst().orElseThrow()
+                .paths().getFirst().steps().getFirst().dispatchFanOutCount());
+        var edges = new ArrayList<>(outgoing.stream().map(CodeGraphStore.IncidentEdge::edge).toList());
+        var broadStore = new CodeGraphStore(mockParityJdbcTemplate(List.copyOf(nodes.values()), List.copyOf(edges), nodes));
+        assertNotNull(broadStore.getOrLoadSnapshot(REPO, GEN));
+        for (boolean cached : List.of(true, false)) {
+            var hits = broadStore.traverseGeneration(REPO, GEN, Set.of("S"), List.of(), options, cached);
+            assertEquals(Set.of("A", "D"), hits.stream().map(GraphTraversalHit::nodeId).collect(java.util.stream.Collectors.toSet()));
+            assertEquals(3, hits.stream().filter(hit -> hit.nodeId().equals("A")).findFirst().orElseThrow()
+                    .paths().getFirst().steps().getFirst().dispatchFanOutCount());
+        }
+
+        edges.add(new GraphEdgeRecord(REPO, GEN, "self", "S", "S", GraphEdgeKind.INTERFACE_DISPATCH,
+                "FAN_OUT", "S", "S", "Caller.java", 10, 1, "Target", "go()", null, 2, 0.9));
+        var store = new CodeGraphStore(mockParityJdbcTemplate(List.copyOf(nodes.values()), edges, nodes));
+        var loaded = store.getOrLoadSnapshot(REPO, GEN);
+        assertNotNull(loaded);
+        assertTrue(loaded.incidentEdgesByNode().get("S").stream().noneMatch(e -> e.neighborNodeId().equals("S")));
+        var cached = store.traverseGeneration(REPO, GEN, Set.of("S"), List.of(), options, true);
+        assertEquals(4, cached.stream().filter(h -> h.nodeId().equals("A")).findFirst().orElseThrow()
+                .paths().getFirst().steps().getFirst().dispatchFanOutCount());
+        assertEquals(1, cached.stream().filter(h -> h.nodeId().equals("D")).findFirst().orElseThrow()
+                .paths().getFirst().steps().getFirst().dispatchFanOutCount());
+        var sql = store.traverseGeneration(REPO, GEN, Set.of("S"), List.of(), options, false);
+        assertEquals(cached, sql);
+    }
+
+    private static GraphNodeRecord testImplementation(String id) {
+        return new GraphNodeRecord(REPO, GEN, id, id + "::CHUNK", id + "::LOGICAL", null,
+                "METHOD", "com.acme", id, "go", "go()", "go()", "src/test/java/" + id + ".java",
+                1, 2, null, List.of(), List.of("public"));
+    }
+
+    private static GraphEdgeRecord invocation(String target, GraphEdgeKind kind, String mode,
+                                              int column, String member) {
+        return new GraphEdgeRecord(REPO, GEN, mode + target, "caller", target, kind, mode,
+                "caller::CHUNK", target + "::CHUNK", "Caller.java", 15, column, target, member, null);
+    }
+
+    @Test
+    void incomingSqlStepHydratesTheUnvisitedDeclarationAndFailsClosedOnTruncation() {
+        var nodes = Map.of("caller", node("caller", "Caller", "run"), "A", node("A", "First", "go"),
+                "B", node("B", "Second", "go"), "base", node("base", "Interface", "go"));
+        var edges = List.of(
+                invocation("A", GraphEdgeKind.INTERFACE_DISPATCH, "FAN_OUT", 5, "go()"),
+                invocation("B", GraphEdgeKind.INTERFACE_DISPATCH, "FAN_OUT", 5, "go()"),
+                invocation("base", GraphEdgeKind.INTERFACE_DISPATCH, "INTERFACE_DISPATCH", 5, "go()"));
+        var jdbc = mockParityJdbcTemplate(List.copyOf(nodes.values()), edges, nodes);
+        var store = new CodeGraphStore(jdbc);
+        var options = new GraphTraversalOptions(1, 0.85, 0.01, 2, 12, 50, 20);
+        // Incoming adjacency sees only caller -> A. Without the base node's metadata
+        // the implicit interface declaration would be counted as a third implementation.
+        assertNotNull(store.getOrLoadSnapshot(REPO, GEN));
+        var cached = store.traverseGeneration(REPO, GEN, Set.of("A"), List.of(), options, true);
+        var sql = store.traverseGeneration(REPO, GEN, Set.of("A"), List.of(), options, false);
+        assertEquals(List.of("caller"), sql.stream().map(GraphTraversalHit::nodeId).toList());
+        assertEquals(2, sql.getFirst().paths().getFirst().steps().getFirst().dispatchFanOutCount());
+        assertEquals(cached, sql);
+
+        jdbc.setMaxRows(2);
+        var truncated = store.traverseGeneration(REPO, GEN, Set.of("A"), List.of(), options, false);
+        assertEquals(List.of("caller"), truncated.stream().map(GraphTraversalHit::nodeId).toList());
+        assertNull(truncated.getFirst().paths().getFirst().steps().getFirst().dispatchFanOutCount());
+    }
+
+    private static void assertDispatchCount(int expected, GraphEdgeKind kind, String declarationMode,
+                                            List<String> modifiers, int implementations) {
+        var nodes = new HashMap<String, GraphNodeRecord>();
+        nodes.put("caller", node("caller", "Caller", "run"));
+        nodes.put("base", new GraphNodeRecord(REPO, GEN, "base", "base::CHUNK", "base::LOGICAL", null,
+                "METHOD", "com.acme", "Base", "go", "go()", "go()", "Base.java", 1, 2, null, List.of(), modifiers));
+        List<GraphEdgeRecord> edges = new ArrayList<>();
+        edges.add(invocation("base", kind, declarationMode, 5, "go()"));
+        String mode = kind == GraphEdgeKind.CALLS ? "OVERRIDE_FAN_OUT" : "FAN_OUT";
+        for (String id : List.of("A", "B").subList(0, implementations)) {
+            nodes.put(id, node(id, id, "go"));
+            edges.add(invocation(id, kind, mode, 5, "go()"));
+        }
+        // Same line, same member at another column, and colliding coordinates with other callables.
+        nodes.put("helper", node("helper", "Helper", "log"));
+        nodes.put("other", node("other", "Other", "go"));
+        nodes.put("overload", node("overload", "Other", "go"));
+        edges.add(invocation("helper", GraphEdgeKind.CALLS, "DIRECT", 5, "log()"));
+        edges.add(invocation("other", GraphEdgeKind.CALLS, "DIRECT", 18, "go()"));
+        edges.add(invocation("overload", GraphEdgeKind.CALLS, "OVERLOAD", 5, "go(int)"));
+        var store = new CodeGraphStore(mockParityJdbcTemplate(List.copyOf(nodes.values()), edges, nodes));
+        assertNotNull(store.getOrLoadSnapshot(REPO, GEN));
+        var options = new GraphTraversalOptions(1, 0.85, 0.01, 2, 12, 50, 20);
+        for (boolean cached : List.of(true, false)) {
+            var hits = store.traverseGeneration(REPO, GEN, Set.of("caller"), List.of(), options, cached);
+            for (String id : List.of("A", "B").subList(0, implementations)) {
+                var step = hits.stream().filter(hit -> hit.nodeId().equals(id)).findFirst().orElseThrow()
+                        .paths().getFirst().steps().getFirst();
+                assertEquals(mode, step.resolutionMode());
+                assertEquals(expected, step.dispatchFanOutCount());
+            }
+        }
+    }
+
+    @Test
+    void concreteBaseAndTwoOverridesExceedConstrainedDispatchLimit() {
+        assertDispatchCount(3, GraphEdgeKind.CALLS, "DIRECT", List.of("public"), 2);
+    }
+
+    @Test
+    void singleOverrideSharesOnlyItsOwnDeclarationAcrossModes() {
+        assertDispatchCount(2, GraphEdgeKind.CALLS, "DIRECT", List.of("public"), 1);
+        assertDispatchCount(2, GraphEdgeKind.CALLS, "INHERITED", List.of("public"), 1);
+    }
+
+    @Test
+    void abstractDeclarationsDoNotAddImplementationsButDefaultsDo() {
+        assertDispatchCount(2, GraphEdgeKind.CALLS, "DIRECT", List.of("abstract"), 2);
+        assertDispatchCount(2, GraphEdgeKind.INTERFACE_DISPATCH, "INTERFACE_DISPATCH", List.of(), 2);
+        assertDispatchCount(3, GraphEdgeKind.INTERFACE_DISPATCH, "INTERFACE_DISPATCH", List.of("default"), 2);
     }
 }

@@ -130,6 +130,11 @@ public final class RetrievalConstants {
     public static final String METADATA_EDGE_TIER = "edge_tier";
 
     /**
+     * Legacy document scalar removed during evidence cleanup. Only typed path steps supply counts.
+     */
+    public static final String METADATA_DISPATCH_FANOUT_COUNT = "dispatchFanOutCount";
+
+    /**
      * Request-local metadata key carrying separate path reliability confidence in {@code [0, 1]}.
      */
     public static final String METADATA_GRAPH_PATH_CONFIDENCE = "graphPathConfidence";

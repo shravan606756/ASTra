@@ -132,6 +132,7 @@ public class ReciprocalRankFusion {
 
     /**
      * Core three-list RRF algorithm combining dense, sparse, and code-graph ranked lists.
+     * Graph reservations may only replace single-text-branch results below the leading slot.
      * When graph retrieval is disabled, {@code graphWeight <= 0}, or {@code graphDocs} is null/empty,
      * delegates strictly to two-list {@link #fuse(List, List, double, double, int)}.
      */
@@ -223,10 +224,59 @@ public class ReciprocalRankFusion {
                 : Integer.MAX_VALUE;
         int targetLimit = (limit > 0) ? Math.min(limit, maxAllowed) : Math.min(sorted.size(), maxAllowed);
         int max = Math.min(sorted.size(), targetLimit);
-        List<Document> result = new ArrayList<>(max);
+        List<FusionCandidate> selected = new ArrayList<>(sorted.subList(0, max));
 
-        for (int i = 0; i < max; i++) {
-            FusionCandidate cand = sorted.get(i);
+        // When legacyRankOnly is inactive, reserve a bounded share of the existing pool cap
+        // for top graph-only discoveries so disjoint dense/sparse lists cannot silently evict them
+        // before reranking. Never expands the total pool cap.
+        if (graphWeight > 0.0 && !graphDocs.isEmpty() && max > 1 && sorted.size() > max
+                && !EvaluationScope.rankOnly()) {
+            double reservedShare = config != null
+                    ? config.getStructuredReservedGraphShare()
+                    : RetrievalConfig.BASELINE_STRUCTURED_RESERVED_GRAPH_SHARE;
+            if (reservedShare > 0.0) {
+                int targetGraphOnly = Math.min(max / 2, Math.max(1, (int) Math.round(max * reservedShare)));
+                int existingGraphOnly = 0;
+                for (FusionCandidate cand : selected) {
+                    if (isGraphOnlyCandidate(cand)) {
+                        existingGraphOnly++;
+                    }
+                }
+                int needed = targetGraphOnly - existingGraphOnly;
+                if (needed > 0) {
+                    List<FusionCandidate> evictedGraphOnly = new ArrayList<>();
+                    for (int i = max; i < sorted.size() && evictedGraphOnly.size() < needed; i++) {
+                        FusionCandidate cand = sorted.get(i);
+                        if (isGraphOnlyCandidate(cand)) {
+                            evictedGraphOnly.add(cand);
+                        }
+                    }
+                    int replaced = 0;
+                    for (FusionCandidate graphCand : evictedGraphOnly) {
+                        int victimIdx = findLowestEvictableIndex(selected);
+                        if (victimIdx < 0) {
+                            break;
+                        }
+                        selected.set(victimIdx, graphCand);
+                        replaced++;
+                    }
+                    if (replaced > 0) {
+                        selected.sort((a, b) -> {
+                            int cmp = Double.compare(b.score, a.score);
+                            if (cmp != 0) {
+                                return cmp;
+                            }
+                            return a.id.compareTo(b.id);
+                        });
+                    }
+                }
+            }
+        }
+
+        List<Document> result = new ArrayList<>(selected.size());
+
+        for (int i = 0; i < selected.size(); i++) {
+            FusionCandidate cand = selected.get(i);
             Document canonical = cand.denseDocument != null
                     ? cand.denseDocument
                     : (cand.sparseDocument != null ? cand.sparseDocument : cand.graphDocument);
@@ -623,6 +673,35 @@ public class ReciprocalRankFusion {
             return String.format("%s:%s:%s:%s:%s", repoId, filePath, startLine, endLine, type);
         }
         return String.valueOf(doc.hashCode());
+    }
+
+    private static boolean isGraphOnlyCandidate(FusionCandidate cand) {
+        return cand.denseRank == 0 && cand.sparseRank == 0 && cand.graphRank > 0;
+    }
+
+    /**
+     * Protects the leading result and consensus hits. Returns -1 when no single-branch tail remains.
+     */
+    private static int findLowestEvictableIndex(List<FusionCandidate> selected) {
+        int victim = -1;
+        for (int i = 1; i < selected.size(); i++) {
+            FusionCandidate candidate = selected.get(i);
+            if ((candidate.denseRank > 0) == (candidate.sparseRank > 0)) {
+                continue;
+            }
+            if (victim < 0 || isWorseForEviction(candidate, selected.get(victim))) {
+                victim = i;
+            }
+        }
+        return victim;
+    }
+
+    private static boolean isWorseForEviction(FusionCandidate candidate, FusionCandidate currentWorst) {
+        int cmp = Double.compare(candidate.score, currentWorst.score);
+        if (cmp != 0) {
+            return cmp < 0;
+        }
+        return candidate.id.compareTo(currentWorst.id) > 0;
     }
 
     /**

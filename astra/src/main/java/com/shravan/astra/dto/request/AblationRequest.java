@@ -1,23 +1,48 @@
 package com.shravan.astra.dto.request;
 
 import com.shravan.astra.dto.response.AblationReport.WarmColdState;
+import io.swagger.v3.oas.annotations.media.Schema;
 import java.util.List;
 
+/**
+ * Request payload defining a controlled multi-arm ablation experiment, dataset selection,
+ * prompt/candidate budgets, scoring mode, and optional isolated rank-only {@code LEGACY} toggle.
+ */
 public record AblationRequest(String repositoryId, String suiteName, String datasetPath, String arms,
                               WarmColdState cacheMode, Integer cycles, Long seed, Integer candidateCap,
                               Integer topK, Integer contextDocuments, Integer contextCharacters,
                               String outputDirectory, String scoring, String traversal, String depth,
-                              Boolean persist) {
+                              Boolean persist,
+                              @Schema(types = {"boolean", "null"},
+                                      description = "When true and scoring resolves to LEGACY, disables graph-only score extraction, graph consensus nudges, strong discovery slots, and selective 1-hop graph slots for isolated rank-only LEGACY evaluation. Defaults to false (production-faithful LEGACY).",
+                                      example = "false")
+                              Boolean legacyRankOnly) {
+    /** Creates a request with default persistence and production-faithful {@code LEGACY} behavior. */
     public AblationRequest(String repositoryId, String suiteName, String datasetPath, String arms,
                            WarmColdState cacheMode, Integer cycles, Long seed, Integer candidateCap,
                            Integer topK, Integer contextDocuments, Integer contextCharacters,
                            String outputDirectory, String scoring, String traversal, String depth) {
         this(repositoryId, suiteName, datasetPath, arms, cacheMode, cycles, seed, candidateCap,
-                topK, contextDocuments, contextCharacters, outputDirectory, scoring, traversal, depth, null);
+                topK, contextDocuments, contextCharacters, outputDirectory, scoring, traversal, depth, null, null);
+    }
+
+    /** Creates a request defaulting {@code legacyRankOnly} to {@code false} (production-faithful {@code LEGACY}). */
+    public AblationRequest(String repositoryId, String suiteName, String datasetPath, String arms,
+                           WarmColdState cacheMode, Integer cycles, Long seed, Integer candidateCap,
+                           Integer topK, Integer contextDocuments, Integer contextCharacters,
+                           String outputDirectory, String scoring, String traversal, String depth,
+                           Boolean persist) {
+        this(repositoryId, suiteName, datasetPath, arms, cacheMode, cycles, seed, candidateCap,
+                topK, contextDocuments, contextCharacters, outputDirectory, scoring, traversal, depth, persist, null);
     }
 
     public boolean persistExport() {
         return persist == null || persist;
+    }
+
+    /** Returns whether isolated rank-only {@code LEGACY} scoring was explicitly requested (default {@code false}). */
+    public boolean isLegacyRankOnly() {
+        return Boolean.TRUE.equals(legacyRankOnly);
     }
 
     public AblationRequest {

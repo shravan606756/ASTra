@@ -528,6 +528,15 @@ components:
           type: string
         depth:
           type: string
+        legacyRankOnly:
+          type:
+          - boolean
+          - "null"
+          description: "When true and scoring resolves to LEGACY, disables graph-only\
+            \ score extraction, graph consensus nudges, strong discovery slots, and\
+            \ selective 1-hop graph slots for isolated rank-only LEGACY evaluation.\
+            \ Defaults to false (production-faithful LEGACY)."
+          example: false
         outputDirectory:
           type: string
         persist:
@@ -1457,6 +1466,33 @@ components:
         executions:
           type: integer
           format: int32
+    GraphTraversalCounters:
+      type: object
+      properties:
+        ambiguousSeeds:
+          type: integer
+          format: int32
+        intendedSeeds:
+          type: integer
+          format: int32
+        missingSeeds:
+          type: integer
+          format: int32
+        prunedByCandidateCap:
+          type: integer
+          format: int32
+        prunedByFanOut:
+          type: integer
+          format: int32
+        prunedByThreshold:
+          type: integer
+          format: int32
+        prunedByVisitCap:
+          type: integer
+          format: int32
+        resolvedSeeds:
+          type: integer
+          format: int32
     GroupedSourceResponse:
       type: object
       properties:
@@ -1485,6 +1521,21 @@ components:
           type: array
           items:
             type: string
+    HydrationMissCounters:
+      type: object
+      properties:
+        generationMismatch:
+          type: integer
+          format: int32
+        missingDocument:
+          type: integer
+          format: int32
+        missingUuid:
+          type: integer
+          format: int32
+        testProdFiltered:
+          type: integer
+          format: int32
     IndexRequest:
       type: object
       properties:
@@ -1641,6 +1692,8 @@ components:
     QueryObservation:
       type: object
       properties:
+        allEvidenceDepthCapped:
+          type: boolean
         cachedSnapshots:
           type: integer
           format: int32
@@ -1697,11 +1750,42 @@ components:
         estimatedTokens:
           type: integer
           format: int32
+        executionPath:
+          type: string
+          enum:
+          - NONE
+          - SNAPSHOT
+          - TRAVERSAL_CACHE
+          - SQL_FALLBACK
         expectedPlan:
           $ref: "#/components/schemas/ExpectedQueryPlan"
         fusionInput:
           $ref: "#/components/schemas/EvidenceScore"
         fusionRerankEvidenceLoss:
+          type: array
+          items:
+            type: integer
+            format: int32
+          uniqueItems: true
+        graphAdmissionLoss:
+          type: array
+          items:
+            type: integer
+            format: int32
+          uniqueItems: true
+        graphDeliveryLoss:
+          type: array
+          items:
+            type: integer
+            format: int32
+          uniqueItems: true
+        graphHydrationLoss:
+          type: array
+          items:
+            type: integer
+            format: int32
+          uniqueItems: true
+        graphRerankingLoss:
           type: array
           items:
             type: integer
@@ -1713,6 +1797,10 @@ components:
             type: integer
             format: int32
           uniqueItems: true
+        graphTraversalCounters:
+          $ref: "#/components/schemas/GraphTraversalCounters"
+        hydrationMissCounters:
+          $ref: "#/components/schemas/HydrationMissCounters"
         latencyMs:
           type: object
           additionalProperties:
@@ -1773,6 +1861,8 @@ components:
         sampledPeakHeapBytes:
           type: integer
           format: int64
+        structuralAdmissionCounters:
+          $ref: "#/components/schemas/StructuralAdmissionCounters"
         usedHeapBytes:
           type: integer
           format: int64
@@ -2052,3 +2142,24 @@ components:
           type: boolean
         ranked:
           type: boolean
+    StructuralAdmissionCounters:
+      type: object
+      properties:
+        rejectedAdmissionCap:
+          type: integer
+          format: int32
+        rejectedAnchorMismatch:
+          type: integer
+          format: int32
+        rejectedMethodRef:
+          type: integer
+          format: int32
+        rejectedUncertainPlan:
+          type: integer
+          format: int32
+        rejectedUncorroboratedTier2:
+          type: integer
+          format: int32
+        rejectedUnverifiedMode:
+          type: integer
+          format: int32

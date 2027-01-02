@@ -408,8 +408,30 @@ public class RetrievalReranker implements RerankingStrategy {
     static StructuralEvidenceAssessment assessStructuralEvidence(Document doc, StructuralQueryPlan plan,
                                                                  List<String> symbols, int tierCeiling,
                                                                  boolean graphPermitted, boolean callSitesPermitted) {
+        return assessStructuralEvidence(doc, plan, symbols, tierCeiling, graphPermitted, callSitesPermitted, null);
+    }
+
+    /**
+     * Evaluates structured evidence eligibility for {@code doc}. When {@code counters} is non-null
+     * and {@code plan} lacks a supported high-confidence clause, records {@code rejectedUncertainPlan}
+     * once before returning {@link StructuralEvidenceAssessment#EMPTY} without altering admission.
+     */
+    static StructuralEvidenceAssessment assessStructuralEvidence(Document doc, StructuralQueryPlan plan,
+                                                                 List<String> symbols, int tierCeiling,
+                                                                 boolean graphPermitted, boolean callSitesPermitted,
+                                                                 EvaluationScope.GraphTraceCounters counters) {
+        if (doc == null || plan == null) {
+            return StructuralEvidenceAssessment.EMPTY;
+        }
+        if (!plan.supportsSelectiveExpansion()) {
+            if (counters != null) {
+                counters.addRejectedUncertainPlan(1);
+            }
+            return StructuralEvidenceAssessment.EMPTY;
+        }
         return permitsStructuralPromotion(doc, plan, symbols)
-                ? StructuralEvidenceAssessment.assess(doc, plan, tierCeiling, graphPermitted, callSitesPermitted) : StructuralEvidenceAssessment.EMPTY;
+                ? StructuralEvidenceAssessment.assess(doc, plan, tierCeiling, graphPermitted, callSitesPermitted, counters)
+                : StructuralEvidenceAssessment.EMPTY;
     }
 
     private static boolean permitsStructuralPromotion(Document doc, StructuralQueryPlan plan, List<String> symbols) {

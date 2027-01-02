@@ -1074,7 +1074,8 @@ class AblationBenchmarkRunnerTest {
         assertNull(rc1.getGraphEnabledOverride(),
                 "graphEnabledOverride must be restored even when ablation run throws");
 
-        // 6. Tier 3 shared minScoreThreshold scales dynamically with hopDecay^min(2, maxHops) and stays AVAILABLE
+        // 6. Tier 3 minScoreThreshold scales dynamically with hopDecay^min(2, maxHops) for A10 only
+        //    while A9 remains pinned to the configured threshold, keeping Tier 3 comparison AVAILABLE
         RetrievalConfig rcTier3 = new RetrievalConfig();
         rcTier3.setGraphMaxHops(2);
         rcTier3.setGraphHopDecay(0.45);
@@ -1087,13 +1088,16 @@ class AblationBenchmarkRunnerTest {
                         com.shravan.astra.model.graph.GraphGenerationStatus.ACTIVE,
                         true, null, true, 5, 5)));
         org.mockito.Mockito.when(tier3Store.countEdgesByTier("ablation-repo", "g1", 3)).thenReturn(4);
-        double[] observedMinThresholdDuringRun = new double[] { -1.0 };
+        Map<String, Double> observedThresholdByArm = new java.util.LinkedHashMap<>();
         RetrievalService thresholdCapturingService = new RetrievalService() {
             @Override
             public RetrievalDiagnostics retrieveWithDiagnostics(String query, int topK, String repositoryId,
                                                                 ChatMode mode, RetrievalStrategy strategy,
                                                                 String rerankingStrategy) {
-                observedMinThresholdDuringRun[0] = rcTier3.getGraphMinScoreThreshold();
+                EvaluationScope scope = EvaluationScope.current();
+                if (scope != null && scope.arm != null) {
+                    observedThresholdByArm.put(scope.arm.getArmId(), rcTier3.getGraphMinScoreThreshold());
+                }
                 return new RetrievalDiagnostics(List.of(docA), List.of(docA), Map.of("vector", 1, "graph", 1),
                         QueryIntent.METHOD, strategy, rerankingStrategy, 5L, 3L, 1L,
                         rerankingStrategy, "COHERENT", 512, 1, null, null);
@@ -1109,8 +1113,10 @@ class AblationBenchmarkRunnerTest {
         AblationSuiteReport tier3Report = tier3Runner.runArms(
                 suite, List.of(AblationArm.A9, AblationArm.A10), retOnlyCfg);
         double expectedTier3Threshold = 0.25 * 0.45 * 0.45 - 1e-4;
-        assertEquals(expectedTier3Threshold, observedMinThresholdDuringRun[0], 1e-9,
-                "Tier 3 shared threshold must derive dynamically from HEURISTIC weight and hopDecay^2");
+        assertEquals(0.25, observedThresholdByArm.get("A9"), 1e-9,
+                "A9 must remain pinned to configured graphMinScoreThreshold even when A10 is in the run");
+        assertEquals(expectedTier3Threshold, observedThresholdByArm.get("A10"), 1e-9,
+                "A10 threshold must derive dynamically from HEURISTIC weight and hopDecay^2");
         assertTrue(tier3Report.tier3ComparisonStatus().startsWith("AVAILABLE"),
                 "Dynamic Tier 3 threshold must keep 2-hop Tier 3 comparison eligible: " + tier3Report.tier3ComparisonStatus());
         assertEquals(0.25, rcTier3.getGraphMinScoreThreshold(), 1e-9);

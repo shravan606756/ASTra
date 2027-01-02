@@ -112,7 +112,7 @@ public class BenchmarkController {
         var uploaded = new AblationRequest(request.repositoryId(), key, null, request.arms(),
                 request.cacheMode(), request.cycles(), request.seed(), request.candidateCap(), request.topK(),
                 request.contextDocuments(), request.contextCharacters(), request.outputDirectory(),
-                request.scoring(), request.traversal(), request.depth(), request.persist());
+                request.scoring(), request.traversal(), request.depth(), request.persist(), request.legacyRankOnly());
         return datasets.withUploadedSuite(key, java.util.Base64.getDecoder().decode(input.datasetBase64()),
                 () -> summarize(runAblation(uploaded)));
     }

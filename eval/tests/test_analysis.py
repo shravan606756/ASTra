@@ -551,6 +551,266 @@ class Contract(unittest.TestCase):
         self.assertEqual([d["repository"] for d in mv["manifestDetails"]], ["example", "second"])
         self.assertEqual(mv["manifestDetails"][1]["commit"], "b" * 40)
 
+    def test_verify_threshold_parity_and_legacy_rank_only_consistency(self):
+        # 1. Valid manifest with A6/A9 sharing baseline threshold 0.45 and A10 relaxed to 0.1959
+        m, r = fixture()
+        a10 = sample("A10")
+        settings = {k: v for k, v in r["invariants"].items() if k != "repositoryId"}
+        a10["pinnedMetadata"] = dict(
+            settings, armId="A10", armDescription="A10", policyChecksum="d" * 64,
+            revisionStatus=None, hardware={}, generationModel=None,
+            graphMinScoreThreshold=0.1959, legacyRankOnly=False,
+        )
+        r["armResults"].append(a10)
+        for arm_res in r["armResults"]:
+            base_row = arm_res["queryResults"][0]
+            arm_res["queryResults"] = [copy.deepcopy(base_row) for _ in range(3)]
+            rec = vm.reconstruct(arm_res["queryResults"], r["invariants"])
+            arm_res["stageLatencyMs"] = rec["stageLatencyMs"]
+            arm_res["memoryHighWater"] = rec["memoryHighWater"]
+            for key, val in rec["metrics"].items():
+                if key in arm_res["metrics"]:
+                    arm_res["metrics"][key] = val
+            name = arm_res["arm"]
+            if name != "A10":
+                arm_res["pinnedMetadata"]["graphMinScoreThreshold"] = 0.45
+                arm_res["pinnedMetadata"]["legacyRankOnly"] = False
+        r["graphExclusiveAnswers"].append(
+            dict(queryId="S02", sampleIndex=2, baseline="A6", candidates=[2], ranked=[2], delivered=[2])
+        )
+        pols = m["comparisons"][0]["policies"]
+        for name, pol in pols.items():
+            pol["graphMaxTier"] = 2 if name == "A9" else 1
+            pol["graphMinScoreThreshold"] = 0.45
+            pol["legacyRankOnly"] = False
+        pols["A10"] = dict(
+            settings, arm="A10", graphEnabled=True, graphMaxTier=3,
+            graphMinScoreThreshold=0.1959, legacyRankOnly=False,
+            heuristicRankingMode="STRUCTURED", fixedTraversal=True,
+            productionDepth=False, candidateCap=75, strategy="HYBRID",
+        )
+        m["comparisons"][0]["options"]["legacyRankOnly"] = False
+        order = [dict(armId=arm, queryId="S02", executionIndex=i, rawLatencyMs=10)
+                 for i, arm in enumerate(("A6", "A9", "A10", "A9", "A10", "A6", "A10", "A6", "A9"))]
+        m["comparisons"][0]["executionOrder"] = order
+        r["executionOrder"] = order
+        save(self.root / "tier3-ok", m, r)
+        self.assertEqual(len(vm.verify([self.root / "tier3-ok"])), 1)
+
+        # 2. Non-Tier-3 threshold drift (A9 lowered to match A10) must fail
+        m_bad, r_bad = copy.deepcopy(m), copy.deepcopy(r)
+        r_bad["armResults"][1]["pinnedMetadata"]["graphMinScoreThreshold"] = 0.1959
+        m_bad["comparisons"][0]["policies"]["A9"]["graphMinScoreThreshold"] = 0.1959
+        save(self.root / "tier3-bleed", m_bad, r_bad)
+        with self.assertRaises(ValueError):
+            vm.verify([self.root / "tier3-bleed"])
+
+        # 3. Tier-3 threshold exceeding non-Tier-3 threshold must fail
+        m_high, r_high = copy.deepcopy(m), copy.deepcopy(r)
+        r_high["armResults"][2]["pinnedMetadata"]["graphMinScoreThreshold"] = 0.50
+        m_high["comparisons"][0]["policies"]["A10"]["graphMinScoreThreshold"] = 0.50
+        save(self.root / "tier3-high", m_high, r_high)
+        with self.assertRaises(ValueError):
+            vm.verify([self.root / "tier3-high"])
+
+        # 4. STRUCTURED comparison with legacyRankOnly=True in pinnedMetadata must fail
+        m_ro, r_ro = copy.deepcopy(m), copy.deepcopy(r)
+        r_ro["armResults"][0]["pinnedMetadata"]["legacyRankOnly"] = True
+        m_ro["comparisons"][0]["policies"]["A6"]["legacyRankOnly"] = True
+        save(self.root / "ro-mismatch", m_ro, r_ro)
+        with self.assertRaises(ValueError):
+            vm.verify([self.root / "ro-mismatch"])
+
+    def test_decomposed_losses_depth_cap_and_counters_new_and_legacy(self):
+        # Legacy manifest omitting all Slice 2 fields stays valid with no depthCapped section
+        legacy_data = aa.paired(vm.verify([self.root]), "A6,A9")
+        self.assertNotIn("depthCapped", legacy_data)
+        legacy_run = self.run_cli("analyze_ablation")
+        self.assertEqual(legacy_run.returncode, 0, legacy_run.stderr)
+        self.assertNotIn("Depth-capped queries", legacy_run.stdout)
+
+        # New-format manifest with decomposed losses, allEvidenceDepthCapped, executionPath, and counters
+        m, r = fixture()
+        for arm_res in r["armResults"]:
+            is_graph = arm_res["arm"] == "A9"
+            for row in arm_res["queryResults"]:
+                obs = row["observation"]
+                obs["preHydrationAnswerIds"] = [2, 5] if is_graph else []
+                obs["postHydrationAnswerIds"] = [2, 4] if is_graph else []
+                obs["fusionInput"] = copy.deepcopy(obs["fusionInput"])
+                obs["candidates"] = copy.deepcopy(obs["candidates"])
+                obs["ranked"] = copy.deepcopy(obs["ranked"])
+                obs["delivered"] = copy.deepcopy(obs["delivered"])
+                obs["candidates"]["evidenceIds"] = [1, 2, 3] if is_graph else [1]
+                obs["candidates"]["answerIds"] = [2, 3] if is_graph else []
+                obs["ranked"]["evidenceIds"] = [1, 2] if is_graph else [1]
+                obs["ranked"]["answerIds"] = [2] if is_graph else []
+                obs["delivered"]["evidenceIds"] = [1] if is_graph else [1]
+                obs["delivered"]["answerIds"] = []
+                obs["candidateVsRankedVsDelivered"] = {
+                    str(i): dict(
+                        candidate=i in obs["candidates"]["evidenceIds"],
+                        ranked=i in obs["ranked"]["evidenceIds"],
+                        delivered=i in obs["delivered"]["evidenceIds"],
+                    )
+                    for i in (1, 2, 3)
+                }
+                obs["returnedDepth"] = len(obs["ranked"]["evidenceIds"])
+                row["returnedDepth"] = obs["returnedDepth"]
+                obs["candidateToRankingLoss"] = [3] if is_graph else []
+                obs["graphToRankingLoss"] = [4] if is_graph else []
+                obs["fusionRerankEvidenceLoss"] = [3, 4] if is_graph else []
+                obs["graphHydrationLoss"] = [5] if is_graph else []
+                obs["graphAdmissionLoss"] = [4] if is_graph else []
+                obs["graphRerankingLoss"] = []
+                obs["graphDeliveryLoss"] = [2] if is_graph else []
+                obs["allEvidenceDepthCapped"] = len(obs["candidateVsRankedVsDelivered"]) > obs["returnedDepth"]
+                obs["executionPath"] = "SNAPSHOT" if is_graph else "NONE"
+                obs["graphTraversalCounters"] = dict(
+                    intendedSeeds=2 if is_graph else 0,
+                    resolvedSeeds=1 if is_graph else 0,
+                    ambiguousSeeds=1 if is_graph else 0,
+                    missingSeeds=0,
+                    prunedByThreshold=3 if is_graph else 0,
+                    prunedByFanOut=1 if is_graph else 0,
+                    prunedByVisitCap=0,
+                    prunedByCandidateCap=0,
+                )
+                obs["hydrationMissCounters"] = dict(
+                    missingUuid=0, missingDocument=1 if is_graph else 0,
+                    generationMismatch=0, testProdFiltered=0,
+                )
+                obs["structuralAdmissionCounters"] = dict(
+                    rejectedUnverifiedMode=0, rejectedMethodRef=1 if is_graph else 0,
+                    rejectedUncorroboratedTier2=0, rejectedAnchorMismatch=0,
+                    rejectedUncertainPlan=0, rejectedAdmissionCap=0,
+                )
+                # Keep pre-existing required consistency flags intact
+                for stage in ("fusionInput", "candidates", "ranked", "delivered"):
+                    obs[stage]["allGroupsHit"] = obs[stage]["requiredEvidenceGroupCoverage"] == 1
+        r["graphExclusiveAnswers"] = [
+            dict(queryId="S02", sampleIndex=i, baseline="A6", candidates=[2, 3], ranked=[2], delivered=[])
+            for i in range(2)
+        ]
+        new_dir = self.root / "slice2-ok"
+        save(new_dir, m, r)
+        verified = vm.verify([new_dir])
+        paired_data = aa.paired(verified, "A6,A9")
+        self.assertEqual(paired_data["depthCapped"]["example"]["A"], dict(capped=2, total=2))
+        self.assertEqual(paired_data["depthCapped"]["example"]["B"], dict(capped=2, total=2))
+        self.assertEqual(paired_data["pairs"]["graphHydrationLoss.count"]["example/S02"], (0.0, 1.0))
+        self.assertEqual(paired_data["pairs"]["graphAdmissionLoss.count"]["example/S02"], (0.0, 1.0))
+        self.assertEqual(paired_data["pairs"]["graphRerankingLoss.count"]["example/S02"], (0.0, 0.0))
+        self.assertEqual(paired_data["pairs"]["graphDeliveryLoss.count"]["example/S02"], (0.0, 1.0))
+        for loss_metric in ("graphHydrationLoss.count", "graphAdmissionLoss.count",
+                            "graphRerankingLoss.count", "graphDeliveryLoss.count"):
+            self.assertTrue(aa.is_lower_is_better_metric(loss_metric))
+
+        json_run = subprocess.run(
+            [sys.executable, "-B", str(ROOT / "analyze_ablation.py"), str(new_dir),
+             "--seed", "7", "--format", "json"],
+            capture_output=True, text=True)
+        self.assertEqual(json_run.returncode, 0, json_run.stderr)
+        payload = json.loads(json_run.stdout)
+        self.assertEqual(payload["depthCapped"]["example"]["A"], dict(capped=2, total=2))
+
+        md_run = subprocess.run(
+            [sys.executable, "-B", str(ROOT / "analyze_ablation.py"), str(new_dir), "--seed", "7"],
+            capture_output=True, text=True)
+        self.assertEqual(md_run.returncode, 0, md_run.stderr)
+        self.assertIn("Depth-capped queries", md_run.stdout)
+
+        # Reject bad decomposed loss set
+        m_bad, r_bad = copy.deepcopy(m), copy.deepcopy(r)
+        r_bad["armResults"][1]["queryResults"][0]["observation"]["graphDeliveryLoss"] = []
+        save(self.root / "slice2-bad-loss", m_bad, r_bad)
+        with self.assertRaises(ValueError):
+            vm.verify([self.root / "slice2-bad-loss"])
+
+        # Reject bad allEvidenceDepthCapped flag
+        m_cap, r_cap = copy.deepcopy(m), copy.deepcopy(r)
+        r_cap["armResults"][1]["queryResults"][0]["observation"]["allEvidenceDepthCapped"] = False
+        save(self.root / "slice2-bad-cap", m_cap, r_cap)
+        with self.assertRaises(ValueError):
+            vm.verify([self.root / "slice2-bad-cap"])
+
+        # Reject bad executionPath
+        m_ep, r_ep = copy.deepcopy(m), copy.deepcopy(r)
+        r_ep["armResults"][1]["queryResults"][0]["observation"]["executionPath"] = "UNKNOWN_PATH"
+        save(self.root / "slice2-bad-ep", m_ep, r_ep)
+        with self.assertRaises(ValueError):
+            vm.verify([self.root / "slice2-bad-ep"])
+
+        # Reject negative counter value
+        m_neg, r_neg = copy.deepcopy(m), copy.deepcopy(r)
+        r_neg["armResults"][1]["queryResults"][0]["observation"]["graphTraversalCounters"]["prunedByFanOut"] = -1
+        save(self.root / "slice2-bad-ctr", m_neg, r_neg)
+        with self.assertRaises(ValueError):
+            vm.verify([self.root / "slice2-bad-ctr"])
+
+        # Reject duplicate IDs in decomposed loss list (uniqueItems contract)
+        m_dup, r_dup = copy.deepcopy(m), copy.deepcopy(r)
+        r_dup["armResults"][1]["queryResults"][0]["observation"]["graphDeliveryLoss"] = [2, 2]
+        save(self.root / "slice2-dup-loss", m_dup, r_dup)
+        with self.assertRaisesRegex(ValueError, "Duplicate IDs"):
+            vm.verify([self.root / "slice2-dup-loss"])
+
+        # Reject bool entries inside decomposed loss list
+        m_bool, r_bool = copy.deepcopy(m), copy.deepcopy(r)
+        r_bool["armResults"][1]["queryResults"][0]["observation"]["graphAdmissionLoss"] = [True]
+        save(self.root / "slice2-bool-loss", m_bool, r_bool)
+        with self.assertRaises(ValueError):
+            vm.verify([self.root / "slice2-bool-loss"])
+
+    def test_pooled_runs_reject_incompatible_legacy_rank_only_and_thresholds(self):
+        def make_legacy_run(repo, rank_only, threshold):
+            m, r = fixture()
+            m["before"]["repositoryId"] = repo
+            m["after"]["repositoryId"] = repo
+            m["request"]["repositoryId"] = repo
+            r["repositoryId"] = repo
+            r["invariants"]["repositoryId"] = repo
+            m["comparisons"][0]["invariants"]["repositoryId"] = repo
+            m["comparisons"][0]["options"]["scoringMode"] = "LEGACY"
+            if rank_only is not None:
+                m["comparisons"][0]["options"]["legacyRankOnly"] = rank_only
+            for arm_res in r["armResults"]:
+                name = arm_res["arm"]
+                pol = m["comparisons"][0]["policies"][name]
+                pol["heuristicRankingMode"] = "LEGACY"
+                if rank_only is not None:
+                    pol["legacyRankOnly"] = rank_only
+                    arm_res["pinnedMetadata"]["legacyRankOnly"] = rank_only
+                if threshold is not None:
+                    pol["graphMinScoreThreshold"] = threshold
+                    arm_res["pinnedMetadata"]["graphMinScoreThreshold"] = threshold
+            return m, r
+
+        d1, d2 = self.root / "pool-ro-false", self.root / "pool-ro-true"
+        save(d1, *make_legacy_run("repo-a", False, 0.45))
+        save(d2, *make_legacy_run("repo-b", True, 0.45))
+        with self.assertRaisesRegex(ValueError, "legacyRankOnly"):
+            aa.paired(vm.verify([d1, d2], True), "A6,A9")
+
+        # Reject mixing explicit legacyRankOnly=True with unflagged legacy manifest
+        d3 = self.root / "pool-ro-none"
+        save(d3, *make_legacy_run("repo-c", None, 0.45))
+        with self.assertRaisesRegex(ValueError, "legacyRankOnly"):
+            aa.paired(vm.verify([d2, d3], True), "A6,A9")
+
+        # Reject pooling runs with differing non-Tier-3 graphMinScoreThreshold
+        d4 = self.root / "pool-th-diff"
+        save(d4, *make_legacy_run("repo-d", False, 0.25))
+        with self.assertRaisesRegex(ValueError, "graphMinScoreThreshold"):
+            aa.paired(vm.verify([d1, d4], True), "A6,A9")
+
+        # Legacy manifests omitting both fields remain poolable
+        d5, d6 = self.root / "pool-legacy-a", self.root / "pool-legacy-b"
+        save(d5, *make_legacy_run("repo-e", None, None))
+        save(d6, *make_legacy_run("repo-f", None, None))
+        pooled = aa.paired(vm.verify([d5, d6], True), "A6,A9")
+        self.assertEqual(set(pooled["provenance"]), {"repo-e", "repo-f"})
+
 
 if __name__ == "__main__":
     unittest.main()

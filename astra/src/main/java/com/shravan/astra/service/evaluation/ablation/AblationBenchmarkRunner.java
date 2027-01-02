@@ -274,25 +274,30 @@ public class AblationBenchmarkRunner {
 
         Boolean priorBudget = promptBuilder.getBenchmarkUniformBudgetOverride();
         var effectiveOptions = options == null ? new AblationRunOptions(1, 0, 0, false, false, null) : options;
+        // Capture the configured threshold BEFORE creating EvaluationScope so selecting a Tier-3 arm (A10)
+        // never feeds its relaxed scope.threshold back into subsequent arms' threshold lookups.
+        double configuredMinScoreThreshold = retrievalConfig.getGraphMinScoreThreshold();
         try (var scope = new EvaluationScope(effectiveOptions, effectiveMaxDocs, effectiveMaxContextSize,
                 invariants.reservedResponseSize())) {
             promptBuilder.setBenchmarkUniformBudgetOverride(Boolean.TRUE);
             scope.graphGeneration = initialStorePub.graphGenId();
-            // Derive shared benchmark min score threshold from intended Tier 3 path weight and configured hop budget
-            // so Tier 3 paths remain eligible (or explicitly flagged if threshold exceeds Tier 3 path weight) identically across all arms.
-            double tier3PathWeight = tier3PathScore(arms);
-            double sharedMinScoreThreshold = sharedThreshold(arms, options);
-            if (tier3ComparisonStatus != null && tier3ComparisonStatus.startsWith("AVAILABLE")
-                    && (sharedMinScoreThreshold <= 0.0 || sharedMinScoreThreshold > tier3PathWeight + 1e-9)) {
-                tier3ComparisonStatus = "INELIGIBLE (" + tier3ComparisonStatus
-                        + "; shared minScoreThreshold=" + sharedMinScoreThreshold
-                        + " > tier3PathScore=" + round4(tier3PathWeight) + ")";
+            // Scope Tier-3 threshold relaxation strictly to Tier-3-eligible arms (e.g., A10 / graphMaxTier >= 3).
+            // Non-Tier-3 arms (A2-A9) always run with configuredMinScoreThreshold regardless of whether A10 is present.
+            if (tier3ComparisonStatus != null && tier3ComparisonStatus.startsWith("AVAILABLE")) {
+                double tier3PathWeight = tier3PathScoreForArm(AblationArm.A10);
+                double a10Threshold = armMinScoreThreshold(AblationArm.A10, configuredMinScoreThreshold);
+                if (a10Threshold <= 0.0 || a10Threshold > tier3PathWeight + 1e-9) {
+                    tier3ComparisonStatus = "INELIGIBLE (" + tier3ComparisonStatus
+                            + "; A10 minScoreThreshold=" + a10Threshold
+                            + " > tier3PathScore=" + round4(tier3PathWeight) + ")";
+                }
             }
             String repoId = invariants.repositoryId();
             int armCount = arms.size();
             List<ArmExecutionAccumulator> accumulators = new ArrayList<>(armCount);
             for (AblationArm arm : arms) {
-                scope.select(arm, sharedMinScoreThreshold);
+                double armThreshold = armMinScoreThreshold(arm, configuredMinScoreThreshold);
+                scope.select(arm, armThreshold);
                 scope.trace = new EvaluationScope.Trace();
                 String policyChecksum = arm.computePolicyChecksum(retrievalConfig, intentConfig, preRunInvariants);
                 accumulators.add(new ArmExecutionAccumulator(arm, policyChecksum, queries.size()));
@@ -333,7 +338,7 @@ public class AblationBenchmarkRunner {
                     for (int step = 0; step < armCount; step++) {
                         int armIdx = permutation.get((qIdx + step + repetition) % armCount);
                         ArmExecutionAccumulator acc = accumulators.get(armIdx);
-                        scope.select(acc.arm, sharedMinScoreThreshold);
+                        scope.select(acc.arm, armMinScoreThreshold(acc.arm, configuredMinScoreThreshold));
                         if (usesGraphArms && baseEffectiveInvariants.warmColdState() == WarmColdState.COLD && codeGraphStore != null) {
                             codeGraphStore.evictCache(repoId);
                         }
@@ -403,11 +408,13 @@ public class AblationBenchmarkRunner {
             );
 
             for (ArmExecutionAccumulator acc : accumulators) {
-                scope.select(acc.arm, sharedMinScoreThreshold);
+                double armThreshold = armMinScoreThreshold(acc.arm, configuredMinScoreThreshold);
+                scope.select(acc.arm, armThreshold);
                 String alignedChecksum = acc.arm.computePolicyChecksum(retrievalConfig, intentConfig, finalDigestInvariants);
                 ArmEvaluationResult armRes = finalizeArmResult(
                         suite, queries, acc, finalDigestInvariants, hardware,
-                        initialStorePub, afterRunPub, effectiveSuiteDigest, alignedChecksum);
+                        initialStorePub, afterRunPub, effectiveSuiteDigest, alignedChecksum,
+                        armThreshold, EvaluationScope.rankOnly());
                 armResults.add(armRes);
             }
         } finally {
@@ -445,12 +452,10 @@ public class AblationBenchmarkRunner {
         );
     }
 
-    private double tier3PathScore(List<AblationArm> arms) {
-        int effectiveGraphMaxHops = arms.stream()
-                .filter(AblationArm::isGraphEnabled)
-                .mapToInt(AblationArm::getGraphMaxHops)
-                .max()
-                .orElse(retrievalConfig.getGraphMaxHops());
+    private double tier3PathScoreForArm(AblationArm arm) {
+        int effectiveGraphMaxHops = (arm != null && arm.isGraphEnabled())
+                ? arm.getGraphMaxHops()
+                : retrievalConfig.getGraphMaxHops();
         double hopDecay = Math.max(0.0, Math.min(1.0, retrievalConfig.getGraphHopDecay()));
         double tier3BaseWeight = com.shravan.astra.model.graph.GraphEdgeRecord.defaultWeight(
                 com.shravan.astra.model.graph.GraphEdgeKind.CALLS, "HEURISTIC");
@@ -459,19 +464,22 @@ public class AblationBenchmarkRunner {
 
     Map<String, Object> effectivePolicy(AblationArm arm, List<AblationArm> arms,
                                         AblationRunOptions options, ArmInvariantConfig limits) {
+        // Capture base threshold before entering EvaluationScope so no active arm threshold leaks in.
+        double configured = retrievalConfig.getGraphMinScoreThreshold();
         try (var scope = new EvaluationScope(options, limits.maxContextDocuments(), limits.maxContextSize(),
                 limits.reservedResponseSize())) {
-            scope.select(arm, sharedThreshold(arms, options));
+            scope.select(arm, armMinScoreThreshold(arm, configured));
             return arm.resolvedPolicy(retrievalConfig, intentConfig, limits);
         }
     }
 
-    private double sharedThreshold(List<AblationArm> arms, AblationRunOptions options) {
-        double tier3PathWeight = tier3PathScore(arms);
+    double armMinScoreThreshold(AblationArm arm, double configuredThreshold) {
+        if (arm == null || arm.getGraphMaxTier() < 3) {
+            return configuredThreshold;
+        }
+        double tier3PathWeight = tier3PathScoreForArm(arm);
         double derivedTier3Threshold = Math.max(0.0, tier3PathWeight - 1e-4);
-        return options != null && !arms.contains(AblationArm.A10)
-                ? retrievalConfig.getGraphMinScoreThreshold() : Math.min(retrievalConfig.getGraphMinScoreThreshold(), derivedTier3Threshold);
-
+        return Math.min(configuredThreshold, derivedTier3Threshold);
     }
 
     private static final class ArmExecutionAccumulator {
@@ -712,7 +720,9 @@ public class AblationBenchmarkRunner {
                                                 StorePublicationState initialStorePub,
                                                 StorePublicationState afterArmPub,
                                                 String effectiveSuiteDigest,
-                                                String policyChecksum) {
+                                                String policyChecksum,
+                                                double effectiveMinScoreThreshold,
+                                                boolean effectiveLegacyRankOnly) {
         AblationArm arm = acc.arm;
         String repoId = invariants.repositoryId();
         List<QueryBenchmarkResultDTO> queryResults = acc.queryResults;
@@ -865,7 +875,9 @@ public class AblationBenchmarkRunner {
                 hardware,
                 invariants.warmColdState(),
                 invariants.indexTimeMs(),
-                invariants.peakHeapBytes()
+                invariants.peakHeapBytes(),
+                effectiveMinScoreThreshold,
+                effectiveLegacyRankOnly
         );
 
         FailureAndFallbackCounts ff = new FailureAndFallbackCounts(

@@ -15,7 +15,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from eval_logging import configure_cli_logging, parse_log_level
-from verify_manifests import (COSTS, STAGES, query_metrics, compatible,
+from verify_manifests import (COSTS, STAGES, _is_tier3_arm, query_metrics, compatible,
                               evidence, nearest, number, read_json, require, verify)
 
 logger = logging.getLogger("analyze_ablation")
@@ -181,12 +181,70 @@ def exclusive(left,right):
     return dict(totals=dict(counts), pairs=details, missing=len(left)-len(details))
 
 
+def _depth_capped_summary(rows):
+    """Return ``{'capped': int, 'total': int}`` when rows include ``allEvidenceDepthCapped``, else None."""
+    capped = 0
+    total = 0
+    for row in rows:
+        obs = row.get("observation")
+        if row.get("status") != "SUCCESS" or not obs or "allEvidenceDepthCapped" not in obs:
+            continue
+        if obs["allEvidenceDepthCapped"] is None:
+            continue
+        total += 1
+        if obs["allEvidenceDepthCapped"]:
+            capped += 1
+    return dict(capped=capped, total=total) if total else None
+
+
+def _resolved_legacy_rank_only(entry, arm_name):
+    """Return effective ``legacyRankOnly`` flag for ``arm_name`` in ``entry``, or None if omitted."""
+    policy = (entry.get("policies") or {}).get(arm_name) or {}
+    if policy.get("legacyRankOnly") is not None:
+        return bool(policy["legacyRankOnly"])
+    opts = entry.get("options") or {}
+    if opts.get("legacyRankOnly") is not None:
+        scoring = opts.get("scoringMode") if opts.get("scoringMode") is not None else policy.get("heuristicRankingMode")
+        return bool(opts["legacyRankOnly"]) and scoring == "LEGACY"
+    return None
+
+
+def _non_tier3_threshold(entry):
+    """Return the shared non-Tier-3 ``graphMinScoreThreshold`` recorded in ``entry``, or None if omitted."""
+    policies = entry.get("policies") or {}
+    for arm_name, policy in policies.items():
+        if _is_tier3_arm(arm_name, policy):
+            continue
+        threshold = policy.get("graphMinScoreThreshold")
+        if threshold is not None:
+            return float(threshold)
+    return None
+
+
+def _check_treatment_compatibility(left_entry, right_entry, arm_a, arm_b, context):
+    """Reject pooling runs with incompatible ``legacyRankOnly`` or non-Tier-3 thresholds.
+
+    Remains backward-compatible when legacy manifests omit both fields.
+    """
+    ro_left = (_resolved_legacy_rank_only(left_entry, arm_a), _resolved_legacy_rank_only(left_entry, arm_b))
+    ro_right = (_resolved_legacy_rank_only(right_entry, arm_a), _resolved_legacy_rank_only(right_entry, arm_b))
+    if ro_left != (None, None) or ro_right != (None, None):
+        require(ro_left == ro_right,
+                f"Mismatched legacyRankOnly {context}: {ro_left!r} vs {ro_right!r}")
+    th_left = _non_tier3_threshold(left_entry)
+    th_right = _non_tier3_threshold(right_entry)
+    if th_left is not None and th_right is not None:
+        require(abs(th_left - th_right) <= 1e-9,
+                f"Mismatched non-Tier-3 graphMinScoreThreshold {context}: {th_left!r} vs {th_right!r}")
+
+
 def paired(runs, arms, comparison=0, comparison_b=None):
     """Pair per-query metrics and costs across arms for one or more compatible repository runs."""
     a,b = [name.strip() for name in arms.split(",")]
     require(comparison>=0 and (comparison_b is None or comparison_b>=0),"Negative comparison index")
     split = len(runs)==2 and runs[0][0]["before"]["repositoryId"] == runs[1][0]["before"]["repositoryId"]
     output = dict(pairs=defaultdict(dict), costs={}, exclusive={}, provenance={}, missing={})
+    depth_capped = {}
     pooled_anchor = None
     pooled_options = None
     for left,right in ([runs] if split else [(run,run) for run in runs]):
@@ -196,6 +254,8 @@ def paired(runs, arms, comparison=0, comparison_b=None):
         for dimension in ("scoringMode","productionDepth","fixedTraversal"):
             if comparison_b is None:
                 require(first[0]["options"][dimension]==second[0]["options"][dimension], "Unmatched "+dimension)
+        if comparison_b is None and split:
+            _check_treatment_compatibility(first[0], second[0], a, b, "across split runs")
         run_options = tuple((d, (first[0]["options"].get(d), second[0]["options"].get(d)))
                             for d in ("scoringMode","productionDepth","fixedTraversal"))
         if pooled_anchor is None:
@@ -206,6 +266,7 @@ def paired(runs, arms, comparison=0, comparison_b=None):
             for dimension, pair_vals in run_options:
                 require(pooled_options[dimension] == pair_vals,
                         f"Mismatched {dimension} across pooled runs: {pooled_options[dimension]!r} vs {pair_vals!r}")
+            _check_treatment_compatibility(pooled_anchor[1], first[0], a, b, "across pooled runs")
         repo = left[0]["before"]["repositoryId"]
         require(repo not in output["provenance"], "Duplicate repo")
         x,y = first[1][a],second[1][b]
@@ -217,6 +278,10 @@ def paired(runs, arms, comparison=0, comparison_b=None):
         require([(q["queryId"],q["query"]) for q in x]==[(q["queryId"],q["query"]) for q in y], "Mispaired queries")
         output["costs"][repo] = {"A":performance(x),"B":performance(y)}
         output["exclusive"][repo] = exclusive(x,y)
+        cap_a = _depth_capped_summary(x)
+        cap_b = _depth_capped_summary(y)
+        if cap_a is not None or cap_b is not None:
+            depth_capped[repo] = {"A": cap_a, "B": cap_b}
         observations = defaultdict(list)
         for l,r in zip(x,y,strict=True):
             key = repo+"/"+l["queryId"]
@@ -228,6 +293,8 @@ def paired(runs, arms, comparison=0, comparison_b=None):
                     output["pairs"][metric][key] = tuple(map(st.fmean,zip(*vals)))
                 else:
                     output["missing"].setdefault(metric,[]).append(key)
+    if depth_capped:
+        output["depthCapped"] = depth_capped
     return output
 
 
@@ -342,6 +409,12 @@ def markdown(result, displayed=None):
     for repo,obs in result["exclusive"].items():
         for s in STAGES:
             lines.append(f"|{repo}|{s}|{obs['totals'].get(s+'.BOnly',0)}|{obs['totals'].get(s+'.AOnly',0)}|")
+    if result.get("depthCapped"):
+        lines += ["","## Depth-capped queries","","|Repository|A capped|B capped|","|---|---|---|"]
+        for repo,caps in result["depthCapped"].items():
+            def fmt_cap(entry):
+                return "—" if entry is None else f"{entry['capped']}/{entry['total']}"
+            lines.append(f"|{repo}|{fmt_cap(caps.get('A'))}|{fmt_cap(caps.get('B'))}|")
     lines += ["","## Incremental cost per unit quality","","|Metric|Scope|Cost|Change|Per unit|","|---|---|---|---:|---:|"]
     for metric in displayed_keys:
         table = result["metrics"][metric]
@@ -397,13 +470,32 @@ def terminal(result, displayed):
                 return f"{costs[metric]['peak']/2**20:.3g}" if metric in costs else "-"
             print(f"{repo} {label}: {times} ms | heap {mib('sampledPeakHeapBytes')} MiB "
                   f"| graph cache {mib('estimatedGraphCacheBytes')} MiB")
+    if result.get("depthCapped"):
+        print("\nDepth-capped queries (distinct relevant judgments > returnedDepth)")
+        for repo, caps in result["depthCapped"].items():
+            parts = []
+            for arm_key, label in (("A", baseline), ("B", candidate)):
+                entry = caps.get(arm_key)
+                if entry is not None:
+                    parts.append(f"{label} {entry['capped']}/{entry['total']}")
+            if parts:
+                print(f"{repo}: " + " | ".join(parts))
+
+
+LOSS_COUNT_METRICS = (
+    "fusionRerankLossCount",
+    "candidateToRankingLoss.count",
+    "graphToRankingLoss.count",
+    "graphHydrationLoss.count",
+    "graphAdmissionLoss.count",
+    "graphRerankingLoss.count",
+    "graphDeliveryLoss.count",
+)
 
 
 def is_lower_is_better_metric(name):
     """Return True when lower numeric values represent better performance or lower cost."""
-    return (name.startswith("ms.") or name in COSTS
-            or name in ("fusionRerankLossCount", "queryLatencyMs",
-                        "candidateToRankingLoss.count", "graphToRankingLoss.count"))
+    return name.startswith("ms.") or name in COSTS or name == "queryLatencyMs" or name in LOSS_COUNT_METRICS
 
 
 def terminal_json_payload(result, displayed):
@@ -460,7 +552,7 @@ def terminal_json_payload(result, displayed):
     mode_a = (first_prov.get("optionsA") or {}).get("scoringMode")
     mode_b = (first_prov.get("optionsB") or {}).get("scoringMode")
     scoring_label = mode_a if mode_a == mode_b else f"{mode_a}->{mode_b}"
-    return dict(
+    payload = dict(
         armA=f"{baseline} ({mode_a})" if (baseline == candidate and mode_a and mode_a != mode_b) else baseline,
         armB=f"{candidate} ({mode_b})" if (baseline == candidate and mode_b and mode_a != mode_b) else candidate,
         seed=result["seed"],
@@ -471,6 +563,9 @@ def terminal_json_payload(result, displayed):
         metrics=metrics_rows,
         resources=resources,
     )
+    if result.get("depthCapped"):
+        payload["depthCapped"] = result["depthCapped"]
+    return payload
 
 
 def main(argv=None):
@@ -521,7 +616,8 @@ def main(argv=None):
             families = {"displayed": tested}
         if localization is None:
             localization = [k for k in tested if not k.startswith("ms.") and k not in COSTS
-                            and k not in ("fusionRerankLossCount", "queryLatencyMs")]
+                            and k != "queryLatencyMs" and k not in LOSS_COUNT_METRICS
+                            and k != "allEvidenceDepthCapped"]
         result = analyze(data, args.seed, families, args.nim, args.tol, tested, localization)
         result["settings"] = vars(args)
         for metric_name in selected[:4]:

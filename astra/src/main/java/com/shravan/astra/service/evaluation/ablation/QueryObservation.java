@@ -9,8 +9,8 @@ import org.springframework.ai.document.Document;
 import java.util.*;
 
 /**
- * Per-query retrieval, ranking, prompt-delivery, latency, and memory telemetry captured during an
- * {@link EvaluationScope} ablation run.
+ * Per-query retrieval, ranking, prompt-delivery, latency, memory, and bounded read-only
+ * stage-loss/pruning telemetry captured during an {@link EvaluationScope} ablation run.
  */
 public record QueryObservation(
         int returnedDepth, int requestedDepth, int rawPoolSize, int candidateCount, int candidateCap, int rerankPairCount, long rerankMs,
@@ -24,8 +24,55 @@ public record QueryObservation(
         EvidenceScore delivered, Map<Integer, StageHistory> candidateVsRankedVsDelivered,
         Map<String, Double> latencyMs, long usedHeapBytes, long sampledPeakHeapBytes,
         long estimatedGraphCacheBytes, int cachedSnapshots, boolean oversizedSnapshot,
-        boolean degradedDenseFallback, boolean degradedSparseFallback, boolean rerankerFallback) {
+        boolean degradedDenseFallback, boolean degradedSparseFallback, boolean rerankerFallback,
+        boolean allEvidenceDepthCapped,
+        GraphExecutionPath executionPath,
+        GraphTraversalCounters graphTraversalCounters,
+        HydrationMissCounters hydrationMissCounters,
+        StructuralAdmissionCounters structuralAdmissionCounters) {
+    /** Per-judgment membership across the candidate, ranked, and delivered stages. */
     public record StageHistory(boolean candidate, boolean ranked, boolean delivered) {}
+
+    /** Execution backend used by graph traversal for a query ({@code NONE} when graph did not run). */
+    public enum GraphExecutionPath {
+        NONE,
+        SNAPSHOT,
+        TRAVERSAL_CACHE,
+        SQL_FALLBACK
+    }
+
+    /** Bounded scalar counters for graph seed resolution and bounded traversal pruning. */
+    public record GraphTraversalCounters(
+            int intendedSeeds,
+            int resolvedSeeds,
+            int ambiguousSeeds,
+            int missingSeeds,
+            int prunedByThreshold,
+            int prunedByFanOut,
+            int prunedByVisitCap,
+            int prunedByCandidateCap) {
+        public static final GraphTraversalCounters ZERO = new GraphTraversalCounters(0, 0, 0, 0, 0, 0, 0, 0);
+    }
+
+    /** Bounded scalar counters for query-time graph hit hydration drops. */
+    public record HydrationMissCounters(
+            int missingUuid,
+            int missingDocument,
+            int generationMismatch,
+            int testProdFiltered) {
+        public static final HydrationMissCounters ZERO = new HydrationMissCounters(0, 0, 0, 0);
+    }
+
+    /** Bounded scalar counters for structured admission rejections before reranking. */
+    public record StructuralAdmissionCounters(
+            int rejectedUnverifiedMode,
+            int rejectedMethodRef,
+            int rejectedUncorroboratedTier2,
+            int rejectedAnchorMismatch,
+            int rejectedUncertainPlan,
+            int rejectedAdmissionCap) {
+        public static final StructuralAdmissionCounters ZERO = new StructuralAdmissionCounters(0, 0, 0, 0, 0, 0);
+    }
 
     @com.fasterxml.jackson.annotation.JsonProperty("candidateToRankingLoss")
     public Set<Integer> candidateToRankingLoss() {
@@ -38,6 +85,40 @@ public record QueryObservation(
     public Set<Integer> graphToRankingLoss() {
         var lost = new TreeSet<>(postHydrationAnswerIds);
         lost.removeAll(ranked.answerIds());
+        return lost;
+    }
+
+    /** Answer IDs discovered before hydration ({@code P}) that did not survive hydration ({@code H}). */
+    @com.fasterxml.jackson.annotation.JsonProperty("graphHydrationLoss")
+    public Set<Integer> graphHydrationLoss() {
+        var lost = new TreeSet<>(preHydrationAnswerIds);
+        lost.removeAll(postHydrationAnswerIds);
+        return lost;
+    }
+
+    /** Hydrated graph answer IDs ({@code H}) that were absent from the admitted candidate pool ({@code C}). */
+    @com.fasterxml.jackson.annotation.JsonProperty("graphAdmissionLoss")
+    public Set<Integer> graphAdmissionLoss() {
+        var lost = new TreeSet<>(postHydrationAnswerIds);
+        lost.removeAll(candidates.answerIds());
+        return lost;
+    }
+
+    /** Hydrated and admitted graph answer IDs ({@code H ∩ C}) absent from ranked results ({@code R}). */
+    @com.fasterxml.jackson.annotation.JsonProperty("graphRerankingLoss")
+    public Set<Integer> graphRerankingLoss() {
+        var lost = new TreeSet<>(postHydrationAnswerIds);
+        lost.retainAll(candidates.answerIds());
+        lost.removeAll(ranked.answerIds());
+        return lost;
+    }
+
+    /** Hydrated and ranked graph answer IDs ({@code H ∩ R}) absent from prompt-delivered context ({@code D}). */
+    @com.fasterxml.jackson.annotation.JsonProperty("graphDeliveryLoss")
+    public Set<Integer> graphDeliveryLoss() {
+        var lost = new TreeSet<>(postHydrationAnswerIds);
+        lost.retainAll(ranked.answerIds());
+        lost.removeAll(delivered.answerIds());
         return lost;
     }
 
@@ -94,6 +175,8 @@ public record QueryObservation(
         var arm = EvaluationScope.current().arm;
         long used = Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory();
         trace.sampleHeap();
+        boolean allEvidenceDepthCapped = history.size() > rankedDocs.size();
+        var graphCounters = trace.graphCounters;
         return new QueryObservation(rankedDocs.size(), trace.requestedDepth, trace.rawPoolSize, pool.size(), trace.inputCap, trace.pairs,
                 diag.rerankingLatencyMs(), prompt.promptText().length(), tokens,
                 trace.renderedContextChars, (trace.renderedContextChars + 3) / 4,
@@ -104,7 +187,12 @@ public record QueryObservation(
                 recall(answers, discovered), recall(answers, hydrated.answerIds()), recall(answers, ranked.answerIds()),
                 lost, fusionInput, candidates, ranked, delivered, history, stages, used, trace.heapHighWater,
                 trace.graphCacheBytes, trace.cachedSnapshots, trace.graphSnapshotOversized,
-                trace.degradedDenseFallback, trace.degradedSparseFallback, trace.rerankerFallback);
+                trace.degradedDenseFallback, trace.degradedSparseFallback, trace.rerankerFallback,
+                allEvidenceDepthCapped,
+                graphCounters.executionPath(),
+                graphCounters.snapshotTraversal(),
+                graphCounters.snapshotHydration(),
+                graphCounters.snapshotAdmission());
     }
 
     private static boolean matchesPreHydrationNode(com.shravan.astra.model.graph.GraphNodeRecord node,

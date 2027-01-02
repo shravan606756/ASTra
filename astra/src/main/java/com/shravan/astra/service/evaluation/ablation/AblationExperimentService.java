@@ -136,7 +136,8 @@ public class AblationExperimentService {
         for (var mode : rankings) {
             for (boolean fixed : traversals) {
                 for (boolean production : depths) {
-                    var options = new AblationRunOptions(request.cycles(), request.seed(), cap, fixed, production, mode);
+                    var options = new AblationRunOptions(
+                            request.cycles(), request.seed(), cap, fixed, production, mode, request.isLegacyRankOnly());
                     pin.assertSame(publications.capture(repo));
                     var report = runner.runArms(suite, arms, invariants, options);
                     pin.assertSame(publications.capture(repo));
@@ -239,7 +240,7 @@ public class AblationExperimentService {
         manifest.put("deliveryTokenEstimator", "ceil(context UTF-16 length / 4)");
         manifest.put("orderAlgorithm", "java.util.Random shuffle per cycle; rotate by query ordinal and repetition");
         manifest.put("graphCacheMode", request.cacheMode());
-        manifest.put("graphFusion", "LEGACY: weighted rank-only RRF; STRUCTURED: protected baseline + evidence admission");
+        manifest.put("graphFusion", "LEGACY: production-faithful by default, or rank-only RRF when legacyRankOnly=true; STRUCTURED: protected baseline + evidence admission");
         manifest.put("comparisonKey", "options except scoring/depth/traversal under comparison, arm, queryId, repetition");
         manifest.put("seedPurpose", "execution order; retrieval and heuristic reranking are deterministic");
         manifest.put("datasetSha256", dataset.sha256());
